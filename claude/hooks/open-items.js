@@ -10,11 +10,13 @@
 //   - an entry under `Open items:` names no task of a known board, no ask and no exempt phrase.
 //
 // It applies only where the repository has a work board, and never when the stop already
-// continues from a Stop hook. It is a reminder, not a gate: the second stop passes. The user
-// tunes exempt phrases or turns it off in open-items.json. Like board-hook.sh, it does nothing
-// with AGENT_BOARD_HOOKS=off (test, benchmark and nested `claude -p` sessions) or without the
-// installed board. It fails open: when the board cannot answer or the transcript cannot be read,
-// the stop goes through.
+// continues from a Stop hook, when the turn produced no assistant reply (empty/whitespace), or in
+// native Antigravity `invoke_subagent` sessions (which report to their parent instead of filing on
+// the board; T3 `delegate_task`/`t3_thread_launch` child threads have `USER_INPUT` and are still
+// checked). It is a reminder, not a gate: the second stop passes. The user tunes exempt phrases or
+// turns it off in open-items.json. Like board-hook.sh, it does nothing with AGENT_BOARD_HOOKS=off
+// (test, benchmark and nested `claude -p` sessions) or without the installed board. It fails open:
+// when the board cannot answer or the transcript cannot be read, the stop goes through.
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +34,7 @@ const OPEN_LABEL = /^\s*(?:(?:\*\*|__|\*)?open items\s*(?:[:：]\s*(?:\*\*|__|\*
 // Closing statements after an Open items list or entry are not open-item entries.
 const CLOSING_LINE = /^(?:(?:i\s+)?settled\s+(?:this|the)\s+thread|(?:this|the)\s+thread\s+is\s+settled|thread\s+settled|no repository file changed and no check ran in this turn)(?:[.!?](?:\s|$)|$)/i;
 const INJECTED_USER = /^\s*<(?:local-command-stdout|local-command-stderr|system-reminder|bash-stdout|bash-stderr)>/;
+const AGY_MESSAGE = /\[Message\][^\n]*\bsender=/;
 const plain = (text) => text.replace(/[*_`]/g, "").replace(/[\s.:：]+$/, "").trim();
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -41,16 +44,57 @@ function userText(content) {
   return "";
 }
 
-/** Whether tools ran in the transcript's latest turn (Claude Code or Antigravity JSONL). */
-export function turnUsedTools(transcriptPath) {
-  if (typeof transcriptPath !== "string" || !transcriptPath || !existsSync(transcriptPath)) return false;
-  let text;
+function readTranscriptLines(transcriptPath) {
+  if (typeof transcriptPath !== "string" || !transcriptPath || !existsSync(transcriptPath)) return null;
   try {
-    text = readFileSync(transcriptPath, "utf8");
+    return readFileSync(transcriptPath, "utf8").split("\n");
   } catch {
-    return false;
+    return null;
   }
-  const lines = text.split("\n");
+}
+
+function isAgySubagentLines(lines) {
+  if (!lines) return false;
+  let sawAgyParentMessage = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!record || typeof record !== "object" || record.isSidechain || record.forkedFrom) continue;
+    if (record.type === "USER_INPUT" || record.type === "user" || record.type === "assistant") {
+      return false;
+    }
+    if (
+      record.type === "SYSTEM_MESSAGE" &&
+      record.source !== "SYSTEM_SDK" &&
+      typeof record.content === "string" &&
+      AGY_MESSAGE.test(record.content)
+    ) {
+      sawAgyParentMessage = true;
+    }
+  }
+  return sawAgyParentMessage;
+}
+
+/**
+ * Whether `transcriptPath` belongs to an Antigravity native `invoke_subagent` session.
+ * Top-level and T3 threads (`delegate_task`, `t3_thread_launch`, interactive) always contain a
+ * `USER_INPUT` record (and Claude Code transcripts contain `user`/`assistant` records), whereas
+ * Antigravity `invoke_subagent` sessions start from a parent `[Message] ... sender=` system
+ * message and never receive `USER_INPUT`.
+ */
+export function isAgySubagentTranscript(transcriptPath) {
+  return isAgySubagentLines(readTranscriptLines(transcriptPath));
+}
+
+function turnUsedToolsLines(lines) {
+  if (!lines) return false;
+  let seenAgyMessage = false;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim();
     if (!line) continue;
@@ -63,8 +107,30 @@ export function turnUsedTools(transcriptPath) {
     if (!record || typeof record !== "object" || record.isSidechain || record.forkedFrom) continue;
     // Antigravity transcript records.
     if (record.type === "USER_INPUT") return false;
+    if (record.type === "ERROR_MESSAGE") {
+      // PreInvocation hook terminations (SYSTEM_SDK) end the turn; transient mid-turn API retry
+      // records (source: "SYSTEM") do not erase the active turn's tools.
+      if (record.source === "SYSTEM_SDK") return false;
+      continue;
+    }
+    if (record.type === "SYSTEM_MESSAGE") {
+      if (
+        record.source !== "SYSTEM_SDK" &&
+        typeof record.content === "string" &&
+        AGY_MESSAGE.test(record.content)
+      ) {
+        seenAgyMessage = true;
+      }
+      continue;
+    }
     if (record.type === "GENERIC") return true;
-    if (record.type === "PLANNER_RESPONSE" && Array.isArray(record.tool_calls) && record.tool_calls.length > 0) return true;
+    if (record.type === "PLANNER_RESPONSE") {
+      if (Array.isArray(record.tool_calls) && record.tool_calls.length > 0) return true;
+      if (record.status === "ERROR") continue;
+      // A completed no-tool PLANNER_RESPONSE before a `[Message] ... sender=` wakeup ended the previous turn.
+      if (seenAgyMessage) return false;
+      continue;
+    }
     // Claude Code transcript records.
     if (record.type === "assistant") {
       const content = record.message?.content;
@@ -81,6 +147,11 @@ export function turnUsedTools(transcriptPath) {
     }
   }
   return false;
+}
+
+/** Whether tools ran in the transcript's latest turn (Claude Code or Antigravity JSONL). */
+export function turnUsedTools(transcriptPath) {
+  return turnUsedToolsLines(readTranscriptLines(transcriptPath));
 }
 
 /**
@@ -245,10 +316,17 @@ if (import.meta.main) {
   const board = process.env.BOARD_BIN ?? join(homedir(), ".cargo/bin/board");
   const message = input.last_assistant_message;
   const active = config.enabled && process.env.AGENT_BOARD_HOOKS !== "off" && !input.stop_hook_active;
-  if (!active || typeof message !== "string" || !existsSync(board)) process.exit(0);
+  if (!active || typeof message !== "string" || !message.trim() || !existsSync(board)) process.exit(0);
 
   const section = openItemsSection(message, config);
-  const missingLabel = section.empty || (!section.present && turnUsedTools(input.transcript_path));
+  const needsTranscript = !section.present;
+  const hasCandidateIssue = section.empty || section.items.length > 0;
+  if (!needsTranscript && !hasCandidateIssue) process.exit(0);
+
+  const transcriptLines = readTranscriptLines(input.transcript_path);
+  if (isAgySubagentLines(transcriptLines)) process.exit(0);
+
+  const missingLabel = section.empty || (!section.present && turnUsedToolsLines(transcriptLines));
   if (!missingLabel && section.items.length === 0) process.exit(0);
 
   if (!ask(board, ["status"], input.cwd)?.board) process.exit(0);

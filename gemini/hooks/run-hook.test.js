@@ -9,6 +9,7 @@ import {
   extractMcpPrCreateInput,
   extractMcpPrMergeInput,
   extractPrCreateTargets,
+  isAbnormalStop,
   normalizeBoardLaunchInput,
   resolveCreatedPrStdout,
   runAdaptedHook,
@@ -782,21 +783,99 @@ describe("Antigravity hook adapter", () => {
     expect(re.test("read_file")).toBe(false);
   });
 
-  test("extractLastAssistantMessage reads last PLANNER_RESPONSE from Antigravity transcript", () => {
+  test("extractLastAssistantMessage reads last PLANNER_RESPONSE from Antigravity transcript and stops at boundaries/errors/tools", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-hook-test-"));
     try {
-      const p = join(dir, "transcript.jsonl");
-      writeFileSync(
-        p,
-        [
-          JSON.stringify({ type: "USER_INPUT", content: "hello" }),
-          JSON.stringify({ type: "PLANNER_RESPONSE", content: "first reply" }),
-          JSON.stringify({ type: "PLANNER_RESPONSE", content: "final reply" }),
-        ].join("\n") + "\n",
-      );
-      expect(extractLastAssistantMessage(p)).toBe("final reply");
+      const write = (name, records) => {
+        const p = join(dir, name);
+        writeFileSync(p, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`);
+        return p;
+      };
+      expect(
+        extractLastAssistantMessage(
+          write("normal.jsonl", [
+            { type: "USER_INPUT", content: "hello" },
+            { type: "PLANNER_RESPONSE", content: "first reply" },
+            { type: "PLANNER_RESPONSE", content: "final reply" },
+          ]),
+        ),
+      ).toBe("final reply");
+
+      // Trailing SYSTEM_SDK message does not mask a valid final reply.
+      expect(
+        extractLastAssistantMessage(
+          write("trailing-sdk.jsonl", [
+            { type: "USER_INPUT", content: "hello" },
+            { type: "PLANNER_RESPONSE", content: "final reply" },
+            { type: "SYSTEM_MESSAGE", source: "SYSTEM_SDK", content: "hook note" },
+          ]),
+        ),
+      ).toBe("final reply");
+
+      // Mid-turn 429 after GENERIC must NOT bleed back to an earlier pre-tool PLANNER_RESPONSE.
+      expect(
+        extractLastAssistantMessage(
+          write("midturn-429.jsonl", [
+            { type: "USER_INPUT", content: "check files" },
+            { type: "PLANNER_RESPONSE", content: "Checking those files now.", tool_calls: [{ name: "read_file", args: {} }] },
+            { type: "GENERIC", content: "file content" },
+          ]),
+        ),
+      ).toBe("");
+
+      // ERROR_MESSAGE (e.g. PreInvocation termination) yields empty message.
+      expect(
+        extractLastAssistantMessage(
+          write("error-record.jsonl", [
+            { type: "USER_INPUT", content: "do work" },
+            { type: "PLANNER_RESPONSE", content: "Turn 1 reply" },
+            { type: "ERROR_MESSAGE", source: "SYSTEM_SDK", error: "usage limit" },
+          ]),
+        ),
+      ).toBe("");
+
+      // Prior Stop hook block without a subsequent PLANNER_RESPONSE yields empty message.
+      expect(
+        extractLastAssistantMessage(
+          write("stop-blocked.jsonl", [
+            { type: "USER_INPUT", content: "do work" },
+            { type: "PLANNER_RESPONSE", content: "Turn 1 reply" },
+            { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "Stop hook blocked termination: open-items" },
+          ]),
+        ),
+      ).toBe("");
+
+      // Empty final PLANNER_RESPONSE does not bleed back to an earlier PLANNER_RESPONSE.
+      expect(
+        extractLastAssistantMessage(
+          write("empty-final.jsonl", [
+            { type: "USER_INPUT", content: "do work" },
+            { type: "PLANNER_RESPONSE", content: "earlier reply" },
+            { type: "PLANNER_RESPONSE", content: "" },
+          ]),
+        ),
+      ).toBe("");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("isAbnormalStop detects non-NO_TOOL_CALL terminations and errors", () => {
+    expect(isAbnormalStop({})).toBe(false);
+    expect(isAbnormalStop({ terminationReason: "NO_TOOL_CALL", error: "" })).toBe(false);
+    expect(isAbnormalStop({ terminationReason: "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL" })).toBe(false);
+    expect(isAbnormalStop({ error: "429 RESOURCE_EXHAUSTED" })).toBe(true);
+    for (const terminationReason of [
+      "ERROR",
+      "USER_CANCELED",
+      "MAX_INVOCATIONS",
+      "MAX_FORCED_INVOCATIONS",
+      "MAX_TOKEN_BUDGET_EXCEEDED",
+      "TERMINAL_CUSTOM_HOOK",
+      "TERMINAL_STEP_TYPE",
+      "INJECTED_RESPONSE",
+    ]) {
+      expect(isAbnormalStop({ terminationReason }), terminationReason).toBe(true);
     }
   });
 
@@ -1565,6 +1644,66 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
           { type: "PLANNER_RESPONSE", content: "X means Y." },
         ]),
       ).toEqual({ decision: "allow" });
+
+      // board-feedback-1418: empty / 429 reactive wakeup turn (zero PLANNER_RESPONSE after [Message])
+      // must pass through cleanly instead of infinite-looping.
+      expect(
+        runStop([
+          { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Coordinate" },
+          { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] },
+          { type: "GENERIC", content: "ok" },
+          { type: "PLANNER_RESPONSE", content: "Turn 1 done.\n\nOpen items: dotfiles-1" },
+          { type: "SYSTEM_MESSAGE", source: "SYSTEM_SDK", content: "PreInvocation hook" },
+          { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T06:07:05Z sender=sub-1 content=PASS" },
+        ]),
+      ).toEqual({ decision: "allow" });
+
+      // Mid-turn 429 after tool execution (no final PLANNER_RESPONSE) must pass through even if
+      // the pre-tool PLANNER_RESPONSE had progress text.
+      expect(
+        runStop([
+          { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Inspect files" },
+          { type: "PLANNER_RESPONSE", content: "Reading files now.", tool_calls: [{ name: "read_file", args: { Path: "/tmp/a" } }] },
+          { type: "GENERIC", content: "contents" },
+        ]),
+      ).toEqual({ decision: "allow" });
+
+      // Abnormal Stop payloads (ERROR, USER_CANCELED, TERMINAL_CUSTOM_HOOK, error string) pass through.
+      const normalMissing = [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix it" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] },
+        { type: "GENERIC", content: "ok" },
+        { type: "PLANNER_RESPONSE", content: "Done." },
+      ];
+      expect(runStop(normalMissing, { terminationReason: "ERROR", error: "429 RESOURCE_EXHAUSTED" })).toEqual({ decision: "allow" });
+      expect(runStop(normalMissing, { terminationReason: "USER_CANCELED" })).toEqual({ decision: "allow" });
+      expect(runStop(normalMissing, { terminationReason: "TERMINAL_CUSTOM_HOOK" })).toEqual({ decision: "allow" });
+      expect(runStop(normalMissing, { terminationReason: "NO_TOOL_CALL" }).decision).toBe("continue");
+
+      // board-feedback-1418: read-only invoke_subagent transcript (initial [Message] sender=, no USER_INPUT)
+      // passes through without requiring an extra Open items echo turn.
+      expect(
+        runStop([
+          { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T08:24:23Z sender=a995bce2-0d55-469b-bea1-ba4a194021a0 content=Run diff-review" },
+          { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git diff" } }] },
+          { type: "GENERIC", content: "diff" },
+          { type: "PLANNER_RESPONSE", tool_calls: [{ name: "send_message", args: { Recipient: "a995bce2-0d55-469b-bea1-ba4a194021a0", Message: "[]" } }] },
+          { type: "GENERIC", content: 'Message sent to "a995bce2-0d55-469b-bea1-ba4a194021a0"' },
+          { type: "PLANNER_RESPONSE", content: "Sent the `diff-review` JSON array (9 findings) to the parent agent via `send_message`." },
+        ]),
+      ).toEqual({ decision: "allow" });
+
+      // Non-regression: top-level coordinator wakeup turn that DOES run tools and replies without Open items still blocks.
+      const coordinatorWakeupBlock = runStop([
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Coordinate" },
+        { type: "PLANNER_RESPONSE", content: "Waiting.\n\nOpen items: dotfiles-1" },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T06:07:05Z sender=sub-1 content=PASS" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git merge --ff-only" } }] },
+        { type: "GENERIC", content: "Fast-forward" },
+        { type: "PLANNER_RESPONSE", content: "Merged Track 1." },
+      ]);
+      expect(coordinatorWakeupBlock.decision).toBe("continue");
+      expect(coordinatorWakeupBlock.reason).toContain("Open items:");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1692,6 +1831,16 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
           { type: "GENERIC", status: "DONE", content: "done" },
           { type: "PLANNER_RESPONSE", content: "" },
         ]),
+      ).toEqual({ decision: "allow" });
+      // Abnormal Stop (e.g. 429 error) bypasses guard-wakeup too.
+      expect(
+        runStop(
+          [
+            { type: "USER_INPUT", content: "Check CI" },
+            { type: "PLANNER_RESPONSE", content: "Checking back in 4 minutes to run deploy/upgrade.sh." },
+          ],
+          { terminationReason: "ERROR", error: "429 RESOURCE_EXHAUSTED" },
+        ),
       ).toEqual({ decision: "allow" });
     } finally {
       rmSync(dir, { recursive: true, force: true });

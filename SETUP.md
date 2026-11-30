@@ -440,7 +440,11 @@ section (no heading scan or lead-label scan): it blocks the stop once when a too
 `Open items:` names no task or ask and no reason why it needs no work (`none` or
 `no action: <reason>`). This enforces the Work board rule of `claude/CLAUDE.md` and
 `gemini/GEMINI.md` across every turn, including after `task_done`, no-task threads and
-delegated children. The board's own Stop reminder fires only after `task_done` or a release.
+delegated children (`delegate_task` and `t3_thread_launch`). It passes through when a turn
+produced no assistant reply (empty/whitespace message or abnormal Antigravity `Stop`
+termination such as `ERROR`/`429`, `USER_CANCELED`, or `TERMINAL_CUSTOM_HOOK`) and in native
+Antigravity `invoke_subagent` sessions (which report to their parent instead of filing on the
+board). The board's own Stop reminder fires only after `task_done` or a release.
 The hook is a reminder: the next stop passes. Edit `claude/hooks/open-items.json` to change
 the exempt patterns, or set `enabled` to `false` to turn it off.
 deck-view (Claude Code and Antigravity via `gemini/hooks/run-hook.js`) also runs at `Stop`. `claude/bin/deck-view <deck.pptx>`
