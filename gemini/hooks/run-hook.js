@@ -470,6 +470,22 @@ export function resolveCreatedPrStdout(command, cwd, ghRunner = runGh) {
   return urls.size > 0 ? `${[...urls].join("\n")}\n` : "";
 }
 
+/**
+ * Whether an Antigravity Stop hook payload represents an abnormal termination (error, user
+ * cancellation, invocation/token limit, custom hook termination, etc.) rather than normal
+ * `NO_TOOL_CALL` completion. Stop reminder hooks must allow abnormal stops through instead of
+ * forcing continuation loops (e.g., on 429 RESOURCE_EXHAUSTED).
+ */
+export function isAbnormalStop(agyInput) {
+  if (!agyInput || typeof agyInput !== "object") return false;
+  if (typeof agyInput.error === "string" && agyInput.error.trim()) return true;
+  const reason = typeof agyInput.terminationReason === "string" ? agyInput.terminationReason.trim() : "";
+  if (reason && reason !== "NO_TOOL_CALL" && reason !== "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL") {
+    return true;
+  }
+  return false;
+}
+
 export function extractLastAssistantMessage(transcriptPath) {
   if (!transcriptPath || !existsSync(transcriptPath)) return "";
   try {
@@ -483,17 +499,20 @@ export function extractLastAssistantMessage(transcriptPath) {
       } catch {
         continue;
       }
-      // Stop at turn boundaries so a previous turn's message never bleeds into the current turn.
-      if (rec.type === "USER_INPUT") return "";
+      // Stop at turn boundaries, errors, tool execution, or prior Stop blocks so a previous turn's
+      // reply or an intermediate pre-tool message never bleeds into an empty/failed current turn.
+      if (rec.type === "USER_INPUT" || rec.type === "GENERIC" || rec.type === "ERROR_MESSAGE") return "";
       if (
         rec.type === "SYSTEM_MESSAGE" &&
+        rec.source !== "SYSTEM_SDK" &&
         typeof rec.content === "string" &&
-        /\[Message\][^\n]*\bsender=/.test(rec.content)
+        (/\[Message\][^\n]*\bsender=/.test(rec.content) || /Stop hook blocked termination:/.test(rec.content))
       ) {
         return "";
       }
-      if (rec.type === "PLANNER_RESPONSE" && typeof rec.content === "string" && rec.content.trim()) {
-        return rec.content;
+      if (rec.type === "PLANNER_RESPONSE") {
+        if (Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) return "";
+        return typeof rec.content === "string" && rec.content.trim() ? rec.content : "";
       }
     }
   } catch {
@@ -847,6 +866,13 @@ function runSubprocessHook(event, hookName, agyInput, hooksDir, bunBin, runners 
   ) {
     return {};
   }
+  if (
+    event === "stop" &&
+    (hookName === "open-items" || hookName === "guard-wakeup") &&
+    (typeof claudeInput.last_assistant_message !== "string" || !claudeInput.last_assistant_message.trim())
+  ) {
+    return { decision: "allow" };
+  }
   const run = spawnSync(bunBin, [scriptPath], {
     input: JSON.stringify(claudeInput),
     encoding: "utf8",
@@ -973,6 +999,9 @@ export function runAdaptedHook(
   }
 
   if (event === "stop") {
+    if (isAbnormalStop(agyInput)) {
+      return { decision: "allow" };
+    }
     for (const hookName of hookNames) {
       const res = runSubprocessHook(event, hookName, agyInput, hooksDir, bunBin);
       if (res.decision === "continue") return res;

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openItems, openItemsSection, turnUsedTools, unfiledItems } from "./open-items.js";
+import { isAgySubagentTranscript, openItems, openItemsSection, turnUsedTools, unfiledItems } from "./open-items.js";
 
 const config = JSON.parse(readFileSync(join(import.meta.dir, "open-items.json"), "utf8"));
 const HOOK = join(import.meta.dir, "open-items.js");
@@ -297,6 +297,120 @@ test("turnUsedTools detects tool use in the latest turn for Claude Code and Anti
     expect(turnUsedTools(join(dir, "missing.jsonl"))).toBe(false);
     expect(turnUsedTools("")).toBe(false);
     expect(turnUsedTools(undefined)).toBe(false);
+
+    // Antigravity reactive wakeup ([Message] ... sender=) after a prior turn's final PLANNER_RESPONSE
+    // starts a new turn, so tools from the earlier turn do not bleed into text-only or failed wakeups.
+    const agyWakeupTextOnly = [
+      AGY_TOOL_TURN.trimEnd(),
+      JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T06:07:05Z sender=sub-1 content=Done" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: "Noted." }),
+    ].join("\n") + "\n";
+    expect(turnUsedTools(write("agy-wakeup-text.jsonl", agyWakeupTextOnly))).toBe(false);
+
+    const agyWakeupEmpty429 = [
+      AGY_TOOL_TURN.trimEnd(),
+      JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM_SDK", content: "PreInvocation hook" }),
+      JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T06:07:05Z sender=sub-1 content=Done" }),
+    ].join("\n") + "\n";
+    expect(turnUsedTools(write("agy-wakeup-empty.jsonl", agyWakeupEmpty429))).toBe(false);
+
+    const agyWakeupWithTools = [
+      AGY_TOOL_TURN.trimEnd(),
+      JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T06:07:05Z sender=sub-1 content=Done" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git status" } }] }),
+      JSON.stringify({ type: "GENERIC", content: "clean" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: "Merged." }),
+    ].join("\n") + "\n";
+    expect(turnUsedTools(write("agy-wakeup-tools.jsonl", agyWakeupWithTools))).toBe(true);
+
+    // A [Message] arriving mid-turn (right after GENERIC, before a final PLANNER_RESPONSE) does not erase this turn's tools.
+    const agyMidTurnMsg = [
+      JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix the bug" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] }),
+      JSON.stringify({ type: "GENERIC", content: "ok" }),
+      JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T06:07:05Z sender=sub-1 content=Update" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: "Done." }),
+    ].join("\n") + "\n";
+    expect(turnUsedTools(write("agy-midturn-msg.jsonl", agyMidTurnMsg))).toBe(true);
+
+    // PreInvocation ERROR_MESSAGE (SYSTEM_SDK) ends the earlier turn so tools before it do not bleed.
+    const agyAfterError = [
+      JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix the bug" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] }),
+      JSON.stringify({ type: "GENERIC", content: "ok" }),
+      JSON.stringify({ type: "ERROR_MESSAGE", source: "SYSTEM_SDK", error: "usage limit" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: "Stopped." }),
+    ].join("\n") + "\n";
+    expect(turnUsedTools(write("agy-after-error.jsonl", agyAfterError))).toBe(false);
+
+    // Transient mid-turn API retry (PLANNER_RESPONSE status: ERROR + ERROR_MESSAGE source: SYSTEM)
+    // does NOT erase earlier tool calls in the same turn, even if a mid-turn [Message] also arrived.
+    const agyMidTurnApiRetry = [
+      JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix the bug" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] }),
+      JSON.stringify({ type: "GENERIC", content: "ok" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", status: "ERROR", content: "" }),
+      JSON.stringify({ type: "ERROR_MESSAGE", source: "SYSTEM", error: "API error (attempt 1): stream reading error" }),
+      JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T06:07:05Z sender=sub-1 content=Update" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", content: "Done." }),
+    ].join("\n") + "\n";
+    expect(turnUsedTools(write("agy-midturn-retry.jsonl", agyMidTurnApiRetry))).toBe(true);
+
+    // A SYSTEM_SDK hook message quoting [Message] sender= is not a wakeup boundary.
+    const agySdkQuoted = [
+      AGY_TOOL_TURN.trimEnd(),
+      JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM_SDK", content: "[Message] sender=fake" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: "Done." }),
+    ].join("\n") + "\n";
+    expect(turnUsedTools(write("agy-sdk-quoted.jsonl", agySdkQuoted))).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("isAgySubagentTranscript identifies native Antigravity invoke_subagent transcripts without matching top-level or Claude sessions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "open-items-sub-"));
+  try {
+    const write = (name, text) => {
+      const p = join(dir, name);
+      writeFileSync(p, text);
+      return p;
+    };
+
+    const agySubagent = [
+      JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T08:24:23Z sender=a995bce2-0d55-469b-bea1-ba4a194021a0 priority=MESSAGE_PRIORITY_HIGH content=Review diff" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git diff" } }] }),
+      JSON.stringify({ type: "GENERIC", content: "diff" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "send_message", args: { Recipient: "a995bce2-0d55-469b-bea1-ba4a194021a0", Message: "[]" } }] }),
+      JSON.stringify({ type: "GENERIC", content: 'Message sent to "a995bce2-0d55-469b-bea1-ba4a194021a0"' }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: "Sent diff-review JSON to parent via send_message." }),
+    ].join("\n") + "\n";
+    expect(isAgySubagentTranscript(write("subagent.jsonl", agySubagent))).toBe(true);
+
+    // Preceded by SessionStart SYSTEM_SDK injection still counts as a subagent.
+    const agySubagentWithSdk = [
+      JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM_SDK", content: "SessionStart" }),
+      agySubagent.trimEnd(),
+    ].join("\n") + "\n";
+    expect(isAgySubagentTranscript(write("subagent-sdk.jsonl", agySubagentWithSdk))).toBe(true);
+
+    // Top-level Antigravity coordinator with USER_INPUT and later [Message] wakeups is NOT a subagent.
+    const agyCoordinator = [
+      AGY_TOOL_TURN.trimEnd(),
+      JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T06:07:05Z sender=sub-1 content=Done" }),
+    ].join("\n") + "\n";
+    expect(isAgySubagentTranscript(write("coordinator.jsonl", agyCoordinator))).toBe(false);
+
+    // Claude Code transcript is never an Antigravity subagent.
+    expect(isAgySubagentTranscript(write("claude.jsonl", CLAUDE_TOOL_TURN))).toBe(false);
+
+    // SYSTEM_SDK quoting [Message] sender= without a real SYSTEM delivery does not count.
+    const sdkOnly = JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM_SDK", content: "[Message] sender=fake" }) + "\n";
+    expect(isAgySubagentTranscript(write("sdk-only.jsonl", sdkOnly))).toBe(false);
+
+    expect(isAgySubagentTranscript(join(dir, "missing.jsonl"))).toBe(false);
+    expect(isAgySubagentTranscript("")).toBe(false);
+    expect(isAgySubagentTranscript(undefined)).toBe(false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -388,4 +502,43 @@ test("the hook passes a tool-using reply whose Open items label is complete", ()
   expect(run({ last_assistant_message: "Done.\n\nOpen items: none." }, { transcript: CLAUDE_TOOL_TURN }).code).toBe(0);
   expect(run({ last_assistant_message: "Done.\n\nOpen items: no action: all checks passed." }, { transcript: CLAUDE_TOOL_TURN }).code).toBe(0);
   expect(run({ last_assistant_message: "Done.\n\nOpen items:\n- The races are code readings (dotfiles-426).\n\nI settled this thread." }, { transcript: CLAUDE_TOOL_TURN }).code).toBe(0);
+});
+
+test("the hook passes empty/whitespace replies and native Antigravity invoke_subagent transcripts (board-feedback-1418)", () => {
+  // Empty / whitespace replies (e.g., failed 429 turns with no assistant response) must never block.
+  expect(run({ last_assistant_message: "" }, { transcript: CLAUDE_TOOL_TURN }).code).toBe(0);
+  expect(run({ last_assistant_message: "   \n\t  " }, { transcript: AGY_TOOL_TURN }).code).toBe(0);
+
+  // Native Antigravity invoke_subagent transcripts report to their parent via send_message and pass.
+  const agySubagent = [
+    JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T08:24:23Z sender=a995bce2-0d55-469b-bea1-ba4a194021a0 priority=MESSAGE_PRIORITY_HIGH content=Review diff" }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git diff" } }] }),
+    JSON.stringify({ type: "GENERIC", content: "diff" }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "send_message", args: { Recipient: "a995bce2-0d55-469b-bea1-ba4a194021a0", Message: "[]" } }] }),
+    JSON.stringify({ type: "GENERIC", content: 'Message sent to "a995bce2-0d55-469b-bea1-ba4a194021a0"' }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", content: "Sent the `diff-review` JSON array (9 findings) to the parent agent via `send_message`." }),
+  ].join("\n") + "\n";
+  expect(
+    run({ last_assistant_message: "Sent the `diff-review` JSON array (9 findings) to the parent agent via `send_message`." }, { transcript: agySubagent }).code,
+  ).toBe(0);
+  // Even if a subagent mentions Open items for its parent to file, it does not file on the board itself.
+  expect(run({ last_assistant_message: UNFILED_REPLY }, { transcript: agySubagent }).code).toBe(0);
+
+  // Non-regression: top-level Antigravity coordinator after reactive wakeup + new tools still blocks.
+  const agyCoordinatorWakeupTools = [
+    AGY_TOOL_TURN.trimEnd(),
+    JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T06:07:05Z sender=sub-1 content=Done" }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git status" } }] }),
+    JSON.stringify({ type: "GENERIC", content: "clean" }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", content: "Merged." }),
+  ].join("\n") + "\n";
+  expect(run({ last_assistant_message: "Merged." }, { transcript: agyCoordinatorWakeupTools }).code).toBe(2);
+
+  // Text-only reply after reactive wakeup (no tools in the wakeup turn) passes.
+  const agyCoordinatorWakeupTextOnly = [
+    AGY_TOOL_TURN.trimEnd(),
+    JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-11-30T06:07:05Z sender=sub-1 content=Done" }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", content: "Noted, waiting on the next track." }),
+  ].join("\n") + "\n";
+  expect(run({ last_assistant_message: "Noted, waiting on the next track." }, { transcript: agyCoordinatorWakeupTextOnly }).code).toBe(0);
 });
