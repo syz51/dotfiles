@@ -283,6 +283,17 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     );
   });
 
+  test("requires parking doing tasks as blocked before pausing for a chat reply", () => {
+    const boardDoc = docs["gemini/docs/work-board-reference.md"];
+    expect(geminiMd).toContain("keep normal chat questions natural (park `doing` first)");
+    expect(geminiMd).toContain("park `doing` tasks `blocked` (`ask_user`/`blocked_reason`) before waiting on chat");
+    expect(boardDoc).toContain("Never end a turn waiting on a user reply in chat while holding a `doing` task");
+    expect(boardDoc).toContain("`status=blocked` with `blocked_reason`");
+    expect(boardDoc).toContain("`idle_doing`");
+    expect(boardDoc).toContain("If no `ask-policy.json` reason applies, do not pause");
+    expect(allGeminiInstructions).not.toContain("only once its `ask_user` is accepted");
+  });
+
   test("documents Antigravity #1890 custom-agent 4x billing guardrail and keeps repo free of custom agent dirs", () => {
     const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
     expect(delegationDoc).toContain("google-antigravity/antigravity-cli#1890");
