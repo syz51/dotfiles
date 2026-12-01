@@ -286,12 +286,13 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
   test("requires parking doing tasks as blocked before pausing for a chat reply", () => {
     const boardDoc = docs["gemini/docs/work-board-reference.md"];
     expect(geminiMd).toContain("keep normal chat questions natural (park `doing` first)");
-    expect(geminiMd).toContain("park `doing` tasks `blocked` (`ask_user`/`blocked_reason`) before waiting on chat");
+    expect(geminiMd).toContain("park `doing` tasks `blocked` (`ask_user` or policy chat `blocked_reason`) before pausing");
+    expect(boardDoc).toContain("setting `blocked` only once its `ask_user` is accepted");
     expect(boardDoc).toContain("Never end a turn waiting on a user reply in chat while holding a `doing` task");
+    expect(boardDoc).toContain("Only pause when an `ask-policy.json` reason applies");
+    expect(boardDoc).toContain("never to bypass `guard-asks`");
     expect(boardDoc).toContain("`status=blocked` with `blocked_reason`");
     expect(boardDoc).toContain("`idle_doing`");
-    expect(boardDoc).toContain("If no `ask-policy.json` reason applies, do not pause");
-    expect(allGeminiInstructions).not.toContain("only once its `ask_user` is accepted");
   });
 
   test("documents Antigravity #1890 custom-agent 4x billing guardrail and keeps repo free of custom agent dirs", () => {
