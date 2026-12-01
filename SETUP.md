@@ -615,7 +615,7 @@ If an older setup still includes `~/.config/git/shared.gitconfig`, remove that
 include:
 
 ```sh
-git config --global --unset-all include.path '~/.config/git/shared.gitconfig'
+git config --global --fixed-value --unset-all include.path '~/.config/git/shared.gitconfig'
 ```
 
 `core.untrackedCache = true` leaves `git status` output unchanged and makes it,

@@ -252,6 +252,7 @@ describe("allows", () => {
     ["uv run --no-cache --no-sync python -c 'print(1)'"],
     ["uv run --no-cache --no-project python -c 'print(1)'"],
     ['UV_CACHE_DIR="$TMPDIR/uv-cache" uv run --no-sync python -c "print(1)"'],
+    ["uv pip list --no-cache"],
     ["uv run --with pytest pytest -q"],
     ["uv pip install requests"],
     ["uvx ruff check ."],
@@ -406,7 +407,7 @@ test("local python refusal leads with uv run --no-project python, names -I, sand
   const guidance = "Run Python through uv instead: `uv run --no-project python …`, "
     + "`uv run --no-project python -I …` for reading downloaded or untrusted files, "
     + "`uv run --with pytest pytest …` or `uv pip …` "
-    + "(in a read-only sandbox where uv's cache is read-only, add `--no-cache --no-sync` or `--no-cache --no-project`). "
+    + "(in a read-only sandbox where uv's cache is read-only, add `--no-cache --no-sync` or `--no-cache --no-project` to `uv run`, or `--no-cache` to `uv pip`). "
     + "Use the Edit tool for file edits.";
   for (const [command, shown] of [
     ["python3 -c 'print(1)'", "`python3 -c print(1)`"],

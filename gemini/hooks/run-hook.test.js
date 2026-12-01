@@ -46,6 +46,7 @@ describe("Antigravity hook adapter", () => {
     expect(venvBlocked.decision).toBe("deny");
     expect(venvBlocked.reason).toContain("--no-cache --no-sync");
     expect(venvBlocked.reason).toContain("--no-cache --no-project");
+    expect(venvBlocked.reason).toContain("`--no-cache` to `uv pip`");
   });
 
   test("PreToolUse blocks force push to main via guard-git-push", () => {
