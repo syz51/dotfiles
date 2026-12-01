@@ -313,4 +313,37 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
       expect(existsSync(join(REPO, rel)), rel).toBe(false);
     }
   });
+
+  test("documents read-only research sandbox limits (git/uv), routes shell/review/referee subagents to self, and retires shared.gitconfig include", () => {
+    const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
+    const diffReviewSkill = read("claude/skills/diff-review/SKILL.md");
+    const workStagesSkill = read("claude/skills/work-stages/SKILL.md");
+    const setupMd = read("SETUP.md");
+
+    // GEMINI.md core steers read-only shell/review/referee subagents off research sandbox
+    expect(geminiMd).toContain('Use `TypeName: "self"` (`Workspace: "inherit"`) for read-only shell/review/referee subagents');
+    expect(geminiMd).toContain("`research`'s read-only sandbox blocks `~/.config/` and default `uv` cache");
+
+    // delegation-and-t3.md accurately describes research's read-only sandbox (not "no shell")
+    expect(delegationDoc).not.toContain("no shell/network");
+    expect(delegationDoc).toContain("macOS read-only sandbox with no network access");
+    expect(delegationDoc).toContain("`~/.config/` is unreadable");
+    expect(delegationDoc).toContain("`~/Library/Caches/uv`");
+    expect(delegationDoc).toContain("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null");
+    expect(delegationDoc).toContain("--no-cache --no-sync");
+    expect(delegationDoc).toContain("--no-cache --no-project");
+
+    // diff-review and work-stages skills align on self + read-only sandbox guidance
+    expect(diffReviewSkill).toContain("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null");
+    expect(diffReviewSkill).toContain("--no-cache --no-sync");
+    expect(diffReviewSkill).toContain("--no-cache --no-project");
+    expect(workStagesSkill).toContain('`reviewer` to a read-only `self` (`Workspace: "inherit"`) subagent');
+    expect(workStagesSkill).not.toContain("`reviewer` to a `research` subagent");
+
+    // git/shared.gitconfig is retired; SETUP.md inlines core.untrackedCache in ~/.gitconfig
+    expect(existsSync(join(REPO, "git/shared.gitconfig"))).toBe(false);
+    expect(setupMd).toContain("git config --global core.untrackedCache true");
+    expect(setupMd).toContain("git config --global --fixed-value --unset-all include.path '~/.config/git/shared.gitconfig'");
+    expect(setupMd).not.toContain("git config --global --add include.path '~/.config/git/shared.gitconfig'");
+  });
 });

@@ -26,7 +26,7 @@ there is no repository-wide installer.
 | `config-sync/`           | A LaunchAgent that fast-forwards each Mac's checkout to main and reports blockers. |
 | `fleet-profiler/`        | A zero-token daily LaunchAgent that profiles board, T3, and host health into compact digests. |
 | `cargo/` & `kache/`      | User-wide Cargo and Kache settings that shrink Rust builds and cache artifacts.  |
-| `git/`                   | Shared Git ignore patterns, and settings that `~/.gitconfig` includes.           |
+| `git/`                   | Shared Git ignore patterns (global settings are inlined in `~/.gitconfig`).      |
 | `setups.toml`            | Every setup on both Macs, with its owner, for routing agents' friction reports.  |
 | `CLAUDE.md` / `AGENTS.md` | Repository instructions for coding agents (`AGENTS.md` links to `CLAUDE.md`).   |
 

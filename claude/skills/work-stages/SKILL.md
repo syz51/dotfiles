@@ -24,8 +24,8 @@ tracks. One track stays with one agent through every stage it needs: an explorer
 findings are not handed to a worker, and a single track is not delegated to wait on.
 In Antigravity / T3 Code, map `explorer` to the `research` subagent (read-only),
 `worker` to `self` or `delegate_task` (`isolation: "worktree"` for file edits), and
-`reviewer` to a `research` subagent using the `diff-review` skill. Codex and runtimes
-without these agents do the stage themselves.
+`reviewer` to a read-only `self` (`Workspace: "inherit"`) subagent using the
+`diff-review` skill. Codex and runtimes without these agents do the stage themselves.
 
 ## Across stages
 

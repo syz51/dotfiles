@@ -319,7 +319,8 @@ export function runtimeViolation(words, dir, { remote = false, assignments = [] 
   }
   if (PYTHON.test(tool)) {
     return `${command} runs ${tool}${via ? ` through ${via}` : " directly"}. Run Python through uv instead: \`uv run --no-project python …\`, `
-      + "`uv run --no-project python -I …` for reading downloaded or untrusted files, `uv run --with pytest pytest …` or `uv pip …`. "
+      + "`uv run --no-project python -I …` for reading downloaded or untrusted files, `uv run --with pytest pytest …` or `uv pip …` "
+      + "(in a read-only sandbox where uv's cache is read-only, add `--no-cache --no-sync` or `--no-cache --no-project` to `uv run`, or `--no-cache` to `uv pip`). "
       + "Use the Edit tool for file edits.";
   }
   if (VITE_PLUS.test(tool.split(" ")[0])) {

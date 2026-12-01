@@ -28,6 +28,10 @@ step yourself, without agents.
 - Read the branch's commit messages with `git log --right-only --format=%B <target>` (with
   `-C <path>` when reviewing another checkout, and `gh pr view` in that repository when a
   PR exists) when checking whether a weakened guarantee carries a `Loosens:` line.
+- Inside a read-only sandbox where `git` fails on an unreadable global/system config,
+  prepend `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null` to `git` commands; if
+  running read-only Python checks via `uv` where `uv`'s cache is read-only, pass
+  `--no-cache --no-sync` (in a project `.venv`) or `--no-cache --no-project`.
 
 ## 2. Look from each angle
 

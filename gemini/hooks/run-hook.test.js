@@ -27,12 +27,26 @@ describe("Antigravity hook adapter", () => {
     expect(res.reason).toContain("uv run");
   });
 
-  test("PreToolUse allows uv run python via guard-runtimes", () => {
-    const res = runAdaptedHook("pre-tool-use", "guard-runtimes", {
+  test("PreToolUse allows uv run python via guard-runtimes (including read-only sandbox --no-cache forms)", () => {
+    for (const CommandLine of [
+      "uv run python foo.py",
+      "uv run --no-cache --no-sync python -c 'print(1)'",
+      "uv run --no-cache --no-project python -c 'print(1)'",
+    ]) {
+      const res = runAdaptedHook("pre-tool-use", "guard-runtimes", {
+        cwd: "/tmp",
+        toolCall: { id: "t2", name: "run_command", args: { CommandLine } },
+      });
+      expect(res).toEqual({ decision: "allow" });
+    }
+    const venvBlocked = runAdaptedHook("pre-tool-use", "guard-runtimes", {
       cwd: "/tmp",
-      toolCall: { id: "t2", name: "run_command", args: { CommandLine: "uv run python foo.py" } },
+      toolCall: { id: "t2b", name: "run_command", args: { CommandLine: ".venv/bin/python -c 'print(1)'" } },
     });
-    expect(res).toEqual({ decision: "allow" });
+    expect(venvBlocked.decision).toBe("deny");
+    expect(venvBlocked.reason).toContain("--no-cache --no-sync");
+    expect(venvBlocked.reason).toContain("--no-cache --no-project");
+    expect(venvBlocked.reason).toContain("`--no-cache` to `uv pip`");
   });
 
   test("PreToolUse blocks force push to main via guard-git-push", () => {

@@ -600,19 +600,29 @@ configure feedback capture, or create the daily maintenance and audit jobs;
 those are configured separately through the managed skills workflow. Keep
 machine-specific links, credentials and job state outside this repository.
 
-Git reads `git/ignore` from `~/.config/git` on its own. Include the shared settings
-in `git/shared.gitconfig` from `~/.gitconfig`, which keeps identity and credentials:
+Git reads `git/ignore` from `~/.config/git` on its own. Set shared Git defaults
+directly in `~/.gitconfig` (which keeps identity and credentials) rather than
+including a file under `~/.config/`: macOS read-only sandboxes (such as
+Antigravity's `research` subagent) allow reading `~/.gitconfig` while blocking
+`~/.config/`, so an `[include]` pointing into `~/.config/git/` makes `git` fail
+with exit 128 (`Operation not permitted`):
 
 ```sh
-git config --global --get-all include.path | grep -qxF '~/.config/git/shared.gitconfig' ||
-  git config --global --add include.path '~/.config/git/shared.gitconfig'
+git config --global core.untrackedCache true
 ```
 
-The file is deliberately not `git/config`, which Git would read as global
-configuration and, without a `~/.gitconfig`, write `git config --global` changes
-into. It turns on Git's untracked cache, which leaves `git status` output unchanged
-and makes it, and the prompt's dirty check, faster in large repositories. To name
-the ignore file explicitly anyway:
+If an older setup still includes `~/.config/git/shared.gitconfig`, remove that
+include:
+
+```sh
+git config --global --fixed-value --unset-all include.path '~/.config/git/shared.gitconfig'
+```
+
+`core.untrackedCache = true` leaves `git status` output unchanged and makes it,
+and the prompt's dirty check, faster in large repositories. Do not place global
+configuration at `git/config`, which Git would read as global configuration and,
+without a `~/.gitconfig`, write `git config --global` changes into. To name the
+ignore file explicitly anyway:
 
 ```sh
 git config --global core.excludesFile "$HOME/.config/git/ignore"

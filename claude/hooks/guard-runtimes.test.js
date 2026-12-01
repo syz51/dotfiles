@@ -249,6 +249,10 @@ describe("allows", () => {
     ["ssh host 'cd app && node -v'"],
     ["uv run python check.py"],
     ["uv run --no-project --python 3.11 python -B check.py"],
+    ["uv run --no-cache --no-sync python -c 'print(1)'"],
+    ["uv run --no-cache --no-project python -c 'print(1)'"],
+    ['UV_CACHE_DIR="$TMPDIR/uv-cache" uv run --no-sync python -c "print(1)"'],
+    ["uv pip list --no-cache"],
     ["uv run --with pytest pytest -q"],
     ["uv pip install requests"],
     ["uvx ruff check ."],
@@ -399,17 +403,21 @@ test("the reason names the command and the replacement", () => {
   }
 });
 
-test("local python refusal leads with uv run --no-project python, names -I and the Edit tool", () => {
+test("local python refusal leads with uv run --no-project python, names -I, sandbox --no-cache flags, and the Edit tool", () => {
   const guidance = "Run Python through uv instead: `uv run --no-project python …`, "
     + "`uv run --no-project python -I …` for reading downloaded or untrusted files, "
-    + "`uv run --with pytest pytest …` or `uv pip …`. Use the Edit tool for file edits.";
+    + "`uv run --with pytest pytest …` or `uv pip …` "
+    + "(in a read-only sandbox where uv's cache is read-only, add `--no-cache --no-sync` or `--no-cache --no-project` to `uv run`, or `--no-cache` to `uv pip`). "
+    + "Use the Edit tool for file edits.";
   for (const [command, shown] of [
     ["python3 -c 'print(1)'", "`python3 -c print(1)`"],
     ["python3 -I -c 'print(1)'", "`python3 -I -c print(1)`"],
     ["python3 - <<EOF\nprint(1)\nEOF", "`python3 -`"],
+    [".venv/bin/python -c 'print(1)'", "`.venv/bin/python -c print(1)`"],
   ]) {
     const reason = verdict(command);
-    expect(reason).toBe(`${shown} runs python3 directly. ${guidance}`);
+    const expectedTool = command.startsWith(".venv/") ? "python" : "python3";
+    expect(reason).toBe(`${shown} runs ${expectedTool} directly. ${guidance}`);
     expect(reason).not.toContain("`uv run python");
   }
 });
