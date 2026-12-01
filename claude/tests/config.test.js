@@ -1623,7 +1623,10 @@ describe("rules the live suites test", () => {
     expect(tracked("claude/skills/diff-review/SKILL.md")).toBe(true);
     expect(frontmatter("claude/agents/reviewer.md").body).toMatch(/Review it as the `diff-review` skill says/);
     expect(body).toMatch(/Change nothing: no edits, no commits, no pushes, no board or network writes\. Do every\nstep yourself, without agents\./);
-    expect(body).toMatch(/Run `git diff <target>`/);
+    expect(body).toMatch(/Run `git diff --stat <target>` first to plan your reads, then run `git diff <target>`/);
+    expect(body).toMatch(/Batch reads in parallel:/);
+    expect(body).toMatch(/git grep <pattern> <commit>/);
+    expect(body).toMatch(/Check every angle below \(batching independent reads and searches in parallel/);
     expect(body).toMatch(/read a file as the commit has it: `git show <commit>:<path>`/);
     expect(body).toMatch(/raised limit, cap, budget or threshold, a widened allowlist, or\s+a deleted or relaxed assertion is a weakened guarantee/);
     expect(body).toMatch(/report it as\s+a finding unless the PR body[\s\S]*has a `Loosens:` line for it/);

@@ -17,9 +17,13 @@ step yourself, without agents.
 
 ## 1. Read the diff
 
-- Run `git diff <target>` (or `git -C <path> diff <target>` when a checkout path is
-  given). With no target, review `git diff origin/HEAD...HEAD`, and add `git diff HEAD`
-  when the working tree has changes.
+- Run `git diff --stat <target>` first to plan your reads, then run `git diff <target>`
+  (or `git -C <path> diff <target>` when a checkout path is given). With no target, review
+  `git diff origin/HEAD...HEAD`, and add `git diff HEAD` when the working tree has changes.
+- **Batch reads in parallel:** Whenever you inspect multiple changed files, surrounding
+  functions, callers, or instruction files, issue `4–8` independent reads or searches in
+  the same turn (`git show <commit>:<path>` and `git grep <pattern> <commit>`, or file
+  reads/search when the working tree matches `<commit>`) rather than one file per turn.
 - The diff is the scope. The target pins a commit, so when the working tree differs from
   it, read a file as the commit has it: `git show <commit>:<path>` (with `-C <checkout>`
   when reviewing another checkout).
@@ -35,7 +39,8 @@ step yourself, without agents.
 
 ## 2. Look from each angle
 
-Take the angles one at a time. Note each candidate with its file, line and a failure you
+Check every angle below (batching independent reads and searches in parallel rather than
+taking one tool call per turn). Note each candidate with its file, line and a failure you
 can name. Keep a candidate you only half believe; drop one with no nameable failure.
 
 1. **Lines.** For each changed line, ask which input, state, timing or platform makes it
