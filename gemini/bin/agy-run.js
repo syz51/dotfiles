@@ -387,6 +387,8 @@ export async function runAgyPrompt({
       join(home, ".gemini", "antigravity-cli"),
       join(home, ".gemini", "config"),
       join(home, ".t3", "userdata", "providers", "antigravity"),
+      join(home, ".config", "colab-cli", "accounts"),
+      join(home, ".config", "rclone", "colab-drive.conf"),
     ];
 
     const policy = buildAgyPolicy({

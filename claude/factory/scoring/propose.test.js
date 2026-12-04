@@ -170,7 +170,7 @@ describe("proposal rules", () => {
 
   test("the proposer may not read private sources: a folder gets its absolute rule, and its ~/ rule under home", () => {
     const denies = readDenies(["/home/me/.local/share/claude-factory", "/srv/state", "/home/me/.claude/projects"], "/home/me");
-    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
+    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.config/colab-cli/accounts/**)", "Read(~/.config/rclone/colab-drive.conf)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
       "Read(//home/me/.local/share/claude-factory/**)", "Read(~/.local/share/claude-factory/**)", "Read(//srv/state/**)", "Read(//home/me/.claude/projects/**)"]));
     expect(denies.filter((rule) => rule === "Read(~/.claude/projects/**)")).toHaveLength(1);
     expect(denies.some((rule) => rule.startsWith("Read(~/") && rule.includes("srv"))).toBe(false);
@@ -190,7 +190,12 @@ describe("proposal rules", () => {
     setEnv({ AGY_BRAIN_ROOT: customBrain, T3CODE_HOME: undefined });
     const withBrainOverride = JSON.parse(proposerSettings());
     expect(withBrainOverride.permissions.deny).toEqual(
-      expect.arrayContaining(["Read(~/.t3/userdata/providers/antigravity/**)", `Read(/${customBrain}/**)`]),
+      expect.arrayContaining([
+        "Read(~/.t3/userdata/providers/antigravity/**)",
+        "Read(~/.config/colab-cli/accounts/**)",
+        "Read(~/.config/rclone/colab-drive.conf)",
+        `Read(/${customBrain}/**)`,
+      ]),
     );
 
     setEnv({ AGY_BRAIN_ROOT: undefined, T3CODE_HOME: t3Home });
@@ -199,6 +204,8 @@ describe("proposal rules", () => {
     expect(withT3Home.permissions.deny).toEqual(
       expect.arrayContaining([
         "Read(~/.t3/userdata/providers/antigravity/**)",
+        "Read(~/.config/colab-cli/accounts/**)",
+        "Read(~/.config/rclone/colab-drive.conf)",
         `Read(/${t3Brain}/**)`,
         `Read(/${t3Providers}/**)`,
       ]),
@@ -212,8 +219,12 @@ describe("proposal rules", () => {
       settings: rawSettings,
     });
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: join(work, "CLAUDE.md") } } }).decision).toBe("allow");
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: "~/.config/colab-cli/accounts.json" } } }).decision).toBe("allow");
     for (const deniedPath of [
       "~/.t3/userdata/providers/antigravity/hash/antigravity-acp/antigravity-oauth-token",
+      "~/.config/colab-cli/accounts/ultra-a.json",
+      "~/.config/colab-cli/accounts/ultra-b.json",
+      "~/.config/rclone/colab-drive.conf",
       join(t3Brain, "conv-1", ".system_generated", "logs", "transcript.jsonl"),
       join(t3Providers, "abc123", "antigravity-acp", "acp_token.json"),
     ]) {
