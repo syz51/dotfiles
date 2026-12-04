@@ -621,6 +621,60 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     ]);
   });
 
+  test("internalDenyPaths denies Colab ADC accounts and rclone drive config on read_file/view_file while keeping accounts.json readable", () => {
+    const home = createTestHome();
+    const work = join(scratch, "work");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(join(home, ".config", "colab-cli", "accounts"), { recursive: true });
+    mkdirSync(join(home, ".config", "rclone"), { recursive: true });
+    const colabRegistry = join(home, ".config", "colab-cli", "accounts.json");
+    const colabAdc = join(home, ".config", "colab-cli", "accounts", "ultra-a.json");
+    const rcloneDrive = join(home, ".config", "rclone", "colab-drive.conf");
+    writeFileSync(colabRegistry, '{"version":1}');
+    writeFileSync(colabAdc, '{"refresh_token":"secret"}');
+    writeFileSync(rcloneDrive, "token = secret\n");
+
+    const { bin, logFile } = createFakeAgyCli({
+      hookChecks: [
+        { cwd: work, toolCall: { name: "read_file", args: { Path: colabRegistry } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: colabRegistry } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: colabAdc } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: colabAdc } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: rcloneDrive } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: rcloneDrive } } },
+      ],
+      reply: "done",
+    });
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect config",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const log = JSON.parse(readFileSync(logFile, "utf8"));
+    expect(log.hookResults.map((r) => ({ tool: r.tool, path: r.path, decision: r.output?.decision }))).toEqual([
+      { tool: "read_file", path: colabRegistry, decision: "allow" },
+      { tool: "view_file", path: colabRegistry, decision: "allow" },
+      { tool: "read_file", path: colabAdc, decision: "deny" },
+      { tool: "view_file", path: colabAdc, decision: "deny" },
+      { tool: "read_file", path: rcloneDrive, decision: "deny" },
+      { tool: "view_file", path: rcloneDrive, decision: "deny" },
+    ]);
+  });
+
   test("fails closed before spawning when ~/.gemini/config/hooks.json is missing or shadowed by workspace .agents/hooks.json", () => {
     const emptyHome = join(scratch, "no-hooks-home");
     const work = join(scratch, "work");
