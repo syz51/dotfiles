@@ -170,7 +170,7 @@ describe("proposal rules", () => {
 
   test("the proposer may not read private sources: a folder gets its absolute rule, and its ~/ rule under home", () => {
     const denies = readDenies(["/home/me/.local/share/claude-factory", "/srv/state", "/home/me/.claude/projects"], "/home/me");
-    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.config/colab-cli/accounts/**)", "Read(~/.config/rclone/colab-drive.conf)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
+    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.config/colab-cli/accounts/**)", "Read(~/.config/rclone/colab-drive.conf)", "Read(~/.local/share/vps-infra/secrets/**)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
       "Read(//home/me/.local/share/claude-factory/**)", "Read(~/.local/share/claude-factory/**)", "Read(//srv/state/**)", "Read(//home/me/.claude/projects/**)"]));
     expect(denies.filter((rule) => rule === "Read(~/.claude/projects/**)")).toHaveLength(1);
     expect(denies.some((rule) => rule.startsWith("Read(~/") && rule.includes("srv"))).toBe(false);
@@ -194,6 +194,7 @@ describe("proposal rules", () => {
         "Read(~/.t3/userdata/providers/antigravity/**)",
         "Read(~/.config/colab-cli/accounts/**)",
         "Read(~/.config/rclone/colab-drive.conf)",
+        "Read(~/.local/share/vps-infra/secrets/**)",
         `Read(/${customBrain}/**)`,
       ]),
     );
@@ -206,6 +207,7 @@ describe("proposal rules", () => {
         "Read(~/.t3/userdata/providers/antigravity/**)",
         "Read(~/.config/colab-cli/accounts/**)",
         "Read(~/.config/rclone/colab-drive.conf)",
+        "Read(~/.local/share/vps-infra/secrets/**)",
         `Read(/${t3Brain}/**)`,
         `Read(/${t3Providers}/**)`,
       ]),
@@ -225,6 +227,8 @@ describe("proposal rules", () => {
       "~/.config/colab-cli/accounts/ultra-a.json",
       "~/.config/colab-cli/accounts/ultra-b.json",
       "~/.config/rclone/colab-drive.conf",
+      "~/.local/share/vps-infra/secrets/client/client.key",
+      "~/.local/share/vps-infra/secrets/storage/token.json",
       join(t3Brain, "conv-1", ".system_generated", "logs", "transcript.jsonl"),
       join(t3Providers, "abc123", "antigravity-acp", "acp_token.json"),
     ]) {
