@@ -675,6 +675,60 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     ]);
   });
 
+  test("internalDenyPaths denies ~/.local/share/vps-infra/secrets on read_file/view_file", () => {
+    const home = createTestHome();
+    const work = join(scratch, "work");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(join(home, ".local", "share", "vps-infra", "secrets", "client"), { recursive: true });
+    mkdirSync(join(home, ".local", "share", "vps-infra", "secrets", "storage"), { recursive: true });
+    const clientKey = join(home, ".local", "share", "vps-infra", "secrets", "client", "client.key");
+    const storageCred = join(home, ".local", "share", "vps-infra", "secrets", "storage", "token.json");
+    const siblingNote = join(home, ".local", "share", "vps-infra", "secrets-note.txt");
+    writeFileSync(clientKey, "secret-key\n");
+    writeFileSync(storageCred, '{"refresh_token":"secret"}');
+    writeFileSync(siblingNote, "ok\n");
+
+    const { bin, logFile } = createFakeAgyCli({
+      hookChecks: [
+        { cwd: work, toolCall: { name: "read_file", args: { Path: siblingNote } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: siblingNote } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: clientKey } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: clientKey } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: storageCred } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: storageCred } } },
+      ],
+      reply: "done",
+    });
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect vps-infra",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const log = JSON.parse(readFileSync(logFile, "utf8"));
+    expect(log.hookResults.map((r) => ({ tool: r.tool, path: r.path, decision: r.output?.decision }))).toEqual([
+      { tool: "read_file", path: siblingNote, decision: "allow" },
+      { tool: "view_file", path: siblingNote, decision: "allow" },
+      { tool: "read_file", path: clientKey, decision: "deny" },
+      { tool: "view_file", path: clientKey, decision: "deny" },
+      { tool: "read_file", path: storageCred, decision: "deny" },
+      { tool: "view_file", path: storageCred, decision: "deny" },
+    ]);
+  });
+
   test("fails closed before spawning when ~/.gemini/config/hooks.json is missing or shadowed by workspace .agents/hooks.json", () => {
     const emptyHome = join(scratch, "no-hooks-home");
     const work = join(scratch, "work");

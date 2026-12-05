@@ -389,6 +389,7 @@ export async function runAgyPrompt({
       join(home, ".t3", "userdata", "providers", "antigravity"),
       join(home, ".config", "colab-cli", "accounts"),
       join(home, ".config", "rclone", "colab-drive.conf"),
+      join(home, ".local", "share", "vps-infra", "secrets"),
     ];
 
     const policy = buildAgyPolicy({
