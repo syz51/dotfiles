@@ -57,7 +57,7 @@ describe("setups", () => {
       channel: "board",
       verify: expect.arrayContaining(["bun test claude/tests/cheatsheets.test.js"]),
     });
-    // Research-factory CLIs and the local masters repo route to the research-factory board.
+    // Research-factory CLIs route to research-factory; masters routes to its own repo and board.
     const rf = loadSetups().find((entry) => entry.id === "research-factory");
     expect(rf).toMatchObject({ owner: { board: "research-factory" }, channel: "board" });
     expect(rf.covers.filter(isPath)).toEqual([]);
@@ -65,7 +65,7 @@ describe("setups", () => {
       expect(rf.covers.join(" ")).toContain(tool);
     const masters = loadSetups().find((entry) => entry.id === "masters");
     expect(masters).toMatchObject({
-      owner: { repo: "local masters repository (no git remote)", board: "research-factory" },
+      owner: { repo: "github.com/syz51/masters", board: "masters" },
       channel: "board",
     });
     expect(masters.covers.filter(isPath)).toEqual([]);

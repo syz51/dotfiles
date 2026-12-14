@@ -305,12 +305,12 @@ verify = ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "car
 id = "masters"
 title = "Masters research project"
 covers = [
-  "the local masters coursework and research repository (no git remote by design), tracked on the research-factory board by convention",
+  "the masters coursework and research repository (private github.com/syz51/masters), tracked on the dedicated masters board",
 ]
-owner = { repo = "local masters repository (no git remote)", board = "research-factory" }
+owner = { repo = "github.com/syz51/masters", board = "masters" }
 channel = "board"
-change = "A commit on the local masters repository, tracked on the research-factory board; run `sh docs/process/backup-git.sh` after merges to main"
-verify = ["lab check --new-only"]
+change = "A PR on github.com/syz51/masters from a seeded worktree, tracked on the masters board (run `lab archive done` before merging)"
+verify = ["lab archive done", "lab check --new-only"]
 
 [[setup]]
 id = "ci"
