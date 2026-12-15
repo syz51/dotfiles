@@ -104,3 +104,8 @@ __pycache__/
 
 # Local Climb Observatory hub sync target config.
 /claude/factory/climb-hub.json
+
+# Local CLI runtime state and credentials.
+/colab-cli/
+/rclone/
+/zenodo/token
