@@ -1,10 +1,11 @@
 # Work Board Reference
 
-These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, Work board section) and have the same force. Read this file when filing `Proposal:` tasks, writing `ask_user` decision briefs, filing on another repository's board, or coordinating with Gemini-first offloading.
+These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, Work board section) and have the same force. Read this file when filing `Proposal:` tasks, writing `ask_user` decision briefs, making large `board.*` `call_mcp_tool` calls, filing on another repository's board, or coordinating with Gemini-first offloading.
 
 ## Board Tools
 
 - The `board` MCP server (lazy-loaded via `call_mcp_tool` after reading `<appDataDir>/mcp/board/` schemas) and `~/.cargo/bin/board` CLI connect to the shared work board. Use the `board` CLI where MCP tools are missing.
+- When making `board.task_add`, `board.task_update`, `board.task_note`, or `board.task_done` calls with long payloads via `call_mcp_tool`, follow the one-large-`call_mcp_tool`-per-turn / concise plain-ASCII `Arguments` guardrail in `~/.config/gemini/docs/delegation-and-t3.md` to avoid Gemini 4 Neon mid-stream HTTP 400 `INVALID_ARGUMENT` aborts.
 
 ## `ask_user` Decision Briefs
 
