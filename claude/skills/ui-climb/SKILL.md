@@ -10,15 +10,18 @@ UI Hill-Climb v2 improves a web UI in fast, grounded rounds with four clean laye
 1. **Layer 1 — `$0` Playwright UX Physics Floor (`checks.js` v2):** WCAG AA contrast, accessible names, image alt text, horizontal overflow, console/page/network errors, unintended text clipping without tooltip/title, viewport- or ancestor-clipped modals/popovers, overlapping interactive siblings, prose measure (`45–80ch` on `[data-ui-role="prose"]`), `CLS == 0` via `PerformanceObserver`, scroll-anchor stability across journey steps, keyboard Tab focus-ring & `Esc` focus-restore probe, and `>= 40px` mobile tap targets. **Zero LLM judge calls run while deterministic checks or UX physics defects > 0.**
 2. **Layer 2 — Scripted Multi-Step Journeys (`journeys[]`) + Screens (`screens[]`):** Captures interactive multi-step flows (before -> mid -> after) in a single browser session with per-step DOM physics telemetry composited into a labeled filmstrip PNG, alongside single-shot screens. No external marketing URL references or degraded-control calibration.
 3. **Layer 3 — Binary Screen-Job Checks + 2-Pass Swapped Pairwise A/B (`council.js` v2):** Evaluates per-project binary (`PASS`/`FAIL`) `jobChecks[]` (requiring concrete element/region citations and actionable fixes on every `FAIL`) plus a blind 2-pass order-swapped pairwise A/B (`Pass 1: [Champion, Candidate]`, `Pass 2: [Candidate, Champion]`, order flip = **Tie**) using Gemini 4 Neon (`--effort high`), anchored strictly to the project's `ui-brief.md`.
-4. **Layer 4 — `decision.tsv`, Champion & HTML Report:** Logs every round to `decision.tsv` (`id, hypothesis, commit, physics_defects, job_checks_passed, pairwise_verdict, verdict, note`), promotes winners to Champion, auto-reverts committed regressions to Champion while keeping `ui-climb.json` and `ui-brief.md`, supports unrestricted `--structural` rounds, and writes a self-contained HTML filmstrip comparison report.
+4. **Layer 4 — `decision.tsv`, Champion & Live Multi-Round HTML Observatory:** Logs every round to `decision.tsv` (`id, hypothesis, commit, physics_defects, job_checks_passed, pairwise_verdict, verdict, note`), promotes winners to Champion, auto-reverts committed regressions to Champion while keeping `ui-climb.json` and `ui-brief.md`, supports unrestricted `--structural` rounds, and automatically refreshes a deduplicated multi-round HTML Observatory (`hub/runs/<project>/<run-id>/report.html` + `run-manifest.json` + top-level `hub/index.html`) after every `ui capture` and `ui round` (plus standalone single-file `ui report --out`).
 
 ```sh
 UI="bun ~/.config/claude/factory/cli.js ui"   # every subcommand takes --config PATH (default ui-climb.json)
-$UI capture [--checks]            # $0 screenshots + journey filmstrips + UX physics floor; zero LLM calls
-$UI round [-m "<hypothesis>"]     # Layer 1 physics floor -> Layer 3 jobChecks + swapped A/B -> decision.tsv
+$UI capture [--checks]            # $0 screenshots + journey filmstrips + UX physics floor + refresh Observatory
+$UI round [-m "<hypothesis>"]     # Layer 1 physics floor -> Layer 3 jobChecks + swapped A/B -> decision.tsv + Observatory
 $UI verify-judge                  # optional quick judge schema & swap-symmetry sanity check
 $UI status                        # Champion, decision.tsv table, spending, plateau & --structural guidance
-$UI report [--out report.html]    # self-contained HTML filmstrip comparison report (Baseline vs Champion)
+$UI report [--out report.html]    # standalone self-contained HTML multi-round comparison report
+$UI publish-tsv --project <name> --run <id> --kind eval|bench --tsv <path> [--title <title>]
+                                  # publish kb-eval / kb-bench decision.tsv trend charts into the same hub
+bun ~/.config/claude/factory/cli.js climb-publish [--config ui-climb.json | --tsv <path> | --sync-only]
 ```
 
 Use `headless-browser` when you need to inspect an interactive state outside `ui-climb.json`. Do not treat outdated global frontend skill rules or `~/.config/claude/frontend-avoid.md` as mandatory — all product taste, visual direction, and anti-patterns live in the project's `ui-brief.md`.
@@ -138,6 +141,11 @@ Hand over the **Champion**, never a regressed round:
   - `run.json`, `decision.tsv`, `rounds.jsonl`, `ledger.jsonl`, `report.html`
   - `versions/baseline/` and `versions/round-N/` (screens, `<journey>.<view>.steps/*.png`, composited filmstrip PNGs, `capture.json`, `server.log`)
   - `rounds/round-N.json` (full physics telemetry, binary jobCheck citations, Pass 1/Pass 2 pairwise rationale)
+- Live Observatory Hub lives in `${XDG_DATA_HOME:-~/.local/share}/claude-factory/hub/`:
+  - `index.html` (unified run index across UI, `eval`, and `bench` climbs with live `RUNNING` / `CHAMPION READY` / `PLATEAUED` status)
+  - `assets/<sha256>.webp` (SHA-256 deduplicated WebP q=82 via `cwebp`/`ffmpeg`, falling back to `.png`)
+  - `runs/<project>/<run-id>/{report.html,run-manifest.json,decision.tsv}` (`run-manifest.json` separates `keep_assets` for Baseline + Champion from `intermediate_assets` for safe pruning)
+  - Optional incremental `rsync -az --timeout=15` auto-sync configured via `CLIMB_HUB_TARGET` or `~/.config/claude/factory/climb-hub.json` (`{ "target": "<host>:/var/lib/climb-hub", "url": "https://..." }`); warns and continues cleanly when offline (`--no-sync` skips sync).
 
 ## Feedback on this skill
 

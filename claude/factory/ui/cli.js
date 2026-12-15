@@ -14,6 +14,7 @@ import { CaptureError, commitSubject, repoRoot, resolveRev, runChecks, treeState
 import { ConfigError, loadConfig } from "./config.js";
 import { decideRound, JudgeFailedError, judgeKey, money, runSwappedPairwise } from "./council.js";
 import { evaluateGates } from "./gates.js";
+import { HubError, publishTsvRun, publishUiRun } from "./hub.js";
 import { appendDecisionRow, jobLedger, markJobChecks, readDecisions, sanitizeTsv, settledFixes } from "./ledger.js";
 import { renderReport } from "./report.js";
 import {
@@ -46,11 +47,12 @@ const USAGE = `Usage: bun ~/.config/claude/factory/cli.js ui <subcommand> [optio
   verify-judge  Optional lightweight sanity check that the judge returns valid JSON and
                 avoids position bias on a baseline-vs-baseline swap.
   status        Show Champion, spending, decision.tsv ledger, and plateau / --structural status.
-  report        Write one self-contained HTML filmstrip comparison report.
+  report        Write one standalone self-contained HTML multi-round comparison report.
+  publish-tsv   Publish a kb-eval / kb-bench decision.tsv progress chart into the Climb Observatory hub.
 
 Options
   --config PATH       Climb configuration (default ui-climb.json)
-  --run ID            Use this run instead of the latest
+  --run ID            Use this run instead of the latest (required for publish-tsv)
   --new-run           Start a new run (captures baseline fresh)
   --rev REV           capture: capture a git rev instead of the working tree
   --checks            capture: run config.checks[] too
@@ -59,7 +61,14 @@ Options
   --allow-dirty       round: judge uncommitted changes (never replaces Champion / no auto-revert)
   --no-auto-revert    round: print revert command on regression instead of applying it
   --out PATH          report: output HTML path (default <runDir>/report.html)
-  --json              status, round: print JSON
+  --project NAME      publish-tsv: project name
+  --kind eval|bench   publish-tsv: climb kind ("eval" or "bench")
+  --tsv PATH          publish-tsv: path to decision.tsv
+  --title TEXT        publish-tsv: custom report title
+  --status STATUS     publish-tsv: override live status (running|ready|plateaued)
+  --metric COL        publish-tsv: primary numeric metric column to plot first
+  --no-sync           capture, round, publish-tsv: skip incremental rsync to configured hub target
+  --json              status, round, publish-tsv: print JSON
 
 Exit codes: 0 pass/ok, 1 fail/regression/tie, 2 usage/setup/judge error, 3 budget spent.`;
 
@@ -76,6 +85,13 @@ const OPTIONS = {
   "allow-dirty": { type: "boolean", default: false },
   "no-auto-revert": { type: "boolean", default: false },
   out: { type: "string" },
+  project: { type: "string" },
+  kind: { type: "string" },
+  tsv: { type: "string" },
+  title: { type: "string" },
+  status: { type: "string" },
+  metric: { type: "string" },
+  "no-sync": { type: "boolean", default: false },
   json: { type: "boolean", default: false },
   help: { type: "boolean", short: "h", default: false },
 };
@@ -207,6 +223,35 @@ function existingRun(config, values) {
   return run;
 }
 
+export function loadRunVersions(run, list, baselineOverride = null) {
+  const versions = { baseline: baselineOverride ?? capturedShots(run, "baseline") };
+  for (const round of list) {
+    const shots = capturedShots(run, round.id ?? `round-${round.round}`);
+    if (shots) versions[`round-${round.round}`] = shots;
+  }
+  return versions;
+}
+
+export async function refreshObservatory(config, run, { preview = null, baseline = null, sync = true, logger = log } = {}) {
+  const list = fullRounds(run);
+  const decisions = readDecisions(decisionPath(run));
+  const champion = championOf(list, run);
+  const versions = loadRunVersions(run, list, baseline);
+  return publishUiRun({
+    config,
+    run,
+    rounds: list,
+    decisions,
+    spentUSD: spent(run),
+    versions,
+    champion,
+    preview,
+    decisionFile: decisionPath(run),
+    sync,
+    log: logger,
+  });
+}
+
 async function captureCommand(config, values) {
   const run = await openRun(config, { id: values.run, fresh: values["new-run"] });
   const unlock = lockRun(run);
@@ -220,12 +265,24 @@ async function captureCommand(config, values) {
       shots: await candidateShots(config, run, name, root),
     }));
     const gates = evaluateGates({ checks, candidate: shots, baseline });
+    const pub = await refreshObservatory(config, run, {
+      baseline,
+      preview: {
+        id: name,
+        sha: source.sha ?? null,
+        hypothesis: values.rev ? `Capture of ${short(source.sha)}` : "Working tree $0 capture",
+        gates,
+        shots,
+      },
+      sync: !values["no-sync"],
+    });
     console.log(`Run ${run.id} · baseline ${short(run.baseline.sha)}`);
     console.log(`Candidate (${versionDir(run, name)}):`);
     for (const shot of shots) console.log(`  [${shot.kind}] ${shot.file}${shot.error ? `  ERROR ${shot.error}` : ""}`);
     console.log(`Baseline (${versionDir(run, "baseline")}):`);
     for (const shot of baseline) console.log(`  [${shot.kind}] ${shot.file}`);
     printPhysics(gates, versionDir(run, name));
+    console.log(`Observatory: ${pub.publicUrl ?? pub.reportFile}`);
     return gates.ok ? 0 : 1;
   } finally {
     unlock();
@@ -475,7 +532,9 @@ async function roundCommand(config, values) {
       note: result.note,
     });
 
-    printRound(result, config, run, values.json);
+    const pub = await refreshObservatory(config, run, { baseline, sync: !values["no-sync"] });
+
+    printRound(result, config, run, values.json, pub);
     if (result.stage === "budget") return 3;
     if (result.stage === "error") return 2;
     return result.pass ? 0 : 1;
@@ -484,9 +543,10 @@ async function roundCommand(config, values) {
   }
 }
 
-function printRound(result, config, run, json) {
+function printRound(result, config, run, json, pub = null) {
   if (json) {
-    console.log(JSON.stringify({ ...result, scoreLine: scoreLine(result) }, null, 2));
+    const observatory = pub ? { reportFile: pub.reportFile, manifestFile: pub.manifestFile, indexFile: pub.indexFile, publicUrl: pub.publicUrl } : null;
+    console.log(JSON.stringify({ ...result, scoreLine: scoreLine(result), ...(observatory ? { observatory } : {}) }, null, 2));
     return;
   }
   console.log(
@@ -531,6 +591,7 @@ function printRound(result, config, run, json) {
   if (result.stage === "error") console.log(`\nJudge failed (${result.error}). Re-run this round.`);
   console.log(`\nCaptures: ${versionDir(run, result.id)}`);
   console.log(`Ledger: ${decisionPath(run)}`);
+  if (pub) console.log(`Observatory: ${pub.publicUrl ?? pub.reportFile}`);
   console.log(`Spent this round ${money(result.costUSD)}; run total ${money(spent(run))} of ${money(config.budgetUsd.run)}.`);
   console.log(`\n${scoreLine(result)}`);
 }
@@ -596,19 +657,38 @@ async function reportCommand(config, values) {
   const list = fullRounds(run);
   const decisions = readDecisions(decisionPath(run));
   const champion = championOf(list, run);
-  const versions = { baseline: capturedShots(run, "baseline") };
-  for (const round of list) {
-    const shots = capturedShots(run, round.id ?? `round-${round.round}`);
-    if (shots) versions[`round-${round.round}`] = shots;
-  }
+  const versions = loadRunVersions(run, list);
   const out = values.out || join(run.dir, "report.html");
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(
     out,
-    renderReport({ config, run, rounds: list, decisions, spentUSD: spent(run), versions, champion }),
+    renderReport({ config, run, rounds: list, decisions, spentUSD: spent(run), versions, champion, mode: "inline" }),
     "utf8",
   );
   console.log(out);
+  return 0;
+}
+
+async function publishTsvCommand(values) {
+  if (!values.project || !values.run || !values.kind || !values.tsv) {
+    throw new UsageError("publish-tsv requires --project <name> --run <id> --kind <eval|bench> --tsv <path>");
+  }
+  const res = await publishTsvRun({
+    project: values.project,
+    runId: values.run,
+    kind: values.kind,
+    tsvPath: values.tsv,
+    title: values.title ?? null,
+    status: values.status ?? null,
+    metricCol: values.metric ?? null,
+    sync: !values["no-sync"],
+    log,
+  });
+  if (values.json) {
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    console.log(res.publicUrl ? `${res.reportFile}\n${res.publicUrl}` : res.reportFile);
+  }
   return 0;
 }
 
@@ -630,6 +710,17 @@ export async function run(argv) {
     console.error(`Unexpected argument: ${extra.join(" ")}\n\n${USAGE}`);
     return 2;
   }
+  if (command === "publish-tsv") {
+    try {
+      return await publishTsvCommand(values);
+    } catch (error) {
+      if (error instanceof HubError || error instanceof UsageError) {
+        console.error(error.message);
+        return 2;
+      }
+      throw error;
+    }
+  }
   const handlers = {
     capture: captureCommand,
     round: roundCommand,
@@ -646,7 +737,7 @@ export async function run(argv) {
     const config = loadConfig(values.config);
     return await handler(config, values);
   } catch (error) {
-    if (error instanceof ConfigError || error instanceof CaptureError || error instanceof RunError || error instanceof UsageError || error instanceof JudgeFailedError) {
+    if (error instanceof ConfigError || error instanceof CaptureError || error instanceof RunError || error instanceof UsageError || error instanceof JudgeFailedError || error instanceof HubError) {
       console.error(error.message);
       return 2;
     }
