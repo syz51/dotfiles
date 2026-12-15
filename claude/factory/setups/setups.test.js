@@ -69,6 +69,13 @@ describe("setups", () => {
       channel: "board",
     });
     expect(masters.covers.filter(isPath)).toEqual([]);
+    const kbRag = loadSetups().find((entry) => entry.id === "kb-rag");
+    expect(kbRag).toMatchObject({
+      owner: { repo: "github.com/knowledge-base-rag/kb-rag", board: "kb-rag" },
+      channel: "board",
+      change: expect.stringContaining("knowledge-base-rag/kb-rag"),
+    });
+    expect(kbRag.covers.filter(isPath)).toEqual([]);
   });
 
   test("every tracked top-level directory and claude/skills directory has a setup", () => {

@@ -316,9 +316,9 @@ verify = ["lab archive done", "lab check --new-only"]
 id = "kb-rag"
 title = "KB-RAG eval, benchmark & UI climb harness"
 covers = ["kb-rag repo harness: kb-eval, kb-bench, verify-kb-rag skill, ui-fixtures, scripts/verify_eval_boundary.sh and scripts/bootstrap-worktree.sh"]
-owner = { repo = "github.com/syz51/kb-rag", board = "kb-rag" }
+owner = { repo = "github.com/knowledge-base-rag/kb-rag", board = "kb-rag" }
 channel = "board"
-change = "A PR on syz51/kb-rag tracked on the kb-rag board"
+change = "A PR on knowledge-base-rag/kb-rag tracked on the kb-rag board"
 verify = ["cargo test --workspace -- --test-threads=1", "bun run test"]
 
 [[setup]]
