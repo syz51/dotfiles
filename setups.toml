@@ -99,7 +99,7 @@ verify = ["bun test claude/marketplace claude/tests/config.test.js"]
 id = "skills"
 title = "Agent skills (agent-skills)"
 covers = [
-  "the six skills installed from syz51/agent-skills: frontend-ui, typescript, rust, tauri, content-research-writer and find-skills",
+  "the five active skills installed from syz51/agent-skills: typescript, rust, tauri, content-research-writer and find-skills",
   "their layout: ~/.claude/skills is the single discovery root, and each managed skill is a one-hop link there to ~/.local/share/agent-skills/current/skills/<skill>",
 ]
 owner = { repo = "agent-skills" }
@@ -311,6 +311,15 @@ owner = { repo = "github.com/syz51/masters", board = "masters" }
 channel = "board"
 change = "A PR on github.com/syz51/masters from a seeded worktree, tracked on the masters board (run `lab archive done` before merging)"
 verify = ["lab archive done", "lab check --new-only"]
+
+[[setup]]
+id = "kb-rag"
+title = "KB-RAG eval, benchmark & UI climb harness"
+covers = ["kb-rag repo harness: kb-eval, kb-bench, verify-kb-rag skill, ui-fixtures, scripts/verify_eval_boundary.sh and scripts/bootstrap-worktree.sh"]
+owner = { repo = "github.com/syz51/kb-rag", board = "kb-rag" }
+channel = "board"
+change = "A PR on syz51/kb-rag tracked on the kb-rag board"
+verify = ["cargo test --workspace -- --test-threads=1", "bun run test"]
 
 [[setup]]
 id = "ci"

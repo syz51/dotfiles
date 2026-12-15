@@ -13,7 +13,7 @@ const COMMANDS = {
   friction: ["./friction/cli.js", "File friction found in recent sessions as board feedback, and schedule it hourly"],
   review: ["./review/cli.js", "Review the last week of main per board repository and file confirmed findings"],
   weekly: ["./weekly/cli.js", "Run the whole loop weekly, and schedule it"],
-  ui: ["./ui/cli.js", "Hill-climb a web UI's design: captures, gates, a Claude judge council, reports"],
+  ui: ["./ui/cli.js", "UI Hill-Climb v2: UX physics floor, journey filmstrips, binary job checks, swapped pairwise A/B, reports"],
 };
 
 function usage() {

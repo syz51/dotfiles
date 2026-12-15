@@ -163,16 +163,19 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     );
   });
 
-  test("lists all 12 global skills matching SKILLS_CATALOG.md and keeps frontend-avoid unconditional", () => {
+  test("lists all 11 global skills matching SKILLS_CATALOG.md without frontend-ui or mandatory frontend-avoid", () => {
     const catalog = read("gemini/SKILLS_CATALOG.md");
     const catalogSkills = [...catalog.matchAll(/`~\/\.gemini\/config\/skills\/([a-z0-9-]+)`/g)].map(
       ([, name]) => name,
     );
-    expect(catalogSkills.length).toBe(12);
+    expect(catalogSkills.length).toBe(11);
+    expect(catalogSkills).not.toContain("frontend-ui");
     for (const skill of catalogSkills) {
       expect(geminiMd).toContain(`\`${skill}\``);
     }
-    expect(geminiMd).toContain("For all `frontend-ui` work, also check `~/.config/claude/frontend-avoid.md`");
+    expect(geminiMd).not.toContain("`frontend-ui`");
+    expect(geminiMd).not.toContain("frontend-avoid.md");
+    expect(geminiMd).toContain("`ui-brief.md`");
   });
 
   test("aligns with hooks configured in gemini/hooks.json", () => {

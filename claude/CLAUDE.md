@@ -14,8 +14,8 @@
 
 ## Skills
 
-- Load skills with Skill before matching work: `frontend-ui` (UI/TSX/Vue/tooling), `typescript` (TS code/review/tooling), `rust` (Rust/Cargo), `tauri` (Tauri). When several apply, load `frontend-ui` first. Follow each skill's routing; unrelated work in a TypeScript or Rust repository needs neither language skill.
-- For charts, load a data-visualization skill such as `dataviz` and apply it within `frontend-ui`'s constraints.
+- Load skills with Skill before matching work: `typescript` (TS code/review/tooling), `rust` (Rust/Cargo), `tauri` (Tauri). Follow each skill's routing; unrelated work in a TypeScript or Rust repository needs neither language skill.
+- For web UI design and taste, follow each project's `ui-brief.md` (and `ui-climb` for structured UI climbs); for charts, load a data-visualization skill such as `dataviz`.
 
 ## Workflow
 
