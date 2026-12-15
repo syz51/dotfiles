@@ -52,12 +52,14 @@ function pill(label, tone = "") {
 }
 
 export function deriveUiStatus({ rounds = [], champion = null } = {}) {
-  const passed = rounds.find((r) => r.pass && !r.dirty);
+  const champRound = champion?.round ? rounds.find((r) => r.round === champion.round) : null;
+  const passed = (champRound?.pass && !champRound.dirty ? champRound : null) ?? [...rounds].reverse().find((r) => r.pass && !r.dirty);
   if (passed) {
+    const sha = (passed.sha || champion?.sha || "").slice(0, 12);
     return {
       code: "CHAMPION READY",
       tone: STATUS_TONE["CHAMPION READY"],
-      detail: `Passed all binary job checks in round ${passed.round}${champion?.sha ? ` (${champion.sha.slice(0, 12)})` : ""}`,
+      detail: `Passed all binary job checks in round ${passed.round}${sha ? ` (${sha})` : ""}`,
     };
   }
   const judged = rounds.filter((r) => r.pairwise);
@@ -190,9 +192,20 @@ function jobChecksMatrix(round) {
     .join("\n")}</tbody></table></div>`;
 }
 
+function formatJudgeItem(item) {
+  if (item && typeof item === "object") {
+    const screen = item.screen ? `<code>${escape(item.screen)}</code>` : "";
+    const region = item.region ? `<strong>${escape(item.region)}</strong>` : "";
+    const head = [screen, region].filter(Boolean).join(" · ");
+    const detail = escape(item.detail ?? item.reason ?? "");
+    return head && detail ? `${head}: ${detail}` : head || detail || escape(JSON.stringify(item));
+  }
+  return escape(item);
+}
+
 function listBullets(label, items) {
   if (!items?.length) return "";
-  return `<p class="sub-label">${escape(label)}</p><ul class="compact-list">${items.map((item) => `<li>${escape(item)}</li>`).join("")}</ul>`;
+  return `<p class="sub-label">${escape(label)}</p><ul class="compact-list">${items.map((item) => `<li>${formatJudgeItem(item)}</li>`).join("")}</ul>`;
 }
 
 function pairwiseBlock(round) {

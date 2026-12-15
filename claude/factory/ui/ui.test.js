@@ -780,7 +780,11 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     env = {
       ...process.env,
       XDG_DATA_HOME: state,
+      CLAUDE_FACTORY_STATE: "",
       CLIMB_HUB_CONFIG: join(state, "no-climb-hub.json"),
+      CLIMB_HUB_TARGET: "",
+      CLIMB_HUB_URL: "",
+      CLIMB_HUB_SYNC: "",
       CLAUDE_FACTORY_BIN: FAKE,
       CLAUDE_FACTORY_BROWSE: browsePath,
       FAKE_CLAUDE_MODE: "script",
@@ -1081,7 +1085,19 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
         costUSD: 0.04,
         champion: { round: 1, sha: "111111111111", promoted: true },
         gates: { ok: true, physicsDefects: 0, runtimeErrors: 0, captureErrors: 0, failures: [], totals: { candidate: checkTotals([]), baseline: checkTotals([]) } },
-        pairwise: { pairwiseVerdict: "candidate", orderFlip: false, pass1Winner: "candidate", pass2Winner: "candidate", candidatePassed: 2, championPassed: 1, totalChecks: 2, passes: [{ rationale: "Pass 1 win" }, { rationale: "Pass 2 win" }] },
+        pairwise: {
+          pairwiseVerdict: "candidate",
+          orderFlip: false,
+          pass1Winner: "candidate",
+          pass2Winner: "candidate",
+          candidatePassed: 2,
+          championPassed: 1,
+          totalChecks: 2,
+          passes: [
+            { rationale: "Pass 1 win", improvements: [{ screen: "home.desktop-light", region: "hero", detail: "Sharper CTA contrast" }], regressions: [] },
+            { rationale: "Pass 2 win", improvements: [], regressions: [{ screen: "home.phone-dark", region: "footer", detail: "Tight bottom gap" }] },
+          ],
+        },
         jobChecks: [
           { id: "cta-clear", screen: "home", assertion: "CTA", pass: true, championPass: true, candidatePasses: 2, region: "", reason: "", fix: "" },
           { id: "flow-smooth", screen: "search-flow", assertion: "Flow", pass: true, championPass: false, candidatePasses: 2, region: "", reason: "", fix: "" },
@@ -1090,6 +1106,15 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
     ];
 
     expect(deriveUiStatus({ rounds, champion: { round: 2, sha: "222222222222" } }).code).toBe("CHAMPION READY");
+    // When multiple rounds pass, status pairs the latest passing Champion round with its own SHA
+    const twoPassing = deriveUiStatus({
+      rounds: [
+        { round: 2, sha: "222222222222", pass: true, dirty: false },
+        { round: 3, sha: "333333333333", pass: true, dirty: false },
+      ],
+      champion: { round: 3, sha: "333333333333" },
+    });
+    expect(twoPassing.detail).toContain("round 3 (333333333333)");
     expect(
       deriveUiStatus({
         rounds: [
@@ -1136,6 +1161,9 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
     expect(html).toContain("desktop-light");
     expect(html).toContain("phone-dark");
     expect(html).toContain('data-compare-ref="round-2"');
+    expect(html).toContain("Sharper CTA contrast");
+    expect(html).toContain("Tight bottom gap");
+    expect(html).not.toContain("[object Object]");
   });
 
   test("ingestAsset deduplicates by SHA-256 into WebP q=82 when available and falls back cleanly to PNG", async () => {
@@ -1241,6 +1269,23 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
     expect(manifest.keep_assets).not.toContain(manifest.intermediate_assets[0]);
     expect(manifest.status).toBe("CHAMPION READY");
     expect(readdirSync(join(hubRoot, "assets"))).toHaveLength(3);
+
+    // When a later round regresses and reverts, manifest summary retains Champion's metric (not the reverted 0/2!)
+    const revertedRes = await publishUiRun({
+      config,
+      run: { id: "20261215-100001", created: "2026-12-15T10:01:00Z", baseline: { rev: "origin/main", sha: "aaaa11112222" }, council: "c1" },
+      champion: { round: 1, sha: "cccc33334444" },
+      spentUSD: 0.12,
+      rounds: [
+        { round: 1, id: "round-1", sha: "cccc33334444", hypothesis: "Good", verdict: "keep", pass: false, costUSD: 0.06, champion: { promoted: true }, gates: { ok: true, physicsDefects: 0, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } }, pairwise: { pairwiseVerdict: "candidate", orderFlip: false, pass1Winner: "candidate", pass2Winner: "candidate", candidatePassed: 2, championPassed: 0, totalChecks: 2 } },
+        { round: 2, id: "round-2", sha: "dddd44445555", hypothesis: "Regressed", verdict: "revert", pass: false, costUSD: 0.06, champion: { promoted: false }, gates: { ok: true, physicsDefects: 0, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } }, pairwise: { pairwiseVerdict: "champion", orderFlip: false, pass1Winner: "champion", pass2Winner: "champion", candidatePassed: 0, championPassed: 2, totalChecks: 2 } },
+      ],
+      versions: { baseline: [{ id: "home.desktop-light", kind: "screen", file: pBase }], "round-1": [{ id: "home.desktop-light", kind: "screen", file: pR2 }], "round-2": [{ id: "home.desktop-light", kind: "screen", file: pR1 }] },
+      hubRoot,
+      sync: false,
+    });
+    expect(revertedRes.manifest.summary.metricValue).toBe("2/2");
+    expect(revertedRes.manifest.summary.metricDelta).toBe("R1 champion");
   });
 
   test("publish-tsv & climb-publish generate interactive kb-eval / kb-bench SVG charts and unified hub/index.html", async () => {
@@ -1276,6 +1321,21 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
     expect(analysis.championCommit).toBe("4444ddd");
     expect(analysis.spentUsd).toBeCloseTo(0.47, 5);
 
+    // Explicit --metric works even for columns excluded from auto-detection (like cost_usd), and unknown column throws HubError
+    const costAnalysis = analyzeTsv(parsed, { metricCol: "cost_usd" });
+    expect(costAnalysis.primaryMetric).toBe("cost_usd");
+    expect(costAnalysis.numericCols).toContain("cost_usd");
+    expect(() => analyzeTsv(parsed, { metricCol: "does_not_exist" })).toThrow(HubError);
+
+    // 'passed'/'ready'/'done' count as kept; all-reverted TSV does not promote a reverted row as Champion
+    const doneAnalysis = analyzeTsv(parseTsv("id\tcommit\tscore\tverdict\nr1\taaa\t0.5\tkeep\nr2\tbbb\t0.9\tpassed\n"));
+    expect(doneAnalysis.championCommit).toBe("bbb");
+    expect(doneAnalysis.status).toBe("CHAMPION READY");
+    const allReverted = analyzeTsv(parseTsv("id\tcommit\tscore\tverdict\nr1\taaa\t0.5\trevert\nr2\tbbb\t0.4\tfail\n"));
+    expect(allReverted.championRow).toBeNull();
+    expect(allReverted.championCommit).toBe("");
+    expect(allReverted.status).toBe("PLATEAUED");
+
     const evalRes = await publishTsvRun({
       project: "kb-rag",
       runId: "20261215-eval-1",
@@ -1285,6 +1345,19 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
       hubRoot: join(hubState, "claude-factory", "hub"),
       sync: false,
     });
+    // Re-publishing in place from the hub's own decision.tsv must remain atomic & intact
+    const repubRes = await publishTsvRun({
+      project: "kb-rag",
+      runId: "20261215-eval-1",
+      kind: "eval",
+      tsvPath: join(evalRes.runHubDir, "decision.tsv"),
+      title: "KB-RAG Retrieval Climb",
+      metricCol: "cost_usd",
+      hubRoot: join(hubState, "claude-factory", "hub"),
+      sync: false,
+    });
+    expect(readFileSync(join(repubRes.runHubDir, "decision.tsv"), "utf8")).toContain("BM25 field boost");
+    expect(readFileSync(repubRes.reportFile, "utf8")).toContain('"primaryMetric":"cost_usd"');
     const evalHtml = readFileSync(evalRes.reportFile, "utf8");
     expect(evalHtml).toContain("KB-RAG Retrieval Climb");
     expect(evalHtml).toContain("CHAMPION READY");
@@ -1295,10 +1368,18 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
     expect(evalHtml).toContain("&lt;script&gt;x&lt;/script&gt;");
 
     // Also test via `factory climb-publish` CLI entry point for bench TSV!
-    const prevState = process.env.CLAUDE_FACTORY_STATE;
-    const prevHubCfg = process.env.CLIMB_HUB_CONFIG;
+    const prevEnv = {
+      CLAUDE_FACTORY_STATE: process.env.CLAUDE_FACTORY_STATE,
+      CLIMB_HUB_CONFIG: process.env.CLIMB_HUB_CONFIG,
+      CLIMB_HUB_TARGET: process.env.CLIMB_HUB_TARGET,
+      CLIMB_HUB_URL: process.env.CLIMB_HUB_URL,
+      CLIMB_HUB_SYNC: process.env.CLIMB_HUB_SYNC,
+    };
     process.env.CLAUDE_FACTORY_STATE = join(hubState, "claude-factory");
     process.env.CLIMB_HUB_CONFIG = join(dir, "no-climb-hub.json");
+    process.env.CLIMB_HUB_TARGET = "";
+    process.env.CLIMB_HUB_URL = "";
+    process.env.CLIMB_HUB_SYNC = "";
     try {
       const code = await runClimbPublish([
         "--project",
@@ -1312,6 +1393,10 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
         "--no-sync",
       ]);
       expect(code).toBe(0);
+
+      // Partial TSV flags or UI --run without ui-climb.json must fail with exit 2 (not silently sync!)
+      expect(await runClimbPublish(["--project", "kb-bench", "--run", "r1", "--no-sync"])).toBe(2);
+      expect(await runClimbPublish(["--run", "r1", "--no-sync"])).toBe(2);
 
       // Invalid kind rejected with exit 2
       expect(await runCli(["publish-tsv", "--project", "p", "--run", "r", "--kind", "bogus", "--tsv", benchTsv, "--no-sync"])).toBe(2);
@@ -1327,10 +1412,10 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
         }),
       ).rejects.toThrow(HubError);
     } finally {
-      if (prevState === undefined) delete process.env.CLAUDE_FACTORY_STATE;
-      else process.env.CLAUDE_FACTORY_STATE = prevState;
-      if (prevHubCfg === undefined) delete process.env.CLIMB_HUB_CONFIG;
-      else process.env.CLIMB_HUB_CONFIG = prevHubCfg;
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
 
     const hubRoot = join(hubState, "claude-factory", "hub");
@@ -1373,14 +1458,20 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
     expect(readFileSync(join(dstHub, "index.html"), "utf8")).toBe("<h1>Hub</h1>");
     expect(readFileSync(join(dstHub, "assets", "abc.webp"), "utf8")).toBe("fakewebp");
 
-    // Offline / failing rsync logs a concise warning and returns ok:false WITHOUT throwing!
+    // Offline / failing rsync logs a concise warning, excludes atomic temp files, uses '--', and returns ok:false WITHOUT throwing!
     const warnings = [];
+    let seenArgv = null;
     const offline = await syncHub(srcHub, {
       env: { CLIMB_HUB_TARGET: "offline-box:/var/lib/climb-hub" },
       log: (msg) => warnings.push(msg),
-      runCmd: async () => ({ code: 255, stdout: "", stderr: "ssh: Could not resolve hostname offline-box" }),
+      runCmd: async (argv) => {
+        seenArgv = argv;
+        return { code: 255, stdout: "", stderr: "ssh: Could not resolve hostname offline-box" };
+      },
     });
     expect(offline).toMatchObject({ synced: false, ok: false });
+    expect(seenArgv).toContain("--exclude=*.tmp");
+    expect(seenArgv).toContain("--");
     expect(warnings[0]).toContain("Climb hub sync warning (continuing offline)");
     expect(warnings[0]).toContain("Could not resolve hostname");
   });

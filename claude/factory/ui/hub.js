@@ -7,7 +7,7 @@
 //   - `decision.tsv` interactive SVG progress chart publisher (`eval` / `bench`).
 //   - Fail-safe incremental `rsync -az --timeout=15` auto-sync hook (warns and continues if offline).
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import { runProcess } from "../../tests/lib/process.js";
@@ -162,11 +162,14 @@ export async function syncHub(hubRoot, { env = process.env, log = () => {}, runC
   const src = `${hubRoot.replace(/\/+$/, "")}/`;
   const dst = `${cfg.target.replace(/\/+$/, "")}/`;
   try {
-    const res = await runCmd(["rsync", "-az", `--timeout=${RSYNC_TIMEOUT_SECS}`, src, dst], {
-      cwd: hubRoot,
-      env,
-      timeout: RSYNC_KILL_MS,
-    });
+    const res = await runCmd(
+      ["rsync", "-az", `--timeout=${RSYNC_TIMEOUT_SECS}`, "--exclude=*.tmp", "--exclude=.*.tmp", "--exclude=.*.tmp.*", "--", src, dst],
+      {
+        cwd: hubRoot,
+        env,
+        timeout: RSYNC_KILL_MS,
+      },
+    );
     if (res.code === 0) {
       return { synced: true, skipped: false, ok: true, target: cfg.target, url: cfg.url };
     }
@@ -234,10 +237,10 @@ export async function publishUiRun({
   const keepAssets = [...keepSet].sort();
   const intermediateAssets = [...allSet].filter((a) => !keepSet.has(a)).sort();
 
-  // Copy or materialize decision.tsv next to report.html so the pruner preserves it forever.
+  // Write decision.tsv atomically next to report.html so the pruner preserves it forever.
   const destDecisionPath = join(runHubDir, "decision.tsv");
   if (decisionFile && existsSync(decisionFile)) {
-    copyFileSync(decisionFile, destDecisionPath);
+    writeFileAtomic(destDecisionPath, readFileSync(decisionFile, "utf8"));
   } else if (decisions.length) {
     const tsvText = [DECISION_COLUMNS.join("\t"), ...decisions.map((row) => formatDecisionRow(row))].join("\n") + "\n";
     writeFileAtomic(destDecisionPath, tsvText);
@@ -264,18 +267,22 @@ export async function publishUiRun({
   const reportFile = join(runHubDir, "report.html");
   writeFileAtomic(reportFile, html);
 
+  const championRound = champion?.round ? rounds.find((r) => r.round === champion.round) : null;
   const judged = [...rounds].reverse().find((r) => r.pairwise) ?? null;
+  const metricRound = championRound?.pairwise ? championRound : judged;
   const latest = rounds.at(-1) ?? null;
-  const jobPassed = judged?.pairwise ? judged.pairwise.candidatePassed : null;
-  const jobTotal = judged?.pairwise ? judged.pairwise.totalChecks : config.jobChecks?.length ?? 0;
-  const champPassed = judged?.pairwise ? judged.pairwise.championPassed : null;
+  const jobPassed = metricRound?.pairwise ? metricRound.pairwise.candidatePassed : null;
+  const jobTotal = metricRound?.pairwise ? metricRound.pairwise.totalChecks : config.jobChecks?.length ?? 0;
+  const prevChampPassed = metricRound?.pairwise ? metricRound.pairwise.championPassed : null;
   const metricValue = jobPassed !== null ? `${jobPassed}/${jobTotal}` : latest?.gates ? `physics ${latest.gates.physicsDefects}` : "baseline";
   const metricDelta =
-    jobPassed !== null && champPassed !== null
-      ? `${jobPassed - champPassed >= 0 ? "+" : ""}${jobPassed - champPassed} vs prev champ`
-      : latest?.gates
-        ? `${latest.gates.physicsDefects} physics defects`
-        : "captured";
+    championRound?.pairwise
+      ? `R${championRound.round} champion`
+      : jobPassed !== null && prevChampPassed !== null
+        ? `${jobPassed - prevChampPassed >= 0 ? "+" : ""}${jobPassed - prevChampPassed} vs champion`
+        : latest?.gates
+          ? `${latest.gates.physicsDefects} physics defects`
+          : "captured";
 
   const now = new Date().toISOString();
   const manifest = {
@@ -369,6 +376,9 @@ export function parseNumericValue(raw) {
 
 const PREFERRED_METRIC_RE = /^(score|metric|primary_metric|ndcg|mrr|recall|precision|f1|accuracy|pass_rate|pass|win_rate|quality|job_checks_passed|throughput|latency|p95|p50)/i;
 const SKIP_METRIC_RE = /^(id|round|step|iter|iteration|commit|sha|hash|verdict|decision|status|hypothesis|note|notes|change|description|timestamp|time|date|cost|cost_usd|usd)$/i;
+const KEEP_VERDICT_RE = /^(pass|passed|ready|done|keep|kept|accept|accepted|promote|promoted|win|champion)$/i;
+const PASS_VERDICT_RE = /^(pass|passed|ready|done)$/i;
+const REJECT_VERDICT_RE = /^(revert|reverted|reject|rejected|discard|discarded|fail|failed|tie|tie\(flip\)|no_gain|physics_fail)$/i;
 
 function pickCol(columns, candidates) {
   const lower = new Map(columns.map((c) => [c.toLowerCase(), c]));
@@ -400,37 +410,46 @@ export function analyzeTsv({ columns, rows }, { metricCol = null, status = null 
     return nums.length > 0 && nums.length >= Math.ceil(rows.length / 2);
   });
 
-  let primaryMetric = metricCol && columns.includes(metricCol) ? metricCol : null;
-  if (!primaryMetric) {
+  let primaryMetric = null;
+  if (metricCol) {
+    if (!columns.includes(metricCol)) {
+      throw new HubError(`--metric column ${JSON.stringify(metricCol)} not found in TSV (columns: ${columns.join(", ")})`);
+    }
+    const hasNumeric = rows.some((r) => parseNumericValue(r[metricCol]) !== null);
+    if (!hasNumeric) {
+      throw new HubError(`--metric column ${JSON.stringify(metricCol)} has no numeric values`);
+    }
+    primaryMetric = metricCol;
+    if (!numericCols.includes(metricCol)) numericCols.unshift(metricCol);
+  } else {
     primaryMetric = numericCols.find((c) => PREFERRED_METRIC_RE.test(c)) ?? numericCols[0] ?? null;
   }
-
-  const isKeep = (v) => /^(pass|keep|kept|accept|accepted|promote|promoted|win|champion)$/i.test(String(v ?? "").trim());
-  const isPass = (v) => /^(pass|passed|ready|done)$/i.test(String(v ?? "").trim());
-  const isReject = (v) => /^(revert|reverted|reject|rejected|discard|discarded|fail|failed|tie|tie\(flip\)|no_gain|physics_fail)$/i.test(String(v ?? "").trim());
 
   let championRow = null;
   let keptCount = 0;
   for (const row of rows) {
     const v = verdictCol ? row[verdictCol] : "";
-    if (isKeep(v)) {
+    if (KEEP_VERDICT_RE.test(String(v ?? "").trim())) {
       keptCount++;
       championRow = row;
     }
   }
-  if (!championRow && rows.length) championRow = rows.at(-1);
+  if (!championRow && !verdictCol && rows.length) championRow = rows.at(-1);
 
+  const displayRow = championRow ?? rows.at(-1) ?? null;
   const baselineVal = primaryMetric && rows.length ? parseNumericValue(rows[0][primaryMetric]) : null;
-  const championVal = primaryMetric && championRow ? parseNumericValue(championRow[primaryMetric]) : null;
+  const championVal = primaryMetric && displayRow ? parseNumericValue(displayRow[primaryMetric]) : null;
   const deltaNum = baselineVal !== null && championVal !== null ? championVal - baselineVal : null;
   const formatNum = (n) => (Math.abs(n) >= 100 ? n.toFixed(1) : Number.isInteger(n) ? String(n) : n.toFixed(4).replace(/\.?0+$/, ""));
-  const metricValue = primaryMetric && championRow ? (championRow[primaryMetric] || (championVal !== null ? formatNum(championVal) : "–")) : `${keptCount}/${rows.length} kept`;
+  const metricValue = primaryMetric && displayRow ? (displayRow[primaryMetric] || (championVal !== null ? formatNum(championVal) : "–")) : `${keptCount}/${rows.length} kept`;
   const metricDelta =
-    deltaNum !== null
-      ? `${deltaNum >= 0 ? "+" : ""}${formatNum(deltaNum)} vs r1`
-      : rows.length
-        ? `${keptCount}/${rows.length} kept`
-        : "no rows";
+    verdictCol && !championRow
+      ? `0/${rows.length} kept`
+      : deltaNum !== null
+        ? `${deltaNum >= 0 ? "+" : ""}${formatNum(deltaNum)} vs r1`
+        : rows.length
+          ? `${keptCount}/${rows.length} kept`
+          : "no rows";
 
   let spentUsd = null;
   if (costCol) {
@@ -441,9 +460,9 @@ export function analyzeTsv({ columns, rows }, { metricCol = null, status = null 
   let derivedStatus = normalizeStatus(status);
   if (!derivedStatus) {
     const lastVerdicts = verdictCol ? rows.slice(-2).map((r) => r[verdictCol]) : [];
-    if (verdictCol && rows.some((r) => isPass(r[verdictCol]))) {
+    if (verdictCol && rows.some((r) => PASS_VERDICT_RE.test(String(r[verdictCol] ?? "").trim()))) {
       derivedStatus = "CHAMPION READY";
-    } else if (verdictCol && lastVerdicts.length >= 2 && lastVerdicts.every((v) => isReject(v))) {
+    } else if (verdictCol && lastVerdicts.length >= 2 && lastVerdicts.every((v) => REJECT_VERDICT_RE.test(String(v ?? "").trim()))) {
       derivedStatus = "PLATEAUED";
     } else {
       derivedStatus = "RUNNING";
@@ -492,7 +511,7 @@ export function renderTsvReport({
     seriesByMetric[col] = rows.map((row, idx) => {
       const value = parseNumericValue(row[col]);
       const verdict = analysis.verdictCol ? row[analysis.verdictCol] : "";
-      const kept = /^(pass|keep|kept|accept|accepted|promote|promoted|win|champion)$/i.test(verdict);
+      const kept = KEEP_VERDICT_RE.test(String(verdict ?? "").trim());
       if (value !== null && (bestSoFar === null || kept || !analysis.verdictCol)) {
         bestSoFar = kept || bestSoFar === null ? value : Math.max(bestSoFar, value);
       }
@@ -736,7 +755,8 @@ export async function publishTsvRun({
   if (!tsvPath || !existsSync(tsvPath)) {
     throw new HubError(`TSV file not found: ${tsvPath}`);
   }
-  const parsed = parseTsv(readFileSync(tsvPath, "utf8"));
+  const tsvText = readFileSync(tsvPath, "utf8");
+  const parsed = parseTsv(tsvText);
   if (!parsed.columns.length) {
     throw new HubError(`TSV file is empty: ${tsvPath}`);
   }
@@ -745,7 +765,7 @@ export async function publishTsvRun({
   mkdirSync(runHubDir, { recursive: true });
 
   const destTsv = join(runHubDir, "decision.tsv");
-  copyFileSync(tsvPath, destTsv);
+  writeFileAtomic(destTsv, tsvText);
 
   const pageTitle = title || `${kind === "eval" ? "Eval Climb" : "Bench Climb"}: ${project}`;
   const html = renderTsvReport({

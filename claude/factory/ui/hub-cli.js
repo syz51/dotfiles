@@ -4,10 +4,10 @@
 //   - Rebuild hub/index.html and incrementally rsync to the configured target (fail-safe offline)
 import { existsSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { refreshObservatory } from "./cli.js";
 import { ConfigError, loadConfig } from "./config.js";
-import { hubDir, HubError, publishTsvRun, publishUiRun, rebuildHubIndex, syncHub } from "./hub.js";
-import { readDecisions } from "./ledger.js";
-import { capturedShots, decisionPath, findRun, fullRounds, RunError, spent } from "./run.js";
+import { hubDir, HubError, publishTsvRun, rebuildHubIndex, syncHub } from "./hub.js";
+import { findRun, RunError } from "./run.js";
 
 const USAGE = `Usage: bun ~/.config/claude/factory/cli.js climb-publish [options]
 
@@ -49,14 +49,6 @@ const OPTIONS = {
   help: { type: "boolean", short: "h", default: false },
 };
 
-function championOfRun(list, run) {
-  let champion = { round: null, sha: run.baseline.sha };
-  for (const round of list) {
-    if (round.champion?.promoted) champion = { round: round.round, sha: round.sha };
-  }
-  return champion;
-}
-
 export async function run(argv) {
   let values;
   let positionals;
@@ -79,8 +71,9 @@ export async function run(argv) {
   const sync = !values["no-sync"];
 
   try {
-    // 1. TSV mode (`--tsv` or `--kind`)
-    if (values.tsv || values.kind) {
+    // 1. TSV mode (any TSV-specific flag triggers TSV validation so partial flags fail cleanly)
+    const hasTsvFlag = Boolean(values.tsv || values.kind || values.project || values.title || values.status || values.metric);
+    if (hasTsvFlag) {
       if (!values.project || !values.run || !values.kind || !values.tsv) {
         console.error(`TSV mode requires --project, --run, --kind <eval|bench>, and --tsv <path>.\n\n${USAGE}`);
         return 2;
@@ -104,9 +97,9 @@ export async function run(argv) {
       return 0;
     }
 
-    // 2. Sync-only mode (explicit `--sync-only` or no `--config` and no local ui-climb.json)
+    // 2. Sync-only mode (explicit `--sync-only` or no UI flags and no local ui-climb.json)
     const cfgPath = values.config ?? "ui-climb.json";
-    if (values["sync-only"] || (!values.config && !existsSync(cfgPath))) {
+    if (values["sync-only"] || (!values.config && !values.run && !existsSync(cfgPath))) {
       const root = hubDir();
       const indexFile = rebuildHubIndex(root);
       const syncResult = sync ? await syncHub(root, { log }) : { synced: false, skipped: true, ok: true };
@@ -122,26 +115,7 @@ export async function run(argv) {
     const config = loadConfig(cfgPath);
     const uiRun = findRun(config, values.run);
     if (!uiRun) throw new RunError(`no runs yet for ${config.name}: run \`ui capture\` or \`ui round\` first`);
-    const list = fullRounds(uiRun);
-    const decisions = readDecisions(decisionPath(uiRun));
-    const champion = championOfRun(list, uiRun);
-    const versions = { baseline: capturedShots(uiRun, "baseline") };
-    for (const round of list) {
-      const shots = capturedShots(uiRun, round.id ?? `round-${round.round}`);
-      if (shots) versions[`round-${round.round}`] = shots;
-    }
-    const res = await publishUiRun({
-      config,
-      run: uiRun,
-      rounds: list,
-      decisions,
-      spentUSD: spent(uiRun),
-      versions,
-      champion,
-      decisionFile: decisionPath(uiRun),
-      sync,
-      log,
-    });
+    const res = await refreshObservatory(config, uiRun, { sync, logger: log });
     if (values.json) {
       console.log(JSON.stringify(res, null, 2));
     } else {

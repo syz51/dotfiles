@@ -223,7 +223,7 @@ function existingRun(config, values) {
   return run;
 }
 
-function loadRunVersions(run, list, baselineOverride = null) {
+export function loadRunVersions(run, list, baselineOverride = null) {
   const versions = { baseline: baselineOverride ?? capturedShots(run, "baseline") };
   for (const round of list) {
     const shots = capturedShots(run, round.id ?? `round-${round.round}`);
@@ -232,7 +232,7 @@ function loadRunVersions(run, list, baselineOverride = null) {
   return versions;
 }
 
-async function refreshObservatory(config, run, { preview = null, baseline = null, sync = true } = {}) {
+export async function refreshObservatory(config, run, { preview = null, baseline = null, sync = true, logger = log } = {}) {
   const list = fullRounds(run);
   const decisions = readDecisions(decisionPath(run));
   const champion = championOf(list, run);
@@ -248,7 +248,7 @@ async function refreshObservatory(config, run, { preview = null, baseline = null
     preview,
     decisionFile: decisionPath(run),
     sync,
-    log,
+    log: logger,
   });
 }
 
