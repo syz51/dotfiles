@@ -588,10 +588,10 @@ releases in `releases/`, the `current` link to the active release, `public-expor
 `.weekly`, `.public-export` and `.monitor`; each Mac runs only the jobs the workflow
 assigns to it.
 
-`~/.claude/skills` is the single discovery root. Each of the six managed skills
-(`frontend-ui`, `typescript`, `rust`, `tauri`, `content-research-writer` and
-`find-skills`) is a one-hop link there to
-`~/.local/share/agent-skills/current/skills/<skill>`. The workflow keeps no managed
+`~/.claude/skills` is the single discovery root. Each of the five active managed skills
+(`typescript`, `rust`, `tauri`, `content-research-writer` and `find-skills`) is a one-hop link
+there to `~/.local/share/agent-skills/current/skills/<skill>` (the outdated `frontend-ui` skill
+is disabled and not routed globally). The workflow keeps no managed
 links in `~/.agents/skills` or `~/.codex/skills`. The six dotfiles-owned skills stay
 tracked in `claude/skills`, and `.gitignore` ignores every other entry there, so the
 managed links are never committed. Preserve the source checkout and these links, and
@@ -653,12 +653,14 @@ bun ~/.claude/factory/cli.js weekly run --no-pr # the whole loop once, no PRs
 bun ~/.claude/factory/cli.js ui round           # judge a UI design round (ui-climb skill)
 ```
 
-`ui` hill-climbs a web UI's design: it captures configured screens of the committed
-candidate, main and public reference products with the headless-browser skill (run its
-`setup.sh` first), gates them on the project's checks and page checks, and has Claude
-judges score the screenshots blind against a rubric. The `ui-climb` skill describes the
-configuration and the procedure; every judge call is bounded by the configuration's
-per-call, per-round and per-run budgets.
+`ui` runs **UI Hill-Climb v2**: it captures configured single screens and multi-step
+`journeys[]` filmstrips with the headless-browser skill (run its `setup.sh` first), enforces
+a `$0` Layer 1 Playwright UX physics floor before spending any LLM call, evaluates per-project
+binary `jobChecks[]` and 2-pass order-swapped pairwise A/B against the Champion using
+Gemini 4 Neon (`--effort high`) anchored to `ui-brief.md`, logs rounds to `decision.tsv`,
+auto-reverts regressions, and renders a self-contained HTML filmstrip comparison report.
+The `ui-climb` skill describes the configuration and procedure; every judge call is bounded
+by the configuration's per-call, per-round and per-run budgets.
 
 The metrics report has a Code reviews section. Each run of the `reviewer` agent that a
 session started counts as one review, at the effort the agent ran at. So does each
@@ -1373,10 +1375,9 @@ in CI:
 - `config.test.js`: agent frontmatter against the delegation policy, files and agents
   that `claude/CLAUDE.md` references, the rules in `claude/reference/` and their
   pointers, hook scripts in `claude/settings.json`, the rules
-  the live suites test, and the root `CLAUDE.md`. It also checks `claude/frontend-avoid.md`,
-  which the installed `frontend-ui` skill tells sessions to read rather than
-  `claude/CLAUDE.md`: its rule and the one-line Patterns section that skill feedback
-  proposals append to. It also pins the Feedback rule and the `work-stages` skill in
+  the live suites test, and the root `CLAUDE.md`. It also checks `claude/frontend-avoid.md`
+  (tracked only as optional supplementary context, never mandatory or run-invalidating): its
+  rule and the one-line Patterns section. It also pins the Feedback rule and the `work-stages` skill in
   both instruction files, and that the setups they name are registered.
 - `lib/*.test.js`: the live harness's helpers on small synthetic traces: stream-json
   evidence, check proofs from a check's printed marker and directory (also from the

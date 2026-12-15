@@ -11,7 +11,7 @@ import {
   MIN_MOBILE_TAP_PX,
   sumPhysicsDefects,
 } from "./checks.js";
-import { championOf, plateau, restoreCommand, run as runCli, scoreLine, structuralTried } from "./cli.js";
+import { applyAutoRevert, championOf, plateau, restoreCommand, run as runCli, scoreLine, structuralTried } from "./cli.js";
 import { canonicalJson, captureTargets, ConfigError, MAX_IMAGES, validateConfig } from "./config.js";
 import {
   buildPairwiseContent,
@@ -90,7 +90,7 @@ describe("config v2", () => {
     expect(config.version).toBe(2);
     expect(config.rootDir).toBe("/project");
     expect(config.judge).toEqual({ model: "gemini-4-neon", effort: "high" });
-    expect(config.budgetUsd).toEqual({ call: 3, round: 15, run: 120 });
+    expect(config.budgetUsd).toEqual({ call: 2, round: 15, run: 100 });
     expect(config.baseline).toBe("origin/main");
     expect(config.settleMs).toBe(300);
     expect(captureTargets(config).map((t) => [t.kind, t.id, t.width, t.scheme, t.narrow])).toEqual([
@@ -183,18 +183,27 @@ describe("filmstrip PNG compositor", () => {
 });
 
 describe("Layer 1 UX physics & gates", () => {
-  test("builds single-screen and multi-step journey browseArgv with physics evals and focus/Esc probes", () => {
-    const config = validateConfig(base(), FILE, { briefText: BRIEF });
-    const [screenShot, , journeyShot] = captureTargets(config);
+  test("builds single-screen and multi-step journey browseArgv with physics evals, relative goto resolution, and focus/Esc probes", () => {
+    const config = validateConfig(
+      base({
+        screens: [
+          { id: "home", title: "Home", path: "/", views: ["desktop-light"], steps: [{ goto: "/settings" }] },
+        ],
+      }),
+      FILE,
+      { briefText: BRIEF },
+    );
+    const [screenShot, journeyShot] = captureTargets(config);
 
-    const sArgv = browseArgv(screenShot, { url: "http://127.0.0.1:1/", out: "/tmp/s.png", settleMs: 200 });
+    const sArgv = browseArgv(screenShot, { url: "http://127.0.0.1:4321/", out: "/tmp/s.png", settleMs: 200 });
+    expect(sArgv[sArgv.indexOf("--goto") + 1]).toBe("http://127.0.0.1:4321/settings");
     expect(sArgv).toContain("--press");
     expect(sArgv).toContain("Tab");
     expect(sArgv).toContain("Escape");
     expect(sArgv.find((a) => a.includes("pageChecks"))).toContain(String(MIN_MOBILE_TAP_PX));
 
     const jArgv = journeyBrowseArgv(journeyShot, {
-      url: "http://127.0.0.1:1/",
+      url: "http://127.0.0.1:4321/",
       stepOuts: ["/tmp/j1.png", "/tmp/j2.png"],
       settleMs: 100,
     });
@@ -456,12 +465,27 @@ describe("Layer 3 binary jobChecks + 2-pass swapped pairwise A/B", () => {
     expect(attempt).toBe(3); // 1 failed output + 1 retry + 1 swapped pass
   });
 
-  test("checkRequestSize rejects oversized single image or total payload", () => {
+  test("checkRequestSize rejects oversized single image or total payload and shotCaption omits steps on single screens", () => {
     expect(() => checkRequestSize(new Map([["big.png", { data: "a".repeat(MAX_IMAGE_BYTES + 1) }]]))).toThrow(JudgeFailedError);
     const chunk = "a".repeat(MAX_IMAGE_BYTES - 10);
     const many = new Map(Array.from({ length: Math.ceil(MAX_REQUEST_BYTES / chunk.length) + 1 }, (_, i) => [`i${i}.png`, { data: chunk }]));
     expect(() => checkRequestSize(many)).toThrow(JudgeFailedError);
-    expect(buildPairwiseContent({ shots: [] }, { shots: [] }, config, new Map()).content.length).toBeGreaterThan(0);
+
+    const screenWithSteps = {
+      id: "menu.desktop-light",
+      kind: "screen",
+      title: "Menu",
+      view: "desktop-light",
+      scheme: "light",
+      width: 1280,
+      height: 800,
+      file: "x.png",
+      steps: [{ kind: "click", arg: "button" }],
+    };
+    const { content } = buildPairwiseContent({ shots: [screenWithSteps] }, { shots: [screenWithSteps] }, config, new Map());
+    const textBlocks = content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+    expect(textBlocks).not.toContain("undefined");
+    expect(textBlocks).not.toContain("· steps:");
   });
 });
 
@@ -599,6 +623,43 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
     expect(await runCli(["status", "extra"])).toBe(2);
     expect(await runCli(["--help"])).toBe(0);
   });
+
+  test("applyAutoRevert skips untracked config files and rolls back cleanly if commit fails", async () => {
+    const tmpRepo = mkdtempSync(join(scratch, "revert-rollback-"));
+    const git = async (...args) => {
+      const r = await runProcess(["git", "-C", tmpRepo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: tmpRepo, env: process.env });
+      return r;
+    };
+    expect((await git("init", "-b", "main")).code).toBe(0);
+    writeFileSync(join(tmpRepo, "app.txt"), "champion\n");
+    expect((await git("add", "app.txt")).code).toBe(0);
+    expect((await git("commit", "-m", "champ")).code).toBe(0);
+    const champSha = (await git("rev-parse", "HEAD")).stdout.trim();
+
+    writeFileSync(join(tmpRepo, "app.txt"), "regressed\n");
+    expect((await git("add", "app.txt")).code).toBe(0);
+    expect((await git("commit", "-m", "regress")).code).toBe(0);
+    // Untracked ui-climb.json beside repo (e.g. gitignored) must not break restore!
+    writeFileSync(join(tmpRepo, "ui-climb.json"), '{"version":2}');
+    writeFileSync(join(tmpRepo, "ui-brief.md"), "# Brief\n");
+
+    const cfg = { file: join(tmpRepo, "ui-climb.json"), briefFile: join(tmpRepo, "ui-brief.md") };
+    // Force a failing commit via pre-commit hook to verify clean rollback.
+    const hook = join(tmpRepo, ".git", "hooks", "pre-commit");
+    writeFileSync(hook, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const failed = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo);
+    expect(failed.ok).toBe(false);
+    // Working tree must remain cleanly at HEAD ("regressed") with no staged changes left behind!
+    expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("regressed\n");
+    expect((await git("diff", "--cached")).stdout.trim()).toBe("");
+    rmSync(hook);
+
+    // Without failing hook, auto-revert succeeds even when config/brief are untracked.
+    const ok = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo);
+    expect(ok.ok).toBe(true);
+    expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("champion\n");
+    expect(readFileSync(join(tmpRepo, "ui-climb.json"), "utf8")).toBe('{"version":2}');
+  });
 });
 
 // End-to-end tests in real headless Chromium against a live Bun fixture server + git repo.
@@ -643,6 +704,7 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
   <article data-ui-role="prose">
     <p>Focused reading pane demonstrating clean typography and comfortable reading measure for users.</p>
   </article>
+  <div style="opacity: 0; pointer-events: none;" aria-hidden="false"><p style="color: #999;">Hidden opacity-zero toast text must not false-positive contrast</p></div>
   <section id="details"><p>Expanded journey details panel.</p></section>
   ${extraBody}
 </body></html>`;
@@ -907,5 +969,30 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     });
     expect(vj.code).toBe(0);
     expect(vj.stdout).toContain("pairwise=tie(flip)");
+
+    // Verify per-round budget cap refuses before spending when 2 * call > round
+    write(
+      "ui-climb-tight.json",
+      JSON.stringify({
+        version: 2,
+        name: "demo-e2e-tight",
+        brief: "ui-brief.md",
+        serve: { command: ["bun", "server.ts", "--port", "{port}"], ready: "/healthz" },
+        screens: [{ id: "home", title: "Home", path: "/", views: ["desktop-light"] }],
+        jobChecks: [{ id: "clear-cta", screen: "home", assertion: "CTA visible." }],
+        judge: { model: "gemini-4-neon", effort: "high" },
+        budgetUsd: { call: 3, round: 4, run: 100 },
+        baseline: "main",
+        settleMs: 50,
+      }),
+    );
+    await commit("Add tight per-round budget fixture");
+    const tightCalls = join(scratch, "calls-tight.jsonl");
+    const tight = await runUi(["round", "--config", "ui-climb-tight.json"], {
+      FAKE_UI_CALLS: tightCalls,
+      FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
+    });
+    expect(tight.code).toBe(3);
+    expect(existsSync(tightCalls)).toBe(false);
   }, 120_000);
 });

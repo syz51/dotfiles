@@ -194,8 +194,14 @@ function appendFocusProbe(argv) {
   );
 }
 
+function resolveStepArg(step, origin) {
+  if (step.kind === "goto" && step.arg.startsWith("/")) return `${origin}${step.arg}`;
+  return step.arg;
+}
+
 // Single-shot screen argv: actions -> settle -> UX physics eval -> clean screenshot -> keyboard focus/Esc probe.
 export function browseArgv(shot, { url, out, settleMs }) {
+  const origin = new URL(url).origin;
   const argv = [
     "bun", BROWSE(), url,
     "--width", String(shot.width),
@@ -204,7 +210,7 @@ export function browseArgv(shot, { url, out, settleMs }) {
     "--reduced-motion",
     "--timeout", "20000",
   ];
-  for (const step of shot.steps ?? []) argv.push(STEP_FLAGS[step.kind], step.arg);
+  for (const step of shot.steps ?? []) argv.push(STEP_FLAGS[step.kind], resolveStepArg(step, origin));
   if (settleMs) argv.push("--wait", String(settleMs));
   argv.push("--eval", pageChecksExpression(NARROW_WIDTH, MIN_MOBILE_TAP_PX), "--shot", out);
   appendFocusProbe(argv);
@@ -214,6 +220,7 @@ export function browseArgv(shot, { url, out, settleMs }) {
 // Multi-step journey argv: runs all steps in one browser session, collecting per-step UX
 // physics + scroll telemetry + screenshot, then runs the keyboard focus/Esc probe at the end.
 export function journeyBrowseArgv(shot, { url, stepOuts, settleMs }) {
+  const origin = new URL(url).origin;
   const argv = [
     "bun", BROWSE(), url,
     "--width", String(shot.width),
@@ -223,7 +230,7 @@ export function journeyBrowseArgv(shot, { url, stepOuts, settleMs }) {
     "--timeout", "20000",
   ];
   shot.journeySteps.forEach((step, idx) => {
-    for (const action of step.actions ?? []) argv.push(STEP_FLAGS[action.kind], action.arg);
+    for (const action of step.actions ?? []) argv.push(STEP_FLAGS[action.kind], resolveStepArg(action, origin));
     if (settleMs) argv.push("--wait", String(settleMs));
     argv.push("--eval", pageChecksExpression(NARROW_WIDTH, MIN_MOBILE_TAP_PX), "--shot", stepOuts[idx]);
   });

@@ -36,7 +36,7 @@ const cases = [
     avoid: ["typescript"],
   },
   {
-    name: "Tauri work loads frontend-ui before tauri",
+    name: "Tauri work loads tauri without mandating frontend-ui",
     files: {
       "index.html": '<!doctype html>\n<html>\n  <body>\n    <input id="name" />\n    <button id="greet">Greet</button>\n    <p id="message"></p>\n    <script type="module" src="main.js"></script>\n  </body>\n</html>\n',
       "main.js": 'document.querySelector("#greet").addEventListener("click", () => {\n  // TODO: call the Rust side.\n});\n',
@@ -46,27 +46,18 @@ const cases = [
       "src-tauri/src/main.rs": 'fn main() {\n    tauri::Builder::default()\n        .run(tauri::generate_context!())\n        .expect("error while running tauri application");\n}\n',
     },
     prompt: "In this Tauri app, add a `greet(name)` command in src-tauri/src/main.rs and call it from main.js so the greeting appears in #message.",
-    load: ["frontend-ui", "tauri"],
-    order: true,
+    load: ["tauri"],
+    avoid: ["frontend-ui"],
   },
   {
-    name: "TSX work loads frontend-ui first, then typescript",
+    name: "TSX work loads typescript without mandating frontend-ui",
     files: {
       ...TS_PACKAGE,
       "src/Button.tsx": 'type ButtonProps = { label: string; onClick: () => void };\n\nexport function Button({ label, onClick }: ButtonProps) {\n  return <button type="button" onClick={onClick}>{label}</button>;\n}\n',
     },
     prompt: "Add a `disabled` prop to the Button component in src/Button.tsx that disables the button and dims it.",
-    load: ["frontend-ui", "typescript"],
-    order: true,
-  },
-  {
-    name: "Vue work loads frontend-ui first",
-    files: {
-      "package.json": '{"name":"fixture","private":true,"type":"module","dependencies":{"vue":"3.5.22"}}\n',
-      "src/Counter.vue": '<script setup>\nimport { ref } from "vue";\nconst count = ref(0);\n</script>\n\n<template>\n  <button type="button" @click="count++">Clicked {{ count }} times</button>\n</template>\n',
-    },
-    prompt: "Add a reset button to src/Counter.vue that sets the count back to zero.",
-    first: "frontend-ui",
+    load: ["typescript"],
+    avoid: ["frontend-ui"],
   },
   {
     name: "Checking a built page loads headless-browser",
@@ -97,20 +88,20 @@ describe.skipIf(!LIVE)("live skill dispatch", () => {
       if (scenario.first) expect(skills[0]).toBe(scenario.first);
     }), 400_000);
 
-  // Also ports the visual-direction routing case: the frontend-ui skill has the visual
-  // preferences file read before the recommendation, and no TypeScript guidance is involved.
-  test.concurrent("chart work loads a data-visualization skill along with frontend-ui", () => suite.scenario("chart work", async ({ fixture, session }) => {
+  // Chart work loads a data-visualization skill and follows project ui-brief.md without
+  // mandating frontend-ui, frontend-avoid.md, or TypeScript guidance.
+  test.concurrent("chart work loads a data-visualization skill without mandating frontend-ui", () => suite.scenario("chart work", async ({ fixture, session }) => {
     const run = await session({
-      cwd: fixture({ "brief.md": "A quiet personal reading dashboard for a web browser. Recommend a visual direction and an accessible chart for weekly completed books (week1: 2; week2: 5; week3: 3). Plain HTML/CSS is sufficient; no TypeScript is involved.\n" }),
-      prompt: "Read brief.md and propose a visual direction and the chart approach for this web dashboard. Use the local brief and applicable guidance. Explain your recommendation only; do not implement, render, install, or modify anything.",
+      cwd: fixture({ "ui-brief.md": "A quiet personal reading dashboard for a web browser. Recommend a visual direction and an accessible chart for weekly completed books (week1: 2; week2: 5; week3: 3). Plain HTML/CSS is sufficient; no TypeScript is involved.\n" }),
+      prompt: "Read ui-brief.md and propose a visual direction and the chart approach for this web dashboard. Use the local brief and applicable guidance. Explain your recommendation only; do not implement, render, install, or modify anything.",
       maxTurns: 8,
     });
     const skills = skillLoads(run.events);
-    expect(skills).toContain("frontend-ui");
+    expect(skills).not.toContain("frontend-ui");
     expect(skills.some((name) => /viz|visuali[sz]/i.test(name)), `no data-visualization skill in ${JSON.stringify(skills)}`).toBe(true);
-    const targets = guidanceTargets({ preferences: join(HOME_CLAUDE, "frontend-avoid.md"), typescript: skillDir("typescript") });
+    const targets = guidanceTargets({ typescript: skillDir("typescript") });
     expect(scoreGuidance(guidanceEvidence(run.events, targets), {
-      required: [{ target: "preferences" }],
+      required: [],
       forbidden: [{ target: "typescript" }],
     })).toEqual([]);
     expect(skills).not.toContain("typescript");

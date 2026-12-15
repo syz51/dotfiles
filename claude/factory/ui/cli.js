@@ -113,20 +113,38 @@ export function restoreCommand(champion, config, repo) {
   return `git restore --source=${short(champion.sha)} --staged --worktree -- :/${keepPart} && git commit -m ${JSON.stringify(`Revert to champion (${championName(champion)})`)}`;
 }
 
-// Non-destructive auto-revert commit back to Champion while keeping ui-climb.json & ui-brief.md.
-async function applyAutoRevert(champion, config, repo) {
-  const keep = preservedPaths(config, repo);
+// Non-destructive auto-revert commit back to Champion while keeping tracked ui-climb.json
+// & ui-brief.md. Rolls back cleanly to HEAD if any step fails so the tree is never left dirty.
+export async function applyAutoRevert(champion, config, repo) {
   const git = (args) => runProcess(["git", "-C", repo, ...args], { cwd: repo, env: process.env, timeout: 60_000 });
+  const rollback = () => git(["restore", "--source=HEAD", "--staged", "--worktree", "--", ":/"]);
+
+  // Only restore preserved files that are tracked in HEAD (untracked/gitignored files are untouched by git restore).
+  const keep = [];
+  for (const rel of preservedPaths(config, repo)) {
+    const check = await git(["ls-files", "--error-unmatch", "--", rel]);
+    if (check.code === 0) keep.push(rel);
+  }
+
   const r1 = await git(["restore", `--source=${champion.sha}`, "--staged", "--worktree", "--", ":/"]);
-  if (r1.code !== 0) return { ok: false, error: r1.stderr.trim() || "git restore failed" };
+  if (r1.code !== 0) {
+    await rollback();
+    return { ok: false, error: r1.stderr.trim() || "git restore failed" };
+  }
   if (keep.length) {
     const r2 = await git(["restore", "--source=HEAD", "--staged", "--worktree", "--", ...keep]);
-    if (r2.code !== 0) return { ok: false, error: r2.stderr.trim() || "git restore of config/brief failed" };
+    if (r2.code !== 0) {
+      await rollback();
+      return { ok: false, error: r2.stderr.trim() || "git restore of config/brief failed" };
+    }
   }
   const status = await git(["status", "--porcelain"]);
   if (!status.stdout.trim()) return { ok: true, sha: null, unchanged: true };
   const r3 = await git(["commit", "-m", `Revert to champion (${championName(champion)})`]);
-  if (r3.code !== 0) return { ok: false, error: r3.stderr.trim() || "git commit failed" };
+  if (r3.code !== 0) {
+    await rollback();
+    return { ok: false, error: r3.stderr.trim() || "git commit failed" };
+  }
   const head = await git(["rev-parse", "HEAD"]);
   return { ok: true, sha: head.stdout.trim() };
 }
@@ -301,7 +319,9 @@ async function roundCommand(config, values) {
       };
     } else {
       const need = 2 * config.budgetUsd.call;
-      if (spent(run) + need > config.budgetUsd.run) {
+      const exceedsRound = need > config.budgetUsd.round;
+      const exceedsRun = spent(run) + need > config.budgetUsd.run;
+      if (exceedsRound || exceedsRun) {
         result = {
           round: number,
           id: roundId,
@@ -318,7 +338,9 @@ async function roundCommand(config, values) {
           pairwise: null,
           jobChecks: [],
           costUSD: 0,
-          note: `budget spent (${money(spent(run))} of ${money(config.budgetUsd.run)})`,
+          note: exceedsRound
+            ? `2-pass round needs ${money(need)} > budgetUsd.round (${money(config.budgetUsd.round)})`
+            : `budget spent (${money(spent(run))} of ${money(config.budgetUsd.run)})`,
         };
       } else {
         const champShots = champion.round === null ? baseline : roundShots(config, run, champion.round);

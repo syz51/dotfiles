@@ -46,10 +46,15 @@ async function pageChecks(narrowWidth, minTapPx, proseMinCh, proseMaxCh, samples
     const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
     return (hi + 0.05) / (lo + 0.05);
   };
+  const opacity = (el) => {
+    let value = 1;
+    for (let node = el; node; node = node.parentElement) value *= Number(getComputedStyle(node).opacity);
+    return value;
+  };
   const visible = (el) => {
     const box = el.getBoundingClientRect();
     const style = getComputedStyle(el);
-    return box.width > 1 && box.height > 1 && style.visibility === "visible" && style.display !== "none" && Number(style.opacity) > 0;
+    return box.width > 1 && box.height > 1 && style.visibility === "visible" && style.display !== "none" && opacity(el) > 0;
   };
   const background = (el) => {
     const layers = [];
@@ -61,11 +66,6 @@ async function pageChecks(narrowWidth, minTapPx, proseMinCh, proseMaxCh, samples
       if (color[3] >= 0.999) break;
     }
     return layers.reverse().reduce((below, layer) => over(layer, below), canvasColor);
-  };
-  const opacity = (el) => {
-    let value = 1;
-    for (let node = el; node; node = node.parentElement) value *= Number(getComputedStyle(node).opacity);
-    return value;
   };
   const sample = (list, item) => {
     if (list.length < samples) list.push(item);
@@ -327,10 +327,15 @@ async function pageChecks(narrowWidth, minTapPx, proseMinCh, proseMaxCh, samples
 
 // Focus probe Step 1: record unfocused styles of visible focusable controls and open overlays.
 function focusProbeInit() {
+  const opacity = (el) => {
+    let value = 1;
+    for (let node = el; node; node = node.parentElement) value *= Number(getComputedStyle(node).opacity);
+    return value;
+  };
   const visible = (el) => {
     const box = el.getBoundingClientRect();
     const style = getComputedStyle(el);
-    return box.width > 1 && box.height > 1 && style.visibility === "visible" && style.display !== "none" && Number(style.opacity) > 0;
+    return box.width > 1 && box.height > 1 && style.visibility === "visible" && style.display !== "none" && opacity(el) > 0;
   };
   const describe = (el) =>
     `${el.tagName.toLowerCase()}${el.id ? `#${el.id}` : ""}${el.className && typeof el.className === "string" ? `.${el.className.trim().split(/\s+/).slice(0, 3).join(".")}` : ""}`.slice(0, 80);
@@ -342,8 +347,9 @@ function focusProbeInit() {
   const openOverlays = [...overlayNodes].filter(visible);
   const hadOverlay = openOverlays.length > 0;
 
-  // Blur before baselining when no overlay is open so Tab starts cleanly and baselines are unfocused.
-  if (!hadOverlay && document.activeElement && typeof document.activeElement.blur === "function") {
+  // Blur any currently focused element before snapshotting unfocused baselines so an
+  // autofocused control inside an open dialog does not bake its focus ring into its baseline.
+  if (document.activeElement && typeof document.activeElement.blur === "function") {
     document.activeElement.blur();
   }
 
@@ -360,6 +366,20 @@ function focusProbeInit() {
       backgroundColor: s.backgroundColor,
     });
   }
+
+  // Reset Chromium's sequential focus starting point to the start of the active container
+  // (the open overlay if one exists, otherwise document.body) so Tab always lands on the
+  // first focusable control rather than wrapping past the last clicked element to <body>.
+  const anchorParent = hadOverlay ? openOverlays[0] : document.body;
+  if (anchorParent) {
+    const sentinel = document.createElement("span");
+    sentinel.tabIndex = -1;
+    sentinel.style.cssText = "position:fixed;width:0;height:0;overflow:hidden;opacity:0;pointer-events:none;";
+    anchorParent.prepend(sentinel);
+    sentinel.focus({ preventScroll: true });
+    sentinel.remove();
+  }
+
   window.__uiFocusProbe = {
     hadOverlay,
     openOverlays,
@@ -402,11 +422,16 @@ function focusRingCheck() {
 function escRestoreCheck() {
   const probe = window.__uiFocusProbe;
   if (!probe || !probe.hadOverlay) return { tested: false, count: 0, samples: [] };
+  const opacity = (el) => {
+    let value = 1;
+    for (let node = el; node; node = node.parentElement) value *= Number(getComputedStyle(node).opacity);
+    return value;
+  };
   const visible = (el) => {
     if (!el.isConnected) return false;
     const box = el.getBoundingClientRect();
     const style = getComputedStyle(el);
-    return box.width > 1 && box.height > 1 && style.visibility === "visible" && style.display !== "none" && Number(style.opacity) > 0;
+    return box.width > 1 && box.height > 1 && style.visibility === "visible" && style.display !== "none" && opacity(el) > 0;
   };
   const samples = [];
   probe.openOverlays.forEach((el, idx) => {

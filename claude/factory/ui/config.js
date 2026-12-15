@@ -281,9 +281,9 @@ export function validateConfig(raw, file, { briefText: providedBrief } = {}) {
     jobChecks,
     judge,
     budgetUsd: {
-      call: number(file, budget.call, "budgetUsd.call", { min: 0.01, max: 100, fallback: 3 }),
+      call: number(file, budget.call, "budgetUsd.call", { min: 0.01, max: 100, fallback: 2 }),
       round: number(file, budget.round, "budgetUsd.round", { min: 0.01, max: 1000, fallback: 15 }),
-      run: number(file, budget.run, "budgetUsd.run", { min: 0.01, max: 10_000, fallback: 120 }),
+      run: number(file, budget.run, "budgetUsd.run", { min: 0.01, max: 10_000, fallback: 100 }),
     },
     baseline: raw.baseline === undefined ? "origin/main" : text(file, raw.baseline, "baseline", { max: 200 }),
     settleMs: number(file, raw.settleMs, "settleMs", { min: 0, max: 10_000, integer: true, fallback: 300 }),

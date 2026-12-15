@@ -66,7 +66,7 @@ Write two files in the project (commit them before Round 1):
     { "id": "reading-hierarchy", "screen": "search-and-read", "assertion": "Opening a result transitions cleanly into a scannable reading pane with clear title, metadata, and body hierarchy." }
   ],
   "judge": { "model": "gemini-4-neon", "effort": "high" },
-  "budgetUsd": { "call": 3, "round": 15, "run": 120 },
+  "budgetUsd": { "call": 2, "round": 15, "run": 100 },
   "baseline": "origin/main"
 }
 ```

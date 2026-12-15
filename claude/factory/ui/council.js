@@ -123,7 +123,7 @@ const describeView = (shot) =>
 
 const shotCaption = (label, shot) => {
   const kind = shot.kind === "journey" ? "journey filmstrip" : "screen";
-  const stepList = shot.steps?.length
+  const stepList = shot.kind === "journey" && shot.steps?.length
     ? ` · steps: ${shot.steps.map((s, i) => `${i + 1}. ${s.label}`).join(" -> ")}`
     : "";
   return `Design ${label} · ${shot.title ?? shot.id} · [${shot.id}] · ${kind} · ${describeView(shot)}${stepList}`;
