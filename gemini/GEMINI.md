@@ -8,8 +8,8 @@
 
 ## Skills
 
-- 12 skills in `~/.gemini/config/skills/` (`~/.gemini/config/SKILLS_CATALOG.md`); read matching `SKILL.md` first: `frontend-ui`, `typescript`, `rust`, `tauri`, `content-research-writer`, `find-skills`, `headless-browser`, `cheat-sheets`, `ui-climb`, `diff-review`, `full-stop`, `work-stages`.
-- For all `frontend-ui` work, also check `~/.config/claude/frontend-avoid.md`. Load `frontend-ui` before language skills; skip them when unrelated.
+- 11 skills in `~/.gemini/config/skills/` (`~/.gemini/config/SKILLS_CATALOG.md`); read matching `SKILL.md` first: `typescript`, `rust`, `tauri`, `content-research-writer`, `find-skills`, `headless-browser`, `cheat-sheets`, `ui-climb`, `diff-review`, `full-stop`, `work-stages`. Skip language skills when unrelated.
+- Web UI design & taste live per-project in `ui-brief.md` (use `ui-climb` for UI climbs); global anti-pattern lists are never mandatory.
 
 ## Workflow
 

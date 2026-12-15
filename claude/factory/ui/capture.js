@@ -1,22 +1,39 @@
 // Captures versions of a UI: prepares a source (the working tree, or a git revision
-// extracted with git archive, which leaves the repository untouched), serves it on a free
-// port, and screenshots every shot through the headless-browser skill's script, with the
-// page checks evaluated just before each screenshot.
+// extracted with git archive), serves it on a free port, and captures both single-shot
+// screens and multi-step journeys (composited into clean filmstrips) with Layer 1 UX
+// physics checks and keyboard focus/Esc probes evaluated in headless Chromium.
 import { spawn } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import { childEnv, descendants, runProcess } from "../../tests/lib/process.js";
 import { extractCommit } from "../bench/cases.js";
-import { injectCssExpression, pageChecksExpression } from "./checks.js";
+import {
+  aggregateJourneyChecks,
+  escRestoreCheckExpression,
+  evaluateScrollStability,
+  focusProbeInitExpression,
+  focusRingCheckExpression,
+  MIN_MOBILE_TAP_PX,
+  pageChecksExpression,
+} from "./checks.js";
 import { NARROW_WIDTH, STEP_FLAGS } from "./config.js";
+import { compositeFilmstrip } from "./filmstrip.js";
 
-// How long one readiness probe, or one before/after call, may take.
 const FETCH_TIMEOUT_MS = 10_000;
 
-export const BROWSE = () => process.env.CLAUDE_FACTORY_BROWSE || join(import.meta.dir, "..", "..", "skills", "headless-browser", "scripts", "browse.ts");
+const LOCAL_BROWSE = join(import.meta.dir, "..", "..", "skills", "headless-browser", "scripts", "browse.ts");
+const CONFIG_BROWSE = join(homedir(), ".config", "claude", "skills", "headless-browser", "scripts", "browse.ts");
 const SETUP_SCRIPT = join(import.meta.dir, "..", "..", "skills", "headless-browser", "scripts", "setup.sh");
+
+// Prefer explicit env override, then the repo's own headless-browser install, then ~/.config fallback (for worktrees).
+export function BROWSE() {
+  if (process.env.CLAUDE_FACTORY_BROWSE) return process.env.CLAUDE_FACTORY_BROWSE;
+  if (existsSync(join(LOCAL_BROWSE, "..", "..", "node_modules", "playwright"))) return LOCAL_BROWSE;
+  if (existsSync(join(CONFIG_BROWSE, "..", "..", "node_modules", "playwright"))) return CONFIG_BROWSE;
+  return LOCAL_BROWSE;
+}
 
 export class CaptureError extends Error {}
 
@@ -38,7 +55,10 @@ export async function resolveRev(dir, rev) {
   });
 }
 
-// The working tree's commit and whether it has changes on top.
+export async function commitSubject(dir, rev = "HEAD") {
+  return git(dir, ["log", "-1", "--format=%s", rev]).catch(() => "");
+}
+
 export async function treeState(dir) {
   const [commit, status] = await Promise.all([git(dir, ["rev-parse", "HEAD"]), git(dir, ["status", "--porcelain"])]);
   return { commit, dirty: status.length > 0 };
@@ -48,25 +68,26 @@ async function runSteps(commands, cwd, what, timeout = 900_000) {
   const results = [];
   for (const argv of commands) {
     const started = Date.now();
-    const result = await runProcess(argv, { cwd, env: childEnv(process.env), timeout }).catch((error) => ({ code: null, stdout: "", stderr: error.message }));
+    const result = await runProcess(argv, { cwd, env: childEnv(process.env), timeout }).catch((error) => ({
+      code: null,
+      stdout: "",
+      stderr: error.message,
+    }));
     results.push({ argv, code: result.code, ms: Date.now() - started, output: tail(`${result.stdout}\n${result.stderr}`.trim()) });
-    if (result.code !== 0) return { ok: false, results, failed: `${what} \`${argv.join(" ")}\` exited ${result.code ?? "without finishing"}` };
+    if (result.code !== 0)
+      return { ok: false, results, failed: `${what} \`${argv.join(" ")}\` exited ${result.code ?? "without finishing"}` };
   }
   return { ok: true, results };
 }
 
-// The setup commands (installing dependencies), run in root.
 export const runSetup = (config, root) => runSteps(config.setup, root, "setup");
-
-// The project's checks (type check, tests, build), run in root before a round.
 export const runChecks = (config, root = config.rootDir) => runSteps(config.checks, root, "check");
 
-// A copy of the config's root folder at commit sha, with the setup commands run in it.
-// Returns { root, dispose }.
 export async function prepareRevision(config, sha) {
-  // git's own path of the root inside the repository, so a root reached through a symbolic
-  // link still lands inside the extract.
-  const [top, prefix] = await Promise.all([repoRoot(config.rootDir), git(config.rootDir, ["rev-parse", "--show-prefix"]).then((path) => path.replace(/\/$/, ""))]);
+  const [top, prefix] = await Promise.all([
+    repoRoot(config.rootDir),
+    git(config.rootDir, ["rev-parse", "--show-prefix"]).then((path) => path.replace(/\/$/, "")),
+  ]);
   const dir = mkdtempSync(join(tmpdir(), "claude-factory-ui-"));
   try {
     try {
@@ -96,7 +117,6 @@ function freePort() {
   });
 }
 
-// A GET with a deadline. Resolves with the status, or rejects with why it failed.
 async function get(url) {
   const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   await response.body?.cancel();
@@ -105,15 +125,14 @@ async function get(url) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Signals pids, then the process group led by leader. A process that is gone (ESRCH), or a
-// pid reused by another user since the snapshot (EPERM), is skipped.
 function signalTree(leader, pids, name) {
-  for (const pid of [...pids, -leader])
+  for (const pid of [...pids, -leader]) {
     try {
       process.kill(pid, name);
     } catch (error) {
       if (error.code !== "ESRCH" && error.code !== "EPERM") throw error;
     }
+  }
 }
 
 const running = (pid) => {
@@ -125,9 +144,6 @@ const running = (pid) => {
   }
 };
 
-// Starts the app from root on a free port and waits until its ready path answers, on
-// IPv4 or IPv6 loopback. Returns { origin, stop }; stop ends the server, its process group
-// and its descendants in other groups (a dev server's watcher or bundler, say).
 export async function serve(config, root, logFile) {
   const port = await freePort();
   const argv = config.serve.command.map((part) => part.replaceAll("{port}", String(port)));
@@ -138,38 +154,87 @@ export async function serve(config, root, logFile) {
   const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve((exit = { code, signal }))));
   child.on("error", (error) => (exit = { error }));
   let stopping = null;
-  const stop = () => (stopping ??= (async () => {
-    if (exit?.error) return;
-    // Taken before the leader exits: its children are then reparented and untraceable.
-    const tree = exit ? [] : descendants(child.pid);
-    signalTree(child.pid, tree, "SIGTERM");
-    for (const deadline = Date.now() + 3000; (!exit || tree.some(running)) && Date.now() < deadline;) await sleep(100);
-    if (!exit || tree.some(running)) {
-      signalTree(child.pid, tree, "SIGKILL");
-      await exited;
-    }
-  })());
+  const stop = () =>
+    (stopping ??= (async () => {
+      if (exit?.error) return;
+      const tree = exit ? [] : descendants(child.pid);
+      signalTree(child.pid, tree, "SIGTERM");
+      for (const deadline = Date.now() + 3000; (!exit || tree.some(running)) && Date.now() < deadline; ) await sleep(100);
+      if (!exit || tree.some(running)) {
+        signalTree(child.pid, tree, "SIGKILL");
+        await exited;
+      }
+    })());
   const origins = [`http://127.0.0.1:${port}`, `http://[::1]:${port}`];
   const deadline = Date.now() + config.serve.timeoutMs;
   while (true) {
-    if (exit) throw new CaptureError(`\`${argv.join(" ")}\` exited before it was ready (${exit.error?.message ?? `code ${exit.code}`}): ${tail(readFileSync(logFile, "utf8"))}`);
+    if (exit)
+      throw new CaptureError(
+        `\`${argv.join(" ")}\` exited before it was ready (${exit.error?.message ?? `code ${exit.code}`}): ${tail(readFileSync(logFile, "utf8"))}`,
+      );
     for (const origin of origins)
       if (await get(`${origin}${config.serve.ready}`).then((response) => response.ok, () => false)) return { origin, stop };
     if (Date.now() > deadline) {
       await stop();
-      throw new CaptureError(`\`${argv.join(" ")}\` did not answer ${config.serve.ready} on port ${port} within ${config.serve.timeoutMs} ms: ${tail(readFileSync(logFile, "utf8"))}`);
+      throw new CaptureError(
+        `\`${argv.join(" ")}\` did not answer ${config.serve.ready} on port ${port} within ${config.serve.timeoutMs} ms: ${tail(readFileSync(logFile, "utf8"))}`,
+      );
     }
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await sleep(200);
   }
 }
 
-// The headless-browser command for one shot. inject adds CSS before the checks run.
-export function browseArgv(shot, { url, out, settleMs, inject }) {
-  const argv = ["bun", BROWSE(), url, "--width", String(shot.width), "--height", String(shot.height), "--scheme", shot.scheme, "--reduced-motion", "--timeout", "20000"];
-  for (const step of shot.steps) argv.push(STEP_FLAGS[step.kind], step.arg);
-  if (inject) argv.push("--eval", injectCssExpression(inject));
+function appendFocusProbe(argv) {
+  argv.push(
+    "--eval", focusProbeInitExpression(),
+    "--press", "Tab",
+    "--eval", focusRingCheckExpression(),
+    "--press", "Escape",
+    "--eval", escRestoreCheckExpression(),
+  );
+}
+
+function resolveStepArg(step, origin) {
+  if (step.kind === "goto" && step.arg.startsWith("/")) return `${origin}${step.arg}`;
+  return step.arg;
+}
+
+// Single-shot screen argv: actions -> settle -> UX physics eval -> clean screenshot -> keyboard focus/Esc probe.
+export function browseArgv(shot, { url, out, settleMs }) {
+  const origin = new URL(url).origin;
+  const argv = [
+    "bun", BROWSE(), url,
+    "--width", String(shot.width),
+    "--height", String(shot.height),
+    "--scheme", shot.scheme,
+    "--reduced-motion",
+    "--timeout", "20000",
+  ];
+  for (const step of shot.steps ?? []) argv.push(STEP_FLAGS[step.kind], resolveStepArg(step, origin));
   if (settleMs) argv.push("--wait", String(settleMs));
-  argv.push("--eval", pageChecksExpression(NARROW_WIDTH), "--shot", out);
+  argv.push("--eval", pageChecksExpression(NARROW_WIDTH, MIN_MOBILE_TAP_PX), "--shot", out);
+  appendFocusProbe(argv);
+  return argv;
+}
+
+// Multi-step journey argv: runs all steps in one browser session, collecting per-step UX
+// physics + scroll telemetry + screenshot, then runs the keyboard focus/Esc probe at the end.
+export function journeyBrowseArgv(shot, { url, stepOuts, settleMs }) {
+  const origin = new URL(url).origin;
+  const argv = [
+    "bun", BROWSE(), url,
+    "--width", String(shot.width),
+    "--height", String(shot.height),
+    "--scheme", shot.scheme,
+    "--reduced-motion",
+    "--timeout", "20000",
+  ];
+  shot.journeySteps.forEach((step, idx) => {
+    for (const action of step.actions ?? []) argv.push(STEP_FLAGS[action.kind], resolveStepArg(action, origin));
+    if (settleMs) argv.push("--wait", String(settleMs));
+    argv.push("--eval", pageChecksExpression(NARROW_WIDTH, MIN_MOBILE_TAP_PX), "--shot", stepOuts[idx]);
+  });
+  appendFocusProbe(argv);
   return argv;
 }
 
@@ -177,7 +242,8 @@ async function browse(argv) {
   const result = await runProcess(argv, { env: childEnv(process.env), timeout: 120_000 }).catch((error) => {
     throw new CaptureError(`the headless browser did not finish: ${error.message}`);
   });
-  if (result.code === 3) throw new CaptureError(`Playwright is not installed for the headless-browser skill: run sh ${SETUP_SCRIPT}`);
+  if (result.code === 3)
+    throw new CaptureError(`Playwright is not installed for the headless-browser skill: run sh ${SETUP_SCRIPT}`);
   try {
     return JSON.parse(result.stdout);
   } catch {
@@ -185,43 +251,87 @@ async function browse(argv) {
   }
 }
 
-// Screenshots shots into dir. origin is the served app for product shots (a reference shot
-// carries its own url or file). A shot that fails to load or run its steps is recorded with
-// its error; the caller decides whether that is fatal. Returns the shot records.
-export async function captureShots(shots, { dir, origin, settleMs, inject }) {
+export async function captureShots(shots, { dir, origin, settleMs }) {
   mkdirSync(dir, { recursive: true });
   const records = [];
   for (const shot of shots) {
-    if (shot.file) {
-      // A reference file keeps its type: its extension names it to the judges and the report.
-      const copy = join(dir, `${shot.id}${extname(shot.file).toLowerCase()}`);
-      copyFileSync(shot.file, copy);
-      records.push({ id: shot.id, file: copy, error: null, checks: null, pageErrors: [], consoleErrors: [], failedRequests: [] });
-      continue;
-    }
-    const out = join(dir, `${shot.id}.png`);
     const call = async (path) => {
       const response = await get(`${origin}${path}`).catch((error) => ({ ok: false, status: error.message }));
       if (!response.ok) throw new CaptureError(`GET ${path} for ${shot.id} failed: ${response.status}`);
     };
     for (const path of shot.before ?? []) await call(path);
-    const report = await browse(browseArgv(shot, { url: shot.url ?? `${origin}${shot.path}`, out, settleMs, inject }));
-    for (const path of shot.after ?? []) await call(path);
-    const evals = report.evals ?? [];
-    let error = report.error ?? (existsSync(out) ? null : "no screenshot was written");
-    if (!error && report.status >= 400) error = `HTTP ${report.status}`;
-    if (!error && inject && evals[0]?.value !== true) error = "the control style sheet did not apply";
-    records.push({
-      id: shot.id, file: out, error, status: report.status,
-      checks: evals.at(-1)?.value ?? null,
-      pageErrors: report.pageErrors ?? [], consoleErrors: report.consoleErrors ?? [], failedRequests: report.failedRequests ?? [],
-    });
+
+    if (shot.kind === "journey") {
+      const stepDir = join(dir, `${shot.id}.steps`);
+      mkdirSync(stepDir, { recursive: true });
+      const stepOuts = shot.journeySteps.map((step, idx) => join(stepDir, `${String(idx + 1).padStart(2, "0")}-${step.id}.png`));
+      const report = await browse(journeyBrowseArgv(shot, { url: `${origin}${shot.path}`, stepOuts, settleMs }));
+      for (const path of shot.after ?? []) await call(path);
+
+      const evals = report.evals ?? [];
+      const n = shot.journeySteps.length;
+      const stepRecords = shot.journeySteps.map((step, idx) => ({
+        id: step.id,
+        label: step.label,
+        file: stepOuts[idx],
+        checks: evals[idx]?.value ?? null,
+      }));
+      const focusRing = evals[n + 1]?.value ?? { tested: false, count: 0, samples: [] };
+      const escRestore = evals[n + 2]?.value ?? { tested: false, count: 0, samples: [] };
+      const scrollAnchor = evaluateScrollStability(stepRecords, shot.journeySteps);
+      const out = join(dir, `${shot.id}.png`);
+
+      let error = report.error ?? (stepOuts.every((f) => existsSync(f)) ? null : "one or more journey step screenshots were not written");
+      if (!error && report.status >= 400) error = `HTTP ${report.status}`;
+      if (!error) {
+        try {
+          compositeFilmstrip(stepOuts, out);
+        } catch (err) {
+          error = `filmstrip compositing failed: ${err.message}`;
+        }
+      }
+      records.push({
+        id: shot.id,
+        kind: "journey",
+        file: out,
+        error,
+        status: report.status,
+        checks: error ? null : aggregateJourneyChecks(stepRecords, scrollAnchor, focusRing, escRestore),
+        steps: stepRecords,
+        pageErrors: report.pageErrors ?? [],
+        consoleErrors: report.consoleErrors ?? [],
+        failedRequests: report.failedRequests ?? [],
+      });
+    } else {
+      const out = join(dir, `${shot.id}.png`);
+      const report = await browse(browseArgv(shot, { url: `${origin}${shot.path}`, out, settleMs }));
+      for (const path of shot.after ?? []) await call(path);
+
+      const evals = report.evals ?? [];
+      let error = report.error ?? (existsSync(out) ? null : "no screenshot was written");
+      if (!error && report.status >= 400) error = `HTTP ${report.status}`;
+      const baseChecks = evals[0]?.value ?? null;
+      const focusRing = evals[2]?.value ?? { tested: false, count: 0, samples: [] };
+      const escRestore = evals[3]?.value ?? { tested: false, count: 0, samples: [] };
+      const checks = baseChecks
+        ? { ...baseChecks, scrollAnchor: { count: 0, samples: [] }, focusRing, escRestore }
+        : null;
+      records.push({
+        id: shot.id,
+        kind: "screen",
+        file: out,
+        error,
+        status: report.status,
+        checks,
+        pageErrors: report.pageErrors ?? [],
+        consoleErrors: report.consoleErrors ?? [],
+        failedRequests: report.failedRequests ?? [],
+      });
+    }
   }
   return records;
 }
 
-// Serves root, logging to dir/server.log, and runs fn(origin); stops the server whatever
-// happened.
 export async function withServer(config, root, dir, fn) {
   mkdirSync(dir, { recursive: true });
   const server = await serve(config, root, join(dir, "server.log"));
@@ -232,6 +342,5 @@ export async function withServer(config, root, dir, fn) {
   }
 }
 
-// Serves root and captures shots into dir.
-export const captureServed = (config, root, shots, { dir, inject }) =>
-  withServer(config, root, dir, (origin) => captureShots(shots, { dir, origin, settleMs: config.settleMs, inject }));
+export const captureServed = (config, root, shots, { dir }) =>
+  withServer(config, root, dir, (origin) => captureShots(shots, { dir, origin, settleMs: config.settleMs }));

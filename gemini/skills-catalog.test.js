@@ -17,7 +17,6 @@ const DOTFILES_SKILLS = [
 const AGENT_SKILLS = [
   "content-research-writer",
   "find-skills",
-  "frontend-ui",
   "rust",
   "tauri",
   "typescript",
@@ -27,11 +26,12 @@ describe("gemini skills catalog and cross-machine skill hygiene", () => {
   const catalog = read("gemini/SKILLS_CATALOG.md");
   const geminiMd = read("gemini/GEMINI.md");
 
-  test("catalog lists all 12 global skills under ~/.gemini/config/skills/", () => {
+  test("catalog lists all 11 global skills under ~/.gemini/config/skills/ without frontend-ui", () => {
     for (const name of [...DOTFILES_SKILLS, ...AGENT_SKILLS]) {
       expect(catalog).toContain(`\`${name}\``);
       expect(catalog).toContain(`\`~/.gemini/config/skills/${name}\``);
     }
+    expect(catalog).not.toContain("`~/.gemini/config/skills/frontend-ui`");
   });
 
   test("GEMINI.md points to SKILLS_CATALOG.md and uses portable ~/.config/claude/ paths", () => {

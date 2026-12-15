@@ -1386,9 +1386,9 @@ describe("full stop", () => {
     expect(climb.replace(/\s+/g, " ")).toContain("on Merge, release the PR as the `full-stop` skill says");
     expect(climb.replace(/\s+/g, " ")).toContain("This ask replaces the `full-stop` hand-over.");
     expect(skill().body.replace(/\s+/g, " ")).toContain("When another skill sent you here to hold its pull request, use only this skill's hold and Release, and hand over with that skill's own ask instead of this one.");
-    const options = climb.slice(climb.indexOf("**bar reach** warning"), climb.indexOf("## 3. Climb"));
-    const labels = [...options.matchAll(/^\d\. `([^`]+)`/gm)].map((match) => match[1]);
-    expect(labels).toEqual(["Use the derived bar (recommended)", "Go on as is", "Add a reference I rate at the bar", "Use a bar judge that uses the top of the scale", "Lower the bar"]);
+    const options = climb.slice(climb.indexOf("Phase 3 — Hand Over"), climb.indexOf("## Costs, Exit Codes"));
+    const labels = [...options.matchAll(/^\s*\d\. `([^`]+)`/gm)].map((match) => match[1]);
+    expect(labels).toEqual(["Merge", "Keep climbing (with notes)", "Discard"]);
     for (const label of labels) expect(label.length).toBeLessThanOrEqual(60);
   });
 });
@@ -1407,18 +1407,18 @@ describe("rules the live suites test", () => {
     expect(workflow.match(/by absolute (?:or `~\/` )?path/g)).toHaveLength(1);
   });
 
-  test("Skills routes each language and UI skill", () => {
+  test("Skills routes language skills and per-project ui-brief.md without mandating frontend-ui", () => {
     const skills = section("Skills");
-    for (const name of ["frontend-ui", "typescript", "rust", "tauri"]) expect(skills).toContain(`\`${name}\``);
-    expect(skills).toMatch(/load `frontend-ui` first/);
+    for (const name of ["typescript", "rust", "tauri"]) expect(skills).toContain(`\`${name}\``);
+    expect(skills).not.toContain("`frontend-ui`");
+    expect(skills).toContain("`ui-brief.md`");
+    expect(skills).toContain("`ui-climb`");
     expect(skills).toMatch(/unrelated work in a TypeScript or Rust repository needs neither language skill/i);
     expect(skills).toMatch(/data-visualization skill/);
   });
 
-  // The installed frontend-ui skill tells Claude Code and Codex to read the list, and the
-  // list states its own rule, so the global instructions don't repeat either; the live
-  // chart scenario checks that the read still happens.
-  test("the rejected frontend defaults list is left to the frontend-ui skill", () => {
+  // Project taste and anti-patterns live per-project in ui-brief.md, never mandated globally.
+  test("global instructions do not mandate frontend-avoid.md", () => {
     expect(globalInstructions).not.toContain("frontend-avoid");
   });
 
@@ -1835,62 +1835,33 @@ describe("lean prompt", () => {
     expect(read("claude/skills/ui-climb/SKILL.md")).toContain("load that tool with ToolSearch `select:Artifact`");
   });
 
-  // board tasks dotfiles-137 and dotfiles-93: rounds left x1 issues open, stopped right after a
-  // structural round, and judges sent the climber around loops on one element.
-  test("the ui-climb skill fixes every issue, gives a structural round a fix round, and keeps the best version when judges alternate", () => {
+  // UI Hill-Climb v2 pins: $0 UX physics floor, multi-step journeys, binary jobChecks,
+  // 2-pass swapped pairwise A/B against ui-brief.md, decision.tsv, Champion auto-revert,
+  // unrestricted --structural rounds, and no mandatory frontend-ui or frontend-avoid.md.
+  test("the ui-climb skill documents the v2 4-layer workflow and $0 physics floor", () => {
     const skill = read("claude/skills/ui-climb/SKILL.md").replace(/\s+/g, " ");
-    expect(skill).toContain("fix every issue the round reported, `×1` included");
-    expect(skill).toContain("say in the round's `note:` which issues you kept and why");
-    expect(skill).toContain("Then fix the issues that round reported in one more round on a new commit, and stop when status says the two did not move it either");
-    expect(skill).toContain("An issue counts as resolved only when a round on a new commit no longer reports it");
-    expect(skill).toContain("`[unfixed since round N]` means the judges still report an issue");
-    expect(skill).toContain("`[returns after round N]` means an issue came back after round N's fix resolved it");
-    expect(skill).toContain("The fixes that resolved an issue go to the judges as decisions already made");
-    expect(skill).toContain("keep that element as it was in the best-scoring of those rounds, whatever the report counts");
-    expect(skill).toContain("Record the conflict with both round numbers in a `note:` and in the PR's Left open");
-    // The rule that let x1 issues stay open and only protected fixes for issues reported once is gone.
-    expect(skill).not.toContain("Act first on issues reported more than once");
-    expect(skill).not.toContain("for an issue reported once");
+    expect(skill).toContain("Zero LLM judge calls run while deterministic checks or UX physics defects > 0");
+    expect(skill).toContain("`45–80ch` on `[data-ui-role=\"prose\"]`");
+    expect(skill).toContain("`CLS == 0` via `PerformanceObserver`");
+    expect(skill).toContain("`>= 40px` mobile tap targets");
+    expect(skill).toContain("Scripted Multi-Step Journeys (`journeys[]`)");
+    expect(skill).toContain("Binary Screen-Job Checks + 2-Pass Swapped Pairwise A/B");
+    expect(skill).toContain("order flip = **Tie**");
+    expect(skill).toContain("`ui-brief.md`");
+    expect(skill).toContain("unrestricted design evolution");
+    expect(skill).not.toContain("Load `frontend-ui`");
   });
 
-  // board task dotfiles-270: Haiku never gave the bar, so Opus never scored a candidate.
-  test("the ui-climb skill makes Gemini 4 Neon (low) the regression pre-check and Gemini 4 Neon (high) the bar judge", () => {
+  test("the ui-climb skill uses Gemini 4 Neon (high), logs decision.tsv, auto-reverts regressions, and supports --structural", () => {
     const skill = read("claude/skills/ui-climb/SKILL.md").replace(/\s+/g, " ");
-    expect(skill).toContain("Gemini 4 Neon (`low` effort) regression pre-check first and a Gemini 4 Neon (`high` effort) bar judge second");
-    expect(skill).toContain("does not score under main by more than `pass.regression` (default 2) times its noise; a round it fails stops before the bar judge");
-    expect(skill).toContain("The bar judge alone applies `pass.min`, `pass.gain` and `pass.references`");
-  });
-
-  // board task dotfiles-272: a climb kept every round and handed over a branch worse than an earlier round.
-  test("the ui-climb skill keeps a champion, reverts rejected rounds, and hands over the champion", () => {
-    const skill = read("claude/skills/ui-climb/SKILL.md").replace(/\s+/g, " ");
-    expect(skill).toContain("The run keeps a **champion**, its best commit so far; main is the first");
-    expect(skill).toContain("A candidate more than `pass.champion` (default 1) times the bar judge's noise over the champion replaces it");
-    expect(skill).toContain("When the round says `REJECTED`, it scored under the champion by more than the noise. Run the command it prints");
-    expect(skill).toContain("Hand over the champion, never a later round that scored lower");
-    expect(skill).toContain("When HEAD's design differs from the champion's, run the command status prints");
-  });
-
-  // board task dotfiles-273: logged-out GitHub pages scored far below main and set no target.
-  test("the ui-climb skill picks admired references for the same screens and drops one far below main", () => {
-    const skill = read("claude/skills/ui-climb/SKILL.md").replace(/\s+/g, " ");
-    expect(skill).toContain("choose 2-3 products the owner admires (the `taste` may name them) that show the same screen types as `screens`");
-    expect(skill).toContain("When the product shows those screens only after a login, use `files`: PNGs of its screens, each with a `view`");
-    expect(skill).toContain("A reference whose score in its References column is more than a point under its Main column is far below main");
-    expect(skill).toContain("remove it, add a better one if fewer than 2 remain, and calibrate again with `--new-run` before you take the derived bar");
-    // The columns the rule reads are the calibration table's.
-    expect(read("claude/factory/ui/cli.js")).toContain("| Judge | Main | Control | Drop | Lower in | σ category | σ overall | References | Result |");
-  });
-
-  // board task dotfiles-227: one reference page that would not load stopped a climb's run.
-  test("the ui-climb skill retries a reference, goes on without it, and never hands over a provisional pass", () => {
-    const skill = read("claude/skills/ui-climb/SKILL.md").replace(/\s+/g, " ");
-    expect(skill).toContain("A reference page that fails to capture is tried again: `referenceCapture.tries` times in all (default 3)");
-    expect(skill).toContain("names the missing one in its output, the round's `score:` line (`missing reference: <id>`) and the report");
-    expect(skill).toContain("A round that every judge passes without every reference is a **provisional pass** (exit 4), not a pass on the bar");
-    expect(skill).toContain("`\"pass\": { \"allReferences\": false }` lets such a round pass; set it only on the owner's word");
-    expect(skill).toContain("a main or control shot failed, or no reference captured");
-    expect(skill).toContain("Never hand a provisional pass over as a pass");
+    expect(skill).toContain("Gemini 4 Neon (`--effort high`)");
+    expect(skill).toContain("`decision.tsv` (`id, hypothesis, commit, physics_defects, job_checks_passed, pairwise_verdict, verdict, note`)");
+    expect(skill).toContain("**auto-revert** non-destructively to Champion");
+    expect(skill).toContain("`--no-auto-revert`");
+    expect(skill).toContain("Unrestricted `--structural` rounds on plateau");
+    expect(skill).toContain("Hand over the **Champion**, never a regressed round");
+    expect(read("claude/factory/ui/ledger.js")).toContain('"physics_defects"');
+    expect(read("claude/factory/ui/ledger.js")).toContain('"pairwise_verdict"');
   });
 
   // Skills with no skillUsage record in ~/.claude.json on 2026-11-08. A skill the model may
@@ -1913,7 +1884,7 @@ describe("lean prompt", () => {
       "keybindings-help": "user-invocable-only",
     });
     // Skills these instructions or the Artifact tool tell agents to load stay listed.
-    for (const name of ["work-stages", "headless-browser", "frontend-ui", "code-review", "diff-review", "artifact-design", "cheat-sheets"]) {
+    for (const name of ["work-stages", "headless-browser", "code-review", "diff-review", "artifact-design", "cheat-sheets"]) {
       expect(settings.skillOverrides[name]).toBeUndefined();
     }
   });
