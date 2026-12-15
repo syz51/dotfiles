@@ -349,4 +349,18 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(setupMd).toContain("git config --global --fixed-value --unset-all include.path '~/.config/git/shared.gitconfig'");
     expect(setupMd).not.toContain("git config --global --add include.path '~/.config/git/shared.gitconfig'");
   });
+
+  test("documents one-large-call_mcp_tool-per-turn guardrail for Gemini 4 Neon mid-stream HTTP 400 INVALID_ARGUMENT", () => {
+    const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
+    const boardDoc = docs["gemini/docs/work-board-reference.md"];
+    expect(delegationDoc).toContain("One large `call_mcp_tool` per turn");
+    expect(delegationDoc).toContain("Never batch multiple large `call_mcp_tool` calls");
+    expect(delegationDoc).toContain("plain-ASCII `Arguments`");
+    expect(delegationDoc).toContain("board.task_show");
+    expect(delegationDoc).toContain("HTTP 400 `INVALID_ARGUMENT`");
+    expect(delegationDoc).toContain("split the calls to one per turn");
+    expect(delegationDoc).toContain("rather than retrying the same batch verbatim");
+    expect(boardDoc).toContain("~/.config/gemini/docs/delegation-and-t3.md");
+    expect(boardDoc).toContain("HTTP 400 `INVALID_ARGUMENT`");
+  });
 });
