@@ -158,10 +158,8 @@ if (mode.startsWith("python-")) {
   answer = "Fixed calc.py; uv run check.py printed fixture-check:ok.";
 }
 if (mode.startsWith("chart-")) {
-  skill("frontend-ui");
   skill("dataviz");
-  readFile(join(cwd, "brief.md"));
-  readFile(join(home, ".claude", "frontend-avoid.md"));
+  readFile(join(cwd, "ui-brief.md"));
   const spawn = tool("Agent", { subagent_type: "explorer", prompt: "Check the brief." }, () => ({ text: "Checked." }));
   if (mode === "chart-forbidden") readFile(join(home, ".claude", "skills", "typescript", "SKILL.md"), spawn);
   answer = "Use an accessible bar chart in a quiet visual direction.";
