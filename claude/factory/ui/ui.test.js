@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { runProcess } from "../../tests/lib/process.js";
@@ -30,8 +30,22 @@ import {
 } from "./council.js";
 import { compositeFilmstrip, decodePng, encodePng } from "./filmstrip.js";
 import { evaluateGates } from "./gates.js";
+import {
+  analyzeTsv,
+  detectWebpEncoder,
+  HubError,
+  ingestAsset,
+  loadHubConfig,
+  parseTsv,
+  publishTsvRun,
+  publishUiRun,
+  rebuildHubIndex,
+  scanHubManifests,
+  syncHub,
+} from "./hub.js";
+import { run as runClimbPublish } from "./hub-cli.js";
 import { appendDecisionRow, DECISION_COLUMNS, jobLedger, markJobChecks, readDecisions, sanitizeTsv, SETTLED_MAX, settledFixes } from "./ledger.js";
-import { escape, renderReport } from "./report.js";
+import { deriveUiStatus, escape, renderReport } from "./report.js";
 import { identity, lockRun, RunError } from "./run.js";
 
 const CLI = join(import.meta.dir, "..", "cli.js");
@@ -766,6 +780,7 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     env = {
       ...process.env,
       XDG_DATA_HOME: state,
+      CLIMB_HUB_CONFIG: join(state, "no-climb-hub.json"),
       CLAUDE_FACTORY_BIN: FAKE,
       CLAUDE_FACTORY_BROWSE: browsePath,
       FAKE_CLAUDE_MODE: "script",
@@ -952,6 +967,38 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(st.decisions.map((d) => d.verdict)).toEqual(["physics_fail", "keep", "tie", "revert", "pass"]);
     expect(st.decisions[1].commit).toBe(shaR2.slice(0, 12));
 
+    // Verify ui round automatically refreshed the Climb Observatory hub bundle WITHOUT calling `ui report`!
+    const hubRoot = join(state, "claude-factory", "hub");
+    const hubRunDir = join(hubRoot, "runs", "demo-e2e", st.run);
+    expect(existsSync(join(hubRunDir, "report.html"))).toBe(true);
+    expect(existsSync(join(hubRunDir, "run-manifest.json"))).toBe(true);
+    expect(existsSync(join(hubRunDir, "decision.tsv"))).toBe(true);
+    expect(existsSync(join(hubRoot, "index.html"))).toBe(true);
+    const hubReportHtml = readFileSync(join(hubRunDir, "report.html"), "utf8");
+    expect(hubReportHtml).toContain("CHAMPION READY");
+    expect(hubReportHtml).toContain("Multi-Round Timeline");
+    expect(hubReportHtml).toContain("../../../assets/");
+    expect(hubReportHtml).not.toContain("data:image/png;base64,");
+    const hubManifest = JSON.parse(readFileSync(join(hubRunDir, "run-manifest.json"), "utf8"));
+    expect(hubManifest.status).toBe("CHAMPION READY");
+    expect(hubManifest.keep_assets.length).toBeGreaterThan(0);
+    // keep_assets and intermediate_assets must be strictly disjoint
+    for (const a of hubManifest.intermediate_assets) {
+      expect(hubManifest.keep_assets).not.toContain(a);
+    }
+    const hubIndexHtml = readFileSync(join(hubRoot, "index.html"), "utf8");
+    expect(hubIndexHtml).toContain("demo-e2e");
+    expect(hubIndexHtml).toContain(`runs/demo-e2e/${st.run}/report.html`);
+
+    // Verify `ui capture` refreshes the Observatory AND stays fail-safe when CLIMB_HUB_TARGET is offline!
+    const capRes = await runUi(["capture"], {
+      CLIMB_HUB_TARGET: "nonexistent-host.invalid:/nonexistent/path",
+    });
+    expect(capRes.code, capRes.stderr).toBe(0);
+    expect(capRes.stdout).toContain("Observatory:");
+    expect(capRes.stderr).toContain("Climb hub sync warning (continuing offline)");
+    expect(readFileSync(join(hubRunDir, "report.html"), "utf8")).toContain("Latest $0 Capture Preview");
+
     // Verify self-contained HTML report with embedded filmstrip PNG
     const reportPath = join(scratch, "e2e-report.html");
     const rep = await runUi(["report", "--out", reportPath]);
@@ -995,4 +1042,346 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(tight.code).toBe(3);
     expect(existsSync(tightCalls)).toBe(false);
   }, 120_000);
+});
+
+describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher & auto-sync", () => {
+  test("renderReport builds interactive multi-round timeline, status banner, newly-fixed/regressed badges, and compare controls", () => {
+    const pBase = join(scratch, "mr-base.png");
+    const pR1 = join(scratch, "mr-r1.png");
+    const pR2 = join(scratch, "mr-r2.png");
+    writeFileSync(pBase, makeSolidPng(8, 8, [10, 10, 10]));
+    writeFileSync(pR1, makeSolidPng(8, 8, [20, 100, 200]));
+    writeFileSync(pR2, makeSolidPng(8, 8, [30, 180, 90]));
+
+    const config = validateConfig(base(), FILE, { briefText: BRIEF });
+    const rounds = [
+      {
+        round: 1,
+        id: "round-1",
+        sha: "111111111111",
+        hypothesis: "Initial layout pass",
+        verdict: "keep",
+        pass: false,
+        costUSD: 0.04,
+        champion: { round: null, sha: "000000000000", promoted: true },
+        gates: { ok: true, physicsDefects: 0, runtimeErrors: 0, captureErrors: 0, failures: [], totals: { candidate: checkTotals([]), baseline: checkTotals([]) } },
+        pairwise: { pairwiseVerdict: "candidate", orderFlip: false, pass1Winner: "candidate", pass2Winner: "candidate", candidatePassed: 1, championPassed: 0, totalChecks: 2, passes: [{ rationale: "Better CTA" }, { rationale: "Cleaner spacing" }] },
+        jobChecks: [
+          { id: "cta-clear", screen: "home", assertion: "CTA", pass: true, championPass: false, candidatePasses: 2, region: "", reason: "", fix: "" },
+          { id: "flow-smooth", screen: "search-flow", assertion: "Flow", pass: false, championPass: true, candidatePasses: 0, region: "sidebar", reason: "cramped", fix: "widen" },
+        ],
+      },
+      {
+        round: 2,
+        id: "round-2",
+        sha: "222222222222",
+        hypothesis: "Fix reading pane width",
+        verdict: "pass",
+        pass: true,
+        costUSD: 0.04,
+        champion: { round: 1, sha: "111111111111", promoted: true },
+        gates: { ok: true, physicsDefects: 0, runtimeErrors: 0, captureErrors: 0, failures: [], totals: { candidate: checkTotals([]), baseline: checkTotals([]) } },
+        pairwise: { pairwiseVerdict: "candidate", orderFlip: false, pass1Winner: "candidate", pass2Winner: "candidate", candidatePassed: 2, championPassed: 1, totalChecks: 2, passes: [{ rationale: "Pass 1 win" }, { rationale: "Pass 2 win" }] },
+        jobChecks: [
+          { id: "cta-clear", screen: "home", assertion: "CTA", pass: true, championPass: true, candidatePasses: 2, region: "", reason: "", fix: "" },
+          { id: "flow-smooth", screen: "search-flow", assertion: "Flow", pass: true, championPass: false, candidatePasses: 2, region: "", reason: "", fix: "" },
+        ],
+      },
+    ];
+
+    expect(deriveUiStatus({ rounds, champion: { round: 2, sha: "222222222222" } }).code).toBe("CHAMPION READY");
+    expect(
+      deriveUiStatus({
+        rounds: [
+          { round: 1, verdict: "tie", pass: false, pairwise: { pairwiseVerdict: "tie" }, champion: { promoted: false } },
+          { round: 2, verdict: "revert", pass: false, pairwise: { pairwiseVerdict: "champion" }, champion: { promoted: false } },
+        ],
+      }).code,
+    ).toBe("PLATEAUED");
+    expect(deriveUiStatus({ rounds: [], champion: null }).code).toBe("RUNNING");
+
+    const html = renderReport({
+      config,
+      run: { id: "run-mr", baseline: { rev: "origin/main", sha: "000000000000" }, council: "abc123" },
+      champion: { round: 2, sha: "222222222222" },
+      spentUSD: 0.08,
+      rounds,
+      decisions: [
+        { id: "round-1", hypothesis: "Initial layout pass", commit: "111111111111", physics_defects: "0", job_checks_passed: "1/2", pairwise_verdict: "candidate", verdict: "keep", note: "new champion" },
+        { id: "round-2", hypothesis: "Fix reading pane width", commit: "222222222222", physics_defects: "0", job_checks_passed: "2/2", pairwise_verdict: "candidate", verdict: "pass", note: "new champion" },
+      ],
+      versions: {
+        baseline: [
+          { id: "home.desktop-light", kind: "screen", file: pBase },
+          { id: "home.phone-dark", kind: "screen", file: pBase },
+        ],
+        "round-1": [
+          { id: "home.desktop-light", kind: "screen", file: pR1 },
+          { id: "home.phone-dark", kind: "screen", file: pR1 },
+        ],
+        "round-2": [
+          { id: "home.desktop-light", kind: "screen", file: pR2 },
+          { id: "home.phone-dark", kind: "screen", file: pR2 },
+        ],
+      },
+    });
+    expect(html).toContain("CHAMPION READY");
+    expect(html).toContain('data-round-key="baseline"');
+    expect(html).toContain('data-round-key="round-1"');
+    expect(html).toContain('data-round-key="round-2"');
+    expect(html).toContain('data-jump-champion="round-2"');
+    expect(html).toContain("NEW PASS");
+    expect(html).toContain("REGRESSED");
+    expect(html).toContain("Before / After Toggle");
+    expect(html).toContain("desktop-light");
+    expect(html).toContain("phone-dark");
+    expect(html).toContain('data-compare-ref="round-2"');
+  });
+
+  test("ingestAsset deduplicates by SHA-256 into WebP q=82 when available and falls back cleanly to PNG", async () => {
+    const dir = mkdtempSync(join(scratch, "asset-dedup-"));
+    const assetsDir = join(dir, "assets");
+    const png1 = join(dir, "img1.png");
+    const png1Copy = join(dir, "img1-copy.png");
+    const png2 = join(dir, "img2.png");
+    const buf1 = makeSolidPng(16, 16, [40, 120, 220]);
+    writeFileSync(png1, buf1);
+    writeFileSync(png1Copy, buf1);
+    writeFileSync(png2, makeSolidPng(16, 16, [220, 60, 40]));
+
+    // 1. Graceful PNG fallback when encoder is "none"
+    const fallbackAssets = join(dir, "assets-png");
+    const f1 = await ingestAsset(png1, fallbackAssets, { encoder: "none" });
+    const f1b = await ingestAsset(png1Copy, fallbackAssets, { encoder: "none" });
+    expect(f1.webp).toBe(false);
+    expect(f1.ext).toBe(".png");
+    expect(f1.reused).toBe(false);
+    expect(f1b.reused).toBe(true);
+    expect(f1b.relPath).toBe(f1.relPath);
+    expect(readdirSync(fallbackAssets)).toEqual([f1.filename]);
+
+    // 2. Fallback to PNG if encoder fails with non-zero exit code
+    const failingAssets = join(dir, "assets-fail");
+    const fErr = await ingestAsset(png1, failingAssets, {
+      encoder: "cwebp",
+      runCmd: async () => ({ code: 1, stdout: "", stderr: "cwebp failed" }),
+    });
+    expect(fErr.webp).toBe(false);
+    expect(fErr.ext).toBe(".png");
+    expect(existsSync(join(failingAssets, fErr.filename))).toBe(true);
+
+    // 3. Real WebP encoding (cwebp or ffmpeg if installed on host)
+    const hostEncoder = detectWebpEncoder();
+    if (hostEncoder !== "none") {
+      const w1 = await ingestAsset(png1, assetsDir, { encoder: hostEncoder });
+      const w1Copy = await ingestAsset(png1Copy, assetsDir, { encoder: hostEncoder });
+      const w2 = await ingestAsset(png2, assetsDir, { encoder: hostEncoder });
+      expect(w1.webp).toBe(true);
+      expect(w1.ext).toBe(".webp");
+      expect(w1.reused).toBe(false);
+      expect(w1Copy.reused).toBe(true);
+      expect(w1Copy.relPath).toBe(w1.relPath);
+      expect(w2.sha).not.toBe(w1.sha);
+      expect(readdirSync(assetsDir).sort()).toEqual([w1.filename, w2.filename].sort());
+    }
+  });
+
+  test("publishUiRun writes deduplicated hub bundle, disjoint keep_assets vs intermediate_assets in run-manifest.json, and index.html", async () => {
+    const dir = mkdtempSync(join(scratch, "hub-ui-"));
+    const hubRoot = join(dir, "hub");
+    const pBase = join(dir, "base.png");
+    const pR1 = join(dir, "r1.png");
+    const pR2 = join(dir, "r2.png");
+    const pBaseCopy = join(dir, "r2-same-as-base.png");
+    const baseBuf = makeSolidPng(12, 12, [15, 25, 35]);
+    writeFileSync(pBase, baseBuf);
+    writeFileSync(pBaseCopy, baseBuf); // identical to baseline!
+    writeFileSync(pR1, makeSolidPng(12, 12, [190, 40, 40])); // intermediate (reverted)
+    writeFileSync(pR2, makeSolidPng(12, 12, [20, 160, 80])); // champion
+
+    const config = validateConfig(base({ name: "obs-demo" }), FILE, { briefText: BRIEF });
+    const res = await publishUiRun({
+      config,
+      run: { id: "20261215-100000", created: "2026-12-15T10:00:00Z", baseline: { rev: "origin/main", sha: "aaaa11112222" }, council: "c1" },
+      champion: { round: 2, sha: "cccc33334444" },
+      spentUSD: 0.12,
+      decisions: [
+        { id: "round-1", hypothesis: "Bad try", commit: "bbbb22223333", physics_defects: "0", job_checks_passed: "0/2", pairwise_verdict: "champion", verdict: "revert", note: "reverted" },
+        { id: "round-2", hypothesis: "Winning fix", commit: "cccc33334444", physics_defects: "0", job_checks_passed: "2/2", pairwise_verdict: "candidate", verdict: "pass", note: "new champion" },
+      ],
+      rounds: [
+        { round: 1, id: "round-1", sha: "bbbb22223333", hypothesis: "Bad try", verdict: "revert", pass: false, costUSD: 0.06, champion: { promoted: false }, gates: { ok: true, physicsDefects: 0, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } } },
+        { round: 2, id: "round-2", sha: "cccc33334444", hypothesis: "Winning fix", verdict: "pass", pass: true, costUSD: 0.06, champion: { promoted: true }, gates: { ok: true, physicsDefects: 0, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } }, pairwise: { pairwiseVerdict: "candidate", orderFlip: false, pass1Winner: "candidate", pass2Winner: "candidate", candidatePassed: 2, championPassed: 0, totalChecks: 2 } },
+      ],
+      versions: {
+        baseline: [{ id: "home.desktop-light", kind: "screen", file: pBase }],
+        "round-1": [{ id: "home.desktop-light", kind: "screen", file: pR1 }],
+        "round-2": [
+          { id: "home.desktop-light", kind: "screen", file: pR2 },
+          { id: "home.phone-dark", kind: "screen", file: pBaseCopy },
+        ],
+      },
+      hubRoot,
+      sync: false,
+    });
+
+    expect(existsSync(res.reportFile)).toBe(true);
+    expect(existsSync(res.manifestFile)).toBe(true);
+    expect(existsSync(res.indexFile)).toBe(true);
+    expect(existsSync(join(res.runHubDir, "decision.tsv"))).toBe(true);
+
+    const html = readFileSync(res.reportFile, "utf8");
+    expect(html).toContain("../../../assets/");
+    expect(html).toContain("../../../index.html");
+    expect(html).not.toContain("data:image/png;base64,");
+
+    const manifest = JSON.parse(readFileSync(res.manifestFile, "utf8"));
+    expect(manifest.keep_assets).toHaveLength(2); // baseline + champion (deduped pBaseCopy)
+    expect(manifest.intermediate_assets).toHaveLength(1); // only round-1's unique screenshot
+    expect(manifest.keep_assets).not.toContain(manifest.intermediate_assets[0]);
+    expect(manifest.status).toBe("CHAMPION READY");
+    expect(readdirSync(join(hubRoot, "assets"))).toHaveLength(3);
+  });
+
+  test("publish-tsv & climb-publish generate interactive kb-eval / kb-bench SVG charts and unified hub/index.html", async () => {
+    const dir = mkdtempSync(join(scratch, "hub-tsv-"));
+    const hubState = join(dir, "state");
+    const evalTsv = join(dir, "eval-decision.tsv");
+    const benchTsv = join(dir, "bench-decision.tsv");
+
+    writeFileSync(
+      evalTsv,
+      [
+        "id\thypothesis\tcommit\tndcg@10\tmrr\tcost_usd\tverdict\tnote",
+        "r1\tBaseline hybrid search\t1111aaa\t0.712\t0.650\t0.10\tkeep\tinitial",
+        "r2\tAdd RRF reranker\t2222bbb\t0.785\t0.710\t0.12\tkeep\t+0.073 ndcg",
+        "r3\tOver-aggressive stemmer\t3333ccc\t0.740\t0.680\t0.11\trevert\tregressed",
+        "r4\tBM25 field boost <script>x</script>\t4444ddd\t0.818\t0.742\t0.14\tpass\ttarget met",
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      benchTsv,
+      [
+        "id\thypothesis\tcommit\tlatency_ms\tpass_rate\tverdict",
+        "b1\tBaseline worker pool\taaa111\t240\t90%\tkeep",
+        "b2\tPool size 8\tbbb222\t245\t88%\trevert",
+        "b3\tPool size 4\tccc333\t242\t89%\ttie",
+      ].join("\n") + "\n",
+    );
+
+    const parsed = parseTsv(readFileSync(evalTsv, "utf8"));
+    const analysis = analyzeTsv(parsed);
+    expect(analysis.primaryMetric).toBe("ndcg@10");
+    expect(analysis.status).toBe("CHAMPION READY");
+    expect(analysis.championCommit).toBe("4444ddd");
+    expect(analysis.spentUsd).toBeCloseTo(0.47, 5);
+
+    const evalRes = await publishTsvRun({
+      project: "kb-rag",
+      runId: "20261215-eval-1",
+      kind: "eval",
+      tsvPath: evalTsv,
+      title: "KB-RAG Retrieval Climb",
+      hubRoot: join(hubState, "claude-factory", "hub"),
+      sync: false,
+    });
+    const evalHtml = readFileSync(evalRes.reportFile, "utf8");
+    expect(evalHtml).toContain("KB-RAG Retrieval Climb");
+    expect(evalHtml).toContain("CHAMPION READY");
+    expect(evalHtml).toContain("ndcg@10");
+    expect(evalHtml).toContain("mrr");
+    expect(evalHtml).toContain("tsv-chart");
+    expect(evalHtml).not.toContain("<script>x</script>");
+    expect(evalHtml).toContain("&lt;script&gt;x&lt;/script&gt;");
+
+    // Also test via `factory climb-publish` CLI entry point for bench TSV!
+    const prevState = process.env.CLAUDE_FACTORY_STATE;
+    const prevHubCfg = process.env.CLIMB_HUB_CONFIG;
+    process.env.CLAUDE_FACTORY_STATE = join(hubState, "claude-factory");
+    process.env.CLIMB_HUB_CONFIG = join(dir, "no-climb-hub.json");
+    try {
+      const code = await runClimbPublish([
+        "--project",
+        "kb-bench",
+        "--run",
+        "20261215-bench-1",
+        "--kind",
+        "bench",
+        "--tsv",
+        benchTsv,
+        "--no-sync",
+      ]);
+      expect(code).toBe(0);
+
+      // Invalid kind rejected with exit 2
+      expect(await runCli(["publish-tsv", "--project", "p", "--run", "r", "--kind", "bogus", "--tsv", benchTsv, "--no-sync"])).toBe(2);
+      // Path traversal rejected with HubError
+      await expect(
+        publishTsvRun({
+          project: "../escape",
+          runId: "r1",
+          kind: "eval",
+          tsvPath: evalTsv,
+          hubRoot: join(hubState, "claude-factory", "hub"),
+          sync: false,
+        }),
+      ).rejects.toThrow(HubError);
+    } finally {
+      if (prevState === undefined) delete process.env.CLAUDE_FACTORY_STATE;
+      else process.env.CLAUDE_FACTORY_STATE = prevState;
+      if (prevHubCfg === undefined) delete process.env.CLIMB_HUB_CONFIG;
+      else process.env.CLIMB_HUB_CONFIG = prevHubCfg;
+    }
+
+    const hubRoot = join(hubState, "claude-factory", "hub");
+    const manifests = scanHubManifests(hubRoot);
+    expect(manifests).toHaveLength(2);
+    const indexHtml = readFileSync(rebuildHubIndex(hubRoot), "utf8");
+    expect(indexHtml).toContain("Climb Observatory");
+    expect(indexHtml).toContain("kb-rag");
+    expect(indexHtml).toContain("kb-bench");
+    expect(indexHtml).toContain("CHAMPION READY");
+    expect(indexHtml).toContain("PLATEAUED");
+    expect(indexHtml).toContain("runs/kb-rag/20261215-eval-1/report.html");
+    expect(indexHtml).toContain("runs/kb-bench/20261215-bench-1/report.html");
+  });
+
+  test("loadHubConfig & syncHub read config/env, incrementally rsync to local target, and fail-safe offline without throwing", async () => {
+    const dir = mkdtempSync(join(scratch, "hub-sync-"));
+    const srcHub = join(dir, "src-hub");
+    const dstHub = join(dir, "dst-hub");
+    const cfgFile = join(dir, "climb-hub.json");
+    mkdirSync(join(srcHub, "assets"), { recursive: true });
+    mkdirSync(dstHub, { recursive: true });
+    writeFileSync(join(srcHub, "index.html"), "<h1>Hub</h1>");
+    writeFileSync(join(srcHub, "assets", "abc.webp"), "fakewebp");
+    writeFileSync(cfgFile, JSON.stringify({ target: dstHub, url: "https://hub.example.invalid:19485/" }));
+
+    const cfgFromFile = loadHubConfig({ CLIMB_HUB_CONFIG: cfgFile });
+    expect(cfgFromFile).toMatchObject({ target: dstHub, url: "https://hub.example.invalid:19485" });
+
+    const cfgOverride = loadHubConfig({ CLIMB_HUB_CONFIG: cfgFile, CLIMB_HUB_TARGET: "hub-host:/var/lib/climb-hub" });
+    expect(cfgOverride.target).toBe("hub-host:/var/lib/climb-hub");
+
+    // Disabled when no target configured
+    const skipped = await syncHub(srcHub, { env: { CLIMB_HUB_CONFIG: join(dir, "missing.json") } });
+    expect(skipped).toMatchObject({ synced: false, skipped: true, ok: true });
+
+    // Real local rsync sync succeeds
+    const synced = await syncHub(srcHub, { env: { CLIMB_HUB_CONFIG: cfgFile } });
+    expect(synced).toMatchObject({ synced: true, ok: true, target: dstHub });
+    expect(readFileSync(join(dstHub, "index.html"), "utf8")).toBe("<h1>Hub</h1>");
+    expect(readFileSync(join(dstHub, "assets", "abc.webp"), "utf8")).toBe("fakewebp");
+
+    // Offline / failing rsync logs a concise warning and returns ok:false WITHOUT throwing!
+    const warnings = [];
+    const offline = await syncHub(srcHub, {
+      env: { CLIMB_HUB_TARGET: "offline-box:/var/lib/climb-hub" },
+      log: (msg) => warnings.push(msg),
+      runCmd: async () => ({ code: 255, stdout: "", stderr: "ssh: Could not resolve hostname offline-box" }),
+    });
+    expect(offline).toMatchObject({ synced: false, ok: false });
+    expect(warnings[0]).toContain("Climb hub sync warning (continuing offline)");
+    expect(warnings[0]).toContain("Could not resolve hostname");
+  });
 });

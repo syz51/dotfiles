@@ -101,3 +101,6 @@ __pycache__/
 
 # Local private agent-ops overlay (e.g., symlinked to a private infra repo).
 /local
+
+# Local Climb Observatory hub sync target config.
+/claude/factory/climb-hub.json

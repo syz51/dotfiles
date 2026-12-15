@@ -14,6 +14,7 @@ const COMMANDS = {
   review: ["./review/cli.js", "Review the last week of main per board repository and file confirmed findings"],
   weekly: ["./weekly/cli.js", "Run the whole loop weekly, and schedule it"],
   ui: ["./ui/cli.js", "UI Hill-Climb v2: UX physics floor, journey filmstrips, binary job checks, swapped pairwise A/B, reports"],
+  "climb-publish": ["./ui/hub-cli.js", "Publish UI climb or kb-eval/kb-bench decision.tsv bundles to the Climb Observatory hub"],
 };
 
 function usage() {
