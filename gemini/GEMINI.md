@@ -38,7 +38,7 @@
 ## Delegation
 
 - Delegate only parallel sizeable independent tracks; do small/single-track/interactive work yourself; no verify-only subagents beyond Review. Split by context, keep subagent prompts lean, isolate edits, kill done (`manage_subagents`), own judgment/checks/filing.
-- Use `TypeName: "self"` (`Workspace: "inherit"`) for read-only shell/review/referee subagents (`research`'s read-only sandbox blocks `~/.config/` and default `uv` cache); see `~/.config/gemini/docs/delegation-and-t3.md` before `invoke_subagent`, `define_subagent`, `run_workflow`, `/swarm`, `delegate_task`, or `t3_thread_launch`.
+- Use `TypeName: "self"` (`Workspace: "inherit"`) for read-only shell/review/referee subagents (`research`'s read-only sandbox blocks `~/.config/` and default `uv` cache); see `~/.config/gemini/docs/delegation-and-t3.md` before `invoke_subagent`, `define_subagent`, `run_workflow`, `/swarm`, `delegate_task`, `t3_thread_launch`, or large `call_mcp_tool` calls.
 
 ## Review
 

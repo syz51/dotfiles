@@ -1,6 +1,6 @@
 # Delegation, PR Merging, Diff Review & T3 Settle Reference
 
-These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, Workflow, Autonomy, Delegation, and Review sections) and have the same force. Read this file before spawning subagents/delegates, running a restricted-session diff review, merging a PR (`gh pr merge`), or settling a T3 thread.
+These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, Workflow, Autonomy, Delegation, and Review sections) and have the same force. Read this file before spawning subagents/delegates, making large `call_mcp_tool` calls (such as `t3_thread_launch`, `pull_request_create`, or long `board.*` payloads) or recovering from mid-stream HTTP 400 `INVALID_ARGUMENT`, running a restricted-session diff review, merging a PR (`gh pr merge`), or settling a T3 thread.
 
 ## Antigravity Orchestration & Subagents
 
