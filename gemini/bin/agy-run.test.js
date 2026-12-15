@@ -928,7 +928,12 @@ describe("agy-run CLI with fake official agy headless binary", () => {
         { input: JSON.stringify(imageBlocks), encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
       );
       expect(run.status, run.stderr).toBe(0);
-      const prompt = JSON.parse(readFileSync(logFile, "utf8")).stdinMessages[0].message.content;
+      const log = JSON.parse(readFileSync(logFile, "utf8"));
+      const prompt = log.stdinMessages[0].message.content;
+      expect(log.cliSettings.toolPermission).toBe("request-review");
+      expect(log.cliSettings.allowNonWorkspaceAccess).toBe(false);
+      expect(log.cliSettings.permissions.deny).toContain("write_file(*)");
+      expect(log.cliSettings.permissions.deny).toContain("command(*)");
       expect(prompt).toContain("You may call view_file ONLY on those attached image files; do not use any other tools");
       expect(prompt).not.toContain("finish tool");
     }
