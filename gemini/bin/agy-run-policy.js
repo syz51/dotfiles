@@ -566,7 +566,12 @@ export function buildAgyCliSettings(policy) {
       deny.push("read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "command(*)", "mcp(*)");
     }
     return {
-      toolPermission: "strict",
+      // Headless `agy` auto-denies workspace reads under `toolPermission: "strict"` because
+      // `read_file(<dir>)` does not match child attachment files and headless mode cannot prompt.
+      // When image attachments exist, `request-review` allows reading only the `--add-dir`
+      // temp attachment files while `allowNonWorkspaceAccess: false`, `deny`, and the
+      // fail-closed `agy-run-policy` PreToolUse hook block every other path and tool.
+      toolPermission: hasAttachments ? "request-review" : "strict",
       allowNonWorkspaceAccess: false,
       permissions: { ...(allow.length ? { allow } : {}), deny },
     };
@@ -591,8 +596,14 @@ export function buildAgyCliSettings(policy) {
     }
   }
 
+  if (hasAttachments && allowRead) {
+    for (const root of policy.attachmentReadRoots) {
+      allow.push(`read_file(${root})`);
+    }
+  }
+
   return {
-    toolPermission: policy.permissionMode === "default" ? "strict" : "request-review",
+    toolPermission: policy.permissionMode === "default" && !(hasAttachments && allowRead) ? "strict" : "request-review",
     allowNonWorkspaceAccess: !policy.confineWrites,
     permissions: {
       ...(allow.length ? { allow } : {}),
