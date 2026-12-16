@@ -9,7 +9,7 @@ export const PHYSICS_LABELS = {
   unlabeled: "controls without an accessible name",
   targets: "mobile tap targets under 40px",
   missingAlt: "images without alt text",
-  clippedText: "unintended text clipping without tooltip/title",
+  clippedText: "unintended text clipping (hard-clipped or ellipsis without tooltip/title)",
   clippedOverlays: "viewport- or ancestor-clipped modals/popovers",
   overlappingSiblings: "overlapping interactive siblings",
   proseMeasure: "prose measure outside 45-80ch on [data-ui-role=prose]",

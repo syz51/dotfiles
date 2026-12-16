@@ -31,7 +31,7 @@ export function findRun(config, id) {
   return pick ? { ...readJson(join(dir, pick, "run.json")), dir: join(dir, pick) } : null;
 }
 
-export async function openRun(config, { id, fresh = false, baseline = null, skipBaseline = false } = {}) {
+export async function openRun(config, { id, fresh = false, baseline = null } = {}) {
   const key = identity(config);
   const found = fresh && !id ? null : findRun(config, id);
   if (found) {
@@ -50,13 +50,7 @@ export async function openRun(config, { id, fresh = false, baseline = null, skip
     return found;
   }
   const baselineRev = baseline || config.baseline;
-  let sha;
-  try {
-    sha = await resolveRev(config.rootDir, baselineRev);
-  } catch (error) {
-    if (!skipBaseline) throw error;
-    sha = await resolveRev(config.rootDir, "HEAD");
-  }
+  const sha = await resolveRev(config.rootDir, baselineRev);
   const run = {
     version: 2,
     id: stamp(),

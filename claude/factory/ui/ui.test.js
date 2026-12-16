@@ -765,6 +765,93 @@ describe("Layer 3 binary jobChecks + 2-pass swapped pairwise A/B", () => {
       ["flow-smooth", true, true, true],
       ["global-coherence", true, true, false],
     ]);
+
+    // Partially-changed target: home.desktop-light changes while home.phone-light stays identical.
+    // Because cta-clear targets "home" (active), BOTH views of "home" must remain attached!
+    const phoneSameA = join(dir, "phone-a.png");
+    const phoneSameB = join(dir, "phone-b.png");
+    const phoneBuf = makeSolidPng(16, 16, [45, 55, 65]);
+    writeFileSync(phoneSameA, phoneBuf);
+    writeFileSync(phoneSameB, phoneBuf);
+    const multiViewCfg = validateConfig(
+      base({
+        screens: [{ id: "home", title: "Home", path: "/", views: ["desktop-light", "phone-dark"] }],
+        jobChecks: [
+          { id: "cta-clear", screen: "home", assertion: "CTA clear on all home views." },
+          { id: "flow-smooth", screen: "search-flow", assertion: "Search flow smooth." },
+        ],
+      }),
+      FILE,
+      { briefText: BRIEF },
+    );
+    const multiPlan = planPairwiseDiff(
+      {
+        key: "champion",
+        shots: [
+          { id: "home.desktop-light", targetId: "home", file: homeBase },
+          { id: "home.phone-dark", targetId: "home", file: phoneSameA },
+          { id: "search-flow.desktop-light", targetId: "search-flow", file: flowSameA },
+        ],
+      },
+      {
+        key: "candidate",
+        shots: [
+          { id: "home.desktop-light", targetId: "home", file: homeNew },
+          { id: "home.phone-dark", targetId: "home", file: phoneSameB },
+          { id: "search-flow.desktop-light", targetId: "search-flow", file: flowSameB },
+        ],
+      },
+      multiViewCfg,
+      champHistory,
+    );
+    expect(multiPlan.omittedShotIds.has("home.phone-dark")).toBe(false);
+    expect(multiPlan.omittedShotIds.has("search-flow.desktop-light")).toBe(true);
+    expect(multiPlan.activeJobChecks.map((c) => c.id)).toEqual(["cta-clear"]);
+  });
+
+  test("championJobChecksOf ignores unjudged short-circuited baseline rounds and preserves citations across carried-forward rounds", () => {
+    // Round 1 short-circuited against baseline before baseline was ever judged -> must return null (no fabricated FAILs!)
+    const onlyShortCircuited = [
+      {
+        round: 1,
+        champion: { round: null, sha: "0000", promoted: false },
+        pairwise: { shortCircuited: true, passes: [] },
+        jobChecks: [
+          { id: "cta-clear", pass: false, championPass: false, carriedForward: true, unjudged: true, region: "", reason: "pixel-identical", fix: "" },
+        ],
+      },
+    ];
+    expect(championJobChecksOf(onlyShortCircuited, { round: null, sha: "0000" })).toBeNull();
+
+    // Round 1 judged baseline (failing check with real citation); Round 2 carried it forward (not in passes);
+    // Round 3 must still preserve Round 1's real region/reason/fix!
+    const judgedThenCarried = [
+      {
+        round: 1,
+        champion: { round: null, sha: "0000", promoted: false },
+        pairwise: {
+          shortCircuited: false,
+          passes: [
+            { checks: { "cta-clear": { champion: { pass: false, region: "top nav", reason: "low contrast", fix: "darken button" } } } },
+            { checks: { "cta-clear": { champion: { pass: false, region: "top nav", reason: "low contrast", fix: "darken button" } } } },
+          ],
+        },
+        jobChecks: [{ id: "cta-clear", pass: false, championPass: false, region: "top nav", reason: "low contrast", fix: "darken button" }],
+      },
+      {
+        round: 2,
+        champion: { round: null, sha: "0000", promoted: false },
+        pairwise: { shortCircuited: false, passes: [{ checks: {} }, { checks: {} }] },
+        jobChecks: [{ id: "cta-clear", pass: false, championPass: false, carriedForward: true, region: "top nav", reason: "low contrast", fix: "darken button" }],
+      },
+    ];
+    const preserved = championJobChecksOf(judgedThenCarried, { round: null, sha: "0000" });
+    expect(preserved.get("cta-clear")).toEqual({
+      pass: false,
+      region: "top nav",
+      reason: "low contrast",
+      fix: "darken button",
+    });
   });
 
   test("encodeImages uses WebP q=85 when cwebp/ffmpeg is available (smaller payload) and falls back cleanly to PNG", () => {
@@ -1576,7 +1663,12 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(conflict.code).toBe(2);
     expect(conflict.stderr).toContain("differs from --baseline");
 
-    // 2. --skip-baseline --new-run succeeds without capturing baseline directory
+    // 2. --skip-baseline --new-run succeeds without capturing baseline directory,
+    //    while an invalid --baseline ref with --skip-baseline still fails cleanly (never silently substitutes HEAD)
+    const badBaseSkip = await runUi(["capture", "--new-run", "--skip-baseline", "--baseline", "nonexistent-ref-xyz", "--no-sync"]);
+    expect(badBaseSkip.code).toBe(2);
+    expect(badBaseSkip.stderr).toContain("nonexistent-ref-xyz is not a commit");
+
     const skipRes = await runUi(["capture", "--new-run", "--skip-baseline", "--no-sync"]);
     expect(skipRes.code, `${skipRes.stderr}\n${skipRes.stdout}`).toBe(0);
     expect(skipRes.stdout).toContain("Baseline: skipped (--skip-baseline)");

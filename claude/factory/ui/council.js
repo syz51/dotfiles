@@ -218,6 +218,7 @@ export function planPairwiseDiff(championVersion, candidateVersion, config, cham
         region: prev?.region ?? "",
         reason: prev?.reason ?? (prev ? "" : "pixel-identical to Champion (not yet judged)"),
         fix: prev?.fix ?? "",
+        ...(!prev ? { unjudged: true } : {}),
       });
     }
     return {
@@ -246,9 +247,9 @@ export function planPairwiseDiff(championVersion, candidateVersion, config, cham
       });
     } else {
       activeJobChecks.push(def);
-      // If a check targets a specific unchanged screen/shot that has no prior Champion result yet,
-      // keep that screen's shot(s) attached so the judge can inspect them to evaluate this check.
-      if (isUnchangedScreen) {
+      // Any active screen- or target-scoped check needs ALL shots of that screen/target attached
+      // so the judge can inspect every view (e.g. phone + desktop) before passing or failing it.
+      if (screen !== "all") {
         for (const shot of [...(championVersion?.shots ?? []), ...(candidateVersion?.shots ?? [])]) {
           if (shot.id === screen || shotTargetId(shot) === screen) {
             omittedShotIds.delete(shot.id);
@@ -547,6 +548,7 @@ export async function runSwappedPairwise({
         reason: carried?.reason ?? "",
         fix: carried?.fix ?? "",
         carriedForward: true,
+        ...(carried?.unjudged ? { unjudged: true } : {}),
       };
     });
     const passedCount = jobChecks.filter((c) => c.pass).length;

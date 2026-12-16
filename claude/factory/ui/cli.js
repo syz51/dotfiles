@@ -125,6 +125,7 @@ export function championJobChecksOf(list, champion) {
     if (!champRound?.jobChecks?.length) return null;
     const map = new Map();
     for (const check of champRound.jobChecks) {
+      if (check.unjudged) continue;
       map.set(check.id, {
         pass: Boolean(check.pass),
         region: check.region ?? "",
@@ -132,25 +133,37 @@ export function championJobChecksOf(list, champion) {
         fix: check.fix ?? "",
       });
     }
-    return map;
+    return map.size ? map : null;
   }
-  const againstBaseline = list.findLast(
-    (r) => r.pairwise && r.jobChecks?.length && (r.champion?.round === null || r.champion?.round === undefined),
-  );
-  if (!againstBaseline) return null;
+  // Champion is baseline: walk judged rounds compared against baseline newest-first,
+  // skipping unjudged short-circuited placeholders and preserving citations across carried-forward rounds.
   const map = new Map();
-  const passes = againstBaseline.pairwise?.passes ?? [];
-  for (const check of againstBaseline.jobChecks) {
-    if (typeof check.championPass !== "boolean") continue;
-    const c1 = passes[0]?.checks?.[check.id]?.champion;
-    const c2 = passes[1]?.checks?.[check.id]?.champion;
-    const failing = c1 && !c1.pass ? c1 : c2 && !c2.pass ? c2 : null;
-    map.set(check.id, {
-      pass: check.championPass,
-      region: failing?.region ?? c1?.region ?? "",
-      reason: failing?.reason ?? c1?.reason ?? "",
-      fix: failing?.fix ?? c1?.fix ?? "",
-    });
+  for (let i = list.length - 1; i >= 0; i--) {
+    const r = list[i];
+    if (!r.pairwise || r.pairwise.shortCircuited || !r.jobChecks?.length) continue;
+    if (r.champion?.round !== null && r.champion?.round !== undefined) continue;
+    const passes = r.pairwise.passes ?? [];
+    for (const check of r.jobChecks) {
+      if (map.has(check.id) || check.unjudged || typeof check.championPass !== "boolean") continue;
+      if (check.carriedForward) {
+        map.set(check.id, {
+          pass: check.championPass,
+          region: check.region ?? "",
+          reason: check.reason ?? "",
+          fix: check.fix ?? "",
+        });
+      } else {
+        const c1 = passes[0]?.checks?.[check.id]?.champion;
+        const c2 = passes[1]?.checks?.[check.id]?.champion;
+        const failing = c1 && !c1.pass ? c1 : c2 && !c2.pass ? c2 : null;
+        map.set(check.id, {
+          pass: check.championPass,
+          region: failing?.region ?? c1?.region ?? "",
+          reason: failing?.reason ?? c1?.reason ?? "",
+          fix: failing?.fix ?? c1?.fix ?? "",
+        });
+      }
+    }
   }
   return map.size ? map : null;
 }
@@ -318,7 +331,7 @@ async function captureCommand(config, values) {
   const baselineArg = normalizeBaselineArg(values.baseline);
   const onlyTargets = values.only !== undefined ? selectCaptureTargets(config, values.only) : null;
   const skipBaseline = Boolean(values["skip-baseline"]) || Boolean(onlyTargets);
-  const run = await openRun(config, { id: values.run, fresh: values["new-run"], baseline: baselineArg, skipBaseline });
+  const run = await openRun(config, { id: values.run, fresh: values["new-run"], baseline: baselineArg });
   const unlock = lockRun(run);
   try {
     let baseline = [];
