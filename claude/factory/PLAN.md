@@ -771,3 +771,17 @@ coordination). This file keeps the goal, evidence, decisions and log.
   `AgentDesktop.app` bundle, and Tailscale fleet) in `setups.toml`, owned by the autopilot
   `agent-desktop` board (`github.com/syz51/agent-desktop`), and scoped `computer-use` to the
   dotfiles plugin wrapper and legacy `desktop.js` fallback. The registry now has 36 setups.
+- 2026-12-16: UI Hill-Climb v2 efficiency and ergonomics upgrade (`dotfiles-999`, bundling
+  `dotfiles-994` and `dotfiles-996`): `ui/council.js` SHA-256 compares Champion vs Candidate
+  captures to short-circuit 100% pixel-identical rounds to `tie` with 0 judge calls, omits
+  byte-identical captures on partial diffs while carrying forward unchanged screen-scoped
+  Champion `jobChecks[]`, encodes pairwise judge attachments as WebP q=85 via shared
+  `ui/webp.js` (`cwebp`/`ffmpeg` with PNG fallback), and records `$0` on failed `$0`
+  Antigravity / empty-stream judge calls (with `lib/claude.js` tagging Antigravity errors
+  `costUSD: 0`); `ui/report.js` embeds standalone HTML images as WebP q=82 and adds
+  `--champions-only` to omit non-champion rounds; `ui/cli.js` + `ui/config.js` + `ui/run.js`
+  add `--only <id[,id...]>` fast targeted physics capture, `--baseline <ref>` (stored in
+  `run.json` only), `--skip-baseline` on `ui capture`, a warning when tracked `ui-climb.json`
+  pins a raw 40-char SHA, and raise viewport max bounds from `2000×2000` to `3840×2160`
+  (QHD/4K); `ui/checks.js` flags hard-clipped `overflow-x: hidden|clip` lacking effective
+  ellipsis (including `flex`/`inline-flex`/`grid` and elements with `title`).

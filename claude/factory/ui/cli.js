@@ -11,7 +11,7 @@ import { parseArgs } from "node:util";
 import { runProcess } from "../../tests/lib/process.js";
 import { appendJsonl, writeJsonAtomic } from "../lib/state.js";
 import { CaptureError, commitSubject, repoRoot, resolveRev, runChecks, treeState } from "./capture.js";
-import { ConfigError, loadConfig } from "./config.js";
+import { ConfigError, isRawCommitSha, loadConfig, selectCaptureTargets } from "./config.js";
 import { decideRound, JudgeFailedError, judgeKey, money, runSwappedPairwise } from "./council.js";
 import { evaluateGates } from "./gates.js";
 import { HubError, publishTsvRun, publishUiRun } from "./hub.js";
@@ -54,6 +54,9 @@ Options
   --config PATH       Climb configuration (default ui-climb.json)
   --run ID            Use this run instead of the latest (required for publish-tsv)
   --new-run           Start a new run (captures baseline fresh)
+  --baseline REF      capture, round, verify-judge: override baseline ref in run.json (keeps ui-climb.json clean)
+  --skip-baseline     capture: skip extracting/capturing baseline (fast fixture-refresh check)
+  --only ID[,ID...]   capture: capture & physics-check only these target/shot ids without touching run baseline/champion state
   --rev REV           capture: capture a git rev instead of the working tree
   --checks            capture: run config.checks[] too
   -m, --hypothesis T  round: hypothesis logged to decision.tsv (defaults to commit subject)
@@ -61,6 +64,7 @@ Options
   --allow-dirty       round: judge uncommitted changes (never replaces Champion / no auto-revert)
   --no-auto-revert    round: print revert command on regression instead of applying it
   --out PATH          report: output HTML path (default <runDir>/report.html)
+  --champions-only    report: embed only Baseline + Champion-promoting rounds (skips physics_fail/revert clutter)
   --project NAME      publish-tsv: project name
   --kind eval|bench   publish-tsv: climb kind ("eval" or "bench")
   --tsv PATH          publish-tsv: path to decision.tsv
@@ -78,6 +82,9 @@ const OPTIONS = {
   config: { type: "string", default: "ui-climb.json" },
   run: { type: "string" },
   "new-run": { type: "boolean", default: false },
+  baseline: { type: "string" },
+  "skip-baseline": { type: "boolean", default: false },
+  only: { type: "string" },
   rev: { type: "string" },
   checks: { type: "boolean", default: false },
   hypothesis: { type: "string", short: "m" },
@@ -85,6 +92,7 @@ const OPTIONS = {
   "allow-dirty": { type: "boolean", default: false },
   "no-auto-revert": { type: "boolean", default: false },
   out: { type: "string" },
+  "champions-only": { type: "boolean", default: false },
   project: { type: "string" },
   kind: { type: "string" },
   tsv: { type: "string" },
@@ -106,6 +114,73 @@ export function championOf(list, run) {
     if (round.champion?.promoted) champion = { round: round.round, sha: round.sha };
   }
   return champion;
+}
+
+// Extracts known Champion binary jobCheck pass/fail outcomes from prior judged rounds so
+// pixel-identical screen-scoped checks can be carried forward without re-judging unchanged PNGs.
+export function championJobChecksOf(list, champion) {
+  if (!Array.isArray(list) || !list.length) return null;
+  if (champion?.round !== null && champion?.round !== undefined) {
+    const champRound = list.find((r) => r.round === champion.round);
+    if (!champRound?.jobChecks?.length) return null;
+    const map = new Map();
+    for (const check of champRound.jobChecks) {
+      if (check.unjudged) continue;
+      map.set(check.id, {
+        pass: Boolean(check.pass),
+        region: check.region ?? "",
+        reason: check.reason ?? "",
+        fix: check.fix ?? "",
+      });
+    }
+    return map.size ? map : null;
+  }
+  // Champion is baseline: walk judged rounds compared against baseline newest-first,
+  // skipping unjudged short-circuited placeholders and preserving citations across carried-forward rounds.
+  const map = new Map();
+  for (let i = list.length - 1; i >= 0; i--) {
+    const r = list[i];
+    if (!r.pairwise || r.pairwise.shortCircuited || !r.jobChecks?.length) continue;
+    if (r.champion?.round !== null && r.champion?.round !== undefined) continue;
+    const passes = r.pairwise.passes ?? [];
+    for (const check of r.jobChecks) {
+      if (map.has(check.id) || check.unjudged || typeof check.championPass !== "boolean") continue;
+      if (check.carriedForward) {
+        map.set(check.id, {
+          pass: check.championPass,
+          region: check.region ?? "",
+          reason: check.reason ?? "",
+          fix: check.fix ?? "",
+        });
+      } else {
+        const c1 = passes[0]?.checks?.[check.id]?.champion;
+        const c2 = passes[1]?.checks?.[check.id]?.champion;
+        const failing = c1 && !c1.pass ? c1 : c2 && !c2.pass ? c2 : null;
+        map.set(check.id, {
+          pass: check.championPass,
+          region: failing?.region ?? c1?.region ?? "",
+          reason: failing?.reason ?? c1?.reason ?? "",
+          fix: failing?.fix ?? c1?.fix ?? "",
+        });
+      }
+    }
+  }
+  return map.size ? map : null;
+}
+
+function normalizeBaselineArg(raw) {
+  if (raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) throw new UsageError("--baseline requires a non-empty git ref");
+  return trimmed;
+}
+
+function warnIfRawShaBaseline(config) {
+  if (isRawCommitSha(config.baseline)) {
+    log(
+      `Warning: ${config.file} pins raw 40-char commit SHA "${config.baseline}" in "baseline". Raw SHAs become dangling after squash-merge; keep "baseline": "origin/main" in ui-climb.json and pass --baseline <ref> on the CLI instead.`,
+    );
+  }
 }
 
 const championName = (champion) => (champion.round === null ? "baseline (main)" : `round ${champion.round}`);
@@ -253,36 +328,62 @@ export async function refreshObservatory(config, run, { preview = null, baseline
 }
 
 async function captureCommand(config, values) {
-  const run = await openRun(config, { id: values.run, fresh: values["new-run"] });
+  const baselineArg = normalizeBaselineArg(values.baseline);
+  const onlyTargets = values.only !== undefined ? selectCaptureTargets(config, values.only) : null;
+  const skipBaseline = Boolean(values["skip-baseline"]) || Boolean(onlyTargets);
+  const run = await openRun(config, { id: values.run, fresh: values["new-run"], baseline: baselineArg });
   const unlock = lockRun(run);
   try {
-    const { baseline } = await baselineVersions(config, run, { log });
-    const name = `preview-${new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "")}`;
+    let baseline = [];
+    if (skipBaseline) {
+      const existing = capturedShots(run, "baseline") ?? [];
+      if (onlyTargets) {
+        const selectedIds = new Set(onlyTargets.map((t) => t.id));
+        baseline = existing.filter((shot) => selectedIds.has(shot.id));
+      } else {
+        baseline = existing;
+      }
+    } else {
+      ({ baseline } = await baselineVersions(config, run, { log }));
+    }
+    const stampStr = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "");
+    const name = `${onlyTargets ? "only" : "preview"}-${stampStr}`;
     const source = values.rev ? { sha: await resolveRev(config.rootDir, values.rev) } : { root: config.rootDir };
-    log(`Capturing ${values.rev ? short(source.sha) : "the working tree"} ($0)…`);
+    log(
+      `Capturing ${onlyTargets ? `${onlyTargets.length} target${onlyTargets.length === 1 ? "" : "s"} (--only ${values.only}) of ` : ""}${values.rev ? short(source.sha) : "the working tree"} ($0)…`,
+    );
     const { shots, checks } = await withSource(config, source, async (root) => ({
       checks: values.checks ? await runChecks(config, root) : null,
-      shots: await candidateShots(config, run, name, root),
+      shots: await candidateShots(config, run, name, root, onlyTargets ? { targets: onlyTargets } : {}),
     }));
     const gates = evaluateGates({ checks, candidate: shots, baseline });
-    const pub = await refreshObservatory(config, run, {
-      baseline,
-      preview: {
-        id: name,
-        sha: source.sha ?? null,
-        hypothesis: values.rev ? `Capture of ${short(source.sha)}` : "Working tree $0 capture",
-        gates,
-        shots,
-      },
-      sync: !values["no-sync"],
-    });
-    console.log(`Run ${run.id} · baseline ${short(run.baseline.sha)}`);
+    let pub = null;
+    if (!onlyTargets) {
+      pub = await refreshObservatory(config, run, {
+        baseline,
+        preview: {
+          id: name,
+          sha: source.sha ?? null,
+          hypothesis: values.rev ? `Capture of ${short(source.sha)}` : "Working tree $0 capture",
+          gates,
+          shots,
+        },
+        sync: !values["no-sync"],
+      });
+    }
+    console.log(`Run ${run.id} · baseline ${short(run.baseline.sha)} (${run.baseline.rev})`);
     console.log(`Candidate (${versionDir(run, name)}):`);
     for (const shot of shots) console.log(`  [${shot.kind}] ${shot.file}${shot.error ? `  ERROR ${shot.error}` : ""}`);
-    console.log(`Baseline (${versionDir(run, "baseline")}):`);
-    for (const shot of baseline) console.log(`  [${shot.kind}] ${shot.file}`);
+    if (onlyTargets) {
+      console.log(`Targeted capture (--only ${values.only}): full-run baseline and Champion state untouched.`);
+    } else if (values["skip-baseline"]) {
+      console.log("Baseline: skipped (--skip-baseline).");
+    } else {
+      console.log(`Baseline (${versionDir(run, "baseline")}):`);
+      for (const shot of baseline) console.log(`  [${shot.kind}] ${shot.file}`);
+    }
     printPhysics(gates, versionDir(run, name));
-    console.log(`Observatory: ${pub.publicUrl ?? pub.reportFile}`);
+    if (pub) console.log(`Observatory: ${pub.publicUrl ?? pub.reportFile}`);
     return gates.ok ? 0 : 1;
   } finally {
     unlock();
@@ -290,7 +391,8 @@ async function captureCommand(config, values) {
 }
 
 async function verifyJudgeCommand(config, values) {
-  const run = await openRun(config, { id: values.run, fresh: values["new-run"] });
+  const baselineArg = normalizeBaselineArg(values.baseline);
+  const run = await openRun(config, { id: values.run, fresh: values["new-run"], baseline: baselineArg });
   const unlock = lockRun(run);
   try {
     const need = 2 * config.budgetUsd.call;
@@ -308,6 +410,7 @@ async function verifyJudgeCommand(config, values) {
       candidateVersion: version,
       config,
       budgetUsd: config.budgetUsd.call,
+      shortCircuit: false,
       room: () => config.budgetUsd.run - spent(run),
       spend: (usd) => {
         cost += usd;
@@ -329,7 +432,10 @@ async function verifyJudgeCommand(config, values) {
 }
 
 async function roundCommand(config, values) {
-  const run = await openRun(config, { id: values.run, fresh: values["new-run"] });
+  if (values.only !== undefined) throw new UsageError("--only is only supported with `ui capture`");
+  if (values["skip-baseline"]) throw new UsageError("--skip-baseline is only supported with `ui capture`");
+  const baselineArg = normalizeBaselineArg(values.baseline);
+  const run = await openRun(config, { id: values.run, fresh: values["new-run"], baseline: baselineArg });
   const unlock = lockRun(run);
   try {
     const tree = await treeState(config.rootDir);
@@ -337,11 +443,13 @@ async function roundCommand(config, values) {
       throw new RunError("the working tree has uncommitted changes: commit first, or pass --allow-dirty for a trial");
 
     const previous = rounds(run);
+    const fullPrevious = fullRounds(run, previous);
     const number = previous.length + 1;
     const roundId = `round-${number}`;
     const hypothesis = sanitizeTsv(values.hypothesis || (await commitSubject(config.rootDir, "HEAD")) || `round ${number}`);
     const champion = championOf(previous, run);
-    const entries = jobLedger(fullRounds(run, previous));
+    const championJobChecks = championJobChecksOf(fullPrevious, champion);
+    const entries = jobLedger(fullPrevious);
     const settled = settledFixes(entries);
 
     const { baseline } = await baselineVersions(config, run, { log });
@@ -422,6 +530,7 @@ async function roundCommand(config, values) {
               record(run, `${roundId} ${judgeKey(config.judge)}`, usd);
             },
             settled,
+            championJobChecks,
           });
         } catch (err) {
           if (!(err instanceof JudgeFailedError)) throw err;
@@ -481,6 +590,8 @@ async function roundCommand(config, values) {
                 ? `auto-reverted to ${championName(champion)} (${short(revertSha)})`
                 : `regression vs ${championName(champion)}`,
             );
+          } else if (pairwise.shortCircuited) {
+            noteParts.push(`pixel-identical to ${championName(champion)} (0 judge calls)`);
           } else if (pairwise.orderFlip) {
             noteParts.push("order flip -> tie");
           } else {
@@ -519,7 +630,7 @@ async function roundCommand(config, values) {
     appendJsonl(roundsPath(run), {
       ...restSummary,
       gates: { ok: gates.ok, physicsDefects: gates.physicsDefects, runtimeErrors: gates.runtimeErrors, captureErrors: gates.captureErrors, failures: gates.failures, totals: gates.totals },
-      pairwise: pw ? { judge: pw.judge, pairwiseVerdict: pw.pairwiseVerdict, orderFlip: pw.orderFlip, pass1Winner: pw.pass1Winner, pass2Winner: pw.pass2Winner, candidatePassed: pw.candidatePassed, championPassed: pw.championPassed, totalChecks: pw.totalChecks } : null,
+      pairwise: pw ? { judge: pw.judge, pairwiseVerdict: pw.pairwiseVerdict, orderFlip: pw.orderFlip, shortCircuited: Boolean(pw.shortCircuited), pass1Winner: pw.pass1Winner, pass2Winner: pw.pass2Winner, candidatePassed: pw.candidatePassed, championPassed: pw.championPassed, totalChecks: pw.totalChecks } : null,
     });
     appendDecisionRow(decisionPath(run), {
       id: result.id,
@@ -558,12 +669,17 @@ function printRound(result, config, run, json, pub = null) {
   }
   if (result.pairwise) {
     const p = result.pairwise;
-    console.log(
-      `\nPairwise A/B (${p.judge}): ${p.orderFlip ? "TIE (order flip)" : p.pairwiseVerdict.toUpperCase()} ` +
-        `[Pass 1 A=champion/B=candidate -> ${p.pass1Winner}; Pass 2 A=candidate/B=champion -> ${p.pass2Winner}]`,
-    );
-    if (p.passes?.[0]?.rationale) console.log(`  Pass 1 rationale: ${p.passes[0].rationale}`);
-    if (p.passes?.[1]?.rationale) console.log(`  Pass 2 rationale: ${p.passes[1].rationale}`);
+    if (p.shortCircuited) {
+      console.log(`\nPairwise A/B (${p.judge}): TIE (pixel-identical to Champion — 0 judge calls spent)`);
+    } else {
+      console.log(
+        `\nPairwise A/B (${p.judge}): ${p.orderFlip ? "TIE (order flip)" : p.pairwiseVerdict.toUpperCase()} ` +
+          `[Pass 1 A=champion/B=candidate -> ${p.pass1Winner}; Pass 2 A=candidate/B=champion -> ${p.pass2Winner}]` +
+          (p.omittedShots?.length ? ` · omitted ${p.omittedShots.length} pixel-identical shot${p.omittedShots.length === 1 ? "" : "s"}` : ""),
+      );
+      if (p.passes?.[0]?.rationale) console.log(`  Pass 1 rationale: ${p.passes[0].rationale}`);
+      if (p.passes?.[1]?.rationale) console.log(`  Pass 2 rationale: ${p.passes[1].rationale}`);
+    }
   }
   if (result.jobChecks?.length) {
     const passed = result.jobChecks.filter((c) => c.pass).length;
@@ -662,7 +778,17 @@ async function reportCommand(config, values) {
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(
     out,
-    renderReport({ config, run, rounds: list, decisions, spentUSD: spent(run), versions, champion, mode: "inline" }),
+    renderReport({
+      config,
+      run,
+      rounds: list,
+      decisions,
+      spentUSD: spent(run),
+      versions,
+      champion,
+      mode: "inline",
+      championsOnly: Boolean(values["champions-only"]),
+    }),
     "utf8",
   );
   console.log(out);
@@ -735,6 +861,7 @@ export async function run(argv) {
   }
   try {
     const config = loadConfig(values.config);
+    warnIfRawShaBaseline(config);
     return await handler(config, values);
   } catch (error) {
     if (error instanceof ConfigError || error instanceof CaptureError || error instanceof RunError || error instanceof UsageError || error instanceof JudgeFailedError || error instanceof HubError) {

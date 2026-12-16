@@ -163,8 +163,8 @@ export function validateConfig(raw, file, { briefText: providedBrief } = {}) {
     fail(file, "viewports must map names to { width, height }");
   for (const [id, size] of Object.entries(viewports)) {
     if (!ID.test(id) || id.includes("-")) fail(file, `viewport "${id}" must be lowercase letters and digits`);
-    number(file, size?.width ?? null, `viewports.${id}.width`, { min: 240, max: 2000, integer: true });
-    number(file, size?.height ?? null, `viewports.${id}.height`, { min: 240, max: 2000, integer: true });
+    number(file, size?.width ?? null, `viewports.${id}.width`, { min: 240, max: 3840, integer: true });
+    number(file, size?.height ?? null, `viewports.${id}.height`, { min: 240, max: 2160, integer: true });
   }
 
   const serve = raw.serve;
@@ -350,3 +350,36 @@ export function captureTargets(config) {
 }
 
 export const productShots = captureTargets;
+
+const RAW_SHA_RE = /^[0-9a-f]{40}$/i;
+export const isRawCommitSha = (ref) => typeof ref === "string" && RAW_SHA_RE.test(ref.trim());
+
+// Filter captureTargets(config) by a comma-separated --only list matching targetId or exact shot id.
+export function selectCaptureTargets(config, onlySpec) {
+  const all = captureTargets(config);
+  if (onlySpec === undefined || onlySpec === null) return all;
+  const tokens = String(onlySpec)
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!tokens.length) {
+    throw new ConfigError("--only requires at least one target id (e.g. --only home or --only home.phone-light)");
+  }
+  const matchedIds = new Set();
+  const unknown = [];
+  for (const token of tokens) {
+    const hits = all.filter((shot) => shot.id === token || shot.targetId === token);
+    if (!hits.length) {
+      unknown.push(token);
+      continue;
+    }
+    for (const hit of hits) matchedIds.add(hit.id);
+  }
+  if (unknown.length) {
+    const validTargets = [...new Set(all.map((shot) => shot.targetId))];
+    throw new ConfigError(
+      `unknown --only target${unknown.length === 1 ? "" : "s"}: ${unknown.join(", ")} (valid targets: ${validTargets.join(", ")}, or <id>.<view>)`,
+    );
+  }
+  return all.filter((shot) => matchedIds.has(shot.id));
+}

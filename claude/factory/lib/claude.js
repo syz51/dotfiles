@@ -43,32 +43,46 @@ const logCost = (events, env) => {
   if (basename(claudeBin()) === "claude-api") logResultCost(resultEvent(events), env);
 };
 
-// A failed call. costUSD is what its stream reported, or null when it never reported a
-// result (then the caller cannot know what it spent and should assume its budget).
+// A failed call. costUSD is what its stream reported, an explicit override (e.g. 0 for
+// $0 Antigravity runs), or null when it never reported a result on a billed CLI.
 export class ClaudeCallError extends Error {
-  constructor(message, { events = [], stderr = "", code = null } = {}) {
+  constructor(message, { events = [], stderr = "", code = null, costUSD, provider = null } = {}) {
     super(message);
     this.name = "ClaudeCallError";
-    Object.assign(this, { events, stderr, code, costUSD: resultEvent(events)?.total_cost_usd ?? null });
+    const resolvedCost = costUSD !== undefined ? costUSD : (resultEvent(events)?.total_cost_usd ?? null);
+    Object.assign(this, { events, stderr, code, costUSD: resolvedCost, ...(provider ? { provider } : {}) });
   }
 }
 
 // Events of a run's stdout; a run with no parseable stream fails with its exit status.
-function eventsOf(result, what) {
+function eventsOf(result, what, { costUSD, provider } = {}) {
   try {
     return parseStream(result.stdout);
   } catch (error) {
-    throw new ClaudeCallError(`${what}: ${error.message} (exit ${result.code})`, { stderr: result.stderr.slice(-2000), code: result.code });
+    throw new ClaudeCallError(`${what}: ${error.message} (exit ${result.code})`, {
+      stderr: result.stderr.slice(-2000),
+      code: result.code,
+      ...(costUSD !== undefined ? { costUSD } : {}),
+      ...(provider ? { provider } : {}),
+    });
   }
 }
 
-function assertJudgeClean(events) {
+function assertJudgeClean(events, { costUSD, provider } = {}) {
   for (const event of events) {
     if (event.type === "system" && event.subtype === "init"
       && ((event.tools ?? []).some((tool) => tool !== STRUCTURED_TOOL) || (event.mcp_servers ?? []).length))
-      throw new ClaudeCallError("Judge session exposed tools or MCP servers", { events });
+      throw new ClaudeCallError("Judge session exposed tools or MCP servers", {
+        events,
+        ...(costUSD !== undefined ? { costUSD } : {}),
+        ...(provider ? { provider } : {}),
+      });
     if (event.type === "assistant" && (event.message?.content ?? []).some((block) => block.type === "tool_use" && block.name !== STRUCTURED_TOOL))
-      throw new ClaudeCallError("Judge session used a tool", { events });
+      throw new ClaudeCallError("Judge session used a tool", {
+        events,
+        ...(costUSD !== undefined ? { costUSD } : {}),
+        ...(provider ? { provider } : {}),
+      });
   }
 }
 
@@ -107,13 +121,24 @@ export async function judge({ prompt, content, system, schema, model, effort = "
         result = await runProcess(argv, { cwd, env: quietEnv(), timeout: timeoutMs + 15_000, input });
       } catch (error) {
         const events = partialEvents(error.stdout);
-        throw new ClaudeCallError(`Judge call did not finish: ${error.message}`, { events, stderr: (error.stderr ?? "").slice(-2000) });
+        throw new ClaudeCallError(`Judge call did not finish: ${error.message}`, {
+          events,
+          stderr: (error.stderr ?? "").slice(-2000),
+          costUSD: resultEvent(events)?.total_cost_usd ?? 0,
+          provider: "antigravity",
+        });
       }
-      const events = eventsOf(result, "Judge call");
-      assertJudgeClean(events);
+      const events = eventsOf(result, "Judge call", { costUSD: 0, provider: "antigravity" });
+      assertJudgeClean(events, { costUSD: 0, provider: "antigravity" });
       const final = resultEvent(events);
       if (!completed(events) || !final.structured_output || typeof final.structured_output !== "object")
-        throw new ClaudeCallError(`Judge call failed: ${final?.subtype ?? "no result"}`, { events, stderr: result.stderr.slice(-2000), code: result.code });
+        throw new ClaudeCallError(`Judge call failed: ${final?.subtype ?? "no result"}`, {
+          events,
+          stderr: result.stderr.slice(-2000),
+          code: result.code,
+          costUSD: final?.total_cost_usd ?? 0,
+          provider: "antigravity",
+        });
       return { output: final.structured_output, costUSD: final?.total_cost_usd ?? 0, events };
     }
     const argv = [claudeBin(), "--print", "--setting-sources", "", "--tools", "", "--strict-mcp-config",

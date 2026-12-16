@@ -15,6 +15,9 @@ import { stateDir, writeJsonAtomic } from "../lib/state.js";
 import { money } from "./council.js";
 import { DECISION_COLUMNS, formatDecisionRow } from "./ledger.js";
 import { deriveUiStatus, escape, renderReport, safeJsonScript, VERDICT_TONE } from "./report.js";
+import { detectWebpEncoder, webpEncodeArgv } from "./webp.js";
+
+export { detectWebpEncoder };
 
 export class HubError extends Error {}
 
@@ -62,14 +65,6 @@ export function loadHubConfig(env = process.env, { log = () => {} } = {}) {
   return { target, url, configFile };
 }
 
-export function detectWebpEncoder({ env = process.env, which = (cmd) => Bun.which(cmd) } = {}) {
-  const forced = env.CLIMB_HUB_WEBP_ENCODER;
-  if (forced === "cwebp" || forced === "ffmpeg" || forced === "none") return forced;
-  if (which("cwebp")) return "cwebp";
-  if (which("ffmpeg")) return "ffmpeg";
-  return "none";
-}
-
 function atomicWriteBytes(dest, bytes) {
   mkdirSync(dirname(dest), { recursive: true });
   const tmp = `${dest}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
@@ -99,10 +94,7 @@ export async function ingestAsset(srcFile, assetsDir, { encoder, runCmd = runPro
   const enc = encoder ?? detectWebpEncoder({ env });
   if (enc === "cwebp" || enc === "ffmpeg") {
     const tmpWebp = join(assetsDir, `.${sha}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp.webp`);
-    const argv =
-      enc === "cwebp"
-        ? ["cwebp", "-q", "82", "-quiet", srcFile, "-o", tmpWebp]
-        : ["ffmpeg", "-y", "-loglevel", "error", "-i", srcFile, "-c:v", "libwebp", "-quality", "82", "-frames:v", "1", tmpWebp];
+    const argv = webpEncodeArgv(enc, srcFile, tmpWebp, 82);
     try {
       const res = await runCmd(argv, { cwd: assetsDir, env, timeout: 30_000 });
       if (res.code === 0 && existsSync(tmpWebp) && statSync(tmpWebp).size > 0) {

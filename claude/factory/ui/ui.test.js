@@ -11,23 +11,27 @@ import {
   MIN_MOBILE_TAP_PX,
   sumPhysicsDefects,
 } from "./checks.js";
-import { applyAutoRevert, championOf, plateau, restoreCommand, run as runCli, scoreLine, structuralTried } from "./cli.js";
-import { canonicalJson, captureTargets, ConfigError, MAX_IMAGES, validateConfig } from "./config.js";
+import { applyAutoRevert, championJobChecksOf, championOf, plateau, restoreCommand, run as runCli, scoreLine, structuralTried } from "./cli.js";
+import { canonicalJson, captureTargets, ConfigError, isRawCommitSha, MAX_IMAGES, selectCaptureTargets, validateConfig } from "./config.js";
 import {
   buildPairwiseContent,
   checkRequestSize,
   combineSwappedPasses,
   councilVersion,
   decideRound,
+  diffVersions,
+  encodeImages,
   JudgeFailedError,
   JudgeOutputError,
   MAX_IMAGE_BYTES,
   MAX_REQUEST_BYTES,
   optionalAvoidList,
+  planPairwiseDiff,
   readPairwiseOutput,
   runSwappedPairwise,
   systemPrompt,
 } from "./council.js";
+import { ClaudeCallError } from "../lib/claude.js";
 import { compositeFilmstrip, decodePng, encodePng } from "./filmstrip.js";
 import { evaluateGates } from "./gates.js";
 import {
@@ -60,6 +64,27 @@ function makeSolidPng(width, height, [r, g, b, a = 255]) {
     data[i * 4 + 1] = g;
     data[i * 4 + 2] = b;
     data[i * 4 + 3] = a;
+  }
+  return encodePng({ width, height, data });
+}
+
+// Generate a textured/gradient PNG (deterministic pseudo-noise) where lossy WebP is substantially smaller than PNG.
+function makeTexturedPng(width, height, seed = 1) {
+  const data = new Uint8Array(width * height * 4);
+  let state = seed >>> 0;
+  const next = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state >>> 24;
+  };
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      const n = next() & 31;
+      data[i] = Math.min(255, Math.round((x / width) * 220) + n);
+      data[i + 1] = Math.min(255, Math.round((y / height) * 220) + ((n * 3) & 31));
+      data[i + 2] = Math.min(255, Math.round(((x + y) / (width + height)) * 200) + ((n * 5) & 31));
+      data[i + 3] = 255;
+    }
   }
   return encodePng({ width, height, data });
 }
@@ -167,6 +192,55 @@ describe("config v2", () => {
     expect(() => validateConfig(base({ screens, journeys: [], jobChecks: [] }), FILE, { briefText: BRIEF })).toThrow(`carry 96 images`);
     expect(2 * 4 * 11).toBeLessThanOrEqual(MAX_IMAGES);
     expect(() => validateConfig(base({ screens: screens.slice(0, 11), journeys: [], jobChecks: [] }), FILE, { briefText: BRIEF })).not.toThrow();
+  });
+
+  test("accepts QHD (2560x1440) and 4K (3840x2160) viewports and rejects dimensions above 3840x2160", () => {
+    const qhd = validateConfig(
+      base({
+        viewports: { qhd: { width: 2560, height: 1440 }, uhd: { width: 3840, height: 2160 }, phone: { width: 390, height: 844 } },
+        screens: [{ id: "home", title: "Home", path: "/", views: ["qhd-light", "uhd-dark"] }],
+        journeys: [],
+        jobChecks: [],
+      }),
+      FILE,
+      { briefText: BRIEF },
+    );
+    expect(captureTargets(qhd).map((t) => [t.id, t.width, t.height])).toEqual([
+      ["home.qhd-light", 2560, 1440],
+      ["home.uhd-dark", 3840, 2160],
+    ]);
+
+    expect(() =>
+      validateConfig(
+        base({ viewports: { wide: { width: 3841, height: 1440 } }, screens: [{ id: "home", title: "Home", path: "/", views: ["wide-light"] }], journeys: [], jobChecks: [] }),
+        FILE,
+        { briefText: BRIEF },
+      ),
+    ).toThrow(/viewports\.wide\.width must be an integer from 240 to 3840/);
+    expect(() =>
+      validateConfig(
+        base({ viewports: { tall: { width: 2560, height: 2161 } }, screens: [{ id: "home", title: "Home", path: "/", views: ["tall-light"] }], journeys: [], jobChecks: [] }),
+        FILE,
+        { briefText: BRIEF },
+      ),
+    ).toThrow(/viewports\.tall\.height must be an integer from 240 to 2160/);
+  });
+
+  test("selectCaptureTargets filters by targetId or exact shot id and rejects unknown targets; isRawCommitSha detects 40-char SHAs", () => {
+    const config = validateConfig(base(), FILE, { briefText: BRIEF });
+    expect(selectCaptureTargets(config, "home").map((t) => t.id)).toEqual(["home.desktop-light", "home.phone-dark"]);
+    expect(selectCaptureTargets(config, "home.phone-dark").map((t) => t.id)).toEqual(["home.phone-dark"]);
+    expect(selectCaptureTargets(config, "search-flow,home.phone-dark,search-flow.desktop-light").map((t) => t.id)).toEqual([
+      "home.phone-dark",
+      "search-flow.desktop-light",
+    ]);
+    expect(() => selectCaptureTargets(config, "")).toThrow(ConfigError);
+    expect(() => selectCaptureTargets(config, "unknown-screen")).toThrow(/unknown --only target: unknown-screen/);
+
+    expect(isRawCommitSha("a".repeat(40))).toBe(true);
+    expect(isRawCommitSha("0123456789abcdefABCDEF0123456789abcdef01")).toBe(true);
+    expect(isRawCommitSha("origin/main")).toBe(false);
+    expect(isRawCommitSha("abcdef123456")).toBe(false);
   });
 });
 
@@ -424,6 +498,7 @@ describe("Layer 3 binary jobChecks + 2-pass swapped pairwise A/B", () => {
     const champ = { key: "champion", shots: [{ id: "home.desktop-light", kind: "screen", title: "Home", view: "desktop-light", scheme: "light", width: 1280, height: 800, file: imgA }] };
     const cand = { key: "candidate", shots: [{ id: "home.desktop-light", kind: "screen", title: "Home", view: "desktop-light", scheme: "light", width: 1280, height: 800, file: imgB }] };
 
+    const expectedCandB64 = encodeImages([cand]).get(imgB).data;
     const seenOrders = [];
     let attempt = 0;
     const outcome = await runSwappedPairwise({
@@ -437,7 +512,7 @@ describe("Layer 3 binary jobChecks + 2-pass swapped pairwise A/B", () => {
       call: async ({ content }) => {
         attempt++;
         const imgs = content.filter((b) => b.type === "image").map((b) => b.source.data);
-        const firstIsCand = imgs[0] === readFileSync(imgB).toString("base64");
+        const firstIsCand = imgs[0] === expectedCandB64;
         seenOrders.push(firstIsCand ? "cand-first" : "champ-first");
         if (attempt === 1) {
           // Force one JudgeOutputError retry by omitting region on a FAIL
@@ -500,6 +575,375 @@ describe("Layer 3 binary jobChecks + 2-pass swapped pairwise A/B", () => {
     const textBlocks = content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
     expect(textBlocks).not.toContain("undefined");
     expect(textBlocks).not.toContain("· steps:");
+  });
+
+  test("pixel-identical short-circuit makes 0 judge calls when all shots match Champion", async () => {
+    const dir = mkdtempSync(join(scratch, "short-circuit-all-"));
+    const p1 = join(dir, "s1.png");
+    const p2 = join(dir, "s2.png");
+    const p1Copy = join(dir, "s1-copy.png");
+    const p2Copy = join(dir, "s2-copy.png");
+    const b1 = makeSolidPng(16, 16, [20, 40, 60]);
+    const b2 = makeSolidPng(16, 16, [80, 100, 120]);
+    writeFileSync(p1, b1);
+    writeFileSync(p1Copy, b1);
+    writeFileSync(p2, b2);
+    writeFileSync(p2Copy, b2);
+
+    const champ = {
+      key: "champion",
+      shots: [
+        { id: "home.desktop-light", targetId: "home", kind: "screen", title: "Home", view: "desktop-light", scheme: "light", width: 1280, height: 800, file: p1 },
+        { id: "search-flow.desktop-light", targetId: "search-flow", kind: "journey", title: "Search", view: "desktop-light", scheme: "light", width: 1280, height: 800, file: p2 },
+      ],
+    };
+    const cand = {
+      key: "candidate",
+      shots: [
+        { ...champ.shots[0], file: p1Copy },
+        { ...champ.shots[1], file: p2Copy },
+      ],
+    };
+
+    const diff = diffVersions(champ, cand);
+    expect(diff.allIdentical).toBe(true);
+    expect([...diff.unchangedTargetIds].sort()).toEqual(["home", "search-flow"]);
+
+    let calls = 0;
+    let spentUsd = 0;
+    const result = await runSwappedPairwise({
+      judge: config.judge,
+      championVersion: champ,
+      candidateVersion: cand,
+      config,
+      budgetUsd: 2,
+      spend: (usd) => { spentUsd += usd; },
+      avoid: [],
+      championJobChecks: new Map([
+        ["cta-clear", { pass: true, region: "", reason: "", fix: "" }],
+        ["flow-smooth", { pass: false, region: "pane", reason: "cramped", fix: "widen" }],
+      ]),
+      call: async () => {
+        calls++;
+        throw new Error("should not call judge");
+      },
+    });
+    expect(calls).toBe(0);
+    expect(spentUsd).toBe(0);
+    expect(result.shortCircuited).toBe(true);
+    expect(result.pairwiseVerdict).toBe("tie");
+    expect(result.orderFlip).toBe(false);
+    expect(result.candidatePassed).toBe(1);
+    expect(result.championPassed).toBe(1);
+    expect(result.jobChecks.map((c) => [c.id, c.pass, c.carriedForward])).toEqual([
+      ["cta-clear", true, true],
+      ["flow-smooth", false, true],
+    ]);
+    expect(decideRound({ ...result, eligible: true })).toEqual({ verdict: "tie", pass: false, promoteChampion: false });
+  });
+
+  test("partial pixel-diff omits identical shots from prompt, carries forward unchanged screen-scoped jobChecks, and evaluates changed + all checks", async () => {
+    const dir = mkdtempSync(join(scratch, "short-circuit-partial-"));
+    const homeBase = join(dir, "home-base.png");
+    const homeNew = join(dir, "home-new.png");
+    const flowSameA = join(dir, "flow-a.png");
+    const flowSameB = join(dir, "flow-b.png");
+    writeFileSync(homeBase, makeSolidPng(16, 16, [10, 20, 30]));
+    writeFileSync(homeNew, makeSolidPng(16, 16, [220, 150, 30]));
+    const flowBuf = makeSolidPng(16, 16, [90, 90, 90]);
+    writeFileSync(flowSameA, flowBuf);
+    writeFileSync(flowSameB, flowBuf);
+
+    const cfgWithAll = validateConfig(
+      base({
+        screens: [{ id: "home", title: "Home", path: "/", views: ["desktop-light"] }],
+        jobChecks: [
+          { id: "cta-clear", screen: "home", assertion: "Primary CTA clear." },
+          { id: "flow-smooth", screen: "search-flow", assertion: "Search flow smooth." },
+          { id: "global-coherence", screen: "all", assertion: "Coherent across screens." },
+        ],
+      }),
+      FILE,
+      { briefText: BRIEF },
+    );
+
+    const champ = {
+      key: "champion",
+      shots: [
+        { id: "home.desktop-light", targetId: "home", kind: "screen", title: "Home", view: "desktop-light", scheme: "light", width: 1280, height: 800, file: homeBase },
+        { id: "search-flow.desktop-light", targetId: "search-flow", kind: "journey", title: "Search", view: "desktop-light", scheme: "light", width: 1280, height: 800, file: flowSameA },
+      ],
+    };
+    const cand = {
+      key: "candidate",
+      shots: [
+        { ...champ.shots[0], file: homeNew },
+        { ...champ.shots[1], file: flowSameB },
+      ],
+    };
+
+    // Without prior Champion check outcomes (Round 1), unchanged screen needed by flow-smooth stays attached!
+    const planNoHistory = planPairwiseDiff(champ, cand, cfgWithAll, null);
+    expect(planNoHistory.activeJobChecks.map((c) => c.id)).toEqual(["cta-clear", "flow-smooth", "global-coherence"]);
+    expect(planNoHistory.omittedShotIds.has("search-flow.desktop-light")).toBe(false);
+
+    // With Champion jobCheck history, flow-smooth is carried forward and search-flow.desktop-light is omitted!
+    const champHistory = championJobChecksOf(
+      [
+        {
+          round: 1,
+          sha: "1111",
+          jobChecks: [
+            { id: "cta-clear", pass: false, region: "hero", reason: "dim", fix: "brighten" },
+            { id: "flow-smooth", pass: true, region: "", reason: "", fix: "" },
+            { id: "global-coherence", pass: true, region: "", reason: "", fix: "" },
+          ],
+        },
+      ],
+      { round: 1, sha: "1111" },
+    );
+
+    const seenSchemas = [];
+    const seenImageCounts = [];
+    const seenTexts = [];
+    const expectedHomeNewB64 = encodeImages([{ shots: [cand.shots[0]] }]).get(homeNew).data;
+
+    const outcome = await runSwappedPairwise({
+      judge: cfgWithAll.judge,
+      championVersion: champ,
+      candidateVersion: cand,
+      config: cfgWithAll,
+      budgetUsd: 1,
+      spend: () => {},
+      avoid: [],
+      championJobChecks: champHistory,
+      call: async ({ content, schema }) => {
+        const imgs = content.filter((b) => b.type === "image");
+        seenImageCounts.push(imgs.length);
+        seenSchemas.push(schema.properties.jobChecks.items.properties.id.enum);
+        seenTexts.push(content.filter((b) => b.type === "text").map((b) => b.text).join("\n"));
+        const firstIsCand = imgs[0].source.data === expectedHomeNewB64;
+        return {
+          costUSD: 0.01,
+          output: {
+            winner: firstIsCand ? "A" : "B",
+            confidence: "clear",
+            rationale: "Changed home screen improved",
+            improvements: [],
+            regressions: [],
+            // Judge returns ONLY activeJobChecks (cta-clear + global-coherence), NOT carried-forward flow-smooth!
+            jobChecks: [
+              {
+                id: "cta-clear",
+                designA: firstIsCand ? { pass: true, region: "", reason: "", fix: "" } : { pass: false, region: "hero", reason: "dim", fix: "brighten" },
+                designB: firstIsCand ? { pass: false, region: "hero", reason: "dim", fix: "brighten" } : { pass: true, region: "", reason: "", fix: "" },
+              },
+              {
+                id: "global-coherence",
+                designA: { pass: true, region: "", reason: "", fix: "" },
+                designB: { pass: true, region: "", reason: "", fix: "" },
+              },
+            ],
+          },
+        };
+      },
+    });
+
+    // Only 1 changed shot per design = 2 image blocks total (not 4!)
+    expect(seenImageCounts).toEqual([2, 2]);
+    expect(seenSchemas).toEqual([["cta-clear", "global-coherence"], ["cta-clear", "global-coherence"]]);
+    expect(seenTexts[0]).toContain("Unchanged captures omitted (pixel-identical between Design A and Design B): search-flow.desktop-light");
+    expect(seenTexts[0]).not.toContain("- flow-smooth");
+    expect(outcome.shortCircuited).toBe(false);
+    expect(outcome.omittedShots).toEqual(["search-flow.desktop-light"]);
+    expect(outcome.pairwiseVerdict).toBe("candidate");
+    expect(outcome.candidatePassed).toBe(3);
+    expect(outcome.championPassed).toBe(2);
+    expect(outcome.totalChecks).toBe(3);
+    expect(outcome.jobChecks.map((c) => [c.id, c.pass, c.championPass, Boolean(c.carriedForward)])).toEqual([
+      ["cta-clear", true, false, false],
+      ["flow-smooth", true, true, true],
+      ["global-coherence", true, true, false],
+    ]);
+
+    // Partially-changed target: home.desktop-light changes while home.phone-light stays identical.
+    // Because cta-clear targets "home" (active), BOTH views of "home" must remain attached!
+    const phoneSameA = join(dir, "phone-a.png");
+    const phoneSameB = join(dir, "phone-b.png");
+    const phoneBuf = makeSolidPng(16, 16, [45, 55, 65]);
+    writeFileSync(phoneSameA, phoneBuf);
+    writeFileSync(phoneSameB, phoneBuf);
+    const multiViewCfg = validateConfig(
+      base({
+        screens: [{ id: "home", title: "Home", path: "/", views: ["desktop-light", "phone-dark"] }],
+        jobChecks: [
+          { id: "cta-clear", screen: "home", assertion: "CTA clear on all home views." },
+          { id: "flow-smooth", screen: "search-flow", assertion: "Search flow smooth." },
+        ],
+      }),
+      FILE,
+      { briefText: BRIEF },
+    );
+    const multiPlan = planPairwiseDiff(
+      {
+        key: "champion",
+        shots: [
+          { id: "home.desktop-light", targetId: "home", file: homeBase },
+          { id: "home.phone-dark", targetId: "home", file: phoneSameA },
+          { id: "search-flow.desktop-light", targetId: "search-flow", file: flowSameA },
+        ],
+      },
+      {
+        key: "candidate",
+        shots: [
+          { id: "home.desktop-light", targetId: "home", file: homeNew },
+          { id: "home.phone-dark", targetId: "home", file: phoneSameB },
+          { id: "search-flow.desktop-light", targetId: "search-flow", file: flowSameB },
+        ],
+      },
+      multiViewCfg,
+      champHistory,
+    );
+    expect(multiPlan.omittedShotIds.has("home.phone-dark")).toBe(false);
+    expect(multiPlan.omittedShotIds.has("search-flow.desktop-light")).toBe(true);
+    expect(multiPlan.activeJobChecks.map((c) => c.id)).toEqual(["cta-clear"]);
+  });
+
+  test("championJobChecksOf ignores unjudged short-circuited baseline rounds and preserves citations across carried-forward rounds", () => {
+    // Round 1 short-circuited against baseline before baseline was ever judged -> must return null (no fabricated FAILs!)
+    const onlyShortCircuited = [
+      {
+        round: 1,
+        champion: { round: null, sha: "0000", promoted: false },
+        pairwise: { shortCircuited: true, passes: [] },
+        jobChecks: [
+          { id: "cta-clear", pass: false, championPass: false, carriedForward: true, unjudged: true, region: "", reason: "pixel-identical", fix: "" },
+        ],
+      },
+    ];
+    expect(championJobChecksOf(onlyShortCircuited, { round: null, sha: "0000" })).toBeNull();
+
+    // Round 1 judged baseline (failing check with real citation); Round 2 carried it forward (not in passes);
+    // Round 3 must still preserve Round 1's real region/reason/fix!
+    const judgedThenCarried = [
+      {
+        round: 1,
+        champion: { round: null, sha: "0000", promoted: false },
+        pairwise: {
+          shortCircuited: false,
+          passes: [
+            { checks: { "cta-clear": { champion: { pass: false, region: "top nav", reason: "low contrast", fix: "darken button" } } } },
+            { checks: { "cta-clear": { champion: { pass: false, region: "top nav", reason: "low contrast", fix: "darken button" } } } },
+          ],
+        },
+        jobChecks: [{ id: "cta-clear", pass: false, championPass: false, region: "top nav", reason: "low contrast", fix: "darken button" }],
+      },
+      {
+        round: 2,
+        champion: { round: null, sha: "0000", promoted: false },
+        pairwise: { shortCircuited: false, passes: [{ checks: {} }, { checks: {} }] },
+        jobChecks: [{ id: "cta-clear", pass: false, championPass: false, carriedForward: true, region: "top nav", reason: "low contrast", fix: "darken button" }],
+      },
+    ];
+    const preserved = championJobChecksOf(judgedThenCarried, { round: null, sha: "0000" });
+    expect(preserved.get("cta-clear")).toEqual({
+      pass: false,
+      region: "top nav",
+      reason: "low contrast",
+      fix: "darken button",
+    });
+  });
+
+  test("encodeImages uses WebP q=85 when cwebp/ffmpeg is available (smaller payload) and falls back cleanly to PNG", () => {
+    const dir = mkdtempSync(join(scratch, "webp-judge-"));
+    const pngFile = join(dir, "textured.png");
+    const pngBytes = makeTexturedPng(240, 160, 42);
+    writeFileSync(pngFile, pngBytes);
+    const ver = { shots: [{ id: "home.desktop-light", file: pngFile }] };
+
+    // Fallback path (encoder: "none") -> raw PNG
+    const pngMap = encodeImages([ver], { encoder: "none" });
+    expect(pngMap.get(pngFile).media_type).toBe("image/png");
+    expect(pngMap.get(pngFile).data).toBe(pngBytes.toString("base64"));
+
+    // Failing encoder -> clean fallback to PNG
+    const failMap = encodeImages([ver], { encoder: "cwebp", spawn: () => ({ exitCode: 1 }) });
+    expect(failMap.get(pngFile).media_type).toBe("image/png");
+
+    // Real WebP q=85 encoding on host with cwebp/ffmpeg -> image/webp and smaller base64 payload!
+    const hostEncoder = detectWebpEncoder();
+    if (hostEncoder !== "none") {
+      const webpMap = encodeImages([ver], { encoder: hostEncoder, quality: 85 });
+      expect(webpMap.get(pngFile).media_type).toBe("image/webp");
+      expect(webpMap.get(pngFile).data.length).toBeLessThan(pngMap.get(pngFile).data.length);
+    }
+  });
+
+  test("runSwappedPairwise records $0 (not phantom budgetUsd) on failed $0 Antigravity / empty-stream judge calls", async () => {
+    const dir = mkdtempSync(join(scratch, "zero-cost-fail-"));
+    const imgA = join(dir, "a.png");
+    const imgB = join(dir, "b.png");
+    writeFileSync(imgA, makeSolidPng(8, 8, [10, 10, 10]));
+    writeFileSync(imgB, makeSolidPng(8, 8, [200, 200, 200]));
+    const champ = { key: "champion", shots: [{ id: "home.desktop-light", file: imgA }] };
+    const cand = { key: "candidate", shots: [{ id: "home.desktop-light", file: imgB }] };
+
+    // 1. Antigravity ClaudeCallError with costUSD: 0 -> records $0 across all retries
+    const agySpends = [];
+    await expect(
+      runSwappedPairwise({
+        judge: config.judge,
+        championVersion: champ,
+        candidateVersion: cand,
+        config,
+        budgetUsd: 3,
+        spend: (usd) => agySpends.push(usd),
+        avoid: [],
+        call: async () => {
+          throw new ClaudeCallError("Judge call: Empty stream (exit 1)", { code: 1, costUSD: 0, provider: "antigravity" });
+        },
+      }),
+    ).rejects.toThrow(JudgeFailedError);
+    expect(agySpends.length).toBeGreaterThan(0);
+    expect(agySpends.reduce((a, b) => a + b, 0)).toBe(0);
+
+    // 2. Empty-stream error with null costUSD and no events -> also records $0
+    const emptySpends = [];
+    await expect(
+      runSwappedPairwise({
+        judge: config.judge,
+        championVersion: champ,
+        candidateVersion: cand,
+        config,
+        budgetUsd: 3,
+        spend: (usd) => emptySpends.push(usd),
+        avoid: [],
+        call: async () => {
+          throw new ClaudeCallError("Judge call: Empty stream (exit 1)", { code: 1 });
+        },
+      }),
+    ).rejects.toThrow(JudgeFailedError);
+    expect(emptySpends.reduce((a, b) => a + b, 0)).toBe(0);
+
+    // 3. Unknown-cost billed failure (non-empty stream, costUSD: null, not Antigravity) -> still records conservative budgetUsd
+    const paidSpends = [];
+    await expect(
+      runSwappedPairwise({
+        judge: { model: "claude-opus-5-5", effort: "high" },
+        championVersion: champ,
+        candidateVersion: cand,
+        config,
+        budgetUsd: 2.5,
+        spend: (usd) => paidSpends.push(usd),
+        avoid: [],
+        call: async () => {
+          throw new ClaudeCallError("Judge call did not finish: Process timeout", {
+            events: [{ type: "system", subtype: "init" }],
+          });
+        },
+      }),
+    ).rejects.toThrow(JudgeFailedError);
+    expect(paidSpends.every((usd) => usd === 2.5)).toBe(true);
   });
 });
 
@@ -622,7 +1066,9 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
         "round-1": [{ id: "search-flow.desktop-light", kind: "journey", file: pngPath, steps: [{ id: "s1", label: "Init", file: pngPath, checks: null }] }],
       },
     });
-    expect(html).toContain("data:image/png;base64,");
+    const hostEncoder = detectWebpEncoder();
+    const expectedMime = hostEncoder !== "none" ? "data:image/webp;base64," : "data:image/png;base64,";
+    expect(html).toContain(expectedMime);
     expect(html).not.toContain("<script>bad</script>");
     expect(html).not.toContain("<b>XSS</b>");
     expect(html).toContain("&lt;script&gt;bad&lt;/script&gt;");
@@ -630,6 +1076,77 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
     expect(html).toContain("Binary Job-Check Matrix");
     expect(html).toContain("2-Pass Swapped Pairwise A/B");
     expect(html).toContain("journey filmstrip");
+
+    // PNG fallback when encoder is "none"
+    const pngHtml = renderReport({
+      config,
+      run: { id: "r1", baseline: { rev: "origin/main", sha: "abcdef1234567890" }, council: "abc123" },
+      champion: { round: 1, sha: "1234567890ab" },
+      spentUSD: 0.04,
+      decisions: [],
+      rounds: [],
+      versions: { baseline: [{ id: "home.desktop-light", kind: "screen", file: pngPath }] },
+      encoder: "none",
+    });
+    expect(pngHtml).toContain("data:image/png;base64,");
+  });
+
+  test("renderReport embeds WebP q=82 (smaller than PNG) and --champions-only omits non-champion rounds and their images", () => {
+    const dir = mkdtempSync(join(scratch, "report-compact-"));
+    const pBase = join(dir, "base.png");
+    const pFail = join(dir, "fail.png");
+    const pChamp = join(dir, "champ.png");
+    const pRev = join(dir, "rev.png");
+    writeFileSync(pBase, makeTexturedPng(220, 140, 1));
+    writeFileSync(pFail, makeTexturedPng(220, 140, 2));
+    writeFileSync(pChamp, makeTexturedPng(220, 140, 3));
+    writeFileSync(pRev, makeTexturedPng(220, 140, 4));
+
+    const config = validateConfig(base(), FILE, { briefText: BRIEF });
+    const commonArgs = {
+      config,
+      run: { id: "r-compact", baseline: { rev: "origin/main", sha: "000000000000" }, council: "c1" },
+      champion: { round: 2, sha: "222222222222" },
+      spentUSD: 0.12,
+      decisions: [
+        { id: "round-1", hypothesis: "Broken physics", commit: "111111111111", physics_defects: "2", job_checks_passed: "-", pairwise_verdict: "skipped", verdict: "physics_fail", note: "gates" },
+        { id: "round-2", hypothesis: "Champion polish", commit: "222222222222", physics_defects: "0", job_checks_passed: "2/2", pairwise_verdict: "candidate", verdict: "pass", note: "new champion" },
+        { id: "round-3", hypothesis: "Regressed tweak", commit: "333333333333", physics_defects: "0", job_checks_passed: "1/2", pairwise_verdict: "champion", verdict: "revert", note: "reverted" },
+      ],
+      rounds: [
+        { round: 1, id: "round-1", sha: "111111111111", hypothesis: "Broken physics", verdict: "physics_fail", pass: false, champion: { promoted: false }, gates: { ok: false, physicsDefects: 2, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } } },
+        { round: 2, id: "round-2", sha: "222222222222", hypothesis: "Champion polish", verdict: "pass", pass: true, champion: { promoted: true }, gates: { ok: true, physicsDefects: 0, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } }, pairwise: { pairwiseVerdict: "candidate", orderFlip: false, pass1Winner: "candidate", pass2Winner: "candidate", candidatePassed: 2, championPassed: 0, totalChecks: 2 } },
+        { round: 3, id: "round-3", sha: "333333333333", hypothesis: "Regressed tweak", verdict: "revert", pass: false, champion: { promoted: false }, gates: { ok: true, physicsDefects: 0, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } }, pairwise: { pairwiseVerdict: "champion", orderFlip: false, pass1Winner: "champion", pass2Winner: "champion", candidatePassed: 1, championPassed: 2, totalChecks: 2 } },
+      ],
+      versions: {
+        baseline: [{ id: "home.desktop-light", kind: "screen", file: pBase }],
+        "round-1": [{ id: "home.desktop-light", kind: "screen", file: pFail }],
+        "round-2": [{ id: "home.desktop-light", kind: "screen", file: pChamp }],
+        "round-3": [{ id: "home.desktop-light", kind: "screen", file: pRev }],
+      },
+    };
+
+    const fullPng = renderReport({ ...commonArgs, encoder: "none" });
+    const fullAuto = renderReport(commonArgs);
+    const champOnly = renderReport({ ...commonArgs, championsOnly: true });
+
+    const hostEncoder = detectWebpEncoder();
+    if (hostEncoder !== "none") {
+      expect(fullAuto).toContain("data:image/webp;base64,");
+      expect(fullAuto).not.toContain("data:image/png;base64,");
+      expect(fullAuto.length).toBeLessThan(fullPng.length);
+    }
+
+    // championsOnly keeps baseline + round-2 only, omitting round-1 (physics_fail) & round-3 (revert) timeline/images!
+    expect(champOnly).toContain('data-round-key="baseline"');
+    expect(champOnly).toContain('data-round-key="round-2"');
+    expect(champOnly).not.toContain('data-round-key="round-1"');
+    expect(champOnly).not.toContain('data-round-key="round-3"');
+    expect(champOnly).toContain("champions-only (2 omitted)");
+    // Full decision.tsv ledger stays intact!
+    expect(champOnly).toContain("Broken physics");
+    expect(champOnly).toContain("Regressed tweak");
+    expect(champOnly.length).toBeLessThan(fullAuto.length);
   });
 
   test("CLI rejects unknown subcommands and stray arguments with exit 2", async () => {
@@ -1003,7 +1520,7 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(capRes.stderr).toContain("Climb hub sync warning (continuing offline)");
     expect(readFileSync(join(hubRunDir, "report.html"), "utf8")).toContain("Latest $0 Capture Preview");
 
-    // Verify self-contained HTML report with embedded filmstrip PNG
+    // Verify self-contained HTML report with embedded filmstrip (WebP q=82 when available, PNG fallback)
     const reportPath = join(scratch, "e2e-report.html");
     const rep = await runUi(["report", "--out", reportPath]);
     expect(rep.code).toBe(0);
@@ -1012,7 +1529,46 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(html).toContain("expand-flow.desktop-light");
     expect(html).toContain("journey filmstrip");
     expect(html).toContain("Decision Ledger (decision.tsv)");
-    expect(html).toContain("data:image/png;base64,");
+    expect(html).toContain(detectWebpEncoder() !== "none" ? "data:image/webp;base64," : "data:image/png;base64,");
+
+    // Verify `ui report --champions-only` omits physics_fail (round-1), tie (round-3), and revert (round-4)!
+    const champReportPath = join(scratch, "e2e-report-champions.html");
+    const champRep = await runUi(["report", "--champions-only", "--out", champReportPath]);
+    expect(champRep.code).toBe(0);
+    const champHtml = readFileSync(champReportPath, "utf8");
+    expect(champHtml).toContain('data-round-key="baseline"');
+    expect(champHtml).toContain('data-round-key="round-2"');
+    expect(champHtml).toContain('data-round-key="round-5"');
+    expect(champHtml).not.toContain('data-round-key="round-1"');
+    expect(champHtml).not.toContain('data-round-key="round-3"');
+    expect(champHtml).not.toContain('data-round-key="round-4"');
+    expect(champHtml.length).toBeLessThan(html.length);
+
+    // Verify 100% pixel-identical round short-circuits with 0 judge calls ($0)!
+    const identicalCalls = join(scratch, "calls-identical.jsonl");
+    write("README.txt", "no visual change\n");
+    await commit("No-op visual commit");
+    const identicalRound = await runUi(["round", "-m", "No visual change"], {
+      FAKE_UI_CALLS: identicalCalls,
+      FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
+    });
+    expect(identicalRound.code).toBe(1);
+    expect(identicalRound.stdout).toContain("pixel-identical to Champion — 0 judge calls spent");
+    expect(existsSync(identicalCalls)).toBe(false);
+
+    // Verify `ui capture --only` checks only the requested target without touching full-run baseline or Champion state
+    const onlyRes = await runUi(["capture", "--only", "home.phone-light"]);
+    expect(onlyRes.code, onlyRes.stderr).toBe(0);
+    expect(onlyRes.stdout).toContain("home.phone-light.png");
+    expect(onlyRes.stdout).not.toContain("modal.desktop-light.png");
+    expect(onlyRes.stdout).toContain("Targeted capture (--only home.phone-light)");
+    // Unknown --only target fails cleanly with exit 2
+    const badOnly = await runUi(["capture", "--only", "does-not-exist"]);
+    expect(badOnly.code).toBe(2);
+    expect(badOnly.stderr).toContain("unknown --only target");
+    // Full-run champion state remains intact at round 5!
+    const statusAfterOnly = JSON.parse((await runUi(["status", "--json"])).stdout);
+    expect(statusAfterOnly.champion.round).toBe(5);
 
     // Verify optional verify-judge command
     const vj = await runUi(["verify-judge"], {
@@ -1046,6 +1602,87 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(tight.code).toBe(3);
     expect(existsSync(tightCalls)).toBe(false);
   }, 120_000);
+
+  test("Layer 1 clippedText flags hard-clipped overflow-x (incl. flex/grid and title) while preserving tooltip exemption for effective ellipsis", async () => {
+    // 1. Proper block ellipsis WITH title -> 0 defects (exempt)
+    write(
+      "index.html",
+      cleanPage("Proper Ellipsis", {
+        extraCss: `
+          .good-ellipsis { display: block; width: 60px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+        `,
+        extraBody: `<div class="good-ellipsis" title="Very long properly ellipsized label">Very long properly ellipsized label</div>`,
+      }),
+    );
+    const okCap = await runUi(["capture", "--only", "home.desktop-light"]);
+    expect(okCap.code, `${okCap.stderr}\n${okCap.stdout}`).toBe(0);
+    expect(okCap.stdout).toContain("UX physics floor: 0 defects");
+
+    // 2. Hard-clipped (no ellipsis) WITH title + flex/grid with ellipsis + title -> ALL 3 flagged!
+    write(
+      "index.html",
+      cleanPage("Hard Clipped Blind Spots", {
+        extraCss: `
+          .hard-clip { display: block; width: 60px; overflow-x: hidden; white-space: nowrap; }
+          .flex-clip { display: flex; width: 60px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+          .grid-clip { display: grid; width: 60px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+        `,
+        extraBody: `
+          <div class="hard-clip" title="Full hard clipped">Very long hard clipped text with title</div>
+          <div class="flex-clip" title="Full flex clipped">Very long flex clipped text with title</div>
+          <div class="grid-clip" title="Full grid clipped">Very long grid clipped text with title</div>
+        `,
+      }),
+    );
+    const badCap = await runUi(["capture", "--only", "home.desktop-light"]);
+    expect(badCap.code).toBe(1);
+    expect(badCap.stdout).toContain("clippedText=3");
+    expect(badCap.stdout).toContain("div.hard-clip");
+    expect(badCap.stdout).toContain("div.flex-clip");
+    expect(badCap.stdout).toContain("div.grid-clip");
+    expect(badCap.stdout).toContain("flex disables ellipsis");
+    expect(badCap.stdout).toContain("grid disables ellipsis");
+  }, 60_000);
+
+  test("--baseline stores override in run.json without mutating ui-climb.json, --skip-baseline skips baseline capture, and 40-char SHA warns", async () => {
+    write("index.html", cleanPage("Clean Fixture", { accent: "#047857" }));
+    const headSha = await commit("Fixture update commit");
+    const beforeConfig = readFileSync(join(repo, "ui-climb.json"), "utf8");
+
+    // 1. --baseline <ref> --new-run stores override in run.json without editing ui-climb.json
+    const baseCap = await runUi(["capture", "--new-run", "--baseline", headSha, "--no-sync"]);
+    expect(baseCap.code, `${baseCap.stderr}\n${baseCap.stdout}`).toBe(0);
+    expect(readFileSync(join(repo, "ui-climb.json"), "utf8")).toBe(beforeConfig);
+    const statusJson = JSON.parse((await runUi(["status", "--json"])).stdout);
+    expect(statusJson.baseline.sha).toBe(headSha);
+    expect(statusJson.baseline.override).toBe(true);
+
+    // Conflicting --baseline without --new-run fails cleanly with exit 2
+    const mainSha = await git("rev-parse", "main");
+    const conflict = await runUi(["capture", "--baseline", mainSha, "--no-sync"]);
+    expect(conflict.code).toBe(2);
+    expect(conflict.stderr).toContain("differs from --baseline");
+
+    // 2. --skip-baseline --new-run succeeds without capturing baseline directory,
+    //    while an invalid --baseline ref with --skip-baseline still fails cleanly (never silently substitutes HEAD)
+    const badBaseSkip = await runUi(["capture", "--new-run", "--skip-baseline", "--baseline", "nonexistent-ref-xyz", "--no-sync"]);
+    expect(badBaseSkip.code).toBe(2);
+    expect(badBaseSkip.stderr).toContain("nonexistent-ref-xyz is not a commit");
+
+    const skipRes = await runUi(["capture", "--new-run", "--skip-baseline", "--no-sync"]);
+    expect(skipRes.code, `${skipRes.stderr}\n${skipRes.stdout}`).toBe(0);
+    expect(skipRes.stdout).toContain("Baseline: skipped (--skip-baseline)");
+
+    // 3. Raw 40-char commit SHA in ui-climb.json triggers a warning to stderr
+    const rawShaCfg = JSON.parse(beforeConfig);
+    rawShaCfg.name = "demo-e2e-rawsha";
+    rawShaCfg.baseline = mainSha;
+    write("ui-climb-rawsha.json", JSON.stringify(rawShaCfg, null, 2));
+    const warnRes = await runUi(["capture", "--config", "ui-climb-rawsha.json", "--skip-baseline", "--only", "home.desktop-light"]);
+    expect(warnRes.code, warnRes.stderr).toBe(0);
+    expect(warnRes.stderr).toContain("pins raw 40-char commit SHA");
+    expect(warnRes.stderr).toContain("--baseline <ref>");
+  }, 60_000);
 });
 
 describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher & auto-sync", () => {

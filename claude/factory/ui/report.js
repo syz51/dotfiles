@@ -9,14 +9,14 @@
 // UX physics table, binary jobChecks[] matrix with newly-fixed/regressed highlights & citations,
 // 2-pass swapped pairwise A/B details, and visual before/after comparison against Baseline or Champion.
 // Every string from judges, commits, or config is HTML-escaped.
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { extname } from "node:path";
+import { existsSync } from "node:fs";
 import { PHYSICS_KEYS, sumPhysicsDefects } from "./checks.js";
-import { IMAGE_TYPES } from "./config.js";
 import { judgeKey, money } from "./council.js";
 import { PHYSICS_LABELS } from "./gates.js";
 import { DECISION_COLUMNS } from "./ledger.js";
+import { detectWebpEncoder, encodeImageBytes } from "./webp.js";
+
+export const REPORT_WEBP_QUALITY = 82;
 
 export const escape = (value) =>
   String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
@@ -85,10 +85,19 @@ export function deriveUiStatus({ rounds = [], champion = null } = {}) {
   };
 }
 
-function createAssetCatalog({ mode = "inline", assetUrl = null } = {}) {
+function createAssetCatalog({
+  mode = "inline",
+  assetUrl = null,
+  webpQuality = REPORT_WEBP_QUALITY,
+  encoder,
+  env = process.env,
+  spawn = Bun.spawnSync,
+} = {}) {
   const byFile = new Map();
   const byHash = new Map();
   const inlineMap = {};
+  const encodeCache = new Map();
+  const resolvedEncoder = mode === "inline" ? (encoder ?? detectWebpEncoder({ env })) : "none";
   let nextKey = 0;
 
   const resolve = (file) => {
@@ -104,19 +113,23 @@ function createAssetCatalog({ mode = "inline", assetUrl = null } = {}) {
       byFile.set(file, null);
       return null;
     }
-    const bytes = readFileSync(file);
-    const hash = createHash("sha256").update(bytes).digest("hex");
-    if (byHash.has(hash)) {
-      const existing = byHash.get(hash);
+    const encoded = encodeImageBytes(file, {
+      quality: webpQuality,
+      encoder: resolvedEncoder,
+      env,
+      spawn,
+      cache: encodeCache,
+    });
+    if (byHash.has(encoded.sha)) {
+      const existing = byHash.get(encoded.sha);
       byFile.set(file, existing);
       return existing;
     }
     const key = `a${nextKey++}`;
-    const mime = IMAGE_TYPES[extname(file).toLowerCase()] ?? "image/png";
-    const src = `data:${mime};base64,${bytes.toString("base64")}`;
+    const src = `data:${encoded.media_type};base64,${encoded.bytes.toString("base64")}`;
     const entry = { key, src };
     inlineMap[key] = src;
-    byHash.set(hash, entry);
+    byHash.set(encoded.sha, entry);
     byFile.set(file, entry);
     return entry;
   };
@@ -214,7 +227,7 @@ function pairwiseBlock(round) {
   const pass1 = p.passes?.[0];
   const pass2 = p.passes?.[1];
   return `<div class="cards">
-<div class="card"><h3>Overall Pairwise Verdict</h3><p>${pill(p.pairwiseVerdict, p.pairwiseVerdict === "candidate" ? "pass" : p.pairwiseVerdict === "champion" ? "fail" : "warn")}${p.orderFlip ? ` ${pill("order flip -> tie", "warn")}` : ""}</p>
+<div class="card"><h3>Overall Pairwise Verdict</h3><p>${pill(p.pairwiseVerdict, p.pairwiseVerdict === "candidate" ? "pass" : p.pairwiseVerdict === "champion" ? "fail" : "warn")}${p.orderFlip ? ` ${pill("order flip -> tie", "warn")}` : ""}${p.shortCircuited ? ` ${pill("pixel-identical (0 calls)", "info")}` : ""}</p>
 <p class="muted">Pass 1 [A=Champion, B=Candidate]: <strong>${escape(p.pass1Winner)}</strong> · Pass 2 [A=Candidate, B=Champion]: <strong>${escape(p.pass2Winner)}</strong></p>
 <p class="muted">Binary Job Checks: <strong>${p.candidatePassed}/${p.totalChecks}</strong> (Champion: ${p.championPassed ?? "–"}/${p.totalChecks})</p></div>
 ${
@@ -381,8 +394,13 @@ export function renderReport({
   assetUrl = null,
   hubBackHref = null,
   status = null,
+  championsOnly = false,
+  webpQuality = REPORT_WEBP_QUALITY,
+  encoder,
+  env = process.env,
+  spawn = Bun.spawnSync,
 }) {
-  const catalog = createAssetCatalog({ mode, assetUrl });
+  const catalog = createAssetCatalog({ mode, assetUrl, webpQuality, encoder, env, spawn });
   const srcFor = (key) => {
     if (!key) return null;
     return mode === "hub" ? key : (catalog.inlineMap[key] ?? null);
@@ -393,8 +411,12 @@ export function renderReport({
   const judged = [...rounds].reverse().find((r) => r.pairwise) ?? null;
   const championRound = champion?.round ? rounds.find((r) => r.round === champion.round) : null;
   const championKey = championRound ? `round-${championRound.round}` : "baseline";
+  const includedRounds = championsOnly
+    ? rounds.filter((r) => Boolean(r.champion?.promoted) || (champion?.round !== null && champion?.round === r.round))
+    : rounds;
+  const omittedRoundsCount = rounds.length - includedRounds.length;
 
-  // Build ordered timeline entries: Baseline, R1..RN, plus optional Preview capture.
+  // Build ordered timeline entries: Baseline, R1..RN (or champion-promoting rounds only), plus optional Preview capture.
   const entries = [
     {
       key: "baseline",
@@ -407,7 +429,7 @@ export function renderReport({
       shots: serializeShots(versions.baseline, catalog),
     },
   ];
-  for (const r of rounds) {
+  for (const r of includedRounds) {
     const key = `round-${r.round}`;
     entries.push({
       key,
@@ -421,7 +443,7 @@ export function renderReport({
       shots: serializeShots(versions[key] ?? versions[r.id], catalog),
     });
   }
-  if (preview?.shots?.length) {
+  if (!championsOnly && preview?.shots?.length) {
     entries.push({
       key: "preview",
       label: "Latest Preview ($0)",
@@ -593,7 +615,7 @@ ${hubBackHref ? `<div class="topbar"><a href="${escape(hubBackHref)}">← All Cl
 <div><dt>Spent</dt><dd>${money(spentUSD)} / ${money(config.budgetUsd.run)}</dd></div>
 </dl>
 
-<h2>Multi-Round Timeline</h2>
+<h2>Multi-Round Timeline${championsOnly ? ` ${pill(`champions-only (${omittedRoundsCount} omitted)`, "info")}` : ""}</h2>
 <div class="timeline-bar" role="tablist" aria-label="Climb rounds">
 ${entries
   .map((entry) => {

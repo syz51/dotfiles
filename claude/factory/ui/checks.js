@@ -106,20 +106,34 @@ async function pageChecks(narrowWidth, minTapPx, proseMinCh, proseMaxCh, samples
     }
 
     if (!SKIP_CLIP_TAGS.has(tag) && own.trim()) {
-      const clipsX = style.overflowX === "hidden" || style.overflowX === "clip" || style.textOverflow === "ellipsis";
+      const clipsX = style.overflowX === "hidden" || style.overflowX === "clip";
+      const isFlexOrGrid =
+        style.display === "flex" ||
+        style.display === "inline-flex" ||
+        style.display === "grid" ||
+        style.display === "inline-grid";
+      const hasEffectiveEllipsis = clipsX && style.textOverflow === "ellipsis" && !isFlexOrGrid;
       const hasTooltip = Boolean(
         el.getAttribute("title")?.trim() ||
         el.closest("[title]")?.getAttribute("title")?.trim() ||
         el.hasAttribute("data-tooltip") ||
         el.getAttribute("aria-describedby"),
       );
-      if (clipsX && !hasTooltip && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1) {
+      // Tooltip exemption applies ONLY when effective ellipsis is active; hard-clipped overflow-x
+      // (including flex/inline-flex/grid containers that neutralize text-overflow: ellipsis) always flags.
+      const exempt = hasEffectiveEllipsis && hasTooltip;
+      if (clipsX && !exempt && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1) {
         clippedText.count++;
         sample(clippedText.samples, {
           selector: describe(el),
           text: short(own),
           scrollWidth: Math.round(el.scrollWidth),
           clientWidth: Math.round(el.clientWidth),
+          reason: hasEffectiveEllipsis
+            ? "ellipsis without tooltip"
+            : isFlexOrGrid
+              ? `hard-clipped (${style.display} disables ellipsis)`
+              : "hard-clipped without ellipsis",
         });
       }
     }

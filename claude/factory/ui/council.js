@@ -6,9 +6,9 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { extname, join } from "node:path";
+import { join } from "node:path";
 import { judge as callJudge } from "../lib/claude.js";
-import { IMAGE_TYPES } from "./config.js";
+import { detectWebpEncoder, encodeImageBytes } from "./webp.js";
 
 // Optional supplementary preferences file — never required, never invalidates a run.
 export const AVOID_FILE = () =>
@@ -66,7 +66,7 @@ export function systemPrompt(config, optionalAvoid = optionalAvoidList(), settle
   return lines.join("\n");
 }
 
-export function pairwiseSchema(config) {
+export function pairwiseSchema(config, { jobChecks = config.jobChecks } = {}) {
   const checkOutcome = {
     type: "object",
     additionalProperties: false,
@@ -88,8 +88,8 @@ export function pairwiseSchema(config) {
       detail: { type: "string" },
     },
   };
-  const checkIdProp = config.jobChecks.length
-    ? { type: "string", enum: config.jobChecks.map((c) => c.id) }
+  const checkIdProp = jobChecks.length
+    ? { type: "string", enum: jobChecks.map((c) => c.id) }
     : { type: "string" };
   return {
     type: "object",
@@ -129,15 +129,151 @@ const shotCaption = (label, shot) => {
   return `Design ${label} · ${shot.title ?? shot.id} · [${shot.id}] · ${kind} · ${describeView(shot)}${stepList}`;
 };
 
-export function encodeImages(versions) {
+export const PAIRWISE_WEBP_QUALITY = 85;
+
+function shotTargetId(shot) {
+  if (shot?.targetId) return shot.targetId;
+  if (shot?.screen) return shot.screen;
+  if (shot?.journey) return shot.journey;
+  const id = String(shot?.id ?? "");
+  const dot = id.indexOf(".");
+  return dot > 0 ? id.slice(0, dot) : id;
+}
+
+function sha256File(file) {
+  if (!file || !existsSync(file)) return null;
+  return createHash("sha256").update(readFileSync(file)).digest("hex");
+}
+
+// SHA-256 compares Champion vs Candidate shot files to identify pixel-identical captures
+// and completely unchanged targetIds (where ALL views of that targetId are byte-identical).
+export function diffVersions(championVersion, candidateVersion) {
+  const champShots = championVersion?.shots ?? [];
+  const candShots = candidateVersion?.shots ?? [];
+  const champMap = new Map();
+  const candMap = new Map();
+  const hashes = new Map();
+  const hashOf = (file) => {
+    if (!file) return null;
+    if (!hashes.has(file)) hashes.set(file, sha256File(file));
+    return hashes.get(file);
+  };
+  for (const shot of champShots) champMap.set(shot.id, { shot, sha: hashOf(shot.file) });
+  for (const shot of candShots) candMap.set(shot.id, { shot, sha: hashOf(shot.file) });
+
+  const allIds = [...new Set([...champMap.keys(), ...candMap.keys()])];
+  const identicalShotIds = new Set();
+  const changedShotIds = new Set();
+  const targetShotIds = new Map();
+
+  for (const id of allIds) {
+    const a = champMap.get(id);
+    const b = candMap.get(id);
+    const shot = b?.shot ?? a?.shot;
+    const tId = shotTargetId(shot);
+    const list = targetShotIds.get(tId) ?? [];
+    list.push(id);
+    targetShotIds.set(tId, list);
+
+    if (a?.sha && b?.sha && a.sha === b.sha) {
+      identicalShotIds.add(id);
+    } else {
+      changedShotIds.add(id);
+    }
+  }
+
+  const unchangedTargetIds = new Set();
+  for (const [tId, ids] of targetShotIds) {
+    if (ids.length > 0 && ids.every((id) => identicalShotIds.has(id))) {
+      unchangedTargetIds.add(tId);
+    }
+  }
+
+  const allIdentical =
+    champShots.length > 0 &&
+    candShots.length === champShots.length &&
+    changedShotIds.size === 0 &&
+    identicalShotIds.size === champShots.length;
+
+  return { identicalShotIds, changedShotIds, unchangedTargetIds, allIdentical, hashes };
+}
+
+function lookupChampionCheck(championJobChecks, id) {
+  if (!championJobChecks) return null;
+  if (championJobChecks instanceof Map) return championJobChecks.get(id) ?? null;
+  return Object.hasOwn(championJobChecks, id) ? championJobChecks[id] : null;
+}
+
+// Plans which shots can be omitted from pairwise judging and which screen-scoped jobChecks
+// can be carried forward deterministically from Champion's known outcomes.
+export function planPairwiseDiff(championVersion, candidateVersion, config, championJobChecks = null) {
+  const diff = diffVersions(championVersion, candidateVersion);
+  const allChecks = config.jobChecks ?? [];
+  if (diff.allIdentical) {
+    const carriedChecks = new Map();
+    for (const def of allChecks) {
+      const prev = lookupChampionCheck(championJobChecks, def.id);
+      carriedChecks.set(def.id, {
+        pass: Boolean(prev?.pass),
+        region: prev?.region ?? "",
+        reason: prev?.reason ?? (prev ? "" : "pixel-identical to Champion (not yet judged)"),
+        fix: prev?.fix ?? "",
+        ...(!prev ? { unjudged: true } : {}),
+      });
+    }
+    return {
+      ...diff,
+      omittedShotIds: new Set(diff.identicalShotIds),
+      activeJobChecks: [],
+      carriedChecks,
+    };
+  }
+
+  const omittedShotIds = new Set(diff.identicalShotIds);
+  const activeJobChecks = [];
+  const carriedChecks = new Map();
+
+  for (const def of allChecks) {
+    const screen = def.screen ?? "all";
+    const isUnchangedScreen =
+      screen !== "all" && (diff.identicalShotIds.has(screen) || diff.unchangedTargetIds.has(screen));
+    const prev = isUnchangedScreen ? lookupChampionCheck(championJobChecks, def.id) : null;
+    if (isUnchangedScreen && prev && typeof prev.pass === "boolean") {
+      carriedChecks.set(def.id, {
+        pass: prev.pass,
+        region: prev.region ?? "",
+        reason: prev.reason ?? "",
+        fix: prev.fix ?? "",
+      });
+    } else {
+      activeJobChecks.push(def);
+      // Any active screen- or target-scoped check needs ALL shots of that screen/target attached
+      // so the judge can inspect every view (e.g. phone + desktop) before passing or failing it.
+      if (screen !== "all") {
+        for (const shot of [...(championVersion?.shots ?? []), ...(candidateVersion?.shots ?? [])]) {
+          if (shot.id === screen || shotTargetId(shot) === screen) {
+            omittedShotIds.delete(shot.id);
+          }
+        }
+      }
+    }
+  }
+
+  return { ...diff, omittedShotIds, activeJobChecks, carriedChecks };
+}
+
+export function encodeImages(versions, { quality = PAIRWISE_WEBP_QUALITY, encoder, env = process.env, spawn = Bun.spawnSync } = {}) {
+  const resolvedEncoder = encoder ?? detectWebpEncoder({ env });
+  const cache = new Map();
   const images = new Map();
   for (const version of versions) {
     for (const shot of version.shots) {
       if (!images.has(shot.file)) {
+        const encoded = encodeImageBytes(shot.file, { quality, encoder: resolvedEncoder, env, spawn, cache });
         images.set(shot.file, {
           type: "base64",
-          media_type: IMAGE_TYPES[extname(shot.file).toLowerCase()] ?? "image/png",
-          data: readFileSync(shot.file).toString("base64"),
+          media_type: encoded.media_type,
+          data: encoded.bytes.toString("base64"),
         });
       }
     }
@@ -158,33 +294,47 @@ export function checkRequestSize(images) {
     throw new JudgeFailedError(`a judge call would carry ${megabytes(total)} of screenshots, over the ${megabytes(MAX_REQUEST_BYTES)} request limit`);
 }
 
-export function buildPairwiseContent(designA, designB, config, images = encodeImages([designA, designB])) {
+export function buildPairwiseContent(
+  designA,
+  designB,
+  config,
+  images = encodeImages([designA, designB]),
+  { omittedShotIds = null, jobChecks = config.jobChecks } = {},
+) {
+  const omitted = omittedShotIds instanceof Set ? omittedShotIds : omittedShotIds ? new Set(omittedShotIds) : new Set();
   const content = [
     {
       type: "text",
       text: [
         "Compare Design A and Design B across the captures below.",
         "Each caption names the design letter, title, identifier in brackets, capture kind (screen or multi-step journey filmstrip), and viewport.",
-        config.jobChecks.length
-          ? `Evaluate all ${config.jobChecks.length} binary job checks for both Design A and Design B, citing the exact element/region and fix for every FAIL.`
+        jobChecks.length
+          ? `Evaluate all ${jobChecks.length} binary job checks for both Design A and Design B, citing the exact element/region and fix for every FAIL.`
           : "No binary job checks are configured; return an empty jobChecks array.",
         'Pick overall winner "A", "B", or "tie", list up to 6 key improvements of the winner (or notable differences on a tie) and up to 6 regressions.',
       ].join(" "),
     },
   ];
   for (const [letter, version] of [["A", designA], ["B", designB]]) {
-    content.push({ type: "text", text: `Design ${letter}: ${version.shots.length} capture${version.shots.length === 1 ? "" : "s"}.` });
-    for (const shot of version.shots) {
+    const visibleShots = omitted.size ? version.shots.filter((shot) => !omitted.has(shot.id)) : version.shots;
+    content.push({ type: "text", text: `Design ${letter}: ${visibleShots.length} capture${visibleShots.length === 1 ? "" : "s"}.` });
+    for (const shot of visibleShots) {
       content.push({ type: "text", text: shotCaption(letter, shot) });
       content.push({ type: "image", source: images.get(shot.file) });
     }
   }
-  if (config.jobChecks.length) {
+  if (omitted.size) {
+    content.push({
+      type: "text",
+      text: `Unchanged captures omitted (pixel-identical between Design A and Design B): ${[...omitted].join(", ")}. Focus your comparison on the changed captures shown above.`,
+    });
+  }
+  if (jobChecks.length) {
     content.push({
       type: "text",
       text: [
         "Binary job checks to evaluate for BOTH Design A and Design B:",
-        ...config.jobChecks.map((c) => `- ${c.id} [${c.screen}]: ${c.assertion}`),
+        ...jobChecks.map((c) => `- ${c.id} [${c.screen}]: ${c.assertion}`),
       ].join("\n"),
     });
   }
@@ -208,12 +358,12 @@ export function councilVersion() {
 export class JudgeOutputError extends Error {}
 export class JudgeFailedError extends Error {}
 
-export function readPairwiseOutput(output, { aKey, bKey }, config) {
+export function readPairwiseOutput(output, { aKey, bKey }, config, { jobChecks = config.jobChecks } = {}) {
   if (!output || typeof output !== "object") throw new JudgeOutputError("output is not an object");
   if (!["A", "B", "tie"].includes(output.winner)) throw new JudgeOutputError(`invalid winner "${output.winner}"`);
   const mappedWinner = output.winner === "A" ? aKey : output.winner === "B" ? bKey : "tie";
 
-  const expectedIds = new Set(config.jobChecks.map((c) => c.id));
+  const expectedIds = new Set(jobChecks.map((c) => c.id));
   const seen = new Set();
   const checks = {};
 
@@ -253,7 +403,7 @@ export function readPairwiseOutput(output, { aKey, bKey }, config) {
 
 // Combines Pass 1 ([A=champion, B=candidate]) and Pass 2 ([A=candidate, B=champion]).
 // Opposite winners across swapped orders = Tie (orderFlip: true).
-export function combineSwappedPasses(pass1, pass2, config) {
+export function combineSwappedPasses(pass1, pass2, config, { carriedChecks = null } = {}) {
   const w1 = pass1.winner;
   const w2 = pass2.winner;
   const orderFlip = (w1 === "candidate" && w2 === "champion") || (w1 === "champion" && w2 === "candidate");
@@ -262,6 +412,23 @@ export function combineSwappedPasses(pass1, pass2, config) {
   else if (w1 === "champion" && w2 === "champion") pairwiseVerdict = "champion";
 
   const jobChecks = config.jobChecks.map((def) => {
+    const carried = carriedChecks?.get?.(def.id) ?? null;
+    if (carried) {
+      const pass = Boolean(carried.pass);
+      return {
+        id: def.id,
+        screen: def.screen,
+        assertion: def.assertion,
+        pass,
+        championPass: pass,
+        candidatePasses: pass ? 2 : 0,
+        championPasses: pass ? 2 : 0,
+        region: carried.region ?? "",
+        reason: carried.reason ?? "",
+        fix: carried.fix ?? "",
+        carriedForward: true,
+      };
+    }
     const c1 = pass1.checks[def.id]?.candidate;
     const c2 = pass2.checks[def.id]?.candidate;
     const ch1 = pass1.checks[def.id]?.champion;
@@ -324,7 +491,17 @@ export function decideRound({ pairwiseVerdict, candidatePassed, championPassed, 
   return { verdict: "tie", pass: false, promoteChampion: false };
 }
 
+function isZeroCostJudgeFailure(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.provider === "antigravity") return true;
+  const msg = String(error.message ?? "");
+  const noEvents = !Array.isArray(error.events) || error.events.length === 0;
+  return noEvents && /\bempty stream\b/i.test(msg);
+}
+
 // Runs the 2-pass order-swapped pairwise A/B evaluation in parallel with 1 retry per pass.
+// SHA-256 compares Champion vs Candidate shots to short-circuit 100% identical rounds ($0 / 0 calls)
+// and omit byte-identical shots from partial diffs while carrying forward unchanged screen-scoped jobChecks.
 export async function runSwappedPairwise({
   judge,
   championVersion,
@@ -336,10 +513,74 @@ export async function runSwappedPairwise({
   call = callJudge,
   avoid = optionalAvoidList(),
   settled = [],
+  shortCircuit = true,
+  championJobChecks = null,
+  webpQuality = PAIRWISE_WEBP_QUALITY,
+  encoder,
+  env = process.env,
+  spawn = Bun.spawnSync,
 }) {
+  const plan = shortCircuit
+    ? planPairwiseDiff(championVersion, candidateVersion, config, championJobChecks)
+    : {
+        identicalShotIds: new Set(),
+        changedShotIds: new Set([...(championVersion?.shots ?? []), ...(candidateVersion?.shots ?? [])].map((s) => s.id)),
+        unchangedTargetIds: new Set(),
+        allIdentical: false,
+        omittedShotIds: new Set(),
+        activeJobChecks: config.jobChecks,
+        carriedChecks: new Map(),
+      };
+
+  if (shortCircuit && plan.allIdentical) {
+    const jobChecks = (config.jobChecks ?? []).map((def) => {
+      const carried = plan.carriedChecks.get(def.id);
+      const pass = Boolean(carried?.pass);
+      return {
+        id: def.id,
+        screen: def.screen,
+        assertion: def.assertion,
+        pass,
+        championPass: pass,
+        candidatePasses: pass ? 2 : 0,
+        championPasses: pass ? 2 : 0,
+        region: carried?.region ?? "",
+        reason: carried?.reason ?? "",
+        fix: carried?.fix ?? "",
+        carriedForward: true,
+        ...(carried?.unjudged ? { unjudged: true } : {}),
+      };
+    });
+    const passedCount = jobChecks.filter((c) => c.pass).length;
+    return {
+      judge: judgeKey(judge),
+      pairwiseVerdict: "tie",
+      orderFlip: false,
+      pass1Winner: "tie",
+      pass2Winner: "tie",
+      shortCircuited: true,
+      identicalShots: [...plan.identicalShotIds],
+      omittedShots: [...plan.omittedShotIds],
+      jobChecks,
+      candidatePassed: passedCount,
+      championPassed: passedCount,
+      totalChecks: config.jobChecks.length,
+      passes: [],
+    };
+  }
+
   const system = systemPrompt(config, avoid, settled);
-  const schema = pairwiseSchema(config);
-  const images = encodeImages([championVersion, candidateVersion]);
+  const schema = pairwiseSchema(config, { jobChecks: plan.activeJobChecks });
+  const filterVersion = (version) =>
+    plan.omittedShotIds.size
+      ? { ...version, shots: version.shots.filter((shot) => !plan.omittedShotIds.has(shot.id)) }
+      : version;
+  const images = encodeImages([filterVersion(championVersion), filterVersion(candidateVersion)], {
+    quality: webpQuality,
+    encoder,
+    env,
+    spawn,
+  });
   checkRequestSize(images);
 
   const specs = [
@@ -356,7 +597,10 @@ export async function runSwappedPairwise({
           `${judgeKey(judge)} pass ${spec.index} failed, and the budget has no room to retry it: ${lastError.message}`,
         );
       }
-      const { content } = buildPairwiseContent(spec.designA, spec.designB, config, images);
+      const { content } = buildPairwiseContent(spec.designA, spec.designB, config, images, {
+        omittedShotIds: plan.omittedShotIds,
+        jobChecks: plan.activeJobChecks,
+      });
       let result;
       running += 1;
       try {
@@ -371,7 +615,13 @@ export async function runSwappedPairwise({
         });
       } catch (error) {
         running -= 1;
-        spend(error.costUSD ?? budgetUsd);
+        const failedCost =
+          typeof error?.costUSD === "number" && Number.isFinite(error.costUSD)
+            ? error.costUSD
+            : isZeroCostJudgeFailure(error)
+              ? 0
+              : budgetUsd;
+        spend(failedCost);
         lastError = error;
         continue;
       }
@@ -381,7 +631,9 @@ export async function runSwappedPairwise({
         return {
           pass: spec.index,
           order: [spec.aKey, spec.bKey],
-          ...readPairwiseOutput(result.output, { aKey: spec.aKey, bKey: spec.bKey }, config),
+          ...readPairwiseOutput(result.output, { aKey: spec.aKey, bKey: spec.bKey }, config, {
+            jobChecks: plan.activeJobChecks,
+          }),
           costUSD: result.costUSD ?? 0,
         };
       } catch (error) {
@@ -398,6 +650,9 @@ export async function runSwappedPairwise({
   const [pass1, pass2] = outcomes.map((item) => item.value);
   return {
     judge: judgeKey(judge),
-    ...combineSwappedPasses(pass1, pass2, config),
+    shortCircuited: false,
+    ...(plan.identicalShotIds.size ? { identicalShots: [...plan.identicalShotIds] } : {}),
+    ...(plan.omittedShotIds.size ? { omittedShots: [...plan.omittedShotIds] } : {}),
+    ...combineSwappedPasses(pass1, pass2, config, { carriedChecks: plan.carriedChecks }),
   };
 }

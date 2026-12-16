@@ -9,7 +9,7 @@ export const PHYSICS_LABELS = {
   unlabeled: "controls without an accessible name",
   targets: "mobile tap targets under 40px",
   missingAlt: "images without alt text",
-  clippedText: "unintended text clipping without tooltip/title",
+  clippedText: "unintended text clipping (hard-clipped or ellipsis without tooltip/title)",
   clippedOverlays: "viewport- or ancestor-clipped modals/popovers",
   overlappingSiblings: "overlapping interactive siblings",
   proseMeasure: "prose measure outside 45-80ch on [data-ui-role=prose]",
@@ -27,7 +27,7 @@ function formatSample(key, sample) {
     case "contrast":
       return `${stepPrefix}${sample.selector ? `${sample.selector} ` : ""}"${sample.text}" ${sample.ratio}:1 (needs ${sample.required}:1)`;
     case "clippedText":
-      return `${stepPrefix}${sample.selector} "${sample.text}" (${sample.scrollWidth}px > ${sample.clientWidth}px)`;
+      return `${stepPrefix}${sample.selector} "${sample.text}" (${sample.scrollWidth}px > ${sample.clientWidth}px${sample.reason ? `; ${sample.reason}` : ""})`;
     case "clippedOverlays":
       return `${stepPrefix}${sample.selector} (${sample.reason}; rect ${sample.rect} in ${sample.viewport})`;
     case "overlappingSiblings":
