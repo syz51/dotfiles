@@ -31,7 +31,7 @@ export function findRun(config, id) {
   return pick ? { ...readJson(join(dir, pick, "run.json")), dir: join(dir, pick) } : null;
 }
 
-export async function openRun(config, { id, fresh = false } = {}) {
+export async function openRun(config, { id, fresh = false, baseline = null, skipBaseline = false } = {}) {
   const key = identity(config);
   const found = fresh && !id ? null : findRun(config, id);
   if (found) {
@@ -39,9 +39,24 @@ export async function openRun(config, { id, fresh = false } = {}) {
       throw new RunError(
         `run ${found.id} was started with a different ui-climb.json, ui-brief.md, or judge version; pass --new-run to start a new run.`,
       );
+    if (baseline) {
+      const requestedSha = await resolveRev(config.rootDir, baseline);
+      if (found.baseline?.sha !== requestedSha) {
+        throw new RunError(
+          `run ${found.id} uses baseline ${found.baseline?.rev ?? "unknown"} (${(found.baseline?.sha ?? "").slice(0, 12)}), which differs from --baseline ${baseline} (${requestedSha.slice(0, 12)}); pass --new-run to start a new run.`,
+        );
+      }
+    }
     return found;
   }
-  const sha = await resolveRev(config.rootDir, config.baseline);
+  const baselineRev = baseline || config.baseline;
+  let sha;
+  try {
+    sha = await resolveRev(config.rootDir, baselineRev);
+  } catch (error) {
+    if (!skipBaseline) throw error;
+    sha = await resolveRev(config.rootDir, "HEAD");
+  }
   const run = {
     version: 2,
     id: stamp(),
@@ -49,7 +64,7 @@ export async function openRun(config, { id, fresh = false } = {}) {
     created: new Date().toISOString(),
     config: config.file,
     brief: config.briefFile,
-    baseline: { rev: config.baseline, sha },
+    baseline: { rev: baselineRev, sha, ...(baseline ? { override: true } : {}) },
     council: councilVersion(),
   };
   const dir = join(runsDir(config), run.id);
@@ -166,8 +181,7 @@ export async function withSource(config, { sha, root }, fn) {
   }
 }
 
-export async function candidateShots(config, run, name, root) {
-  const targets = captureTargets(config);
+export async function candidateShots(config, run, name, root, { targets = captureTargets(config) } = {}) {
   const dir = versionDir(run, name);
   rmSync(dir, { recursive: true, force: true });
   const records = await captureServed(config, root, targets, { dir });

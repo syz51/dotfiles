@@ -1860,6 +1860,12 @@ describe("lean prompt", () => {
     expect(skill).toContain("`--no-auto-revert`");
     expect(skill).toContain("Unrestricted `--structural` rounds on plateau");
     expect(skill).toContain("Hand over the **Champion**, never a regressed round");
+    expect(skill).toContain("--only");
+    expect(skill).toContain("--baseline");
+    expect(skill).toContain("--skip-baseline");
+    expect(skill).toContain("--champions-only");
+    expect(skill).toContain("WebP q=85");
+    expect(skill).toContain("WebP q=82");
     expect(read("claude/factory/ui/ledger.js")).toContain('"physics_defects"');
     expect(read("claude/factory/ui/ledger.js")).toContain('"pairwise_verdict"');
   });

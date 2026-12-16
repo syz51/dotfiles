@@ -27,7 +27,7 @@ function formatSample(key, sample) {
     case "contrast":
       return `${stepPrefix}${sample.selector ? `${sample.selector} ` : ""}"${sample.text}" ${sample.ratio}:1 (needs ${sample.required}:1)`;
     case "clippedText":
-      return `${stepPrefix}${sample.selector} "${sample.text}" (${sample.scrollWidth}px > ${sample.clientWidth}px)`;
+      return `${stepPrefix}${sample.selector} "${sample.text}" (${sample.scrollWidth}px > ${sample.clientWidth}px${sample.reason ? `; ${sample.reason}` : ""})`;
     case "clippedOverlays":
       return `${stepPrefix}${sample.selector} (${sample.reason}; rect ${sample.rect} in ${sample.viewport})`;
     case "overlappingSiblings":

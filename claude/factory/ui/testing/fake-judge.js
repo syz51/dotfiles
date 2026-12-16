@@ -6,6 +6,8 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { PAIRWISE_WEBP_QUALITY } from "../council.js";
+import { encodeWebpSync } from "../webp.js";
 
 const LEAKS = /\b(baseline|candidate|champion|control|round|main|origin|target|threshold|climb|bar|newer version|improved)\b/i;
 const hash = (data) => createHash("sha256").update(data).digest("hex");
@@ -20,9 +22,15 @@ function versionsByHash() {
   const newest = names.find((name) => /^round-/.test(name));
   for (const name of names) {
     for (const file of readdirSync(join(run, name)).filter((item) => item.endsWith(".png"))) {
-      const key = hash(readFileSync(join(run, name, file)).toString("base64"));
+      const fullPath = join(run, name, file);
       const version = name === "baseline" ? "baseline" : name === newest || name.startsWith("preview-") ? "candidate" : "champion";
-      if (!map.has(key)) map.set(key, version);
+      const pngKey = hash(readFileSync(fullPath).toString("base64"));
+      if (!map.has(pngKey)) map.set(pngKey, version);
+      const webpBytes = encodeWebpSync(fullPath, { quality: PAIRWISE_WEBP_QUALITY });
+      if (webpBytes) {
+        const webpKey = hash(webpBytes.toString("base64"));
+        if (!map.has(webpKey)) map.set(webpKey, version);
+      }
     }
   }
   return map;

@@ -7,18 +7,21 @@ description: Hill-climb a web UI with UI Hill-Climb v2, combining a $0 Playwrigh
 
 UI Hill-Climb v2 improves a web UI in fast, grounded rounds with four clean layers:
 
-1. **Layer 1 — `$0` Playwright UX Physics Floor (`checks.js` v2):** WCAG AA contrast, accessible names, image alt text, horizontal overflow, console/page/network errors, unintended text clipping without tooltip/title, viewport- or ancestor-clipped modals/popovers, overlapping interactive siblings, prose measure (`45–80ch` on `[data-ui-role="prose"]`), `CLS == 0` via `PerformanceObserver`, scroll-anchor stability across journey steps, keyboard Tab focus-ring & `Esc` focus-restore probe, and `>= 40px` mobile tap targets. **Zero LLM judge calls run while deterministic checks or UX physics defects > 0.**
-2. **Layer 2 — Scripted Multi-Step Journeys (`journeys[]`) + Screens (`screens[]`):** Captures interactive multi-step flows (before -> mid -> after) in a single browser session with per-step DOM physics telemetry composited into a labeled filmstrip PNG, alongside single-shot screens. No external marketing URL references or degraded-control calibration.
-3. **Layer 3 — Binary Screen-Job Checks + 2-Pass Swapped Pairwise A/B (`council.js` v2):** Evaluates per-project binary (`PASS`/`FAIL`) `jobChecks[]` (requiring concrete element/region citations and actionable fixes on every `FAIL`) plus a blind 2-pass order-swapped pairwise A/B (`Pass 1: [Champion, Candidate]`, `Pass 2: [Candidate, Champion]`, order flip = **Tie**) using Gemini 4 Neon (`--effort high`), anchored strictly to the project's `ui-brief.md`.
-4. **Layer 4 — `decision.tsv`, Champion & Live Multi-Round HTML Observatory:** Logs every round to `decision.tsv` (`id, hypothesis, commit, physics_defects, job_checks_passed, pairwise_verdict, verdict, note`), promotes winners to Champion, auto-reverts committed regressions to Champion while keeping `ui-climb.json` and `ui-brief.md`, supports unrestricted `--structural` rounds, and automatically refreshes a deduplicated multi-round HTML Observatory (`hub/runs/<project>/<run-id>/report.html` + `run-manifest.json` + top-level `hub/index.html`) after every `ui capture` and `ui round` (plus standalone single-file `ui report --out`).
+1. **Layer 1 — `$0` Playwright UX Physics Floor (`checks.js` v2):** WCAG AA contrast, accessible names, image alt text, horizontal overflow, console/page/network errors, unintended text clipping (flags hard-clipped `overflow-x: hidden|clip` lacking effective ellipsis — including `flex`/`inline-flex`/`grid` containers — even with `title`/tooltip; tooltip exemption applies only when effective ellipsis is active), viewport- or ancestor-clipped modals/popovers, overlapping interactive siblings, prose measure (`45–80ch` on `[data-ui-role="prose"]`), `CLS == 0` via `PerformanceObserver`, scroll-anchor stability across journey steps, keyboard Tab focus-ring & `Esc` focus-restore probe, and `>= 40px` mobile tap targets. **Zero LLM judge calls run while deterministic checks or UX physics defects > 0.**
+2. **Layer 2 — Scripted Multi-Step Journeys (`journeys[]`) + Screens (`screens[]`):** Captures interactive multi-step flows (before -> mid -> after) in a single browser session with per-step DOM physics telemetry composited into a labeled filmstrip PNG, alongside single-shot screens (viewports up to `3840×2160`, including `2560×1440` QHD). No external marketing URL references or degraded-control calibration.
+3. **Layer 3 — Binary Screen-Job Checks + 2-Pass Swapped Pairwise A/B (`council.js` v2):** Evaluates per-project binary (`PASS`/`FAIL`) `jobChecks[]` (requiring concrete element/region citations and actionable fixes on every `FAIL`) plus a blind 2-pass order-swapped pairwise A/B (`Pass 1: [Champion, Candidate]`, `Pass 2: [Candidate, Champion]`, order flip = **Tie**) using Gemini 4 Neon (`--effort high`), anchored strictly to the project's `ui-brief.md`. SHA-256 compares Champion vs Candidate captures to short-circuit 100% pixel-identical rounds to `tie` with 0 judge calls, omit byte-identical captures from partial diffs while carrying forward unchanged screen-scoped Champion `jobChecks[]`, and encode pairwise attachments as WebP q=85 (transparent PNG fallback).
+4. **Layer 4 — `decision.tsv`, Champion & Live Multi-Round HTML Observatory:** Logs every round to `decision.tsv` (`id, hypothesis, commit, physics_defects, job_checks_passed, pairwise_verdict, verdict, note`), promotes winners to Champion, auto-reverts committed regressions to Champion while keeping `ui-climb.json` and `ui-brief.md`, supports unrestricted `--structural` rounds, and automatically refreshes a deduplicated multi-round HTML Observatory (`hub/runs/<project>/<run-id>/report.html` + `run-manifest.json` + top-level `hub/index.html`) after every `ui capture` and `ui round` (plus standalone single-file `ui report --out` with WebP q=82 embedding and `--champions-only`).
 
 ```sh
 UI="bun ~/.config/claude/factory/cli.js ui"   # every subcommand takes --config PATH (default ui-climb.json)
-$UI capture [--checks]            # $0 screenshots + journey filmstrips + UX physics floor + refresh Observatory
-$UI round [-m "<hypothesis>"]     # Layer 1 physics floor -> Layer 3 jobChecks + swapped A/B -> decision.tsv + Observatory
+$UI capture [--checks] [--only <id[,id...]>] [--baseline <ref>] [--skip-baseline]
+                                  # $0 screenshots + journey filmstrips + UX physics floor + refresh Observatory
+$UI round [-m "<hypothesis>"] [--baseline <ref>]
+                                  # Layer 1 physics floor -> Layer 3 jobChecks + swapped A/B -> decision.tsv + Observatory
 $UI verify-judge                  # optional quick judge schema & swap-symmetry sanity check
 $UI status                        # Champion, decision.tsv table, spending, plateau & --structural guidance
-$UI report [--out report.html]    # standalone self-contained HTML multi-round comparison report
+$UI report [--out report.html] [--champions-only]
+                                  # standalone self-contained HTML multi-round comparison report (WebP q=82)
 $UI publish-tsv --project <name> --run <id> --kind eval|bench --tsv <path> [--title <title>]
                                   # publish kb-eval / kb-bench decision.tsv trend charts into the same hub
 bun ~/.config/claude/factory/cli.js climb-publish [--config ui-climb.json | --tsv <path> | --sync-only]
@@ -75,6 +78,7 @@ Write two files in the project (commit them before Round 1):
 ```
 
 - Run on deterministic fixtures (never live/flaky data). Mark reading panes with `data-ui-role="prose"` so Layer 1 enforces `45–80ch` prose measure, and scrollable panes with `data-ui-scroll-anchor` so Layer 1 tracks cross-step scroll stability.
+- Keep `"baseline": "origin/main"` in tracked `ui-climb.json` (never pin a raw 40-char commit SHA, which becomes dangling after squash-merge). When comparing against a branch fixture commit, pass `--baseline <ref>` to `ui capture` or `ui round` (stored in `run.json` only); during fixture-refresh PRs adding new routes, pass `--skip-baseline` on `ui capture`.
 - Run `$UI capture` and inspect the captured PNGs and journey filmstrips before Round 1 to verify every screen and step renders the intended state and theme.
 - Run `$UI verify-judge` only if you want an optional quick sanity check on the judge's JSON output and swap symmetry; rounds do not require prior calibration.
 
@@ -86,14 +90,14 @@ Before spending any LLM judge call, drive Layer 1 defects to **0**:
 2. Fix every reported defect using the exact offending selectors/samples printed:
    - Project `checks` (`typecheck`, tests, build) passing and zero console/page/network errors.
    - WCAG AA text contrast (`4.5:1` normal, `3:1` large), accessible names on all controls, `alt` on all images, zero horizontal overflow.
-   - Zero unintended text clipping (`scrollWidth > clientWidth` without tooltip/`title`/`aria-describedby`).
+   - Zero unintended text clipping (flags hard-clipped `overflow-x: hidden|clip` without effective ellipsis — including `flex`/`inline-flex`/`grid` — even with `title`/tooltip; tooltip exemption applies only when effective ellipsis is active).
    - Zero viewport- or ancestor-clipped modals/popovers (`dialog[open]`, `[role=dialog]`, `[role=menu]`, `[popover]:popover-open`, `[data-ui-role=modal|popover]`).
    - Zero overlapping interactive siblings.
    - Prose measure within `45–80ch` on `[data-ui-role="prose"]` (desktop) and `<= 80ch` on narrow viewports.
    - `CLS == 0` via `PerformanceObserver` and zero unexpected scroll-anchor jumps across journey steps.
    - Visible keyboard focus ring on `Tab` and clean overlay dismiss + focus restore on `Escape`.
    - Mobile tap targets `>= 40px` on viewports narrower than `600px`.
-3. Re-run `$UI capture --checks` until `physics_defects = 0`, then commit.
+3. For rapid inner-loop fixes on one or a few targets, run `$UI capture --only <id[,id...]>` (matches `targetId` or `<id>.<view>`) to verify Layer 1 in seconds without touching full-run baseline or Champion state. Then re-run full `$UI capture --checks` until `physics_defects = 0`, and commit.
 
 ## Phase 2 — Binary Job Checks + Swapped Pairwise Polish
 
@@ -123,8 +127,8 @@ Rules:
 Hand over the **Champion**, never a regressed round:
 
 1. Run `$UI status` and confirm HEAD matches the Champion. If HEAD differs, run the restore command printed by `$UI status`. If Champion is still baseline (no round promoted), record that in a task note and open no PR.
-2. Generate the self-contained HTML filmstrip comparison report:
-   `$UI report --out <file>`
+2. Generate the self-contained HTML filmstrip comparison report (embeds WebP q=82 with PNG fallback; pass `--champions-only` to include only Baseline + Champion-promoting rounds and omit `physics_fail`/`revert` clutter):
+   `$UI report --out <file> [--champions-only]`
    - In Antigravity / T3 Code, render it inline with `html_preview` and `html_render` (or link the file path if it exceeds the inline limit).
    - In Claude Code, publish it as a private Artifact: load that tool with ToolSearch `select:Artifact`, attaching the file's path only when ToolSearch cannot load it.
 3. Push the branch and open a PR held as a draft as the `full-stop` skill says, so nothing merges it before the owner answers. Include the Champion round, final `score:` line, `decision.tsv` table from `$UI status`, summary of design changes, and the report link.

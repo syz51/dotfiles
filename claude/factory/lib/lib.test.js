@@ -839,7 +839,21 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
 
     // judge() under useAntigravity() also fails closed if init exposes a non-structured tool
     setEnv({ FAKE_AGY_TOOLS: JSON.stringify(["Bash"]) });
-    await expect(judge({ prompt: "grade", schema, model: "gemini-4-neon" })).rejects.toBeInstanceOf(ClaudeCallError);
+    const exposedErr = await judge({ prompt: "grade", schema, model: "gemini-4-neon" }).catch((e) => e);
+    expect(exposedErr).toBeInstanceOf(ClaudeCallError);
+    expect(exposedErr.costUSD).toBe(0);
+    expect(exposedErr.provider).toBe("antigravity");
+
+    // Failed $0 Antigravity judge call exiting 1 with empty stream records costUSD: 0 (never null -> phantom budgetUsd)
+    const emptyAgy = join(scratch, "empty-agy-run");
+    writeFileSync(emptyAgy, "#!/bin/sh\necho 'transient error' >&2\nexit 1\n");
+    chmodSync(emptyAgy, 0o755);
+    setEnv({ CLAUDE_FACTORY_AGY_BIN: emptyAgy });
+    const emptyErr = await judge({ prompt: "grade", schema, model: "gemini-4-neon", budgetUsd: 3 }).catch((e) => e);
+    expect(emptyErr).toBeInstanceOf(ClaudeCallError);
+    expect(emptyErr.message).toContain("Empty stream");
+    expect(emptyErr.costUSD).toBe(0);
+    expect(emptyErr.provider).toBe("antigravity");
   }, RUNNER_TIMEOUT);
 });
 
