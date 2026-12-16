@@ -75,8 +75,12 @@ class FixtureTest(ScratchTest):
         self.cache = self.root / 'cache' / 'shell-cache'
         self.mode = self.root / 'mode'
         self.mode.write_text('good')
+        agent_vars = {
+            'CLAUDECODE', 'ANTIGRAVITY_AGENT', 'CODEX_THREAD_ID',
+            'CODEX_SANDBOX', 'T3CODE_THREAD_ID',
+        }
         for name in list(self.env):
-            if name.startswith('ATUIN_') or name == 'CLAUDECODE':
+            if name.startswith('ATUIN_') or name in agent_vars:
                 del self.env[name]
         self.env.update(PATH=f'{self.bin}:/usr/bin:/bin',
                         XDG_CACHE_HOME=str(self.cache.parent),
@@ -388,6 +392,18 @@ eval 'g() { print -r -- helper; }; g' || print alias-blocked
         self.assertIn('\naborted\nalias-blocked\n', terminal)
         agent = self.zsh(script, ROOT / 'interactive.zsh', CLAUDECODE='1').stdout
         self.assertIn('equals:off g:0 gg:0 left:0\n====\nafter\nhelper\n', agent)
+
+    def test_agent_shells_skip_atuin_init(self):
+        for var in (
+            'CLAUDECODE', 'ANTIGRAVITY_AGENT', 'CODEX_THREAD_ID',
+            'CODEX_SANDBOX', 'T3CODE_THREAD_ID',
+        ):
+            with self.subTest(var=var):
+                output = self.load(**{var: '1'})
+                self.assertIn('atuin: ', output)
+                self.assertEqual(self.calls('atuin'), 0)
+        self.assertIn('atuin:bound comments:on', self.load())
+        self.assertEqual(self.calls('atuin'), 1)
 
     def test_duplicate_path_entries_keep_first_occurrence(self):
         path = f'{self.bin}:/usr/bin:{self.bin}:/bin:/usr/bin'
