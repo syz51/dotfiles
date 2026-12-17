@@ -61,6 +61,7 @@ test.skipIf(!macOS || skimRunning())("allows a rebuild while Skim is not running
 
 test("detects Skim by its real bundle identifier", () => {
   expect(readFileSync(script, "utf8")).toContain(`"${bundleId}"`);
+  if (!macOS) return;
   const plist = "/Applications/Skim.app/Contents/Info.plist";
   const result = Bun.spawnSync(["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleIdentifier", plist]);
   if (result.exitCode === 0) expect(result.stdout.toString().trim()).toBe(bundleId);

@@ -123,7 +123,7 @@ if (process.env.FAKE_LINGER) {
   const scripts = {
     late: `sleep 2; ${write}; sleep 0.3`,
     stuck: `while [ "$(date +%s)" -lt ${stuckEnd} ]; do ${write}; sleep 0.2; done`,
-    busy: `for loop in 1 2 3 4 5 6 7 8; do (while [ "$(date +%s)" -lt ${busyEnd} ]; do (for i in 1 2 3 4 5 6 7 8 9 10; do ${write}; done); done) & done; sleep ${ttlSeconds}; kill -KILL -- -$$`,
+    busy: `for loop in 1 2 3 4 5 6 7 8; do (while [ "$(date +%s)" -lt ${busyEnd} ]; do (for i in 1 2 3 4 5 6 7 8 9 10; do ${write}; done); done) & done; sleep ${ttlSeconds}; kill -9 -$$`,
   };
   const script = scripts[process.env.FAKE_LINGER];
   if (!script) throw new Error(`Unknown FAKE_LINGER mode: ${process.env.FAKE_LINGER}`);

@@ -6,11 +6,16 @@
 # .cargo/config.toml or a CARGO_PROFILE_DEV_DEBUG variable overrides it again.
 
 [profile.dev]
-# Files and line numbers for panics and backtraces, without the variable and type
-# information a debugger needs. For a debugging session, full debug info everywhere:
+# Skip debug info on dev and test builds so Cargo emits -C strip=debuginfo instead of
+# macOS's default -C split-debuginfo=unpacked, avoiding unpacked .rcgu.o files in
+# target/debug/deps/ and Kache's dsymutil .dSYM bundles on every linked binary. Panic
+# file:line locations and RUST_BACKTRACE=1 function names stay intact. Leave
+# split-debuginfo unset so re-enabling debug info restores Cargo's default unpacked
+# DWARF automatically. For a debugging session, full debug info everywhere:
 #   cargo build --config profile.dev.debug=true --config 'profile.dev.package."*".debug=true'
-debug = "line-tables-only"
+debug = false
 
 [profile.dev.package."*"]
-# Dependencies, which agents do not step through, keep no debug information.
+# Dependencies, which agents do not step through, keep no debug information even when
+# CARGO_PROFILE_DEV_DEBUG=true is set for workspace crates.
 debug = false

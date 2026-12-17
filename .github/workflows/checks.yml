@@ -12,13 +12,21 @@ permissions:
 jobs:
   tests:
     name: Portable tests
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Ensure zsh is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x /bin/zsh ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zsh
+          fi
       # setup-bun caches Bun with actions/cache, keyed by its download URL, which holds
       # the version, OS and architecture, and downloads only on a miss. As for gitleaks,
       # a slow cache service gives up after one minute, and the step timeout bounds a
@@ -44,13 +52,13 @@ jobs:
         run: |
           set -euo pipefail
           case "$(uname -m)" in
-            arm64)
-              archive=gitleaks_8.30.1_darwin_arm64.tar.gz
-              checksum=b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5
-              ;;
             x86_64)
-              archive=gitleaks_8.30.1_darwin_x64.tar.gz
-              checksum=dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709
+              archive=gitleaks_8.30.1_linux_x64.tar.gz
+              checksum=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+              ;;
+            aarch64|arm64)
+              archive=gitleaks_8.30.1_linux_arm64.tar.gz
+              checksum=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
               ;;
             *) echo "Unsupported runner architecture" >&2; exit 1 ;;
           esac
@@ -114,7 +122,8 @@ jobs:
           GITLEAKS: ${{ steps.gitleaks.outputs.bin }}/gitleaks
         run: |
           set -euo pipefail
-          scratch=$(mktemp -d "${TMPDIR%/}/dotfiles-checks.XXXXXX")
+          tmp_base="${TMPDIR:-/tmp}"
+          scratch=$(mktemp -d "${tmp_base%/}/dotfiles-checks.XXXXXX")
           trap 'rm -rf "$scratch"' EXIT
           export TMPDIR="$scratch"
           export PYTHONDONTWRITEBYTECODE=1

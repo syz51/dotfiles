@@ -1162,6 +1162,9 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
       return r;
     };
     expect((await git("init", "-b", "main")).code).toBe(0);
+    expect((await git("config", "user.name", "t")).code).toBe(0);
+    expect((await git("config", "user.email", "t@example.invalid")).code).toBe(0);
+    expect((await git("config", "commit.gpgsign", "false")).code).toBe(0);
     writeFileSync(join(tmpRepo, "app.txt"), "champion\n");
     expect((await git("add", "app.txt")).code).toBe(0);
     expect((await git("commit", "-m", "champ")).code).toBe(0);

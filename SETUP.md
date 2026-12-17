@@ -1179,26 +1179,33 @@ ln -s ~/.config/cargo/config.toml ~/.cargo/config.toml
 If `~/.cargo/config.toml` already exists, move its settings into `cargo/config.toml`
 first. The settings are:
 
-- `profile.dev.debug = "line-tables-only"`: panics and backtraces keep files and line
-  numbers, but a debugger cannot show variables. For a debugging session with full
-  debug information, dependencies included, run
+- `profile.dev.debug = false`: skips DWARF debug info on dev and test builds so Cargo
+  emits `-C strip=debuginfo` instead of macOS's default `-C split-debuginfo=unpacked`,
+  avoiding unpacked `.rcgu.o` files in `target/debug/deps/` and Kache's `dsymutil`
+  `.dSYM` bundles on every linked binary (which otherwise add >100 MiB per integration
+  test binary and pin zero-hit checkout-scoped blobs in Kache's store). Panic messages
+  still report `file:line` and `RUST_BACKTRACE=1` still prints demangled Rust function
+  names. `split-debuginfo` is left unset so re-enabling debug info automatically restores
+  Cargo's default unpacked DWARF. For a debugging session with full debug information,
+  dependencies included, run
   `cargo build --config profile.dev.debug=true --config 'profile.dev.package."*".debug=true'`.
   `CARGO_PROFILE_DEV_DEBUG=true` alone covers only the workspace's own crates, since no
   variable can name the `"*"` package.
-- `profile.dev.package."*".debug = false`: dependencies keep no debug information.
+- `profile.dev.package."*".debug = false`: dependencies keep no debug information even
+  when `CARGO_PROFILE_DEV_DEBUG=true` is set for workspace crates.
 
 They override the same settings in a project's `Cargo.toml`. A project's own
 `.cargo/config.toml` and `CARGO_PROFILE_*` variables override them again. Release
 builds keep each project's settings.
 
-Measured on agent-board's `cargo test --workspace --no-run` (CPU seconds, on a busy
+Measured earlier on agent-board's `cargo test --workspace --no-run` (CPU seconds, on a busy
 machine):
 
 | Settings | Size, then after two edits | Full build | Rebuild after an edit |
 | --- | --- | --- | --- |
 | Cargo defaults | 2.8 GB, 3.2 GB | 316 s | 13.5 s |
-| These settings | 2.0 GB, 2.3 GB | 266 s | 14 s |
-| These settings without incremental compilation | 1.3 GB, 1.3 GB | 241 s | 54 s |
+| `debug = "line-tables-only"`, deps off | 2.0 GB, 2.3 GB | 266 s | 14 s |
+| Same, without incremental compilation | 1.3 GB, 1.3 GB | 241 s | 54 s |
 
 Incremental compilation stays on. Turning it off saves another 1 GB a worktree but
 makes each edit-and-test loop about four times slower. The disk space alert's sweep
