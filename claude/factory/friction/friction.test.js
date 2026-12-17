@@ -91,8 +91,10 @@ if (!args.includes("--agent") && !process.env.CLAUDE_CODE_SESSION_ID) { console.
 const count = readFileSync(process.env.FAKE_BOARD_LOG, "utf8").trim().split("\\n").filter((line) => JSON.parse(line).includes("feedback")).length;
 console.log(JSON.stringify({ task: { id: "board-feedback-" + count, board: "board-feedback", title: "t", status: "open" }, duplicate: false, reports: 1 }));
 `);
+  const launchctl = script(join(scratch, "launchctl"), "#!/bin/sh\nexit 1\n");
   setEnv({
     CLAUDE_FACTORY_STATE: join(scratch, "state"), CLAUDE_FACTORY_BIN: FAKE_CLAUDE, CLAUDE_FACTORY_BOARD: board,
+    CLAUDE_FACTORY_LAUNCH_AGENTS: join(scratch, "LaunchAgents"), CLAUDE_FACTORY_LAUNCHCTL: launchctl,
     FAKE_CLAUDE_LOG: join(scratch, "claude.jsonl"), FAKE_BOARD_LOG: join(scratch, "board.jsonl"), FAKE_CLAUDE_MODE: "structured",
     FAKE_CLAUDE_COST: "0.01", FAKE_BOARD_FAIL: undefined, FAKE_BOARD_OLD: undefined, FAKE_BOARD_TASKS: undefined, FAKE_BOARD_TASKS_FILE: undefined, FAKE_BOARD_LS_FAIL: undefined, FAKE_BOARD_NO_LIVE: undefined, FAKE_BOARD_IGNORE_OPEN: undefined,
     FAKE_CLAUDE_OUTPUT: JSON.stringify({ findings: [{ about: "board", activity: "build", title: "Claims are refused for a task the agent owns", detail: "The agent retried the claim twice.", error: "claim refused: owned by\nanother agent" }] }),
