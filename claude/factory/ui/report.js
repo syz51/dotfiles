@@ -289,13 +289,31 @@ function serializeShots(shots, catalog) {
   });
 }
 
-function renderJourneyStepsHtml(label, shot, srcFor) {
+function renderZoomTrigger({ src, alt, kind, shotId, side, label, title, meta = "", stepIdx = null, lazy = true }) {
+  const attrs = [
+    `type="button"`,
+    `class="zoom-trigger"`,
+    `aria-label="${escape(`Inspect image: ${alt}`)}"`,
+    `data-lb-kind="${escape(kind)}"`,
+    `data-lb-shot-id="${escape(shotId)}"`,
+    `data-lb-side="${escape(side)}"`,
+    `data-lb-label="${escape(label)}"`,
+    `data-lb-title="${escape(title)}"`,
+  ];
+  if (meta) attrs.push(`data-lb-meta="${escape(meta)}"`);
+  if (stepIdx !== null && stepIdx !== undefined) attrs.push(`data-lb-step-idx="${escape(stepIdx)}"`);
+  return `<button ${attrs.join(" ")}><img src="${escape(src)}" alt="${escape(alt)}"${lazy ? ' loading="lazy"' : ""}></button>`;
+}
+
+function renderJourneyStepsHtml(label, shot, srcFor, side) {
   if (!shot?.steps?.length) return "";
-  return `<details class="steps"><summary>${escape(label)} step frames (${shot.steps.length}) &amp; DOM telemetry</summary>
+  return `<details class="steps" data-steps-side="${escape(side)}"><summary>${escape(label)} step frames (${shot.steps.length}) &amp; DOM telemetry</summary>
 <div class="step-grid">${shot.steps
     .map((step, idx) => {
       const src = srcFor(step.assetKey);
-      return `<figure>${src ? `<img src="${escape(src)}" alt="${escape(`${label} step ${idx + 1}: ${step.label}`)}" loading="lazy">` : `<p class="muted">missing</p>`}
+      const alt = `${label} step ${idx + 1}: ${step.label}`;
+      const title = `${shot.id} · Step ${idx + 1}: ${step.label}`;
+      return `<figure>${src ? renderZoomTrigger({ src, alt, kind: "step", shotId: shot.id, side, label, title, meta: step.telemetry, stepIdx: idx }) : `<p class="muted">missing</p>`}
 <figcaption><strong>${idx + 1}. ${escape(step.label)}</strong><br><span class="muted">${escape(step.telemetry)}</span></figcaption></figure>`;
     })
     .join("\n")}</div></details>`;
@@ -314,13 +332,13 @@ function renderComparisonHtml({ refLabel, targetLabel, targetShots, refShots, sr
       const candImg = srcFor(candShot?.assetKey);
       const isJourney = (candShot?.kind ?? baseShot?.kind) === "journey";
       const view = candShot?.view ?? baseShot?.view ?? "";
-      return `<section class="shot" data-view="${escape(view)}">
+      return `<section class="shot" data-view="${escape(view)}" data-shot-id="${escape(item.id)}">
 <div class="shot-head"><h3><code>${escape(item.id)}</code> ${pill(isJourney ? "journey filmstrip" : "screen")}${view ? ` ${pill(view)}` : ""}</h3></div>
 <div class="${isJourney ? "stack" : "pair"}">
-<figure>${baseImg ? `<img src="${escape(baseImg)}" alt="${escape(`${refLabel}: ${item.id}`)}" loading="lazy">` : `<p class="muted">${escape(baseShot?.error ?? "missing")}</p>`}<figcaption>${escape(refLabel)}</figcaption></figure>
-<figure>${candImg ? `<img src="${escape(candImg)}" alt="${escape(`${targetLabel}: ${item.id}`)}" loading="lazy">` : `<p class="muted">${escape(candShot?.error ?? "missing")}</p>`}<figcaption>${escape(targetLabel)}</figcaption></figure>
+<figure>${baseImg ? renderZoomTrigger({ src: baseImg, alt: `${refLabel}: ${item.id}`, kind: "shot", shotId: item.id, side: "before", label: refLabel, title: item.id }) : `<p class="muted">${escape(baseShot?.error ?? "missing")}</p>`}<figcaption>${escape(refLabel)}</figcaption></figure>
+<figure>${candImg ? renderZoomTrigger({ src: candImg, alt: `${targetLabel}: ${item.id}`, kind: "shot", shotId: item.id, side: "after", label: targetLabel, title: item.id }) : `<p class="muted">${escape(candShot?.error ?? "missing")}</p>`}<figcaption>${escape(targetLabel)}</figcaption></figure>
 </div>
-${isJourney ? renderJourneyStepsHtml(refLabel, baseShot, srcFor) + renderJourneyStepsHtml(targetLabel, candShot, srcFor) : ""}
+${isJourney ? renderJourneyStepsHtml(refLabel, baseShot, srcFor, "before") + renderJourneyStepsHtml(targetLabel, candShot, srcFor, "after") : ""}
 </section>`;
     })
     .join("\n");
@@ -502,6 +520,7 @@ export function renderReport({
   --accent: #1d4ed8; --accent-bg: #dbeafe;
   --good: #166534; --good-bg: #dcfce7; --bad: #991b1b; --bad-bg: #fee2e2; --warn: #92400e; --warn-bg: #fef3c7;
   --info: #1e40af; --info-bg: #dbeafe;
+  --lb-backdrop: rgba(15, 23, 42, 0.84); --lb-img-border: rgba(255, 255, 255, 0.22);
   --radius: 8px; --gap: 16px;
 }
 @media (prefers-color-scheme: dark) {
@@ -511,6 +530,7 @@ export function renderReport({
     --accent: #60a5fa; --accent-bg: #172554;
     --good: #86efac; --good-bg: #143622; --bad: #fca5a5; --bad-bg: #441b1b; --warn: #fcd34d; --warn-bg: #3b2d10;
     --info: #93c5fd; --info-bg: #172554;
+    --lb-backdrop: rgba(8, 8, 12, 0.92); --lb-img-border: rgba(255, 255, 255, 0.16);
   }
 }
 * { box-sizing: border-box; }
@@ -587,6 +607,32 @@ th { font-weight: 600; font-size: 13px; }
 .toggle-frame img { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: var(--radius); }
 figure { margin: 0; }
 figure img { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: var(--radius); }
+.zoom-trigger { appearance: none; display: block; width: 100%; padding: 0; margin: 0; border: 0; background: transparent; cursor: zoom-in; border-radius: var(--radius); text-align: left; position: relative; }
+.zoom-trigger img { cursor: zoom-in; transition: border-color .12s, box-shadow .12s; }
+.zoom-trigger:hover img { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent); }
+.zoom-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.lb-backdrop { position: fixed; inset: 0; z-index: 9999; display: flex; flex-direction: column; background: var(--lb-backdrop); color: var(--text); outline: none; }
+.lb-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 14px; background: var(--surface); border-bottom: 1px solid var(--border); z-index: 2; }
+.lb-title-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.lb-title { font: 600 14px/1.3 ui-monospace, "SF Mono", Menlo, monospace; color: var(--text); overflow-wrap: anywhere; }
+.lb-counter { font: 600 12px/1.2 system-ui, sans-serif; color: var(--muted); font-variant-numeric: tabular-nums; }
+.lb-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.lb-group { display: inline-flex; align-items: center; gap: 4px; padding-right: 6px; border-right: 1px solid var(--border); }
+.lb-group:last-child { padding-right: 0; border-right: 0; }
+.lb-btn { appearance: none; padding: 5px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--raised); color: var(--text); font: 600 12px/1.2 system-ui, sans-serif; cursor: pointer; min-width: 28px; min-height: 28px; display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
+.lb-btn:hover:not(:disabled) { border-color: var(--accent); }
+.lb-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.lb-btn.active { background: var(--accent); color: #ffffff; border-color: var(--accent); }
+.lb-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+.lb-zoom-readout { min-width: 48px; text-align: center; font: 600 12px/1.2 ui-monospace, "SF Mono", Menlo, monospace; color: var(--text); font-variant-numeric: tabular-nums; }
+.lb-stage { flex: 1; position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; user-select: none; touch-action: none; cursor: default; }
+.lb-stage.is-pannable { cursor: grab; }
+.lb-stage.is-dragging { cursor: grabbing; }
+.lb-img { display: block; max-width: none; max-height: none; flex-shrink: 0; transform-origin: center center; border: 1px solid var(--lb-img-border); border-radius: 4px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45); will-change: transform; -webkit-user-drag: none; user-select: none; }
+.lb-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 7px 14px; background: var(--surface); border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); z-index: 2; }
+.lb-meta { font-variant-numeric: tabular-nums; }
+.lb-hints { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.lb-hints kbd { font: 600 11px/1.2 ui-monospace, "SF Mono", Menlo, monospace; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); background: var(--raised); color: var(--text); }
 figcaption { color: var(--muted); font-size: 13px; margin-top: 6px; }
 details.steps { margin-top: 10px; background: var(--raised); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; }
 details.steps summary { cursor: pointer; font-size: 13px; font-weight: 600; }
@@ -661,6 +707,49 @@ ${renderComparisonHtml({ refLabel: "Baseline (main)", targetLabel, targetShots: 
 <h2>Decision Ledger (decision.tsv)</h2>
 ${decisionTable(decisions, champion?.round ?? null)}
 </main>
+<div id="lightbox" class="lb-backdrop" role="dialog" aria-modal="true" aria-labelledby="lb-title" tabindex="-1" hidden>
+  <div class="lb-toolbar">
+    <div class="lb-title-group">
+      <span id="lb-title" class="lb-title"></span>
+      <span id="lb-side-badge" class="pill info"></span>
+      <span id="lb-counter" class="lb-counter"></span>
+    </div>
+    <div class="lb-controls">
+      <div class="lb-group" role="group" aria-label="Before and After comparison">
+        <button type="button" class="lb-btn" data-lb-side-btn="before" aria-pressed="false" title="Show Before (B)">Before</button>
+        <button type="button" class="lb-btn" data-lb-side-btn="after" aria-pressed="false" title="Show After (A)">After</button>
+      </div>
+      <div class="lb-group" role="group" aria-label="Image navigation">
+        <button type="button" class="lb-btn" data-lb-action="prev" aria-label="Previous image" title="Previous (Left Arrow)">←</button>
+        <button type="button" class="lb-btn" data-lb-action="next" aria-label="Next image" title="Next (Right Arrow)">→</button>
+      </div>
+      <div class="lb-group" role="group" aria-label="Zoom controls">
+        <button type="button" class="lb-btn" data-lb-action="zoom-out" aria-label="Zoom out" title="Zoom out (-)">−</button>
+        <span id="lb-zoom-readout" class="lb-zoom-readout" aria-live="polite">100%</span>
+        <button type="button" class="lb-btn" data-lb-action="zoom-in" aria-label="Zoom in" title="Zoom in (+)">+</button>
+        <button type="button" class="lb-btn" data-lb-action="fit" title="Fit to viewport (0)">Fit</button>
+        <button type="button" class="lb-btn" data-lb-action="actual" title="1:1 native pixels (1)">1:1</button>
+      </div>
+      <div class="lb-group">
+        <button type="button" class="lb-btn" data-lb-action="close" aria-label="Close preview" title="Close (Esc)">✕</button>
+      </div>
+    </div>
+  </div>
+  <div id="lb-stage" class="lb-stage">
+    <img id="lb-img" class="lb-img" alt="" draggable="false">
+  </div>
+  <div class="lb-footer">
+    <span id="lb-meta" class="lb-meta"></span>
+    <span class="lb-hints">
+      <span><kbd>Wheel</kbd> / <kbd>+</kbd><kbd>-</kbd> Zoom</span>
+      <span><kbd>Dbl-click</kbd> Fit / 1:1</span>
+      <span><kbd>Drag</kbd> Pan</span>
+      <span><kbd>Space</kbd>/<kbd>B</kbd>/<kbd>A</kbd> Before/After</span>
+      <span><kbd>←</kbd><kbd>→</kbd> Prev/Next</span>
+      <span><kbd>Esc</kbd> Close</span>
+    </span>
+  </div>
+</div>
 <script id="observatory-data" type="application/json">${safeJsonScript(clientPayload)}</script>
 <script>
 (() => {
@@ -675,17 +764,590 @@ ${decisionTable(decisions, champion?.round ?? null)}
   const srcOf = (key) => (!key ? null : state.mode === "hub" ? key : (state.assets && state.assets[key]) || null);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-  function renderSteps(label, shot) {
+  function zoomBtnHtml(opts) {
+    let attrs = 'type="button" class="zoom-trigger" aria-label="' + esc("Inspect image: " + opts.alt) + '"' +
+      ' data-lb-kind="' + esc(opts.kind) + '"' +
+      ' data-lb-shot-id="' + esc(opts.shotId) + '"' +
+      ' data-lb-side="' + esc(opts.side) + '"' +
+      ' data-lb-label="' + esc(opts.label) + '"' +
+      ' data-lb-title="' + esc(opts.title) + '"';
+    if (opts.meta) attrs += ' data-lb-meta="' + esc(opts.meta) + '"';
+    if (opts.stepIdx !== undefined && opts.stepIdx !== null) attrs += ' data-lb-step-idx="' + esc(opts.stepIdx) + '"';
+    return "<button " + attrs + '><img src="' + esc(opts.src) + '" alt="' + esc(opts.alt) + '"' + (opts.lazy === false ? "" : ' loading="lazy"') + "></button>";
+  }
+
+  function renderSteps(label, shot, side) {
     if (!shot || !shot.steps || !shot.steps.length) return "";
     const figs = shot.steps.map((step, i) => {
       const src = srcOf(step.assetKey);
-      return "<figure>" + (src ? '<img src="' + esc(src) + '" alt="' + esc(label + " step " + (i + 1) + ": " + step.label) + '" loading="lazy">' : '<p class="muted">missing</p>') +
+      const alt = label + " step " + (i + 1) + ": " + step.label;
+      const title = shot.id + " · Step " + (i + 1) + ": " + step.label;
+      return "<figure>" + (src ? zoomBtnHtml({ src, alt, kind: "step", shotId: shot.id, side, label, title, meta: step.telemetry, stepIdx: i }) : '<p class="muted">missing</p>') +
         "<figcaption><strong>" + (i + 1) + ". " + esc(step.label) + '</strong><br><span class="muted">' + esc(step.telemetry) + "</span></figcaption></figure>";
     }).join("");
-    return '<details class="steps"><summary>' + esc(label) + " step frames (" + shot.steps.length + ') &amp; DOM telemetry</summary><div class="step-grid">' + figs + "</div></details>";
+    return '<details class="steps" data-steps-side="' + esc(side) + '"><summary>' + esc(label) + " step frames (" + shot.steps.length + ') &amp; DOM telemetry</summary><div class="step-grid">' + figs + "</div></details>";
+  }
+
+  // --- Click-to-zoom Lightbox Preview ---
+  const lb = document.getElementById("lightbox");
+  const lbStage = document.getElementById("lb-stage");
+  const lbImg = document.getElementById("lb-img");
+  const lbTitle = document.getElementById("lb-title");
+  const lbSideBadge = document.getElementById("lb-side-badge");
+  const lbCounter = document.getElementById("lb-counter");
+  const lbMeta = document.getElementById("lb-meta");
+  const lbZoomReadout = document.getElementById("lb-zoom-readout");
+  const lbBeforeBtn = lb && lb.querySelector('[data-lb-side-btn="before"]');
+  const lbAfterBtn = lb && lb.querySelector('[data-lb-side-btn="after"]');
+  const lbPrevBtn = lb && lb.querySelector('[data-lb-action="prev"]');
+  const lbNextBtn = lb && lb.querySelector('[data-lb-action="next"]');
+  const lbFitBtn = lb && lb.querySelector('[data-lb-action="fit"]');
+  const lbActualBtn = lb && lb.querySelector('[data-lb-action="actual"]');
+  const lbZoomInBtn = lb && lb.querySelector('[data-lb-action="zoom-in"]');
+  const lbZoomOutBtn = lb && lb.querySelector('[data-lb-action="zoom-out"]');
+  const lbCloseBtn = lb && lb.querySelector('[data-lb-action="close"]');
+
+  const lbState = {
+    open: false,
+    items: [],
+    index: 0,
+    side: "after",
+    zoomMode: "fit",
+    scale: 1,
+    fitScale: 1,
+    tx: 0,
+    ty: 0,
+    natW: 0,
+    natH: 0,
+    loadSeq: 0,
+    triggerEl: null,
+    prevOverflow: "",
+    drag: null,
+  };
+
+  function readTriggerData(btn) {
+    const img = btn && btn.querySelector("img");
+    if (!btn || !img) return null;
+    const src = img.getAttribute("src") || "";
+    if (!src) return null;
+    return {
+      btn,
+      src,
+      alt: img.getAttribute("alt") || "",
+      kind: btn.getAttribute("data-lb-kind") || "shot",
+      shotId: btn.getAttribute("data-lb-shot-id") || "",
+      side: btn.getAttribute("data-lb-side") || "after",
+      label: btn.getAttribute("data-lb-label") || "",
+      title: btn.getAttribute("data-lb-title") || img.getAttribute("alt") || "",
+      meta: btn.getAttribute("data-lb-meta") || "",
+      stepIdx: btn.hasAttribute("data-lb-step-idx") ? Number(btn.getAttribute("data-lb-step-idx")) : null,
+    };
+  }
+
+  function isElementVisible(el) {
+    if (!el || el.hidden || el.closest("[hidden]")) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== "none" && style.visibility !== "hidden";
+  }
+
+  function collectVisibleLightboxItems() {
+    const container = document.getElementById("visual-compare");
+    if (!container) return [];
+    const items = [];
+    const shots = Array.from(container.querySelectorAll("section.shot")).filter(isElementVisible);
+    for (const shotEl of shots) {
+      const mainTriggers = Array.from(shotEl.querySelectorAll(".zoom-trigger")).filter((b) => !b.closest("details.steps"));
+      if (mainTriggers.length) {
+        const entry = { kind: "shot", shotId: shotEl.getAttribute("data-shot-id") || "", before: null, after: null };
+        for (const btn of mainTriggers) {
+          const d = readTriggerData(btn);
+          if (!d) continue;
+          if (d.side === "before") entry.before = d;
+          else entry.after = d;
+        }
+        if (entry.before || entry.after) items.push(entry);
+      }
+
+      const detailsEls = Array.from(shotEl.querySelectorAll("details.steps"));
+      const openDetails = detailsEls.filter((d) => d.open && isElementVisible(d));
+      if (openDetails.length) {
+        const stepMap = new Map();
+        const visibleIdxSet = new Set();
+        for (const det of openDetails) {
+          for (const btn of det.querySelectorAll(".zoom-trigger")) {
+            const d = readTriggerData(btn);
+            if (!d || d.stepIdx === null) continue;
+            visibleIdxSet.add(d.stepIdx);
+          }
+        }
+        for (const det of detailsEls) {
+          for (const btn of det.querySelectorAll(".zoom-trigger")) {
+            const d = readTriggerData(btn);
+            if (!d || d.stepIdx === null || !visibleIdxSet.has(d.stepIdx)) continue;
+            if (!stepMap.has(d.stepIdx)) {
+              stepMap.set(d.stepIdx, { kind: "step", shotId: d.shotId, stepIdx: d.stepIdx, before: null, after: null });
+            }
+            const stepEntry = stepMap.get(d.stepIdx);
+            if (d.side === "before") stepEntry.before = d;
+            else stepEntry.after = d;
+          }
+        }
+        const sortedIndices = Array.from(stepMap.keys()).sort((a, b) => a - b);
+        for (const idx of sortedIndices) {
+          const e = stepMap.get(idx);
+          if (e.before || e.after) items.push(e);
+        }
+      }
+    }
+    return items;
+  }
+
+  function currentItem() {
+    return lbState.items[lbState.index] || null;
+  }
+
+  function activeSideData() {
+    const item = currentItem();
+    if (!item) return null;
+    return item[lbState.side] || item.after || item.before || null;
+  }
+
+  function computeFitScale(natW, natH) {
+    if (!lbStage || !natW || !natH) return 1;
+    const rect = lbStage.getBoundingClientRect();
+    const availW = Math.max(1, rect.width - 32);
+    const availH = Math.max(1, rect.height - 32);
+    return Math.min(1, availW / natW, availH / natH);
+  }
+
+  function clampPan() {
+    if (!lbStage) return;
+    if (lbState.scale <= lbState.fitScale + 0.001) {
+      lbState.tx = 0;
+      lbState.ty = 0;
+      return;
+    }
+    const rect = lbStage.getBoundingClientRect();
+    const dispW = lbState.natW * lbState.scale;
+    const dispH = lbState.natH * lbState.scale;
+    const maxTx = Math.max(rect.width * 0.25, (dispW - rect.width) / 2 + 32);
+    const maxTy = Math.max(rect.height * 0.25, (dispH - rect.height) / 2 + 32);
+    lbState.tx = Math.max(-maxTx, Math.min(maxTx, lbState.tx));
+    lbState.ty = Math.max(-maxTy, Math.min(maxTy, lbState.ty));
+  }
+
+  function isPannable() {
+    if (!lbStage || !lbState.natW || !lbState.natH) return false;
+    const rect = lbStage.getBoundingClientRect();
+    return lbState.scale > lbState.fitScale + 0.001 || lbState.natW * lbState.scale > rect.width + 1 || lbState.natH * lbState.scale > rect.height + 1;
+  }
+
+  function applyTransform() {
+    if (!lb || !lbImg || !lbStage) return;
+    clampPan();
+    lbImg.style.transform = "translate3d(" + lbState.tx.toFixed(2) + "px, " + lbState.ty.toFixed(2) + "px, 0) scale(" + lbState.scale.toFixed(5) + ")";
+    const pannable = isPannable();
+    lbStage.classList.toggle("is-pannable", pannable);
+    const pct = Math.max(1, Math.round(lbState.scale * 100));
+    if (lbZoomReadout) lbZoomReadout.textContent = pct + "%";
+    if (lbFitBtn) lbFitBtn.classList.toggle("active", lbState.zoomMode === "fit");
+    if (lbActualBtn) lbActualBtn.classList.toggle("active", lbState.zoomMode === "actual" || (lbState.zoomMode !== "fit" && Math.abs(lbState.scale - 1) < 0.005));
+    lb.setAttribute("data-zoom-mode", lbState.zoomMode);
+    lb.setAttribute("data-zoom-scale", lbState.scale.toFixed(4));
+    lb.setAttribute("data-pan-x", lbState.tx.toFixed(1));
+    lb.setAttribute("data-pan-y", lbState.ty.toFixed(1));
+  }
+
+  function updateLightboxChrome() {
+    if (!lb) return;
+    const item = currentItem();
+    const sideData = activeSideData();
+    if (!item || !sideData) return;
+
+    if (lbTitle) lbTitle.textContent = sideData.title || sideData.shotId || "";
+    if (lbSideBadge) {
+      const prefix = lbState.side === "before" ? "Before" : "After";
+      lbSideBadge.textContent = sideData.label ? prefix + " · " + sideData.label : prefix;
+      lbSideBadge.className = "pill " + (lbState.side === "before" ? "warn" : "pass");
+    }
+    if (lbCounter) lbCounter.textContent = (lbState.index + 1) + " / " + lbState.items.length;
+
+    const hasBefore = Boolean(item.before);
+    const hasAfter = Boolean(item.after);
+    if (lbBeforeBtn) {
+      lbBeforeBtn.disabled = !hasBefore;
+      lbBeforeBtn.classList.toggle("active", lbState.side === "before" && hasBefore);
+      lbBeforeBtn.setAttribute("aria-pressed", lbState.side === "before" && hasBefore ? "true" : "false");
+      lbBeforeBtn.title = hasBefore ? "Show Before: " + (item.before.label || "Reference") + " (B)" : "Before image unavailable";
+    }
+    if (lbAfterBtn) {
+      lbAfterBtn.disabled = !hasAfter;
+      lbAfterBtn.classList.toggle("active", lbState.side === "after" && hasAfter);
+      lbAfterBtn.setAttribute("aria-pressed", lbState.side === "after" && hasAfter ? "true" : "false");
+      lbAfterBtn.title = hasAfter ? "Show After: " + (item.after.label || "Candidate") + " (A)" : "After image unavailable";
+    }
+    if (lbPrevBtn) lbPrevBtn.disabled = lbState.index <= 0;
+    if (lbNextBtn) lbNextBtn.disabled = lbState.index >= lbState.items.length - 1;
+    if (lbState.open && (!lb.contains(document.activeElement) || (document.activeElement && document.activeElement.disabled))) {
+      lb.focus({ preventScroll: true });
+    }
+
+    const metaParts = [];
+    if (lbState.natW && lbState.natH) metaParts.push(lbState.natW + " × " + lbState.natH + " px");
+    if (sideData.meta) metaParts.push(sideData.meta);
+    if (lbMeta) lbMeta.textContent = metaParts.join(" · ");
+
+    lb.setAttribute("data-active-side", lbState.side);
+    lb.setAttribute("data-item-index", String(lbState.index));
+    lb.setAttribute("data-item-count", String(lbState.items.length));
+  }
+
+  function loadCurrentImage(preserveView) {
+    if (!lbImg) return;
+    const sideData = activeSideData();
+    if (!sideData) return;
+    const seq = ++lbState.loadSeq;
+    lbImg.alt = sideData.alt || sideData.title || "";
+    if (!preserveView) {
+      lbState.natW = 0;
+      lbState.natH = 0;
+      lbImg.style.width = "";
+      lbImg.style.height = "";
+    }
+
+    const finish = () => {
+      if (!lbState.open || seq !== lbState.loadSeq) return;
+      const w = lbImg.naturalWidth || 1;
+      const h = lbImg.naturalHeight || 1;
+      lbState.natW = w;
+      lbState.natH = h;
+      lbImg.style.width = w + "px";
+      lbImg.style.height = h + "px";
+      lbState.fitScale = computeFitScale(w, h);
+      if (!preserveView || lbState.zoomMode === "fit") {
+        lbState.zoomMode = "fit";
+        lbState.scale = lbState.fitScale;
+        lbState.tx = 0;
+        lbState.ty = 0;
+      }
+      updateLightboxChrome();
+      applyTransform();
+    };
+
+    const onLoad = () => {
+      lbImg.removeEventListener("load", onLoad);
+      lbImg.removeEventListener("error", onErr);
+      finish();
+    };
+    const onErr = () => {
+      lbImg.removeEventListener("load", onLoad);
+      lbImg.removeEventListener("error", onErr);
+      if (!lbState.open || seq !== lbState.loadSeq) return;
+      lbState.natW = 0;
+      lbState.natH = 0;
+      lbImg.style.width = "";
+      lbImg.style.height = "";
+      updateLightboxChrome();
+    };
+    lbImg.addEventListener("load", onLoad);
+    lbImg.addEventListener("error", onErr);
+    lbImg.src = sideData.src;
+    if (lbImg.complete && lbImg.naturalWidth > 0) {
+      lbImg.removeEventListener("load", onLoad);
+      lbImg.removeEventListener("error", onErr);
+      finish();
+    } else {
+      updateLightboxChrome();
+    }
+  }
+
+  function zoomTo(targetScale, originX, originY, mode) {
+    if (!lbStage) return;
+    const minScale = Math.max(0.05, Math.min(lbState.fitScale * 0.5, 0.25));
+    const maxScale = Math.max(8, lbState.fitScale * 8);
+    const nextScale = Math.max(minScale, Math.min(maxScale, targetScale));
+    const prevScale = lbState.scale || 1;
+    if (originX !== undefined && originY !== undefined) {
+      const ratio = nextScale / prevScale;
+      lbState.tx = originX - (originX - lbState.tx) * ratio;
+      lbState.ty = originY - (originY - lbState.ty) * ratio;
+    } else {
+      const ratio = nextScale / prevScale;
+      lbState.tx *= ratio;
+      lbState.ty *= ratio;
+    }
+    lbState.scale = nextScale;
+    lbState.zoomMode = mode || (Math.abs(nextScale - lbState.fitScale) < 0.005 ? "fit" : Math.abs(nextScale - 1) < 0.005 ? "actual" : "custom");
+    if (lbState.zoomMode === "fit") {
+      lbState.tx = 0;
+      lbState.ty = 0;
+    }
+    applyTransform();
+  }
+
+  function setFit() {
+    lbState.fitScale = computeFitScale(lbState.natW, lbState.natH);
+    lbState.zoomMode = "fit";
+    lbState.scale = lbState.fitScale;
+    lbState.tx = 0;
+    lbState.ty = 0;
+    applyTransform();
+  }
+
+  function setActual() {
+    lbState.zoomMode = "actual";
+    zoomTo(1, 0, 0, "actual");
+  }
+
+  function setSide(nextSide) {
+    const item = currentItem();
+    if (!item || !item[nextSide] || lbState.side === nextSide) return;
+    lbState.side = nextSide;
+    loadCurrentImage(true);
+  }
+
+  function toggleSide() {
+    const item = currentItem();
+    if (!item || !item.before || !item.after) return;
+    setSide(lbState.side === "before" ? "after" : "before");
+  }
+
+  function navigateItem(delta) {
+    const nextIdx = lbState.index + delta;
+    if (nextIdx < 0 || nextIdx >= lbState.items.length) return;
+    lbState.index = nextIdx;
+    const item = currentItem();
+    if (item && !item[lbState.side]) {
+      lbState.side = item.after ? "after" : "before";
+    }
+    lbState.zoomMode = "fit";
+    loadCurrentImage(false);
+  }
+
+  function openLightboxFromTrigger(triggerBtn) {
+    if (!lb || !triggerBtn) return;
+    const items = collectVisibleLightboxItems();
+    if (!items.length) return;
+    let foundIdx = -1;
+    let foundSide = "after";
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].before && items[i].before.btn === triggerBtn) { foundIdx = i; foundSide = "before"; break; }
+      if (items[i].after && items[i].after.btn === triggerBtn) { foundIdx = i; foundSide = "after"; break; }
+    }
+    if (foundIdx < 0) return;
+
+    lbState.items = items;
+    lbState.index = foundIdx;
+    lbState.side = foundSide;
+    lbState.zoomMode = "fit";
+    lbState.tx = 0;
+    lbState.ty = 0;
+    lbState.triggerEl = triggerBtn;
+    lbState.prevOverflow = document.body.style.overflow;
+    lbState.open = true;
+
+    document.body.style.overflow = "hidden";
+    lb.hidden = false;
+    lb.focus();
+    loadCurrentImage(false);
+  }
+
+  function closeLightbox() {
+    if (!lb || !lbState.open) return;
+    lbState.open = false;
+    lbState.loadSeq++;
+    lbState.drag = null;
+    if (lbStage) lbStage.classList.remove("is-dragging");
+    lb.hidden = true;
+    if (lbImg) {
+      lbImg.removeAttribute("src");
+      lbImg.style.width = "";
+      lbImg.style.height = "";
+    }
+    lbState.natW = 0;
+    lbState.natH = 0;
+    document.body.style.overflow = lbState.prevOverflow;
+    const targetFocus = lbState.triggerEl;
+    lbState.triggerEl = null;
+    if (targetFocus && targetFocus.isConnected && typeof targetFocus.focus === "function") {
+      targetFocus.focus();
+    }
+  }
+
+  if (lb && lbStage && lbImg) {
+    const visualCompare = document.getElementById("visual-compare");
+    if (visualCompare) {
+      visualCompare.addEventListener("click", (e) => {
+        const trigger = e.target && e.target.closest ? e.target.closest(".zoom-trigger") : null;
+        if (trigger && visualCompare.contains(trigger)) {
+          e.preventDefault();
+          openLightboxFromTrigger(trigger);
+        }
+      });
+    }
+
+    const bindLbBtn = (btn, handler) => {
+      if (!btn) return;
+      btn.addEventListener("click", (e) => {
+        handler();
+        if (e.detail > 0 && lbState.open) lb.focus({ preventScroll: true });
+      });
+    };
+    bindLbBtn(lbBeforeBtn, () => setSide("before"));
+    bindLbBtn(lbAfterBtn, () => setSide("after"));
+    bindLbBtn(lbPrevBtn, () => navigateItem(-1));
+    bindLbBtn(lbNextBtn, () => navigateItem(1));
+    bindLbBtn(lbZoomInBtn, () => zoomTo(lbState.scale * 1.25));
+    bindLbBtn(lbZoomOutBtn, () => zoomTo(lbState.scale / 1.25));
+    bindLbBtn(lbFitBtn, setFit);
+    bindLbBtn(lbActualBtn, setActual);
+    if (lbCloseBtn) lbCloseBtn.addEventListener("click", closeLightbox);
+
+    lbStage.addEventListener("wheel", (e) => {
+      if (!lbState.open) return;
+      e.preventDefault();
+      const rect = lbStage.getBoundingClientRect();
+      const ox = e.clientX - (rect.left + rect.width / 2);
+      const oy = e.clientY - (rect.top + rect.height / 2);
+      const sensitivity = e.ctrlKey ? 0.01 : 0.0025;
+      const factor = Math.min(1.5, Math.max(0.65, Math.exp(-e.deltaY * sensitivity)));
+      zoomTo(lbState.scale * factor, ox, oy);
+    }, { passive: false });
+
+    lbStage.addEventListener("dblclick", (e) => {
+      if (!lbState.open) return;
+      if (e.target !== lbImg) return;
+      e.preventDefault();
+      const rect = lbStage.getBoundingClientRect();
+      const ox = e.clientX - (rect.left + rect.width / 2);
+      const oy = e.clientY - (rect.top + rect.height / 2);
+      if (lbState.zoomMode === "fit" || Math.abs(lbState.scale - lbState.fitScale) < 0.01) {
+        const target = lbState.fitScale < 0.99 ? 1 : 2;
+        zoomTo(target, ox, oy, target === 1 ? "actual" : "custom");
+      } else {
+        setFit();
+      }
+    });
+
+    lbStage.addEventListener("pointerdown", (e) => {
+      if (!lbState.open || e.button !== 0) return;
+      if (e.target !== lbImg && e.target !== lbStage) return;
+      lb.focus({ preventScroll: true });
+      lbState.drag = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        startTx: lbState.tx,
+        startTy: lbState.ty,
+        moved: false,
+        captured: false,
+        canPan: isPannable(),
+        startedOnBackdrop: e.target === lbStage,
+      };
+    });
+
+    lbStage.addEventListener("pointermove", (e) => {
+      if (!lbState.open || !lbState.drag || lbState.drag.pointerId !== e.pointerId) return;
+      if ((e.buttons & 1) === 0) {
+        endDrag(e, true);
+        return;
+      }
+      const dx = e.clientX - lbState.drag.startX;
+      const dy = e.clientY - lbState.drag.startY;
+      if (!lbState.drag.moved && Math.hypot(dx, dy) > 3) {
+        lbState.drag.moved = true;
+        if (lbState.drag.canPan && !lbState.drag.captured) {
+          lbState.drag.captured = true;
+          lbStage.classList.add("is-dragging");
+          try { lbStage.setPointerCapture(e.pointerId); } catch {}
+        }
+      }
+      if (!lbState.drag.canPan || !lbState.drag.moved) return;
+      lbState.tx = lbState.drag.startTx + dx;
+      lbState.ty = lbState.drag.startTy + dy;
+      applyTransform();
+    });
+
+    const endDrag = (e, cancelled) => {
+      if (!lbState.drag || lbState.drag.pointerId !== e.pointerId) return;
+      const drag = lbState.drag;
+      lbState.drag = null;
+      lbStage.classList.remove("is-dragging");
+      try { if (lbStage.hasPointerCapture(e.pointerId)) lbStage.releasePointerCapture(e.pointerId); } catch {}
+      if (!cancelled && !drag.moved && drag.startedOnBackdrop && e.target === lbStage) {
+        closeLightbox();
+      }
+    };
+    window.addEventListener("pointerup", (e) => endDrag(e, false));
+    window.addEventListener("pointercancel", (e) => endDrag(e, true));
+
+    document.addEventListener("keydown", (e) => {
+      if (!lbState.open) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeLightbox();
+        return;
+      }
+      if (e.key === "Tab") {
+        const focusables = Array.from(lb.querySelectorAll('button:not(:disabled), [tabindex]:not([tabindex="-1"])')).filter((el) => !el.hidden);
+        if (focusables.length) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const inside = lb.contains(document.activeElement);
+          if (!inside) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+          } else if (e.shiftKey && (document.activeElement === first || document.activeElement === lb)) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        } else {
+          e.preventDefault();
+          lb.focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "ArrowLeft") { e.preventDefault(); navigateItem(-1); return; }
+      if (e.key === "ArrowRight") { e.preventDefault(); navigateItem(1); return; }
+      if (e.key === " " || e.code === "Space") {
+        const activeBtn = document.activeElement && document.activeElement.tagName === "BUTTON" && lb.contains(document.activeElement);
+        if (!activeBtn) {
+          const item = currentItem();
+          if (item && item.before && item.after) {
+            e.preventDefault();
+            toggleSide();
+          } else {
+            e.preventDefault();
+          }
+        }
+        return;
+      }
+      if (e.key === "b" || e.key === "B") { e.preventDefault(); setSide("before"); return; }
+      if (e.key === "a" || e.key === "A") { e.preventDefault(); setSide("after"); return; }
+      if (e.key === "+" || e.key === "=") { e.preventDefault(); zoomTo(lbState.scale * 1.25); return; }
+      if (e.key === "-" || e.key === "_") { e.preventDefault(); zoomTo(lbState.scale / 1.25); return; }
+      if (e.key === "0") { e.preventDefault(); setFit(); return; }
+      if (e.key === "1") { e.preventDefault(); setActual(); return; }
+    });
+
+    window.addEventListener("resize", () => {
+      if (!lbState.open || !lbState.natW || !lbState.natH) return;
+      lbState.fitScale = computeFitScale(lbState.natW, lbState.natH);
+      if (lbState.zoomMode === "fit") {
+        lbState.scale = lbState.fitScale;
+        lbState.tx = 0;
+        lbState.ty = 0;
+      }
+      applyTransform();
+    });
   }
 
   function renderCompare() {
+    closeLightbox();
     const target = state.entries[activeKey] || state.entries.baseline;
     if (refKey === activeKey && activeKey !== "baseline") refKey = "baseline";
     const ref = state.entries[refKey] || state.entries.baseline;
@@ -724,17 +1386,17 @@ ${decisionTable(decisions, champion?.round ?? null)}
             '<button type="button" class="ctrl-btn" data-show-side="before">Before: ' + esc(ref.label) + "</button>" +
             '<button type="button" class="ctrl-btn active" data-show-side="after">After: ' + esc(target.label) + "</button>" +
           "</div>" +
-          '<div class="toggle-frame" data-side="before" hidden>' + (bSrc ? '<img src="' + esc(bSrc) + '" alt="' + esc(ref.label + ": " + item.id) + '">' : '<p class="muted">missing</p>') + "</div>" +
-          '<div class="toggle-frame" data-side="after">' + (cSrc ? '<img src="' + esc(cSrc) + '" alt="' + esc(target.label + ": " + item.id) + '">' : '<p class="muted">' + esc((c && c.error) || "missing") + "</p>") + "</div>" +
+          '<div class="toggle-frame" data-side="before" hidden>' + (bSrc ? zoomBtnHtml({ src: bSrc, alt: ref.label + ": " + item.id, kind: "shot", shotId: item.id, side: "before", label: ref.label, title: item.id, lazy: false }) : '<p class="muted">missing</p>') + "</div>" +
+          '<div class="toggle-frame" data-side="after">' + (cSrc ? zoomBtnHtml({ src: cSrc, alt: target.label + ": " + item.id, kind: "shot", shotId: item.id, side: "after", label: target.label, title: item.id, lazy: false }) : '<p class="muted">' + esc((c && c.error) || "missing") + "</p>") + "</div>" +
         "</div>";
       } else {
         body = '<div class="' + (isJourney ? "stack" : "pair") + '">' +
-          "<figure>" + (bSrc ? '<img src="' + esc(bSrc) + '" alt="' + esc(ref.label + ": " + item.id) + '" loading="lazy">' : '<p class="muted">missing</p>') + "<figcaption>" + esc(ref.label) + "</figcaption></figure>" +
-          "<figure>" + (cSrc ? '<img src="' + esc(cSrc) + '" alt="' + esc(target.label + ": " + item.id) + '" loading="lazy">' : '<p class="muted">' + esc((c && c.error) || "missing") + "</p>") + "<figcaption>" + esc(target.label) + "</figcaption></figure>" +
+          "<figure>" + (bSrc ? zoomBtnHtml({ src: bSrc, alt: ref.label + ": " + item.id, kind: "shot", shotId: item.id, side: "before", label: ref.label, title: item.id }) : '<p class="muted">missing</p>') + "<figcaption>" + esc(ref.label) + "</figcaption></figure>" +
+          "<figure>" + (cSrc ? zoomBtnHtml({ src: cSrc, alt: target.label + ": " + item.id, kind: "shot", shotId: item.id, side: "after", label: target.label, title: item.id }) : '<p class="muted">' + esc((c && c.error) || "missing") + "</p>") + "<figcaption>" + esc(target.label) + "</figcaption></figure>" +
         "</div>";
       }
-      const steps = isJourney ? renderSteps(ref.label, b) + renderSteps(target.label, c) : "";
-      return '<section class="shot" data-view="' + esc(view) + '">' + head + body + steps + "</section>";
+      const steps = isJourney ? renderSteps(ref.label, b, "before") + renderSteps(target.label, c, "after") : "";
+      return '<section class="shot" data-view="' + esc(view) + '" data-shot-id="' + esc(item.id) + '">' + head + body + steps + "</section>";
     }).join("");
 
     container.querySelectorAll(".toggle-stage").forEach((stage) => {
