@@ -2241,22 +2241,24 @@ describe.skipIf(!browsePath)("HTML Report Lightbox interactions in headless Chro
 
     // 2. Live Observatory hub bundle served over HTTP
     const hubRoot = join(dir, "hub");
-    const hubRes = await publishUiRun({ ...commonData, hubRoot, sync: false, encoder: "none" });
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch(req) {
-        const rel = decodeURIComponent(new URL(req.url).pathname).replace(/^\/+/, "");
-        const full = join(hubRoot, rel);
-        if (!existsSync(full)) return new Response("not found", { status: 404 });
-        const type = full.endsWith(".html") ? "text/html; charset=utf-8" : full.endsWith(".webp") ? "image/webp" : "image/png";
-        return new Response(Bun.file(full), { headers: { "content-type": type } });
-      },
-    });
+    await publishUiRun({ ...commonData, hubRoot, sync: false, encoder: "none" });
 
-    const playwright = await import(join(dirname(browsePath), "..", "node_modules", "playwright", "index.mjs"));
-    const browser = await playwright.chromium.launch();
+    let server = null;
+    let browser = null;
     try {
+      server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          const rel = decodeURIComponent(new URL(req.url).pathname).replace(/^\/+/, "");
+          const full = join(hubRoot, rel);
+          if (!existsSync(full)) return new Response("not found", { status: 404 });
+          const type = full.endsWith(".html") ? "text/html; charset=utf-8" : full.endsWith(".webp") ? "image/webp" : "image/png";
+          return new Response(Bun.file(full), { headers: { "content-type": type } });
+        },
+      });
+      const playwright = await import(join(dirname(browsePath), "..", "node_modules", "playwright", "index.mjs"));
+      browser = await playwright.chromium.launch();
       // Exercise full interaction flow on standalone report in light theme
       const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light" });
       const page = await ctx.newPage();
@@ -2391,13 +2393,20 @@ describe.skipIf(!browsePath)("HTML Report Lightbox interactions in headless Chro
       expect(await lb.getAttribute("data-active-side")).toBe("after");
       expect(Number(await lb.getAttribute("data-pan-x"))).toBeCloseTo(panned.x, 1);
 
-      // Keyboard Left / Right navigation across visible screenshots
+      // Keyboard Left / Right navigation across visible screenshots + modifier guard + modal focus trap
+      await page.keyboard.press("Control+0");
+      expect(await lb.getAttribute("data-zoom-mode")).toBe("actual");
       await page.keyboard.press("ArrowRight");
       expect(await page.locator("#lb-counter").textContent()).toBe("2 / 3");
       expect(await page.locator("#lb-title").textContent()).toBe("home.phone-dark");
       await page.locator('[data-lb-action="next"]').click();
       expect(await page.locator("#lb-counter").textContent()).toBe("3 / 3");
       expect(await page.locator('[data-lb-action="next"]').isDisabled()).toBe(true);
+      // Focus stays inside modal when Next disables itself, and keyboard Space on a focused toolbar button activates that button
+      expect(await page.evaluate(() => document.getElementById("lightbox").contains(document.activeElement))).toBe(true);
+      await page.locator('[data-lb-action="actual"]').focus();
+      await page.keyboard.press("Space");
+      expect(await lb.getAttribute("data-zoom-mode")).toBe("actual");
       await page.keyboard.press("ArrowLeft");
       expect(await page.locator("#lb-counter").textContent()).toBe("2 / 3");
 
@@ -2480,8 +2489,8 @@ describe.skipIf(!browsePath)("HTML Report Lightbox interactions in headless Chro
       expect(darkFailed).toEqual([]);
       await darkCtx.close();
     } finally {
-      await browser.close();
-      server.stop(true);
+      await browser?.close();
+      server?.stop(true);
     }
   }, 60_000);
 });

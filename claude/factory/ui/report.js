@@ -988,6 +988,9 @@ ${decisionTable(decisions, champion?.round ?? null)}
     }
     if (lbPrevBtn) lbPrevBtn.disabled = lbState.index <= 0;
     if (lbNextBtn) lbNextBtn.disabled = lbState.index >= lbState.items.length - 1;
+    if (lbState.open && (!lb.contains(document.activeElement) || (document.activeElement && document.activeElement.disabled))) {
+      lb.focus({ preventScroll: true });
+    }
 
     const metaParts = [];
     if (lbState.natW && lbState.natH) metaParts.push(lbState.natW + " × " + lbState.natH + " px");
@@ -1005,9 +1008,15 @@ ${decisionTable(decisions, champion?.round ?? null)}
     if (!sideData) return;
     const seq = ++lbState.loadSeq;
     lbImg.alt = sideData.alt || sideData.title || "";
+    if (!preserveView) {
+      lbState.natW = 0;
+      lbState.natH = 0;
+      lbImg.style.width = "";
+      lbImg.style.height = "";
+    }
 
     const finish = () => {
-      if (seq !== lbState.loadSeq) return;
+      if (!lbState.open || seq !== lbState.loadSeq) return;
       const w = lbImg.naturalWidth || 1;
       const h = lbImg.naturalHeight || 1;
       lbState.natW = w;
@@ -1033,7 +1042,11 @@ ${decisionTable(decisions, champion?.round ?? null)}
     const onErr = () => {
       lbImg.removeEventListener("load", onLoad);
       lbImg.removeEventListener("error", onErr);
-      if (seq !== lbState.loadSeq) return;
+      if (!lbState.open || seq !== lbState.loadSeq) return;
+      lbState.natW = 0;
+      lbState.natH = 0;
+      lbImg.style.width = "";
+      lbImg.style.height = "";
       updateLightboxChrome();
     };
     lbImg.addEventListener("load", onLoad);
@@ -1142,10 +1155,17 @@ ${decisionTable(decisions, champion?.round ?? null)}
   function closeLightbox() {
     if (!lb || !lbState.open) return;
     lbState.open = false;
+    lbState.loadSeq++;
     lbState.drag = null;
     if (lbStage) lbStage.classList.remove("is-dragging");
     lb.hidden = true;
-    if (lbImg) lbImg.removeAttribute("src");
+    if (lbImg) {
+      lbImg.removeAttribute("src");
+      lbImg.style.width = "";
+      lbImg.style.height = "";
+    }
+    lbState.natW = 0;
+    lbState.natH = 0;
     document.body.style.overflow = lbState.prevOverflow;
     const targetFocus = lbState.triggerEl;
     lbState.triggerEl = null;
@@ -1166,14 +1186,21 @@ ${decisionTable(decisions, champion?.round ?? null)}
       });
     }
 
-    if (lbBeforeBtn) lbBeforeBtn.addEventListener("click", () => setSide("before"));
-    if (lbAfterBtn) lbAfterBtn.addEventListener("click", () => setSide("after"));
-    if (lbPrevBtn) lbPrevBtn.addEventListener("click", () => navigateItem(-1));
-    if (lbNextBtn) lbNextBtn.addEventListener("click", () => navigateItem(1));
-    if (lbZoomInBtn) lbZoomInBtn.addEventListener("click", () => zoomTo(lbState.scale * 1.25));
-    if (lbZoomOutBtn) lbZoomOutBtn.addEventListener("click", () => zoomTo(lbState.scale / 1.25));
-    if (lbFitBtn) lbFitBtn.addEventListener("click", setFit);
-    if (lbActualBtn) lbActualBtn.addEventListener("click", setActual);
+    const bindLbBtn = (btn, handler) => {
+      if (!btn) return;
+      btn.addEventListener("click", (e) => {
+        handler();
+        if (e.detail > 0 && lbState.open) lb.focus({ preventScroll: true });
+      });
+    };
+    bindLbBtn(lbBeforeBtn, () => setSide("before"));
+    bindLbBtn(lbAfterBtn, () => setSide("after"));
+    bindLbBtn(lbPrevBtn, () => navigateItem(-1));
+    bindLbBtn(lbNextBtn, () => navigateItem(1));
+    bindLbBtn(lbZoomInBtn, () => zoomTo(lbState.scale * 1.25));
+    bindLbBtn(lbZoomOutBtn, () => zoomTo(lbState.scale / 1.25));
+    bindLbBtn(lbFitBtn, setFit);
+    bindLbBtn(lbActualBtn, setActual);
     if (lbCloseBtn) lbCloseBtn.addEventListener("click", closeLightbox);
 
     lbStage.addEventListener("wheel", (e) => {
@@ -1205,6 +1232,7 @@ ${decisionTable(decisions, champion?.round ?? null)}
     lbStage.addEventListener("pointerdown", (e) => {
       if (!lbState.open || e.button !== 0) return;
       if (e.target !== lbImg && e.target !== lbStage) return;
+      lb.focus({ preventScroll: true });
       lbState.drag = {
         pointerId: e.pointerId,
         startX: e.clientX,
@@ -1220,6 +1248,10 @@ ${decisionTable(decisions, champion?.round ?? null)}
 
     lbStage.addEventListener("pointermove", (e) => {
       if (!lbState.open || !lbState.drag || lbState.drag.pointerId !== e.pointerId) return;
+      if ((e.buttons & 1) === 0) {
+        endDrag(e, true);
+        return;
+      }
       const dx = e.clientX - lbState.drag.startX;
       const dy = e.clientY - lbState.drag.startY;
       if (!lbState.drag.moved && Math.hypot(dx, dy) > 3) {
@@ -1242,12 +1274,12 @@ ${decisionTable(decisions, champion?.round ?? null)}
       lbState.drag = null;
       lbStage.classList.remove("is-dragging");
       try { if (lbStage.hasPointerCapture(e.pointerId)) lbStage.releasePointerCapture(e.pointerId); } catch {}
-      if (!cancelled && !drag.moved && drag.startedOnBackdrop) {
+      if (!cancelled && !drag.moved && drag.startedOnBackdrop && e.target === lbStage) {
         closeLightbox();
       }
     };
-    lbStage.addEventListener("pointerup", (e) => endDrag(e, false));
-    lbStage.addEventListener("pointercancel", (e) => endDrag(e, true));
+    window.addEventListener("pointerup", (e) => endDrag(e, false));
+    window.addEventListener("pointercancel", (e) => endDrag(e, true));
 
     document.addEventListener("keydown", (e) => {
       if (!lbState.open) return;
@@ -1261,25 +1293,34 @@ ${decisionTable(decisions, champion?.round ?? null)}
         if (focusables.length) {
           const first = focusables[0];
           const last = focusables[focusables.length - 1];
-          if (e.shiftKey && (document.activeElement === first || document.activeElement === lb)) {
+          const inside = lb.contains(document.activeElement);
+          if (!inside) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+          } else if (e.shiftKey && (document.activeElement === first || document.activeElement === lb)) {
             e.preventDefault();
             last.focus();
           } else if (!e.shiftKey && document.activeElement === last) {
             e.preventDefault();
             first.focus();
           }
+        } else {
+          e.preventDefault();
+          lb.focus({ preventScroll: true });
         }
         return;
       }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "ArrowLeft") { e.preventDefault(); navigateItem(-1); return; }
       if (e.key === "ArrowRight") { e.preventDefault(); navigateItem(1); return; }
       if (e.key === " " || e.code === "Space") {
-        if (document.activeElement !== lbCloseBtn) {
+        const activeBtn = document.activeElement && document.activeElement.tagName === "BUTTON" && lb.contains(document.activeElement);
+        if (!activeBtn) {
           const item = currentItem();
           if (item && item.before && item.after) {
             e.preventDefault();
             toggleSide();
-          } else if (document.activeElement === lb) {
+          } else {
             e.preventDefault();
           }
         }
