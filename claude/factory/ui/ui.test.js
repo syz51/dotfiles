@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runProcess } from "../../tests/lib/process.js";
 import { browseArgv, CaptureError, journeyBrowseArgv, prepareRevision, serve } from "./capture.js";
 import {
@@ -1801,6 +1801,57 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
     expect(html).toContain("Sharper CTA contrast");
     expect(html).toContain("Tight bottom gap");
     expect(html).not.toContain("[object Object]");
+    // Click-to-zoom lightbox markup, zoom-in trigger, controls, and no empty lb-img src=""
+    expect(html).toContain('id="lightbox"');
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain('aria-modal="true"');
+    expect(html).toContain("cursor: zoom-in");
+    expect(html).toContain('class="zoom-trigger"');
+    expect(html).toContain('data-lb-side-btn="before"');
+    expect(html).toContain('data-lb-side-btn="after"');
+    expect(html).toContain('data-lb-action="fit"');
+    expect(html).toContain('data-lb-action="actual"');
+    expect(html).not.toContain('<img id="lb-img" class="lb-img" src=""');
+  });
+
+  test("renderReport lightbox attributes escape untrusted shot IDs and step labels in both inline and hub modes", () => {
+    const pImg = join(scratch, "xss-lb.png");
+    writeFileSync(pImg, makeSolidPng(16, 16, [40, 80, 120]));
+    const config = validateConfig(base(), FILE, { briefText: BRIEF });
+    const evilShotId = 'home"><img src=x onerror="window.__xss=1">.desktop-light';
+    const evilStepLabel = 'Step <script>window.__xss=2</script> "quote"';
+    for (const mode of ["inline", "hub"]) {
+      const html = renderReport({
+        config,
+        run: { id: "run-xss", baseline: { rev: "origin/main", sha: "000000000000" }, council: "c1" },
+        champion: { round: 1, sha: "111111111111" },
+        rounds: [
+          {
+            round: 1,
+            id: "round-1",
+            sha: "111111111111",
+            hypothesis: 'Hyp <img src=x onerror="window.__xss=3">',
+            verdict: "pass",
+            pass: true,
+            champion: { promoted: true },
+            gates: { ok: true, physicsDefects: 0, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } },
+          },
+        ],
+        versions: {
+          baseline: [{ id: evilShotId, kind: "journey", view: "desktop-light", file: pImg, steps: [{ id: "s1", label: evilStepLabel, file: pImg, checks: null }] }],
+          "round-1": [{ id: evilShotId, kind: "journey", view: "desktop-light", file: pImg, steps: [{ id: "s1", label: evilStepLabel, file: pImg, checks: null }] }],
+        },
+        mode,
+        assetUrl: mode === "hub" ? () => "../../../assets/fake.webp" : null,
+        encoder: "none",
+      });
+      expect(html).toContain('id="lightbox"');
+      expect(html).toContain('class="zoom-trigger"');
+      expect(html).not.toContain('onerror="window.__xss=1"');
+      expect(html).not.toContain("<script>window.__xss=2</script>");
+      expect(html).not.toContain('onerror="window.__xss=3"');
+      expect(html).toContain("&lt;img src=x onerror=&quot;window.__xss=1&quot;&gt;");
+    }
   });
 
   test("ingestAsset deduplicates by SHA-256 into WebP q=82 when available and falls back cleanly to PNG", async () => {
@@ -2112,4 +2163,325 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
     expect(warnings[0]).toContain("Climb hub sync warning (continuing offline)");
     expect(warnings[0]).toContain("Could not resolve hostname");
   });
+});
+
+describe.skipIf(!browsePath)("HTML Report Lightbox interactions in headless Chromium", () => {
+  test("supports click/keyboard open, zoom/pan, Fit/1:1, Before/After preserving zoom+pan, nav, Escape focus restore, themes, and XSS safety in inline & hub reports", async () => {
+    const dir = mkdtempSync(join(scratch, "lightbox-e2e-"));
+    // Use large 2000x1200 images for desktop so Fit (<100%) and 1:1 (100%) are clearly distinct and pannable.
+    const pBaseDesk = join(dir, "base-desk.png");
+    const pCandDesk = join(dir, "cand-desk.png");
+    const pBasePhone = join(dir, "base-phone.png");
+    const pCandPhone = join(dir, "cand-phone.png");
+    const pStepBase = join(dir, "step-base.png");
+    const pStepCand = join(dir, "step-cand.png");
+    writeFileSync(pBaseDesk, makeSolidPng(2000, 1200, [30, 50, 90]));
+    writeFileSync(pCandDesk, makeSolidPng(2000, 1200, [20, 130, 80]));
+    writeFileSync(pBasePhone, makeSolidPng(390, 844, [80, 40, 40]));
+    writeFileSync(pCandPhone, makeSolidPng(390, 844, [40, 90, 140]));
+    writeFileSync(pStepBase, makeSolidPng(1600, 1000, [110, 70, 20]));
+    writeFileSync(pStepCand, makeSolidPng(1600, 1000, [20, 110, 130]));
+
+    const config = validateConfig(base({ name: "lb-demo" }), FILE, { briefText: BRIEF });
+    const evilShotId = 'home"><img src=x onerror="window.__xss=1">.desktop-light';
+    const evilStepLabel = 'Open <script>window.__xss=2</script> "item"';
+    const commonData = {
+      config,
+      run: { id: "20261217-lb", created: "2026-12-17T08:00:00Z", baseline: { rev: "origin/main", sha: "aaaa11112222" }, council: "c1" },
+      champion: { round: 2, sha: "cccc33334444" },
+      spentUSD: 0.08,
+      decisions: [
+        { id: "round-1", hypothesis: "First pass", commit: "bbbb22223333", physics_defects: "0", job_checks_passed: "1/2", pairwise_verdict: "candidate", verdict: "keep", note: "kept" },
+        { id: "round-2", hypothesis: "Second pass", commit: "cccc33334444", physics_defects: "0", job_checks_passed: "2/2", pairwise_verdict: "candidate", verdict: "pass", note: "champion" },
+      ],
+      rounds: [
+        { round: 1, id: "round-1", sha: "bbbb22223333", hypothesis: "First pass", verdict: "keep", pass: false, costUSD: 0.04, champion: { promoted: true }, gates: { ok: true, physicsDefects: 0, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } } },
+        { round: 2, id: "round-2", sha: "cccc33334444", hypothesis: "Second pass", verdict: "pass", pass: true, costUSD: 0.04, champion: { promoted: true }, gates: { ok: true, physicsDefects: 0, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } } },
+      ],
+      versions: {
+        baseline: [
+          { id: evilShotId, kind: "screen", view: "desktop-light", file: pBaseDesk },
+          { id: "home.phone-dark", kind: "screen", view: "phone-dark", file: pBasePhone },
+          {
+            id: "search-flow.desktop-light",
+            kind: "journey",
+            view: "desktop-light",
+            file: pBaseDesk,
+            steps: [{ id: "s1", label: evilStepLabel, file: pStepBase, checks: null }],
+          },
+        ],
+        "round-1": [
+          { id: evilShotId, kind: "screen", view: "desktop-light", file: pCandDesk },
+          { id: "home.phone-dark", kind: "screen", view: "phone-dark", file: pCandPhone },
+          {
+            id: "search-flow.desktop-light",
+            kind: "journey",
+            view: "desktop-light",
+            file: pCandDesk,
+            steps: [{ id: "s1", label: evilStepLabel, file: pStepCand, checks: null }],
+          },
+        ],
+        "round-2": [
+          { id: evilShotId, kind: "screen", view: "desktop-light", file: pCandDesk },
+          { id: "home.phone-dark", kind: "screen", view: "phone-dark", file: pCandPhone },
+          {
+            id: "search-flow.desktop-light",
+            kind: "journey",
+            view: "desktop-light",
+            file: pCandDesk,
+            steps: [{ id: "s1", label: evilStepLabel, file: pStepCand, checks: null }],
+          },
+        ],
+      },
+    };
+
+    // 1. Standalone inline HTML file
+    const inlinePath = join(dir, "standalone-report.html");
+    writeFileSync(inlinePath, renderReport({ ...commonData, mode: "inline", encoder: "none" }));
+
+    // 2. Live Observatory hub bundle served over HTTP
+    const hubRoot = join(dir, "hub");
+    const hubRes = await publishUiRun({ ...commonData, hubRoot, sync: false, encoder: "none" });
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const rel = decodeURIComponent(new URL(req.url).pathname).replace(/^\/+/, "");
+        const full = join(hubRoot, rel);
+        if (!existsSync(full)) return new Response("not found", { status: 404 });
+        const type = full.endsWith(".html") ? "text/html; charset=utf-8" : full.endsWith(".webp") ? "image/webp" : "image/png";
+        return new Response(Bun.file(full), { headers: { "content-type": type } });
+      },
+    });
+
+    const playwright = await import(join(dirname(browsePath), "..", "node_modules", "playwright", "index.mjs"));
+    const browser = await playwright.chromium.launch();
+    try {
+      // Exercise full interaction flow on standalone report in light theme
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light" });
+      const page = await ctx.newPage();
+      const pageErrors = [];
+      const consoleErrors = [];
+      const failedRequests = [];
+      page.on("pageerror", (err) => pageErrors.push(String(err)));
+      page.on("console", (msg) => { if (msg.type() === "error") consoleErrors.push(msg.text()); });
+      page.on("requestfailed", (req) => failedRequests.push(req.url()));
+
+      await page.goto(`file://${inlinePath}`, { waitUntil: "load" });
+      expect(await page.evaluate(() => window.__xss)).toBeUndefined();
+
+      // Verify cursor: zoom-in on trigger & image
+      const firstAfterTrigger = page.locator('#visual-compare .shot').first().locator('button.zoom-trigger[data-lb-side="after"]');
+      const cursors = await firstAfterTrigger.evaluate((btn) => ({
+        btn: getComputedStyle(btn).cursor,
+        img: getComputedStyle(btn.querySelector("img")).cursor,
+      }));
+      expect(cursors).toEqual({ btn: "zoom-in", img: "zoom-in" });
+
+      // Click screenshot -> opens full-screen lightbox in Fit mode (<100% for 2000x1200 image in 1280x800 viewport)
+      await firstAfterTrigger.click();
+      const lb = page.locator("#lightbox");
+      await lb.waitFor({ state: "visible" });
+      const openState = await page.evaluate(() => {
+        const el = document.getElementById("lightbox");
+        const img = document.getElementById("lb-img");
+        const title = document.getElementById("lb-title");
+        return {
+          role: el.getAttribute("role"),
+          modal: el.getAttribute("aria-modal"),
+          overflow: document.body.style.overflow,
+          zoomMode: el.getAttribute("data-zoom-mode"),
+          scale: Number(el.getAttribute("data-zoom-scale")),
+          side: el.getAttribute("data-active-side"),
+          counter: document.getElementById("lb-counter").textContent,
+          natW: img.naturalWidth,
+          natH: img.naturalHeight,
+          titleText: title.textContent,
+          titleHasChildEl: title.children.length,
+          xss: window.__xss,
+        };
+      });
+      expect(openState.role).toBe("dialog");
+      expect(openState.modal).toBe("true");
+      expect(openState.overflow).toBe("hidden");
+      expect(openState.zoomMode).toBe("fit");
+      expect(openState.scale).toBeGreaterThan(0.1);
+      expect(openState.scale).toBeLessThan(0.95);
+      expect(openState.side).toBe("after");
+      expect(openState.counter).toBe("1 / 3");
+      expect(openState.natW).toBe(2000);
+      expect(openState.natH).toBe(1200);
+      expect(openState.titleText).toContain('<img src=x onerror="window.__xss=1">');
+      expect(openState.titleHasChildEl).toBe(0);
+      expect(openState.xss).toBeUndefined();
+
+      // Zoom in (+) and zoom out (-) buttons
+      const fitScale = openState.scale;
+      await page.locator('[data-lb-action="zoom-in"]').click();
+      const afterZoomIn = Number(await lb.getAttribute("data-zoom-scale"));
+      expect(afterZoomIn).toBeGreaterThan(fitScale * 1.2);
+      await page.locator('[data-lb-action="zoom-out"]').click();
+      const afterZoomOut = Number(await lb.getAttribute("data-zoom-scale"));
+      expect(Math.abs(afterZoomOut - fitScale)).toBeLessThan(0.02);
+
+      // Mouse wheel zoom over image
+      const imgBox = await page.locator("#lb-img").boundingBox();
+      await page.mouse.move(imgBox.x + imgBox.width / 2, imgBox.y + imgBox.height / 2);
+      await page.mouse.wheel(0, -160);
+      const afterWheel = Number(await lb.getAttribute("data-zoom-scale"));
+      expect(afterWheel).toBeGreaterThan(afterZoomOut * 1.1);
+
+      // Fit button resets scale and pan
+      await page.locator('[data-lb-action="fit"]').click();
+      expect(await lb.getAttribute("data-zoom-mode")).toBe("fit");
+      expect(Number(await lb.getAttribute("data-pan-x"))).toBe(0);
+
+      // Double-click image toggles Fit -> 1:1 (100%) and back to Fit
+      await page.locator("#lb-img").dblclick();
+      expect(await lb.getAttribute("data-zoom-mode")).toBe("actual");
+      expect(Number(await lb.getAttribute("data-zoom-scale"))).toBeCloseTo(1, 3);
+      await page.locator("#lb-img").dblclick();
+      expect(await lb.getAttribute("data-zoom-mode")).toBe("fit");
+      expect(Number(await lb.getAttribute("data-zoom-scale"))).toBeLessThan(0.95);
+
+      // 1:1 button -> drag-to-pan -> instant Before/After toggle (Space / B / A / button) preserves zoom & pan!
+      await page.locator('[data-lb-action="actual"]').click();
+      expect(Number(await lb.getAttribute("data-zoom-scale"))).toBeCloseTo(1, 3);
+      expect(await page.locator("#lb-stage").evaluate((s) => s.classList.contains("is-pannable"))).toBe(true);
+
+      const stageBox = await page.locator("#lb-stage").boundingBox();
+      const cx = stageBox.x + stageBox.width / 2;
+      const cy = stageBox.y + stageBox.height / 2;
+      await page.mouse.move(cx, cy);
+      await page.mouse.down();
+      await page.mouse.move(cx + 100, cy - 65, { steps: 5 });
+      await page.mouse.up();
+      const panned = {
+        scale: Number(await lb.getAttribute("data-zoom-scale")),
+        x: Number(await lb.getAttribute("data-pan-x")),
+        y: Number(await lb.getAttribute("data-pan-y")),
+        afterSrc: await page.locator("#lb-img").getAttribute("src"),
+      };
+      expect(panned.x).toBeGreaterThan(70);
+      expect(panned.y).toBeLessThan(-45);
+
+      // Space toggles After -> Before while preserving exact scale & pan offset
+      await page.keyboard.press("Space");
+      const onBefore = {
+        side: await lb.getAttribute("data-active-side"),
+        scale: Number(await lb.getAttribute("data-zoom-scale")),
+        x: Number(await lb.getAttribute("data-pan-x")),
+        y: Number(await lb.getAttribute("data-pan-y")),
+        beforeSrc: await page.locator("#lb-img").getAttribute("src"),
+      };
+      expect(onBefore.side).toBe("before");
+      expect(onBefore.beforeSrc).not.toBe(panned.afterSrc);
+      expect(onBefore.scale).toBeCloseTo(panned.scale, 3);
+      expect(onBefore.x).toBeCloseTo(panned.x, 1);
+      expect(onBefore.y).toBeCloseTo(panned.y, 1);
+
+      // A switches to After, B switches to Before, button switches to After — all preserving pan & zoom
+      await page.keyboard.press("a");
+      expect(await lb.getAttribute("data-active-side")).toBe("after");
+      expect(Number(await lb.getAttribute("data-pan-x"))).toBeCloseTo(panned.x, 1);
+      await page.keyboard.press("b");
+      expect(await lb.getAttribute("data-active-side")).toBe("before");
+      expect(Number(await lb.getAttribute("data-pan-y"))).toBeCloseTo(panned.y, 1);
+      await page.locator('[data-lb-side-btn="after"]').click();
+      expect(await lb.getAttribute("data-active-side")).toBe("after");
+      expect(Number(await lb.getAttribute("data-pan-x"))).toBeCloseTo(panned.x, 1);
+
+      // Keyboard Left / Right navigation across visible screenshots
+      await page.keyboard.press("ArrowRight");
+      expect(await page.locator("#lb-counter").textContent()).toBe("2 / 3");
+      expect(await page.locator("#lb-title").textContent()).toBe("home.phone-dark");
+      await page.locator('[data-lb-action="next"]').click();
+      expect(await page.locator("#lb-counter").textContent()).toBe("3 / 3");
+      expect(await page.locator('[data-lb-action="next"]').isDisabled()).toBe(true);
+      await page.keyboard.press("ArrowLeft");
+      expect(await page.locator("#lb-counter").textContent()).toBe("2 / 3");
+
+      // Escape closes lightbox and restores focus to original triggering element
+      await page.keyboard.press("Escape");
+      await lb.waitFor({ state: "hidden" });
+      expect(await page.evaluate(() => document.body.style.overflow)).toBe("");
+      const restoredFocus = await firstAfterTrigger.evaluate((btn) => document.activeElement === btn);
+      expect(restoredFocus).toBe(true);
+
+      // Journey step frames: open <details>, press Enter on step trigger, verify Before/After toggle and backdrop dismiss
+      const afterStepsDetails = page.locator('details.steps[data-steps-side="after"]');
+      await afterStepsDetails.locator("summary").click();
+      const stepTrigger = afterStepsDetails.locator("button.zoom-trigger").first();
+      await stepTrigger.focus();
+      await page.keyboard.press("Enter");
+      await lb.waitFor({ state: "visible" });
+      expect(await page.locator("#lb-counter").textContent()).toBe("4 / 4");
+      expect(await page.locator("#lb-title").textContent()).toContain(evilStepLabel);
+      await page.keyboard.press("Space");
+      expect(await lb.getAttribute("data-active-side")).toBe("before");
+      // Click empty backdrop edge inside #lb-stage to dismiss
+      const curStageBox = await page.locator("#lb-stage").boundingBox();
+      await page.mouse.click(curStageBox.x + 8, curStageBox.y + 8);
+      await lb.waitFor({ state: "hidden" });
+      expect(await stepTrigger.evaluate((btn) => document.activeElement === btn)).toBe(true);
+
+      // Existing controls keep working: Before/After Toggle mode + Viewport filter + Round selector
+      await page.locator('[data-view-mode="toggle"]').click();
+      const toggleTrigger = page.locator(".toggle-frame:not([hidden]) button.zoom-trigger").first();
+      await toggleTrigger.focus();
+      await page.keyboard.press("Space");
+      await lb.waitFor({ state: "visible" });
+      expect(await page.locator('[data-lb-side-btn="before"]').isDisabled()).toBe(false);
+      expect(await page.locator('[data-lb-side-btn="after"]').isDisabled()).toBe(false);
+      await page.locator('[data-lb-action="close"]').click();
+      await lb.waitFor({ state: "hidden" });
+      expect(await toggleTrigger.evaluate((btn) => document.activeElement === btn)).toBe(true);
+
+      await page.locator('[data-view-filter="phone-dark"]').click();
+      await page.locator(".toggle-frame:not([hidden]) button.zoom-trigger").first().click();
+      await lb.waitFor({ state: "visible" });
+      expect(await page.locator("#lb-counter").textContent()).toBe("1 / 1");
+      await page.keyboard.press("Escape");
+
+      await page.locator('[data-round-key="round-1"]').click();
+      expect(await page.locator("#compare-heading").textContent()).toContain("Round 1");
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+      expect(failedRequests).toEqual([]);
+      await ctx.close();
+
+      // 3. Live Observatory hub report over HTTP in dark theme
+      const darkCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+      const darkPage = await darkCtx.newPage();
+      const darkErrors = [];
+      const darkFailed = [];
+      darkPage.on("pageerror", (err) => darkErrors.push(String(err)));
+      darkPage.on("console", (msg) => { if (msg.type() === "error") darkErrors.push(msg.text()); });
+      darkPage.on("requestfailed", (req) => darkFailed.push(req.url()));
+
+      await darkPage.goto(`http://127.0.0.1:${server.port}/runs/lb-demo/20261217-lb/report.html`, { waitUntil: "networkidle" });
+      await darkPage.locator('#visual-compare button.zoom-trigger[data-lb-side="after"]').first().click();
+      await darkPage.locator("#lightbox").waitFor({ state: "visible" });
+      const darkCheck = await darkPage.evaluate(() => ({
+        scheme: getComputedStyle(document.documentElement).colorScheme,
+        toolbarBg: getComputedStyle(document.querySelector(".lb-toolbar")).backgroundColor,
+        imgSrc: document.getElementById("lb-img").getAttribute("src"),
+        natW: document.getElementById("lb-img").naturalWidth,
+        xss: window.__xss,
+      }));
+      expect(darkCheck.scheme).toBe("dark");
+      expect(darkCheck.toolbarBg).not.toBe("rgb(252, 252, 251)");
+      expect(darkCheck.imgSrc).toContain("../../../assets/");
+      expect(darkCheck.natW).toBe(2000);
+      expect(darkCheck.xss).toBeUndefined();
+      await darkPage.keyboard.press("Escape");
+      await darkPage.locator("#lightbox").waitFor({ state: "hidden" });
+      expect(darkErrors).toEqual([]);
+      expect(darkFailed).toEqual([]);
+      await darkCtx.close();
+    } finally {
+      await browser.close();
+      server.stop(true);
+    }
+  }, 60_000);
 });
