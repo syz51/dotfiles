@@ -194,34 +194,52 @@ function userText(content) {
   return "";
 }
 
+const AGY_METADATA_HEADER_RE = /^(?:\s*(?:Created|Completed)\s+At:[^\n]*(?:\r?\n|$))+/i;
 const TASK_ID_JSON_RE = /"taskId"\s*:\s*"((?:[^"\\]|\\.)*)"/;
+const JSON_ERROR_FIELD_RE = /(?:"isError"\s*:\s*true\b|"error"\s*:\s*(?!null\b|false\b|""\s*(?:[,}\r\n]|$)))/;
 
-function hasNonEmptyTaskId(body) {
-  if (typeof body !== "string" || !body) return false;
-  const trimmed = body.trim();
+function tryParseJsonObject(text) {
   try {
-    let parsed = JSON.parse(trimmed);
+    let parsed = JSON.parse(text);
     if (typeof parsed === "string") {
       try {
         parsed = JSON.parse(parsed.trim());
       } catch {
-        return false;
+        return null;
       }
     }
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      if (parsed.isError === true || parsed.error) return false;
-      return typeof parsed.taskId === "string" && parsed.taskId.trim().length > 0;
-    }
-    return false;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
   } catch {
-    const match = TASK_ID_JSON_RE.exec(body);
-    if (!match) return false;
-    try {
-      const value = JSON.parse(`"${match[1]}"`);
-      return typeof value === "string" && value.trim().length > 0;
-    } catch {
-      return match[1].trim().length > 0;
+    return null;
+  }
+}
+
+function hasNonEmptyTaskId(body) {
+  if (typeof body !== "string" || !body) return false;
+  const stripped = body.replace(AGY_METADATA_HEADER_RE, "").trim();
+  if (!stripped) return false;
+
+  let parsed = tryParseJsonObject(stripped);
+  if (!parsed) {
+    const start = stripped.indexOf("{");
+    const end = stripped.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      parsed = tryParseJsonObject(stripped.slice(start, end + 1));
     }
+  }
+  if (parsed) {
+    if (parsed.isError === true || parsed.error) return false;
+    return typeof parsed.taskId === "string" && parsed.taskId.trim().length > 0;
+  }
+
+  if (JSON_ERROR_FIELD_RE.test(stripped)) return false;
+  const match = TASK_ID_JSON_RE.exec(stripped);
+  if (!match) return false;
+  try {
+    const value = JSON.parse(`"${match[1]}"`);
+    return typeof value === "string" && value.trim().length > 0;
+  } catch {
+    return match[1].trim().length > 0;
   }
 }
 

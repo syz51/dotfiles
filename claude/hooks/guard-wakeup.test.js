@@ -373,6 +373,22 @@ test("Antigravity t3_thread_send counts as async wakeup only when output has a n
     expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
   });
 
+  // Real Antigravity GENERIC outputs with Created At / Completed At headers (plain and double-encoded JSON)
+  const agyHeaderPrefix = "Created At: 2026-12-22T14:54:14+09:00\nCompleted At: 2026-12-22T14:54:16+09:00\n";
+  for (const content of [
+    `${agyHeaderPrefix}${childResult}`,
+    `${agyHeaderPrefix}${JSON.stringify(childResult)}`,
+  ]) {
+    const headerPrefixedChild = [
+      { type: "USER_INPUT", content: "follow up with child" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_tool_call", args: { name: '"t3_thread_send"', arguments: { threadId: "t-child", message: "continue" } } }] },
+      { type: "GENERIC", status: "DONE", content },
+    ];
+    withTranscript(headerPrefixedChild, (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+    });
+  }
+
   // Direct and proxied t3_thread_send WITHOUT taskId (non-child thread), empty/whitespace/null taskId, or error -> NOT a wakeup
   for (const [toolCall, rec] of [
     [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-peer"', message: '"hi"' } }, { type: "GENERIC", status: "DONE", content: peerResult }],
@@ -382,6 +398,7 @@ test("Antigravity t3_thread_send counts as async wakeup only when output has a n
     [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-peer"', message: '"hi"' } }, { type: "GENERIC", status: "DONE", content: '{"threadId":"t-peer","taskId":null}' }],
     [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-child"', message: '"hi"' } }, { type: "GENERIC", status: "ERROR", content: childResult }],
     [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-child"', message: '"hi"' } }, { type: "GENERIC", status: "DONE", content: '{"error":"thread_not_sendable","taskId":"task-42"}' }],
+    [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-child"', message: '"hi"' } }, { type: "GENERIC", status: "DONE", content: `${agyHeaderPrefix}{"error":"thread_not_sendable","taskId":"task-42"}` }],
   ]) {
     const transcript = [
       { type: "USER_INPUT", content: "message peer" },
