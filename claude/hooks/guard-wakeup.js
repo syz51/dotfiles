@@ -112,25 +112,47 @@ function unquoteArg(val) {
   return val;
 }
 
-function unwrapMcpTool(name, args) {
-  if (name === "call_mcp_tool") {
-    const server = unquoteArg(args?.ServerName ?? args?.serverName ?? "");
-    const tool = unquoteArg(args?.ToolName ?? args?.toolName ?? "");
-    let rawArgs = args?.Arguments ?? args?.arguments;
-    if (typeof rawArgs === "string") {
-      const unquoted = unquoteArg(rawArgs);
-      try {
-        rawArgs = JSON.parse(unquoted);
-      } catch {
-        rawArgs = {};
-      }
+function parseObjectArg(rawArgs) {
+  if (typeof rawArgs === "string") {
+    const unquoted = unquoteArg(rawArgs);
+    try {
+      const parsed = JSON.parse(unquoted);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
     }
-    return {
-      name: server && tool ? `mcp_${server}_${tool}` : name,
-      args: rawArgs && typeof rawArgs === "object" ? rawArgs : {},
-    };
   }
-  return { name, args: args && typeof args === "object" ? args : {} };
+  return rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+}
+
+function unwrapMcpTool(name, args) {
+  let resolvedName = typeof name === "string" ? name : "";
+  let resolvedArgs = parseObjectArg(args);
+
+  if (resolvedName === "call_mcp_tool") {
+    const rawServer = unquoteArg(resolvedArgs?.ServerName ?? resolvedArgs?.serverName);
+    const rawTool = unquoteArg(resolvedArgs?.ToolName ?? resolvedArgs?.toolName);
+    const server = typeof rawServer === "string" ? rawServer.trim() : "";
+    const tool = typeof rawTool === "string" ? rawTool.trim() : "";
+    const rawArgs = resolvedArgs?.Arguments ?? resolvedArgs?.arguments;
+    resolvedName = server && tool ? `mcp_${server}_${tool}` : resolvedName;
+    resolvedArgs = parseObjectArg(rawArgs);
+  }
+
+  if (resolvedName === "mcp_t3-code_tool_call" || resolvedName === "mcp__t3-code__tool_call") {
+    const rawProxied = unquoteArg(resolvedArgs?.name);
+    const proxied = typeof rawProxied === "string" ? rawProxied.trim() : "";
+    if (proxied) {
+      const prefix = resolvedName.startsWith("mcp__") ? "mcp__t3-code__" : "mcp_t3-code_";
+      resolvedName =
+        proxied.startsWith("mcp_t3-code_") || proxied.startsWith("mcp__t3-code__")
+          ? proxied
+          : `${prefix}${proxied}`;
+      resolvedArgs = parseObjectArg(resolvedArgs?.arguments);
+    }
+  }
+
+  return { name: resolvedName, args: resolvedArgs };
 }
 
 /** Normalizes either a PR URL or { repository, number } into a single canonical key. */
@@ -170,6 +192,37 @@ function userText(content) {
       .join("\n");
   }
   return "";
+}
+
+const TASK_ID_JSON_RE = /"taskId"\s*:\s*"((?:[^"\\]|\\.)*)"/;
+
+function hasNonEmptyTaskId(body) {
+  if (typeof body !== "string" || !body) return false;
+  const trimmed = body.trim();
+  try {
+    let parsed = JSON.parse(trimmed);
+    if (typeof parsed === "string") {
+      try {
+        parsed = JSON.parse(parsed.trim());
+      } catch {
+        return false;
+      }
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (parsed.isError === true || parsed.error) return false;
+      return typeof parsed.taskId === "string" && parsed.taskId.trim().length > 0;
+    }
+    return false;
+  } catch {
+    const match = TASK_ID_JSON_RE.exec(body);
+    if (!match) return false;
+    try {
+      const value = JSON.parse(`"${match[1]}"`);
+      return typeof value === "string" && value.trim().length > 0;
+    } catch {
+      return match[1].trim().length > 0;
+    }
+  }
 }
 
 const PR_STOPPED_WATCH_RE = /\bso T3 Code stopped watching it\b/i;
@@ -225,7 +278,7 @@ export function activeWakeups(transcriptPath) {
 
   // Per-turn flags are reserved strictly for mechanisms without persistent IDs/sets:
   // - currentTurnHasTimer: ScheduleWakeup, Monitor, schedule_task, Claude background Bash
-  // - currentTurnHasAsync: delegate_task, run_workflow, Claude background Agent
+  // - currentTurnHasAsync: delegate_task, t3_thread_send (with taskId), run_workflow, Claude background Agent
   let currentTurnHasTimer = false;
   let currentTurnHasAsync = false;
   let pendingAgyCalls = []; // FIFO queue for matching Antigravity GENERIC outputs to tool_calls
@@ -321,6 +374,8 @@ export function activeWakeups(transcriptPath) {
       } else if (name === "mcp_t3-code_delegate_task" || name === "mcp__t3-code__delegate_task") {
         const mode = unquoteArg(args?.mode ?? "async");
         if (mode !== "wait") currentTurnHasAsync = true;
+      } else if (name === "mcp_t3-code_t3_thread_send" || name === "mcp__t3-code__t3_thread_send") {
+        if (hasNonEmptyTaskId(body)) currentTurnHasAsync = true;
       } else if (name === "run_workflow") {
         currentTurnHasAsync = true;
       } else if (name === "invoke_subagent") {
@@ -383,6 +438,8 @@ export function activeWakeups(transcriptPath) {
             else activePrWatches.delete(key);
           } else if (name === "mcp__t3-code__delegate_task") {
             if (input.mode !== "wait") currentTurnHasAsync = true;
+          } else if (name === "mcp__t3-code__t3_thread_send" || name === "mcp_t3-code_t3_thread_send") {
+            if (hasNonEmptyTaskId(trBody)) currentTurnHasAsync = true;
           } else if (name === "Agent" && input.run_in_background === true) {
             currentTurnHasAsync = true;
           } else if (name === "Bash" && input.run_in_background === true) {
@@ -408,9 +465,10 @@ export function activeWakeups(transcriptPath) {
       if (!Array.isArray(content)) continue;
       for (const block of content) {
         if (block?.type !== "tool_use" || !block.id) continue;
+        const unwrapped = unwrapMcpTool(block.name ?? "", block.input);
         pendingClaudeCalls.set(block.id, {
-          name: block.name ?? "",
-          input: block.input && typeof block.input === "object" ? block.input : {},
+          name: unwrapped.name,
+          input: unwrapped.args,
         });
       }
     }

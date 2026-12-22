@@ -308,3 +308,146 @@ test("once-only reminder (stop_hook_active=true), GUARD_WAKEUP=off, and missing 
   });
   expect(runHook({ last_assistant_message: "Checking back in 4 minutes.", transcript_path: "/nonexistent/transcript.jsonl" }).code).toBe(0);
 });
+
+test("Antigravity t3_thread_send counts as async wakeup only when output has a non-empty taskId (direct and proxied)", () => {
+  const childResult = '{"threadId":"t-child","link":"[Child](t3://thread/t-child)","messageId":"m-1","runId":"r-1","taskId":"task-42","status":"running","delivery":"started"}';
+  const peerResult = '{"threadId":"t-peer","link":"[Peer](t3://thread/t-peer)","messageId":"m-2","runId":"r-2","status":"running","delivery":"started"}';
+  const waitReply = "I'll resume once the child task finishes.";
+
+  // Direct mcp_t3-code_t3_thread_send to child thread (with taskId) -> active async wakeup
+  const directChild = [
+    { type: "USER_INPUT", content: "follow up with child" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-child"', message: '"continue"' } }] },
+    { type: "GENERIC", status: "DONE", content: childResult },
+  ];
+  withTranscript(directChild, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(false);
+    // Still does not satisfy a timed check-back promise
+    expect(checkStopWakeup({ last_assistant_message: "Checking back in 4 minutes.", transcript_path: tp }).block).toBe(true);
+  });
+
+  // Direct mcp__t3-code__t3_thread_send with taskId -> active async wakeup
+  const directDoubleUnderscore = [
+    { type: "USER_INPUT", content: "follow up with child" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp__t3-code__t3_thread_send", args: { threadId: '"t-child"', message: '"continue"' } }] },
+    { type: "GENERIC", status: "DONE", content: childResult },
+  ];
+  withTranscript(directDoubleUnderscore, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+
+  // Proxied via mcp_t3-code_tool_call (object and JSON-string arguments) with taskId -> active async wakeup
+  for (const args of [
+    { name: '"t3_thread_send"', arguments: { threadId: "t-child", message: "continue" } },
+    { name: '"t3_thread_send"', arguments: '{"threadId":"t-child","message":"continue"}' },
+  ]) {
+    const proxiedChild = [
+      { type: "USER_INPUT", content: "follow up with remote child" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_tool_call", args }] },
+      { type: "GENERIC", status: "DONE", content: childResult },
+    ];
+    withTranscript(proxiedChild, (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(false);
+    });
+  }
+
+  // Nested inside call_mcp_tool -> t3-code tool_call -> t3_thread_send with taskId -> active async wakeup
+  const nestedProxiedChild = [
+    { type: "USER_INPUT", content: "follow up via call_mcp_tool" },
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{
+        name: "call_mcp_tool",
+        args: {
+          ServerName: '"t3-code"',
+          ToolName: '"tool_call"',
+          Arguments: '{"name":"t3_thread_send","arguments":{"threadId":"t-child","message":"continue"}}',
+        },
+      }],
+    },
+    { type: "GENERIC", status: "DONE", content: childResult },
+  ];
+  withTranscript(nestedProxiedChild, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+
+  // Direct and proxied t3_thread_send WITHOUT taskId (non-child thread), empty/whitespace/null taskId, or error -> NOT a wakeup
+  for (const [toolCall, rec] of [
+    [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-peer"', message: '"hi"' } }, { type: "GENERIC", status: "DONE", content: peerResult }],
+    [{ name: "mcp_t3-code_tool_call", args: { name: '"t3_thread_send"', arguments: { threadId: "t-peer", message: "hi" } } }, { type: "GENERIC", status: "DONE", content: peerResult }],
+    [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-peer"', message: '"hi"' } }, { type: "GENERIC", status: "DONE", content: '{"threadId":"t-peer","taskId":""}' }],
+    [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-peer"', message: '"hi"' } }, { type: "GENERIC", status: "DONE", content: '{"threadId":"t-peer","taskId":"   "}' }],
+    [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-peer"', message: '"hi"' } }, { type: "GENERIC", status: "DONE", content: '{"threadId":"t-peer","taskId":null}' }],
+    [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-child"', message: '"hi"' } }, { type: "GENERIC", status: "ERROR", content: childResult }],
+    [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"t-child"', message: '"hi"' } }, { type: "GENERIC", status: "DONE", content: '{"error":"thread_not_sendable","taskId":"task-42"}' }],
+  ]) {
+    const transcript = [
+      { type: "USER_INPUT", content: "message peer" },
+      { type: "PLANNER_RESPONSE", tool_calls: [toolCall] },
+      rec,
+    ];
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(true);
+    });
+  }
+});
+
+test("Claude Code t3_thread_send counts as async wakeup only when output has a non-empty taskId (direct and proxied)", () => {
+  const childResult = '{"threadId":"t-child","runId":"r-1","taskId":"task-99","status":"running","delivery":"started"}';
+  const peerResult = '{"threadId":"t-peer","runId":"r-2","status":"running","delivery":"started"}';
+  const waitReply = "Waiting for the child task to finish before merging.";
+
+  // Direct mcp__t3-code__t3_thread_send with taskId
+  const directChild = [
+    { type: "user", message: { role: "user", content: "Send follow-up" } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "s1", name: "mcp__t3-code__t3_thread_send", input: { threadId: "t-child", message: "go" } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "s1", content: childResult }] } },
+  ];
+  withTranscript(directChild, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+    expect(runHook({ last_assistant_message: waitReply, transcript_path: tp }).code).toBe(0);
+  });
+
+  // Proxied via mcp__t3-code__tool_call with taskId (object and JSON-string arguments)
+  for (const argumentsVal of [
+    { threadId: "t-child", message: "go" },
+    '{"threadId":"t-child","message":"go"}',
+  ]) {
+    const proxiedChild = [
+      { type: "user", message: { role: "user", content: "Send follow-up" } },
+      {
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "s2", name: "mcp__t3-code__tool_call", input: { name: "t3_thread_send", arguments: argumentsVal } }],
+        },
+      },
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "s2", content: childResult }] } },
+    ];
+    withTranscript(proxiedChild, (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+      expect(runHook({ last_assistant_message: waitReply, transcript_path: tp }).code).toBe(0);
+    });
+  }
+
+  // Without taskId (direct and proxied), empty taskId, or tool_result is_error=true -> NOT a wakeup
+  for (const [toolUse, toolResult] of [
+    [{ type: "tool_use", id: "s3", name: "mcp__t3-code__t3_thread_send", input: { threadId: "t-peer", message: "hi" } }, { type: "tool_result", tool_use_id: "s3", content: peerResult }],
+    [{ type: "tool_use", id: "s4", name: "mcp__t3-code__tool_call", input: { name: "t3_thread_send", arguments: { threadId: "t-peer", message: "hi" } } }, { type: "tool_result", tool_use_id: "s4", content: peerResult }],
+    [{ type: "tool_use", id: "s5", name: "mcp__t3-code__t3_thread_send", input: { threadId: "t-peer", message: "hi" } }, { type: "tool_result", tool_use_id: "s5", content: '{"threadId":"t-peer","taskId":""}' }],
+    [{ type: "tool_use", id: "s6", name: "mcp__t3-code__t3_thread_send", input: { threadId: "t-child", message: "hi" } }, { type: "tool_result", tool_use_id: "s6", is_error: true, content: childResult }],
+  ]) {
+    const transcript = [
+      { type: "user", message: { role: "user", content: "Send message" } },
+      { type: "assistant", message: { role: "assistant", content: [toolUse] } },
+      { type: "user", message: { role: "user", content: [toolResult] } },
+    ];
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(runHook({ last_assistant_message: waitReply, transcript_path: tp }).code).toBe(2);
+    });
+  }
+});
