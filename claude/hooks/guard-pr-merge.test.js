@@ -20,11 +20,14 @@ const WORKFLOWS = { total_count: 1, workflows: [{ path: ".github/workflows/check
 // started for billing as a failed run with no steps and one failure-level annotation on .github.
 // It adds notices on .github to a job on a migrating runner label, such as ubuntu-latest.
 const BILLING_TEXT = "The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings";
+const BUDGET_BILLING_TEXT = "The job was not started because an Actions budget is preventing further use.";
 const job = (name, id, conclusion = "FAILURE") => run(name, "COMPLETED", conclusion, { workflowName: "Checks", detailsUrl: `https://github.com/o/r/actions/runs/7/job/${id}` });
 const graphRun = (id, steps, annotations) => ({ databaseId: id, steps: { totalCount: steps }, annotations: { totalCount: annotations.length, nodes: annotations } });
 const BILLING = { path: ".github", message: BILLING_TEXT, annotationLevel: "FAILURE" };
+const BUDGET_BILLING = { path: ".github", message: BUDGET_BILLING_TEXT, annotationLevel: "FAILURE" };
 const NOTICE = { path: ".github", message: "The ubuntu-latest label will migrate to Ubuntu 26 beginning October 19, 2026.", annotationLevel: "NOTICE" };
 const billingRun = (id, ...others) => graphRun(id, 0, [BILLING, ...others]);
+const budgetBillingRun = (id, ...others) => graphRun(id, 0, [BUDGET_BILLING, ...others]);
 const graph = (runs, slug = "github-actions") => ({ data: { repository: { object: { checkSuites: { nodes: [{ app: { slug: "vercel" }, checkRuns: { nodes: [] } }, { app: { slug }, checkRuns: { nodes: runs } }] } } } } });
 
 // The answer to the guard's GraphQL query for the CI configuration: `files` and `baseFiles` map
@@ -491,6 +494,57 @@ describe("an Actions job GitHub never started for billing", () => {
     ["has more notices than the call read", { ...billingRun(11, ...Array(9).fill(NOTICE)), annotations: { totalCount: 11, nodes: billingRun(11, ...Array(9).fill(NOTICE)).annotations.nodes } }],
   ])("refuses a job that %s", (_, graphRunAnswer) => {
     expect(merge([BUILD, ...FALLBACKS], graph([graphRunAnswer]))).toContain("Checks / build (FAILURE)");
+  });
+
+  // GitHub's Actions budget wording emits the same structural failure shape on .github (dotfiles-1018).
+  describe("Actions budget billing refusal wording (dotfiles-1018)", () => {
+    test("passes with a passing fallback check and optional .github notices", () => {
+      expect(merge([BUILD, TEST, ...FALLBACKS], graph([budgetBillingRun(11), budgetBillingRun(12)]))).toBeUndefined();
+      expect(merge([BUILD, ...FALLBACKS], graph([budgetBillingRun(11, NOTICE)]))).toBeUndefined();
+      expect(merge([BUILD, ...FALLBACKS], graph([graphRun(11, 0, [NOTICE, BUDGET_BILLING])]))).toBeUndefined();
+      // Mixed legacy spending-limit and new Actions-budget skipped jobs in the same commit both pass with fallbacks
+      expect(merge([BUILD, TEST, ...FALLBACKS], graph([billingRun(11), budgetBillingRun(12, NOTICE)]))).toBeUndefined();
+      // MCP pull_request_merge shares the same billingSkippedJobs check
+      expect(findMcpMergeViolation(
+        { number: 12, expectedHeadSha: HEAD },
+        "/repo",
+        fakeGh({ view: { statusCheckRollup: [BUILD, FALLBACKS[0]] }, graphql: graph([budgetBillingRun(11, NOTICE)]) }),
+      )).toBeUndefined();
+    });
+
+    test("refuses when there is no passing fallback check", () => {
+      expect(merge([BUILD], graph([budgetBillingRun(11)])))
+        .toContain("Checks / build (not started for billing, and no passing non-Actions check is named \"<context>: build\" or passing Actions check matches \"Checks / build\")");
+      expect(findMcpMergeViolation(
+        { number: 12, expectedHeadSha: HEAD },
+        "/repo",
+        fakeGh({ view: { statusCheckRollup: [BUILD] }, graphql: graph([budgetBillingRun(11)]) }),
+      )).toContain("not started for billing");
+    });
+
+    test.each([
+      ["has steps > 0", graphRun(11, 3, [BUDGET_BILLING])],
+      ["has steps > 0 with a notice", graphRun(11, 3, [BUDGET_BILLING, NOTICE])],
+      ["quotes the budget billing text inside another message", graphRun(11, 0, [{ ...BUDGET_BILLING, message: `Invalid input "${BUDGET_BILLING_TEXT}"` }])],
+      ["has the budget billing text on another path", graphRun(11, 0, [{ ...BUDGET_BILLING, path: ".github/workflows/ci.yml" }])],
+      ["has the budget billing text without a path", graphRun(11, 0, [{ ...BUDGET_BILLING, path: null }])],
+      ["has the budget billing text as a notice", graphRun(11, 0, [{ ...BUDGET_BILLING, annotationLevel: "NOTICE" }])],
+      ["has the budget billing text as a warning", graphRun(11, 0, [{ ...BUDGET_BILLING, annotationLevel: "WARNING" }])],
+      ["has the budget billing text without a level", graphRun(11, 0, [{ path: ".github", message: BUDGET_BILLING_TEXT }])],
+      ["pairs budget billing with another FAILURE annotation", budgetBillingRun(11, { path: ".github", message: "other failure", annotationLevel: "FAILURE" })],
+      ["pairs budget billing with a WARNING annotation", budgetBillingRun(11, { ...NOTICE, annotationLevel: "WARNING" })],
+      ["pairs budget billing with an unlevelled annotation", budgetBillingRun(11, { path: ".github", message: NOTICE.message })],
+      ["pairs budget billing with a notice off .github", budgetBillingRun(11, { ...NOTICE, path: ".github/workflows/ci.yml" })],
+      ["repeats the budget billing annotation twice", budgetBillingRun(11, BUDGET_BILLING)],
+      ["pairs budget billing with the legacy billing annotation", budgetBillingRun(11, BILLING)],
+      ["has no annotations object", { ...budgetBillingRun(11), annotations: null }],
+    ])("refuses a budget-refused job that %s", (_, graphRunAnswer) => {
+      expect(merge([BUILD, ...FALLBACKS], graph([graphRunAnswer]))).toContain("Checks / build (FAILURE)");
+    });
+
+    test("refuses a budget-refused run reported by another app", () => {
+      expect(merge([BUILD, ...FALLBACKS], graph([budgetBillingRun(11)], "some-app"))).toContain("Checks / build (FAILURE)");
+    });
   });
 
   test("refuses a run that another app reports, or that the call did not return", () => {
