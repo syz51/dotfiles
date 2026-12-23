@@ -327,8 +327,19 @@ export function shouldIsolateGeminiConfig({ policy } = {}) {
  * no skills, no GEMINI.md) while symlinking native Antigravity CLI state for auth
  * (never copying or inspecting credential files) and preserving fail-closed PreToolUse
  * policy enforcement pinned directly to `policyPath`.
+ *
+ * On macOS, also symlinks `$HOME/Library/Keychains` (and `com.apple.security.plist`
+ * when present) so macOS Security framework / `agy` keyring silent auth can locate
+ * `login.keychain-db` under the isolated `HOME` instead of falling back to interactive
+ * browser OAuth.
  */
-function createMinimalGeminiHome({ tempRoot, home, policyPath, enforceHook }) {
+export function createMinimalGeminiHome({
+  tempRoot,
+  home,
+  policyPath,
+  enforceHook,
+  platform = process.platform,
+}) {
   const absHome = resolve(home);
   const isolatedHome = join(tempRoot, "minimal-home");
   const isolatedGeminiDir = join(isolatedHome, ".gemini");
@@ -342,6 +353,21 @@ function createMinimalGeminiHome({ tempRoot, home, policyPath, enforceHook }) {
   const realUnifiedSession = join(absHome, ".gemini", "antigravity-unified-session");
   if (existsSync(realUnifiedSession)) {
     symlinkSync(realUnifiedSession, join(isolatedGeminiDir, "antigravity-unified-session"));
+  }
+
+  if (platform === "darwin") {
+    const realKeychainsDir = join(absHome, "Library", "Keychains");
+    if (existsSync(realKeychainsDir)) {
+      const isolatedLibraryDir = join(isolatedHome, "Library");
+      mkdirSync(isolatedLibraryDir, { recursive: true, mode: 0o700 });
+      symlinkSync(realKeychainsDir, join(isolatedLibraryDir, "Keychains"));
+    }
+    const realSecurityPlist = join(absHome, "Library", "Preferences", "com.apple.security.plist");
+    if (existsSync(realSecurityPlist)) {
+      const isolatedPrefsDir = join(isolatedHome, "Library", "Preferences");
+      mkdirSync(isolatedPrefsDir, { recursive: true, mode: 0o700 });
+      symlinkSync(realSecurityPlist, join(isolatedPrefsDir, "com.apple.security.plist"));
+    }
   }
 
   writeFileSync(
@@ -381,6 +407,67 @@ function createMinimalGeminiHome({ tempRoot, home, policyPath, enforceHook }) {
   }
 
   return { isolatedHome, isolatedGeminiDir };
+}
+
+/**
+ * Verifies asynchronously via `agy login --status` (local-only, never opens a browser)
+ * that `agy` can authenticate silently under `env` before spawning print/stream-json mode.
+ * Without this preflight, `agy` falls back from failed silent auth to interactive
+ * browser OAuth (opening Chrome sign-in tabs and hanging until the 60s auth timeout).
+ */
+export function verifyAgySignedIn({ binary, cwd, env, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  const preflightTimeoutMs = Math.max(1, Math.min(timeoutMs, 15_000));
+  return new Promise((resolveAuth, rejectAuth) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(authTimer);
+      if (err) rejectAuth(err);
+      else resolveAuth();
+    };
+
+    const child = spawn(binary, ["login", "--status"], {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+      if (stdout.length > 4096) stdout = stdout.slice(-4096);
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+      if (stderr.length > 4096) stderr = stderr.slice(-4096);
+    });
+
+    const authTimer = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+      finish(new Error(`agy auth preflight timed out after ${preflightTimeoutMs}ms (${binary} login --status)`));
+    }, preflightTimeoutMs);
+
+    child.on("error", (err) => {
+      finish(new Error(`agy auth preflight failed to execute (${binary} login --status): ${err.message}`));
+    });
+    child.on("close", (code, signal) => {
+      if (code === 0 && !signal) {
+        finish();
+        return;
+      }
+      const detail =
+        `${stderr}\n${stdout}`.trim().slice(-400) ||
+        `exit=${code}${signal ? ` signal=${signal}` : ""}`;
+      finish(
+        new Error(
+          `agy is not signed in (refusing to launch interactive browser OAuth in headless mode; run \`agy login\` interactively): ${detail}`,
+        ),
+      );
+    });
+  });
 }
 
 export async function runAgyPrompt({
@@ -477,6 +564,7 @@ export async function runAgyPrompt({
       cliSettingsPath,
       ...(schemaPath ? [schemaPath] : []),
       ...(minimalHome ? [minimalHome.isolatedHome] : []),
+      join(home, "Library", "Keychains"),
       join(home, ".gemini", "antigravity-cli"),
       join(home, ".gemini", "config"),
       join(home, ".t3", "userdata", "providers", "antigravity"),
@@ -512,9 +600,33 @@ export async function runAgyPrompt({
       writeFileSync(schemaPath, `${JSON.stringify(schemaObj, null, 2)}\n`, { mode: 0o600 });
     }
 
+    const childEnv = {
+      ...cleanBaseEnv(env),
+      ...(minimalHome ? { HOME: minimalHome.isolatedHome } : {}),
+      PYTHONUNBUFFERED: "1",
+      TMPDIR: runtimeTmp,
+      ...(policy.enforceHook ? { AGY_RUN_POLICY_FILE: policyPath } : {}),
+    };
+
+    const preflightBudgetMs = timeoutMs - (Date.now() - startedAt);
+    if (preflightBudgetMs <= 0) {
+      throw new Error(`agy-run timed out after ${timeoutMs}ms`);
+    }
+    await verifyAgySignedIn({
+      binary,
+      cwd: workDir,
+      env: childEnv,
+      timeoutMs: preflightBudgetMs,
+    });
+
+    const remainingTimeoutMs = timeoutMs - (Date.now() - startedAt);
+    if (remainingTimeoutMs <= 0) {
+      throw new Error(`agy-run timed out after ${timeoutMs}ms`);
+    }
+
     const resolvedModel = normalizeModel(model);
     const resolvedEffort = mapEffort(effort);
-    const timeoutSecs = Math.max(1, Math.ceil(timeoutMs / 1000));
+    const timeoutSecs = Math.max(1, Math.ceil(remainingTimeoutMs / 1000));
 
     const cliArgs = [
       "--input-format",
@@ -553,14 +665,6 @@ export async function runAgyPrompt({
     for (const extraDir of extraDirs) {
       cliArgs.push("--add-dir", extraDir);
     }
-
-    const childEnv = {
-      ...cleanBaseEnv(env),
-      ...(minimalHome ? { HOME: minimalHome.isolatedHome } : {}),
-      PYTHONUNBUFFERED: "1",
-      TMPDIR: runtimeTmp,
-      ...(policy.enforceHook ? { AGY_RUN_POLICY_FILE: policyPath } : {}),
-    };
 
     const preambleParts = [];
     if (policy.noTools) {
@@ -698,7 +802,7 @@ export async function runAgyPrompt({
           proc.kill("SIGTERM");
         } catch {}
         rejectDone(new Error(`agy-run timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      }, remainingTimeoutMs);
 
       proc.on("error", (err) => rejectDone(err));
       proc.on("close", (code, signal) => {
