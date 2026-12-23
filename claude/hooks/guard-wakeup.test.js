@@ -7,6 +7,7 @@ import {
   canonicalPrKey,
   checkStopWakeup,
   detectWakeupClaim,
+  extractAcpMcpCalls,
   stripNonClaimText,
 } from "./guard-wakeup.js";
 
@@ -467,4 +468,342 @@ test("Claude Code t3_thread_send counts as async wakeup only when output has a n
       expect(runHook({ last_assistant_message: waitReply, transcript_path: tp }).code).toBe(2);
     });
   }
+});
+
+test("extractAcpMcpCalls parses shell ACP fallback invocations and ignores non-calls", () => {
+  const withEntrypoint = 'ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call watch_pull_request \'{"url":"https://github.com/o/r/pull/12"}\'';
+  expect(extractAcpMcpCalls(withEntrypoint)).toEqual([
+    { name: "mcp_t3-code_watch_pull_request", args: { url: "https://github.com/o/r/pull/12" } },
+  ]);
+
+  const proxied = 'ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call tool_call \'{"name":"watch_pull_request","arguments":{"repository":"o/r","number":9}}\'';
+  expect(extractAcpMcpCalls(proxied)).toEqual([
+    { name: "mcp_t3-code_watch_pull_request", args: { repository: "o/r", number: 9 } },
+  ]);
+
+  const chained = 'gh pr view 12 && ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call link_pull_request \'{"url":"https://github.com/o/r/pull/12"}\' && ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call watch_pull_request -';
+  expect(extractAcpMcpCalls(chained)).toEqual([
+    { name: "mcp_t3-code_link_pull_request", args: { url: "https://github.com/o/r/pull/12" } },
+    { name: "mcp_t3-code_watch_pull_request", args: {}, stdinOpaque: true },
+  ]);
+
+  const pipedStdin = 'printf \'{"name":"watch_pull_request","arguments":{"url":"https://github.com/o/r/pull/12"}}\' | ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call tool_call -';
+  expect(extractAcpMcpCalls(pipedStdin)).toEqual([
+    { name: "mcp_t3-code_watch_pull_request", args: { url: "https://github.com/o/r/pull/12" } },
+  ]);
+
+  for (const nonCall of [
+    'echo "acp-mcp-call watch_pull_request {}"',
+    "echo acp-mcp-call watch_pull_request '{}'",
+    'rg "acp-mcp-call watch_pull_request" claude/hooks/',
+    "# acp-mcp-call watch_pull_request '{}'",
+  ]) {
+    expect(extractAcpMcpCalls(nonCall), nonCall).toEqual([]);
+  }
+});
+
+test("Antigravity run_command acp-mcp-call watch_pull_request and unwatch_pull_request handle watching true/false, canonical keys, and errors", () => {
+  const watchCmd = (json) => JSON.stringify(`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call watch_pull_request '${json}'`);
+  const unwatchCmd = (json) => JSON.stringify(`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call unwatch_pull_request '${json}'`);
+  const watchReply = "Watching PR #12 until it merges.";
+
+  // Watching true via MCP structuredContent envelope, content[0].text envelope, and plain JSON
+  for (const stdout of [
+    '{"content":[],"structuredContent":{"watching":true,"url":"https://github.com/o/r/pull/12"},"isError":false}',
+    '{"content":[{"type":"text","text":"{\\"watching\\":true,\\"repository\\":\\"o/r\\",\\"number\\":12}"}],"isError":false}',
+    '{"watching":true,"url":"https://github.com/o/r/pull/12"}',
+  ]) {
+    const transcript = [
+      { type: "USER_INPUT", content: "watch PR 12" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: watchCmd('{"url":"https://github.com/o/r/pull/12"}') } }] },
+      { type: "GENERIC", status: "DONE", content: `Created At: 2026-12-23T14:00:00Z\nCompleted At: 2026-12-23T14:00:01Z\nCommand exited with code 0.\n\nCommand output:\n${stdout}` },
+    ];
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: watchReply, transcript_path: tp }).block).toBe(false);
+      expect(checkStopWakeup({ last_assistant_message: "Checking back in 4 minutes.", transcript_path: tp }).block).toBe(true);
+    });
+  }
+
+  // Watching via URL, then unwatching via repository+number clears the canonical PR key
+  const watchThenUnwatch = [
+    { type: "USER_INPUT", content: "watch then unwatch" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: watchCmd('{"url":"https://github.com/o/r/pull/12"}') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"watching":true,"url":"https://github.com/o/r/pull/12"},"isError":false}' },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: unwatchCmd('{"repository":"o/r","number":12}') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"watching":false},"isError":false}' },
+  ];
+  withTranscript(watchThenUnwatch, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: watchReply, transcript_path: tp }).block).toBe(true);
+  });
+
+  // Two watched PRs (one via stdin `-`, resolved from output): T3 stopped-watching prompt clears only the merged PR
+  const twoWatchesOneStops = [
+    { type: "PLANNER_RESPONSE", tool_calls: [
+      { name: "run_command", args: { CommandLine: JSON.stringify('printf \'{"repository":"o/r","number":12}\' | ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call watch_pull_request -') } },
+      { name: "run_command", args: { CommandLine: watchCmd('{"url":"https://github.com/o/r/pull/13"}') } },
+    ] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"watching":true,"repository":"o/r","number":12},"isError":false}' },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"watching":true,"url":"https://github.com/o/r/pull/13"},"isError":false}' },
+    { type: "USER_INPUT", content: "Pull request #12 (https://github.com/o/r/pull/12) was merged, so T3 Code stopped watching it." },
+  ];
+  withTranscript(twoWatchesOneStops, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+
+  // Chained link_pull_request && watch_pull_request registers watch; chained watch && unwatch clears it
+  const chainedLinkWatch = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify('ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call link_pull_request \'{"url":"https://github.com/o/r/pull/20"}\' && ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call watch_pull_request \'{"url":"https://github.com/o/r/pull/20"}\'') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"linked":true},"isError":false}\n{"content":[],"structuredContent":{"watching":true,"url":"https://github.com/o/r/pull/20"},"isError":false}' },
+  ];
+  withTranscript(chainedLinkWatch, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+
+  const chainedWatchUnwatch = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify('ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call watch_pull_request \'{"url":"https://github.com/o/r/pull/20"}\' && ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call unwatch_pull_request \'{"url":"https://github.com/o/r/pull/20"}\'') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"watching":true,"url":"https://github.com/o/r/pull/20"},"isError":false}\n{"content":[],"structuredContent":{"watching":false,"url":"https://github.com/o/r/pull/20"},"isError":false}' },
+  ];
+  withTranscript(chainedWatchUnwatch, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  // watching: false, non-zero exit code, status ERROR, MCP isError: true, or error field must NOT register watch
+  for (const rec of [
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"watching":false,"url":"https://github.com/o/r/pull/12"},"isError":false}' },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[{"type":"text","text":"{\\"watching\\":false}"}],"isError":false}' },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 1.\n\nCommand output:\n{"content":[],"structuredContent":{"watching":true,"url":"https://github.com/o/r/pull/12"},"isError":false}' },
+    { type: "GENERIC", status: "ERROR", content: '{"watching":true,"url":"https://github.com/o/r/pull/12"}' },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[{"type":"text","text":"PR not found"}],"isError":true}' },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"error":"pr_not_found"}' },
+  ]) {
+    const transcript = [
+      { type: "USER_INPUT", content: "watch PR 12" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: watchCmd('{"url":"https://github.com/o/r/pull/12"}') } }] },
+      rec,
+    ];
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp), rec.content).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: watchReply, transcript_path: tp }).block).toBe(true);
+    });
+  }
+});
+
+test("Antigravity run_command acp-mcp-call supports t3_thread_send, delegate_task, and schedule_task", () => {
+  const acpCmd = (tool, json) => JSON.stringify(`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call ${tool} '${json}'`);
+
+  // t3_thread_send with non-empty taskId in structuredContent or content[0].text -> async wakeup
+  for (const stdout of [
+    '{"content":[],"structuredContent":{"threadId":"t-child","taskId":"task-77","status":"running"},"isError":false}',
+    '{"content":[{"type":"text","text":"{\\"threadId\\":\\"t-child\\",\\"taskId\\":\\"task-77\\"}"}],"isError":false}',
+  ]) {
+    const transcript = [
+      { type: "USER_INPUT", content: "follow up with remote child" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: acpCmd("t3_thread_send", '{"threadId":"t-child","message":"go"}') } }] },
+      { type: "GENERIC", status: "DONE", content: `Command exited with code 0.\n\nCommand output:\n${stdout}` },
+    ];
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: "I'll resume once the child task finishes.", transcript_path: tp }).block).toBe(false);
+    });
+  }
+
+  // t3_thread_send without taskId, empty taskId, isError: true, or exit code 1 -> NOT a wakeup
+  for (const content of [
+    'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"threadId":"t-peer","status":"running"},"isError":false}',
+    'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"threadId":"t-peer","taskId":"  "},"isError":false}',
+    'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"taskId":"task-77"},"isError":true}',
+    'Command exited with code 1.\n\nCommand output:\n{"content":[],"structuredContent":{"taskId":"task-77"},"isError":false}',
+  ]) {
+    const transcript = [
+      { type: "USER_INPUT", content: "message peer" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: acpCmd("t3_thread_send", '{"threadId":"t-peer","message":"hi"}') } }] },
+      { type: "GENERIC", status: "DONE", content },
+    ];
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp), content).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+    });
+  }
+
+  // delegate_task async -> hasAsync: true; mode: wait or error -> false
+  const delegateAsync = [
+    { type: "USER_INPUT", content: "delegate" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: acpCmd("delegate_task", '{"task":"work","mode":"async"}') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"taskId":"d-1"},"isError":false}' },
+  ];
+  withTranscript(delegateAsync, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+
+  const delegateWait = [
+    { type: "USER_INPUT", content: "delegate sync" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: acpCmd("delegate_task", '{"task":"work","mode":"wait"}') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"status":"completed"},"isError":false}' },
+  ];
+  withTranscript(delegateWait, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  // schedule_task enabled -> hasTimer: true; enabled: false or error -> false
+  const scheduleEnabled = [
+    { type: "USER_INPUT", content: "schedule check" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: acpCmd("schedule_task", '{"prompt":"recheck","delaySeconds":120}') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"id":"sched-1","enabled":true},"isError":false}' },
+  ];
+  withTranscript(scheduleEnabled, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: "Checking back in 2 minutes.", transcript_path: tp }).block).toBe(false);
+  });
+
+  const scheduleDisabled = [
+    { type: "USER_INPUT", content: "schedule disabled" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: acpCmd("schedule_task", '{"prompt":"recheck","enabled":false}') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"id":"sched-2","enabled":false},"isError":false}' },
+  ];
+  withTranscript(scheduleDisabled, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+});
+
+test("Claude Code Bash acp-mcp-call supports watch/unwatch, t3_thread_send, delegate_task, schedule_task, and errors", () => {
+  const watchCmd = 'ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call watch_pull_request \'{"url":"https://github.com/o/r/pull/55"}\'';
+  const unwatchCmd = 'ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call unwatch_pull_request \'{"repository":"o/r","number":55}\'';
+
+  const bashWatch = [
+    { type: "user", message: { role: "user", content: "watch PR 55" } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "b1", name: "Bash", input: { command: watchCmd } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "b1", content: '{"content":[],"structuredContent":{"watching":true,"url":"https://github.com/o/r/pull/55"},"isError":false}' }] } },
+  ];
+  withTranscript(bashWatch, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+    expect(runHook({ last_assistant_message: "Watching PR #55 until it merges.", transcript_path: tp }).code).toBe(0);
+  });
+
+  const bashWatchThenUnwatch = [
+    ...bashWatch,
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "b2", name: "Bash", input: { command: unwatchCmd } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "b2", content: '{"content":[],"structuredContent":{"watching":false},"isError":false}' }] } },
+  ];
+  withTranscript(bashWatchThenUnwatch, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+    expect(runHook({ last_assistant_message: "Watching PR #55 until it merges.", transcript_path: tp }).code).toBe(2);
+  });
+
+  const bashError = [
+    { type: "user", message: { role: "user", content: "watch PR 55" } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "b3", name: "Bash", input: { command: watchCmd } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "b3", is_error: true, content: '{"watching":true}' }] } },
+  ];
+  withTranscript(bashError, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  const bashThreadSend = [
+    { type: "user", message: { role: "user", content: "follow up" } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "b4", name: "Bash", input: { command: 'ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call t3_thread_send \'{"threadId":"t-child","message":"go"}\'' } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "b4", content: '{"content":[],"structuredContent":{"threadId":"t-child","taskId":"task-88"},"isError":false}' }] } },
+  ];
+  withTranscript(bashThreadSend, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+
+  const bashSchedule = [
+    { type: "user", message: { role: "user", content: "schedule" } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "b5", name: "Bash", input: { command: 'ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call schedule_task \'{"prompt":"ping","delaySeconds":60}\'' } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "b5", content: '{"content":[],"structuredContent":{"id":"s-1","enabled":true},"isError":false}' }] } },
+  ];
+  withTranscript(bashSchedule, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+  });
+});
+
+test("guard-wakeup handles diff-review edge cases: empty/skipped shell branches, double-encoded MCP bodies, noisy >64 braces, piped stdin, and unpaired chains", () => {
+  const acpCmd = (tool, json) => JSON.stringify(`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call ${tool} '${json}'`);
+
+  // 1. Skipped shell branch (exit 0, empty stdout) or `|| echo failed` (no JSON) must NOT register a wakeup
+  for (const content of [
+    "Command exited with code 0.",
+    "Command exited with code 0.\n\nCommand output:\nfailed",
+  ]) {
+    const skipped = [
+      { type: "USER_INPUT", content: "maybe watch" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify('if [ "$STATE" = "OPEN" ]; then ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call watch_pull_request \'{"url":"https://github.com/o/r/pull/12"}\'; fi') } }] },
+      { type: "GENERIC", status: "DONE", content },
+    ];
+    withTranscript(skipped, (tp) => {
+      expect(activeWakeups(tp), content).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+    });
+  }
+
+  // 2. Direct MCP call with double-encoded JSON `"{\"watching\":false}"` or `"{\"error\":\"pr_not_found\"}"`
+  for (const body of [
+    `Created At: 2026-12-23T14:00:00Z\n${JSON.stringify('{"watching":false}')}`,
+    `Created At: 2026-12-23T14:00:00Z\n${JSON.stringify('{"error":"pr_not_found"}')}`,
+    '{"content":[{"type":"text","text":"{\\"watching\\":false}"}],"isError":false}',
+  ]) {
+    const doubleEncoded = [
+      { type: "USER_INPUT", content: "watch PR" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_watch_pull_request", args: { url: '"https://github.com/o/r/pull/12"' } }] },
+      { type: "GENERIC", status: "DONE", content: body },
+    ];
+    withTranscript(doubleEncoded, (tp) => {
+      expect(activeWakeups(tp), body).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+    });
+  }
+
+  // 3. Noisy output with >100 `{` lines before trailing acp-mcp-call MCP envelope still finds the trailing JSON
+  const noisyLines = Array.from({ length: 100 }, (_, i) => `fn test_${i}() { let x = { a: ${i} }; }`).join("\n");
+  const noisyTrailing = [
+    { type: "USER_INPUT", content: "diff then send" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify('git diff && ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call t3_thread_send \'{"threadId":"t-child","message":"go"}\'') } }] },
+    { type: "GENERIC", status: "DONE", content: `Command exited with code 0.\n\nCommand output:\n${noisyLines}\n{"content":[],"structuredContent":{"threadId":"t-child","taskId":"task-99"},"isError":false}` },
+  ];
+  withTranscript(noisyTrailing, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+
+  // 4. Piped stdin `delegate_task -` with mode:wait (or completed status) does NOT count as async;
+  //    piped `unwatch_pull_request -` clears only the targeted PR while preserving a second watched PR
+  const pipedWait = [
+    { type: "USER_INPUT", content: "sync delegate via stdin" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify('printf \'{"task":"work","mode":"wait"}\' | ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call delegate_task -') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"status":"completed"},"isError":false}' },
+  ];
+  withTranscript(pipedWait, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  const pipedUnwatchOneOfTwo = [
+    { type: "PLANNER_RESPONSE", tool_calls: [
+      { name: "run_command", args: { CommandLine: acpCmd("watch_pull_request", '{"url":"https://github.com/o/r/pull/12"}') } },
+      { name: "run_command", args: { CommandLine: acpCmd("watch_pull_request", '{"url":"https://github.com/o/r/pull/13"}') } },
+    ] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"watching":true,"url":"https://github.com/o/r/pull/12"},"isError":false}' },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"watching":true,"url":"https://github.com/o/r/pull/13"},"isError":false}' },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify('printf \'{"repository":"o/r","number":12}\' | ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call unwatch_pull_request -') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"watching":false},"isError":false}' },
+  ];
+  withTranscript(pipedUnwatchOneOfTwo, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+
+  // 5. Unpaired chained commands fail closed without leaking sibling taskId or binding unrelated gh JSON
+  const watchThenGhView = [
+    { type: "USER_INPUT", content: "watch then view" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify('ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call watch_pull_request \'{"url":"https://github.com/o/r/pull/12"}\' && gh pr view 12 --json state,url') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"watching":false,"url":"https://github.com/o/r/pull/12"}\n{"state":"MERGED","url":"https://github.com/o/r/pull/12"}' },
+  ];
+  withTranscript(watchThenGhView, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  const unpairedChain = [
+    { type: "USER_INPUT", content: "sync delegate + peer send with redirected output" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify('ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call delegate_task \'{"task":"x","mode":"wait"}\' && ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call t3_thread_send \'{"threadId":"t-peer","message":"hi"}\' >/dev/null') } }] },
+    { type: "GENERIC", status: "DONE", content: 'Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":{"taskId":"d-1","status":"completed"},"isError":false}' },
+  ];
+  withTranscript(unpairedChain, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
 });

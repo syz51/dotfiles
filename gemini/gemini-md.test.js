@@ -363,4 +363,18 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(boardDoc).toContain("~/.config/gemini/docs/delegation-and-t3.md");
     expect(boardDoc).toContain("HTTP 400 `INVALID_ARGUMENT`");
   });
+
+  test("diff-review skips global GEMINI.md/CLAUDE.md already in user rules and docs guide --quiet test output", () => {
+    const diffReviewSkill = read("claude/skills/diff-review/SKILL.md");
+    expect(diffReviewSkill).toContain("<user_rules>");
+    expect(diffReviewSkill).toContain("do **not** re-read global `~/.gemini/config/GEMINI.md` or global");
+    expect(diffReviewSkill).toContain("Read only repo-local instruction");
+    expect(diffReviewSkill).toContain("`cargo test --quiet`");
+    expect(diffReviewSkill).toContain("`uv run pytest -q`");
+    expect(diffReviewSkill).toContain("summary/tail");
+
+    expect(geminiMd).toContain("`--quiet`");
+    expect(geminiMd).toContain("`cargo test --quiet`");
+    expect(geminiMd).toContain("tail-on-failure");
+  });
 });
