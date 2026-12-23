@@ -3,9 +3,11 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -20,9 +22,11 @@ import {
   UNRESTRICTED_CLAUDE_TOOLS,
 } from "./agy-run-policy.js";
 import {
+  createMinimalGeminiHome,
   extractJsonFromText,
   runAgyPrompt,
   shouldIsolateGeminiConfig,
+  verifyAgySignedIn,
 } from "./agy-run.js";
 
 const AGY_RUN = join(import.meta.dir, "agy-run.js");
@@ -48,6 +52,7 @@ function createTestHome(name = "home") {
 
 function createFakeAgyCli(behavior = {}) {
   const logFile = join(scratch, "cli-log.json");
+  const authLogFile = join(scratch, "auth-log.json");
   const bin = join(scratch, "fake-agy");
   writeFileSync(
     bin,
@@ -58,6 +63,31 @@ import { join } from "node:path";
 
 const behavior = ${JSON.stringify(behavior)};
 const args = process.argv.slice(2);
+const symlinkInfo = (p) => {
+  if (!p || !existsSync(p)) return null;
+  const st = lstatSync(p);
+  return st.isSymbolicLink() ? { symlink: true, target: readlinkSync(p) } : { symlink: false };
+};
+
+if (args[0] === "login" && args[1] === "--status") {
+  const childHome = process.env.HOME || null;
+  const authLog = {
+    args,
+    cwd: process.cwd(),
+    HOME: childHome,
+    keychains: childHome ? symlinkInfo(join(childHome, "Library", "Keychains")) : null,
+    securityPlist: childHome ? symlinkInfo(join(childHome, "Library", "Preferences", "com.apple.security.plist")) : null,
+  };
+  writeFileSync(${JSON.stringify(authLogFile)}, JSON.stringify(authLog, null, 2));
+  if (behavior.authStatus && behavior.authStatus.exitCode !== 0) {
+    if (behavior.authStatus.stderr) process.stderr.write(behavior.authStatus.stderr + "\\n");
+    if (behavior.authStatus.stdout) process.stdout.write(behavior.authStatus.stdout + "\\n");
+    process.exit(behavior.authStatus.exitCode ?? 1);
+  }
+  process.stdout.write("Signed in as test@example.com (Google OAuth).\\n");
+  process.exit(0);
+}
+
 const flagVal = (name) => {
   const idx = args.indexOf(name);
   return idx >= 0 ? args[idx + 1] : null;
@@ -73,12 +103,8 @@ const mcpPath = configDir ? join(configDir, "mcp_config.json") : null;
 const hooksPath = configDir ? join(configDir, "hooks.json") : null;
 const cliDirPath = geminiDir ? join(geminiDir, "antigravity-cli") : null;
 const unifiedPath = geminiDir ? join(geminiDir, "antigravity-unified-session") : null;
-
-const symlinkInfo = (p) => {
-  if (!p || !existsSync(p)) return null;
-  const st = lstatSync(p);
-  return st.isSymbolicLink() ? { symlink: true, target: readlinkSync(p) } : { symlink: false };
-};
+const keychainsPath = childHome ? join(childHome, "Library", "Keychains") : null;
+const securityPlistPath = childHome ? join(childHome, "Library", "Preferences", "com.apple.security.plist") : null;
 
 const log = {
   args,
@@ -100,6 +126,8 @@ const log = {
         hasSkillsDir: existsSync(join(configDir, "skills")),
         cliDir: symlinkInfo(cliDirPath),
         unifiedSession: symlinkInfo(unifiedPath),
+        libraryKeychains: symlinkInfo(keychainsPath),
+        securityPlist: symlinkInfo(securityPlistPath),
       }
     : null,
   cliSettings: settingsPath && existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : null,
@@ -208,7 +236,7 @@ process.exit(behavior.exitCode ?? 0);
 `,
   );
   chmodSync(bin, 0o755);
-  return { bin, logFile };
+  return { bin, logFile, authLogFile };
 }
 
 describe("agy-run policy builder and validator", () => {
@@ -1160,10 +1188,14 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     writeFileSync(join(home, ".gemini", "config", "skills", "heavy-skill", "SKILL.md"), "---\nname: heavy\n---\n");
     const cliMarker = join(home, ".gemini", "antigravity-cli", "state.json");
     const unifiedSession = join(home, ".gemini", "antigravity-unified-session");
+    const keychainsDir = join(home, "Library", "Keychains");
+    const keychainDb = join(keychainsDir, "login.keychain-db");
+    mkdirSync(keychainsDir, { recursive: true });
     writeFileSync(cliMarker, '{"ok":true}');
     writeFileSync(unifiedSession, "");
+    writeFileSync(keychainDb, "mock-keychain");
 
-    const { bin, logFile } = createFakeAgyCli({
+    const { bin, logFile, authLogFile } = createFakeAgyCli({
       structuredOutput: { ok: true },
       reply: '{"ok":true}',
       generatedHookChecks: [
@@ -1172,9 +1204,13 @@ describe("agy-run CLI with fake official agy headless binary", () => {
         // Clearing AGY_RUN_POLICY_FILE must still fail closed (policyPath pinned in hook args)
         { clearPolicyEnv: true, payload: { cwd: work, toolCall: { name: "run_command", args: { CommandLine: "id" } } } },
         { payload: { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: cliMarker } } } },
-        // Live check against isolatedHome/.gemini/config/hooks.json and symlinked cli dir while tempRoot exists
+        // Live check against isolatedHome/.gemini/config/hooks.json, symlinked cli dir, and Keychains while tempRoot exists
         { payload: { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: "__CHILD_HOME__/.gemini/config/hooks.json" } } } },
         { payload: { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: "__CHILD_HOME__/.gemini/antigravity-cli/state.json" } } } },
+        { payload: { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: keychainDb } } } },
+        { payload: { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: "__CHILD_HOME__/Library/Keychains/login.keychain-db" } } } },
+        { payload: { cwd: work, toolCall: { name: "write_to_file", args: { TargetFile: keychainDb, CodeContent: "x" } } } },
+        { payload: { cwd: work, toolCall: { name: "write_to_file", args: { TargetFile: "__CHILD_HOME__/Library/Keychains/login.keychain-db", CodeContent: "x" } } } },
       ],
     });
 
@@ -1197,6 +1233,8 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     expect(run.status, run.stderr).toBe(0);
 
     const log = JSON.parse(readFileSync(logFile, "utf8"));
+    const authLog = JSON.parse(readFileSync(authLogFile, "utf8"));
+    expect(authLog.HOME).toBe(log.env.HOME);
     expect(log.args).toContain("--no-server");
     expect(log.env.HOME).not.toBe(home);
     expect(log.geminiConfig.mcpConfig).toEqual({ mcpServers: {} });
@@ -1204,10 +1242,19 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     expect(log.geminiConfig.hasSkillsDir).toBe(false);
     expect(log.geminiConfig.cliDir).toEqual({ symlink: true, target: join(home, ".gemini", "antigravity-cli") });
     expect(log.geminiConfig.unifiedSession).toEqual({ symlink: true, target: unifiedSession });
+    if (process.platform === "darwin") {
+      expect(log.geminiConfig.libraryKeychains).toEqual({ symlink: true, target: keychainsDir });
+      expect(authLog.keychains).toEqual({ symlink: true, target: keychainsDir });
+    } else {
+      expect(log.geminiConfig.libraryKeychains).toBeNull();
+    }
     expect(Object.keys(log.geminiConfig.hooksJson)).toEqual(["agy-run-policy"]);
     expect(log.policy.denyReadPatterns.some((p) => p.includes(log.env.HOME))).toBe(true);
     expect(log.policy.denyEditPatterns.some((p) => p.includes(log.env.HOME))).toBe(true);
     expect(log.policy.denyWritePatterns.some((p) => p.includes(log.env.HOME))).toBe(true);
+    expect(log.policy.denyReadPatterns.some((p) => p.includes("Library/Keychains"))).toBe(true);
+    expect(log.policy.denyEditPatterns.some((p) => p.includes("Library/Keychains"))).toBe(true);
+    expect(log.policy.denyWritePatterns.some((p) => p.includes("Library/Keychains"))).toBe(true);
     expect(log.generatedHookResults.map((r) => ({ tool: r.tool, clearPolicyEnv: r.clearPolicyEnv, status: r.status, decision: r.output?.decision }))).toEqual([
       { tool: "finish", clearPolicyEnv: false, status: 0, decision: "allow" },
       { tool: "run_command", clearPolicyEnv: false, status: 0, decision: "deny" },
@@ -1215,13 +1262,105 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       { tool: "view_file", clearPolicyEnv: false, status: 0, decision: "deny" },
       { tool: "view_file", clearPolicyEnv: false, status: 0, decision: "deny" },
       { tool: "view_file", clearPolicyEnv: false, status: 0, decision: "deny" },
+      { tool: "view_file", clearPolicyEnv: false, status: 0, decision: "deny" },
+      { tool: "view_file", clearPolicyEnv: false, status: 0, decision: "deny" },
+      { tool: "write_to_file", clearPolicyEnv: false, status: 0, decision: "deny" },
+      { tool: "write_to_file", clearPolicyEnv: false, status: 0, decision: "deny" },
     ]);
 
     // Real home files and symlink targets must remain untouched after tempRoot cleanup
     expect(existsSync(cliMarker)).toBe(true);
     expect(readFileSync(cliMarker, "utf8")).toBe('{"ok":true}');
     expect(existsSync(unifiedSession)).toBe(true);
+    expect(existsSync(keychainDb)).toBe(true);
+    expect(readFileSync(keychainDb, "utf8")).toBe("mock-keychain");
     expect(existsSync(log.env.HOME)).toBe(false);
+  });
+
+  test("createMinimalGeminiHome symlinks macOS Library/Keychains and com.apple.security.plist only on darwin", () => {
+    const home = createTestHome("kc-home");
+    const keychainsDir = join(home, "Library", "Keychains");
+    const prefsDir = join(home, "Library", "Preferences");
+    const securityPlist = join(prefsDir, "com.apple.security.plist");
+    mkdirSync(keychainsDir, { recursive: true });
+    mkdirSync(prefsDir, { recursive: true });
+    writeFileSync(securityPlist, "mock-plist");
+
+    const darwinTemp = join(scratch, "darwin-temp");
+    mkdirSync(darwinTemp, { recursive: true });
+    const darwinRes = createMinimalGeminiHome({
+      tempRoot: darwinTemp,
+      home,
+      policyPath: join(darwinTemp, "policy.json"),
+      enforceHook: false,
+      platform: "darwin",
+    });
+    const kcLink = join(darwinRes.isolatedHome, "Library", "Keychains");
+    const plistLink = join(darwinRes.isolatedHome, "Library", "Preferences", "com.apple.security.plist");
+    expect(lstatSync(kcLink).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(kcLink)).toBe(keychainsDir);
+    expect(lstatSync(plistLink).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(plistLink)).toBe(securityPlist);
+
+    const linuxTemp = join(scratch, "linux-temp");
+    mkdirSync(linuxTemp, { recursive: true });
+    const linuxRes = createMinimalGeminiHome({
+      tempRoot: linuxTemp,
+      home,
+      policyPath: join(linuxTemp, "policy.json"),
+      enforceHook: false,
+      platform: "linux",
+    });
+    expect(existsSync(join(linuxRes.isolatedHome, "Library"))).toBe(false);
+
+    // Graceful skip on darwin when ~/Library/Keychains and com.apple.security.plist are absent
+    const noKcHome = createTestHome("no-kc-home");
+    const darwinNoKcTemp = join(scratch, "darwin-no-kc-temp");
+    mkdirSync(darwinNoKcTemp, { recursive: true });
+    const darwinNoKcRes = createMinimalGeminiHome({
+      tempRoot: darwinNoKcTemp,
+      home: noKcHome,
+      policyPath: join(darwinNoKcTemp, "policy.json"),
+      enforceHook: false,
+      platform: "darwin",
+    });
+    expect(existsSync(join(darwinNoKcRes.isolatedHome, "Library"))).toBe(false);
+  });
+
+  test("fails closed before spawning print mode when agy login --status reports unauthenticated (never launches interactive browser OAuth)", () => {
+    const home = createTestHome("unauth-home");
+    const work = join(scratch, "work");
+    mkdirSync(work, { recursive: true });
+    const { bin, logFile, authLogFile } = createFakeAgyCli({
+      authStatus: { exitCode: 1, stderr: "Error: not signed in; run 'agy login' to sign in" },
+      reply: "should-not-run",
+    });
+
+    const run = spawnSync(
+      process.execPath,
+      [AGY_RUN, "--cwd", work, "--no-tools", "--output-format", "json"],
+      {
+        input: "Check status",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+      },
+    );
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("refusing to launch interactive browser OAuth");
+    expect(run.stderr).toContain("not signed in");
+    expect(existsSync(authLogFile)).toBe(true);
+    expect(existsSync(logFile)).toBe(false);
+
+    const authLog = JSON.parse(readFileSync(authLogFile, "utf8"));
+    expect(existsSync(authLog.HOME)).toBe(false);
+
+    expect(() =>
+      verifyAgySignedIn({
+        binary: join(scratch, "nonexistent-agy"),
+        cwd: work,
+        env: { ...process.env, HOME: home },
+      }),
+    ).toThrow(/agy auth preflight failed to execute/);
   });
 
   test("resolves relative HOME to absolute symlinks, restores real HOME for caller PreToolUse hooks, and keeps real HOME for tool-enabled sessions", () => {

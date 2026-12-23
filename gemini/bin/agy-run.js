@@ -11,7 +11,7 @@
  *   - agent-skills (extract, verify, correct, weekly maintainer review)
  *   - ad-hoc headless prompts
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -327,8 +327,19 @@ export function shouldIsolateGeminiConfig({ policy } = {}) {
  * no skills, no GEMINI.md) while symlinking native Antigravity CLI state for auth
  * (never copying or inspecting credential files) and preserving fail-closed PreToolUse
  * policy enforcement pinned directly to `policyPath`.
+ *
+ * On macOS, also symlinks `$HOME/Library/Keychains` (and `com.apple.security.plist`
+ * when present) so macOS Security framework / `agy` keyring silent auth can locate
+ * `login.keychain-db` under the isolated `HOME` instead of falling back to interactive
+ * browser OAuth.
  */
-function createMinimalGeminiHome({ tempRoot, home, policyPath, enforceHook }) {
+export function createMinimalGeminiHome({
+  tempRoot,
+  home,
+  policyPath,
+  enforceHook,
+  platform = process.platform,
+}) {
   const absHome = resolve(home);
   const isolatedHome = join(tempRoot, "minimal-home");
   const isolatedGeminiDir = join(isolatedHome, ".gemini");
@@ -342,6 +353,21 @@ function createMinimalGeminiHome({ tempRoot, home, policyPath, enforceHook }) {
   const realUnifiedSession = join(absHome, ".gemini", "antigravity-unified-session");
   if (existsSync(realUnifiedSession)) {
     symlinkSync(realUnifiedSession, join(isolatedGeminiDir, "antigravity-unified-session"));
+  }
+
+  if (platform === "darwin") {
+    const realKeychainsDir = join(absHome, "Library", "Keychains");
+    if (existsSync(realKeychainsDir)) {
+      const isolatedLibraryDir = join(isolatedHome, "Library");
+      mkdirSync(isolatedLibraryDir, { recursive: true, mode: 0o700 });
+      symlinkSync(realKeychainsDir, join(isolatedLibraryDir, "Keychains"));
+    }
+    const realSecurityPlist = join(absHome, "Library", "Preferences", "com.apple.security.plist");
+    if (existsSync(realSecurityPlist)) {
+      const isolatedPrefsDir = join(isolatedHome, "Library", "Preferences");
+      mkdirSync(isolatedPrefsDir, { recursive: true, mode: 0o700 });
+      symlinkSync(realSecurityPlist, join(isolatedPrefsDir, "com.apple.security.plist"));
+    }
   }
 
   writeFileSync(
@@ -381,6 +407,33 @@ function createMinimalGeminiHome({ tempRoot, home, policyPath, enforceHook }) {
   }
 
   return { isolatedHome, isolatedGeminiDir };
+}
+
+/**
+ * Verifies via `agy login --status` (local-only, never opens a browser) that `agy`
+ * can authenticate silently under `env` before spawning print/stream-json mode.
+ * Without this preflight, `agy` falls back from failed silent auth to interactive
+ * browser OAuth (opening Chrome sign-in tabs and hanging until the 60s auth timeout).
+ */
+export function verifyAgySignedIn({ binary, cwd, env, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  const res = spawnSync(binary, ["login", "--status"], {
+    cwd,
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: Math.min(timeoutMs, 15_000),
+  });
+  if (res.error) {
+    throw new Error(`agy auth preflight failed to execute (${binary} login --status): ${res.error.message}`);
+  }
+  if (res.status !== 0) {
+    const detail =
+      `${res.stderr || ""}\n${res.stdout || ""}`.trim().slice(-400) ||
+      `exit=${res.status}${res.signal ? ` signal=${res.signal}` : ""}`;
+    throw new Error(
+      `agy is not signed in (refusing to launch interactive browser OAuth in headless mode; run \`agy login\` interactively): ${detail}`,
+    );
+  }
 }
 
 export async function runAgyPrompt({
@@ -477,6 +530,7 @@ export async function runAgyPrompt({
       cliSettingsPath,
       ...(schemaPath ? [schemaPath] : []),
       ...(minimalHome ? [minimalHome.isolatedHome] : []),
+      join(home, "Library", "Keychains"),
       join(home, ".gemini", "antigravity-cli"),
       join(home, ".gemini", "config"),
       join(home, ".t3", "userdata", "providers", "antigravity"),
@@ -596,6 +650,8 @@ export async function runAgyPrompt({
     }
 
     const fullPrompt = [...preambleParts, userText].filter(Boolean).join("\n\n");
+
+    verifyAgySignedIn({ binary, cwd: workDir, env: childEnv, timeoutMs });
 
     proc = spawn(binary, cliArgs, {
       cwd: workDir,
