@@ -370,6 +370,7 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(diffReviewSkill).toContain("do **not** re-read global `~/.gemini/config/GEMINI.md` or global");
     expect(diffReviewSkill).toContain("Read only repo-local instruction");
     expect(diffReviewSkill).toContain("`cargo test --quiet`");
+    expect(diffReviewSkill).toContain("`uv run pytest -q`");
     expect(diffReviewSkill).toContain("summary/tail");
 
     expect(geminiMd).toContain("`--quiet`");

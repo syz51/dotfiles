@@ -246,21 +246,19 @@ function tryParseJsonObject(text) {
   }
 }
 
-function extractJsonObjects(text) {
-  if (typeof text !== "string" || !text) return [];
-  const objects = [];
+const TERMINAL_DELEGATE_STATUSES = new Set(["completed", "done", "failed", "cancelled", "canceled", "error"]);
+
+function scanLineJsonObjects(line, objects) {
   let i = 0;
-  let attempts = 0;
-  while (i < text.length && attempts < 64) {
-    const start = text.indexOf("{", i);
+  while (i < line.length) {
+    const start = line.indexOf("{", i);
     if (start === -1) break;
-    attempts += 1;
     let depth = 0;
     let inString = false;
     let escaped = false;
     let end = -1;
-    for (let j = start; j < text.length; j += 1) {
-      const ch = text[j];
+    for (let j = start; j < line.length; j += 1) {
+      const ch = line[j];
       if (inString) {
         if (escaped) escaped = false;
         else if (ch === "\\") escaped = true;
@@ -277,11 +275,8 @@ function extractJsonObjects(text) {
         }
       }
     }
-    if (end === -1) {
-      i = start + 1;
-      continue;
-    }
-    const parsed = tryParseJsonObject(text.slice(start, end + 1));
+    if (end === -1) break;
+    const parsed = tryParseJsonObject(line.slice(start, end + 1));
     if (parsed) {
       objects.push(parsed);
       i = end + 1;
@@ -289,7 +284,83 @@ function extractJsonObjects(text) {
       i = start + 1;
     }
   }
+}
+
+function extractJsonObjects(text) {
+  if (typeof text !== "string" || !text) return [];
+  const trimmedAll = text.trim();
+  if (!trimmedAll) return [];
+  const whole = tryParseJsonObject(trimmedAll);
+  if (whole) return [whole];
+
+  const objects = [];
+  const lines = text.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const trimmed = lines[idx].trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      const parsed = tryParseJsonObject(trimmed);
+      if (parsed) {
+        objects.push(parsed);
+        continue;
+      }
+      scanLineJsonObjects(trimmed, objects);
+      continue;
+    }
+    if (trimmed.startsWith("{")) {
+      // Potential multi-line pretty-printed JSON object starting on this line.
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      let chunk = "";
+      let endIdx = -1;
+      for (let k = idx; k < lines.length && k < idx + 500; k += 1) {
+        const l = lines[k];
+        chunk = k === idx ? l.trimStart() : `${chunk}\n${l}`;
+        for (let c = 0; c < l.length; c += 1) {
+          const ch = l[c];
+          if (inString) {
+            if (escaped) escaped = false;
+            else if (ch === "\\") escaped = true;
+            else if (ch === '"') inString = false;
+            continue;
+          }
+          if (ch === '"') inString = true;
+          else if (ch === "{") depth += 1;
+          else if (ch === "}") {
+            depth -= 1;
+            if (depth === 0) {
+              endIdx = k;
+              break;
+            }
+          }
+        }
+        if (endIdx !== -1) break;
+      }
+      if (endIdx !== -1) {
+        const parsed = tryParseJsonObject(chunk);
+        if (parsed) {
+          objects.push(parsed);
+          idx = endIdx;
+          continue;
+        }
+      }
+      scanLineJsonObjects(trimmed, objects);
+      continue;
+    }
+    if (trimmed.includes("{") && trimmed.includes("}")) {
+      scanLineJsonObjects(trimmed, objects);
+    }
+  }
   return objects;
+}
+
+function parseToolResultBody(body) {
+  if (typeof body !== "string" || !body) return null;
+  const stripped = body.replace(AGY_METADATA_HEADER_RE, "").trim();
+  if (!stripped) return null;
+  const parsed = tryParseJsonObject(stripped);
+  return parsed ? unwrapMcpResultObject(parsed) : null;
 }
 
 function unwrapMcpResultObject(obj) {
@@ -349,6 +420,20 @@ function isAcpMcpRunner(cmdWord, assignments) {
   return cmdWord.startsWith("$");
 }
 
+function pipedStdinJsonArg(prevWords) {
+  if (!Array.isArray(prevWords) || prevWords.length < 2) return undefined;
+  const cmd = basename(prevWords[0]).toLowerCase();
+  if (cmd !== "printf" && cmd !== "echo") return undefined;
+  for (let i = prevWords.length - 1; i >= 1; i -= 1) {
+    const w = prevWords[i];
+    if (typeof w === "string" && w.trim().startsWith("{")) {
+      const parsed = tryParseJsonObject(w.trim());
+      if (parsed) return parsed;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Extracts T3 `acp-mcp-call` invocations from a shell command string.
  * Returns an ordered array of `{ name, args }` normalized via `unwrapMcpTool`.
@@ -358,7 +443,10 @@ export function extractAcpMcpCalls(command) {
   const unquoted = command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, "");
   if (!/acp-mcp-call|T3_ACP_MCP_CALL/i.test(unquoted)) return [];
   const calls = [];
+  let prevPipedWords = null;
   visitCommands(command, "/", (words, _dir, meta) => {
+    const prior = meta.piped ? prevPipedWords : null;
+    prevPipedWords = meta.piped && Array.isArray(words) ? words : null;
     if (!Array.isArray(words) || words.length < 2 || meta.opaque) return undefined;
     let toolName = "";
     let rawArg;
@@ -377,8 +465,18 @@ export function extractAcpMcpCalls(command) {
       toolName.startsWith("mcp_t3-code_") || toolName.startsWith("mcp__t3-code__")
         ? toolName
         : `mcp_t3-code_${toolName}`;
-    const parsedArgs = rawArg && rawArg !== "-" ? parseObjectArg(rawArg) : {};
-    calls.push(unwrapMcpTool(prefixed, parsedArgs));
+    let parsedArgs = {};
+    let stdinOpaque = false;
+    if (rawArg === "-") {
+      const piped = pipedStdinJsonArg(prior);
+      if (piped) parsedArgs = piped;
+      else stdinOpaque = true;
+    } else if (rawArg) {
+      parsedArgs = parseObjectArg(rawArg);
+    }
+    const unwrapped = unwrapMcpTool(prefixed, parsedArgs);
+    if (stdinOpaque) unwrapped.stdinOpaque = true;
+    calls.push(unwrapped);
     return undefined;
   });
   return calls;
@@ -440,12 +538,13 @@ function hasNonEmptyTaskId(body, payload = null) {
   }
 }
 
-function applyT3WakeupTool(name, args, body, state, parsedResult = null) {
+function applyT3WakeupTool(name, args, body, state, parsedResult = null, { stdinOpaque = false } = {}) {
   if (!T3_WAKEUP_TOOLS.has(name)) return false;
-  if (parsedResult?.isError) return true;
-  const payload = parsedResult?.payload ?? null;
-  const text = parsedResult ? parsedResult.text : body;
-  if (!parsedResult && JSON_ERROR_FIELD_RE.test(text)) return true;
+  const resolved = parsedResult ?? parseToolResultBody(body);
+  if (resolved?.isError) return true;
+  const payload = resolved?.payload ?? null;
+  const text = resolved ? resolved.text : body;
+  if (!resolved && JSON_ERROR_FIELD_RE.test(text)) return true;
 
   if (name === "mcp_t3-code_schedule_task" || name === "mcp__t3-code__schedule_task") {
     const enabled = unquoteArg(args?.enabled);
@@ -458,15 +557,45 @@ function applyT3WakeupTool(name, args, body, state, parsedResult = null) {
     }
   } else if (name === "mcp_t3-code_unwatch_pull_request" || name === "mcp__t3-code__unwatch_pull_request") {
     const key = prKeyFromWatchOutput(text, args, payload);
-    if (key === "*") state.activePrWatches.clear();
-    else state.activePrWatches.delete(key);
+    if (key === "*") {
+      if (!stdinOpaque || state.activePrWatches.size === 1) state.activePrWatches.clear();
+    } else {
+      state.activePrWatches.delete(key);
+    }
   } else if (name === "mcp_t3-code_delegate_task" || name === "mcp__t3-code__delegate_task") {
     const mode = unquoteArg(args?.mode ?? payload?.mode ?? "async");
-    if (mode !== "wait") state.currentTurnHasAsync = true;
+    const status = typeof payload?.status === "string" ? payload.status.toLowerCase() : "";
+    if (mode !== "wait" && !TERMINAL_DELEGATE_STATUSES.has(status)) {
+      state.currentTurnHasAsync = true;
+    }
   } else if (name === "mcp_t3-code_t3_thread_send" || name === "mcp__t3-code__t3_thread_send") {
     if (hasNonEmptyTaskId(text, payload)) state.currentTurnHasAsync = true;
   }
   return true;
+}
+
+function selectSingleCallObject(callName, rawObjects, envelopes) {
+  if (envelopes.length === 1) return envelopes[0];
+  if (envelopes.length > 1) return envelopes.at(-1);
+  if (rawObjects.length === 1) return rawObjects[0];
+  if (
+    callName === "mcp_t3-code_watch_pull_request"
+    || callName === "mcp__t3-code__watch_pull_request"
+    || callName === "mcp_t3-code_unwatch_pull_request"
+    || callName === "mcp__t3-code__unwatch_pull_request"
+  ) {
+    return rawObjects.findLast((obj) => Object.hasOwn(obj, "watching")) ?? null;
+  }
+  if (callName === "mcp_t3-code_t3_thread_send" || callName === "mcp__t3-code__t3_thread_send") {
+    return rawObjects.findLast((obj) => Object.hasOwn(obj, "taskId") || Object.hasOwn(obj, "threadId")) ?? null;
+  }
+  if (callName === "mcp_t3-code_schedule_task" || callName === "mcp__t3-code__schedule_task") {
+    return rawObjects.findLast((obj) => Object.hasOwn(obj, "enabled") || Object.hasOwn(obj, "schedule")) ?? null;
+  }
+  if (callName === "mcp_t3-code_delegate_task" || callName === "mcp__t3-code__delegate_task") {
+    return rawObjects.findLast((obj) => Object.hasOwn(obj, "taskId") || Object.hasOwn(obj, "threadId") || Object.hasOwn(obj, "status")) ?? null;
+  }
+  return null;
 }
 
 function applyAcpMcpCalls(command, rawBody, state) {
@@ -478,9 +607,7 @@ function applyAcpMcpCalls(command, rawBody, state) {
   if (!ok) return;
 
   const rawObjects = extractJsonObjects(output);
-  if (rawObjects.length === 0 && (AGY_ERROR_BODY_RE.test(output) || JSON_ERROR_FIELD_RE.test(output))) {
-    return;
-  }
+  if (rawObjects.length === 0) return;
 
   const envelopes = rawObjects.filter(isMcpEnvelope);
   let paired = null;
@@ -488,16 +615,21 @@ function applyAcpMcpCalls(command, rawBody, state) {
     paired = envelopes.map(unwrapMcpResultObject);
   } else if (rawObjects.length === calls.length) {
     paired = rawObjects.map(unwrapMcpResultObject);
-  } else if (calls.length === 1 && rawObjects.length > 0) {
-    const chosen = envelopes.length > 0 ? envelopes.at(-1) : rawObjects.at(-1);
+  } else if (calls.length === 1) {
+    const chosen = selectSingleCallObject(calls[0].name, rawObjects, envelopes);
+    if (!chosen) return;
     paired = [unwrapMcpResultObject(chosen)];
+  } else {
+    // Ambiguous multi-call stdout (e.g. redirected or extra unrelated JSON): fail closed
+    // rather than cross-contaminating tool results across sibling calls.
+    return;
   }
 
   for (let i = 0; i < calls.length; i += 1) {
     const call = calls[i];
     if (!T3_WAKEUP_TOOLS.has(call.name)) continue;
-    const result = paired ? paired[i] : null;
-    applyT3WakeupTool(call.name, call.args, result ? result.text : output, state, result);
+    const result = paired[i];
+    applyT3WakeupTool(call.name, call.args, result.text, state, result, { stdinOpaque: Boolean(call.stdinOpaque) });
   }
 }
 

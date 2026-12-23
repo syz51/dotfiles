@@ -37,7 +37,7 @@ step yourself, without agents.
   running read-only Python checks via `uv` where `uv`'s cache is read-only, pass
   `--no-cache --no-sync` (in a project `.venv`) or `--no-cache --no-project`.
 - Bound noisy command/test output to avoid disk spills: pass `--quiet` (`cargo test --quiet`,
-  `pytest -q`, etc.) or capture output to a scratch file and inspect only the summary/tail
+  `uv run pytest -q`, etc.) or capture output to a scratch file and inspect only the summary/tail
   on failure.
 
 ## 2. Look from each angle
