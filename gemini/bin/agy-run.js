@@ -11,7 +11,7 @@
  *   - agent-skills (extract, verify, correct, weekly maintainer review)
  *   - ad-hoc headless prompts
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -410,30 +410,64 @@ export function createMinimalGeminiHome({
 }
 
 /**
- * Verifies via `agy login --status` (local-only, never opens a browser) that `agy`
- * can authenticate silently under `env` before spawning print/stream-json mode.
+ * Verifies asynchronously via `agy login --status` (local-only, never opens a browser)
+ * that `agy` can authenticate silently under `env` before spawning print/stream-json mode.
  * Without this preflight, `agy` falls back from failed silent auth to interactive
  * browser OAuth (opening Chrome sign-in tabs and hanging until the 60s auth timeout).
  */
 export function verifyAgySignedIn({ binary, cwd, env, timeoutMs = DEFAULT_TIMEOUT_MS }) {
-  const res = spawnSync(binary, ["login", "--status"], {
-    cwd,
-    env,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: Math.min(timeoutMs, 15_000),
+  const preflightTimeoutMs = Math.max(1, Math.min(timeoutMs, 15_000));
+  return new Promise((resolveAuth, rejectAuth) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(authTimer);
+      if (err) rejectAuth(err);
+      else resolveAuth();
+    };
+
+    const child = spawn(binary, ["login", "--status"], {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+      if (stdout.length > 4096) stdout = stdout.slice(-4096);
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+      if (stderr.length > 4096) stderr = stderr.slice(-4096);
+    });
+
+    const authTimer = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+      finish(new Error(`agy auth preflight timed out after ${preflightTimeoutMs}ms (${binary} login --status)`));
+    }, preflightTimeoutMs);
+
+    child.on("error", (err) => {
+      finish(new Error(`agy auth preflight failed to execute (${binary} login --status): ${err.message}`));
+    });
+    child.on("close", (code, signal) => {
+      if (code === 0 && !signal) {
+        finish();
+        return;
+      }
+      const detail =
+        `${stderr}\n${stdout}`.trim().slice(-400) ||
+        `exit=${code}${signal ? ` signal=${signal}` : ""}`;
+      finish(
+        new Error(
+          `agy is not signed in (refusing to launch interactive browser OAuth in headless mode; run \`agy login\` interactively): ${detail}`,
+        ),
+      );
+    });
   });
-  if (res.error) {
-    throw new Error(`agy auth preflight failed to execute (${binary} login --status): ${res.error.message}`);
-  }
-  if (res.status !== 0) {
-    const detail =
-      `${res.stderr || ""}\n${res.stdout || ""}`.trim().slice(-400) ||
-      `exit=${res.status}${res.signal ? ` signal=${res.signal}` : ""}`;
-    throw new Error(
-      `agy is not signed in (refusing to launch interactive browser OAuth in headless mode; run \`agy login\` interactively): ${detail}`,
-    );
-  }
 }
 
 export async function runAgyPrompt({
@@ -566,9 +600,33 @@ export async function runAgyPrompt({
       writeFileSync(schemaPath, `${JSON.stringify(schemaObj, null, 2)}\n`, { mode: 0o600 });
     }
 
+    const childEnv = {
+      ...cleanBaseEnv(env),
+      ...(minimalHome ? { HOME: minimalHome.isolatedHome } : {}),
+      PYTHONUNBUFFERED: "1",
+      TMPDIR: runtimeTmp,
+      ...(policy.enforceHook ? { AGY_RUN_POLICY_FILE: policyPath } : {}),
+    };
+
+    const preflightBudgetMs = timeoutMs - (Date.now() - startedAt);
+    if (preflightBudgetMs <= 0) {
+      throw new Error(`agy-run timed out after ${timeoutMs}ms`);
+    }
+    await verifyAgySignedIn({
+      binary,
+      cwd: workDir,
+      env: childEnv,
+      timeoutMs: preflightBudgetMs,
+    });
+
+    const remainingTimeoutMs = timeoutMs - (Date.now() - startedAt);
+    if (remainingTimeoutMs <= 0) {
+      throw new Error(`agy-run timed out after ${timeoutMs}ms`);
+    }
+
     const resolvedModel = normalizeModel(model);
     const resolvedEffort = mapEffort(effort);
-    const timeoutSecs = Math.max(1, Math.ceil(timeoutMs / 1000));
+    const timeoutSecs = Math.max(1, Math.ceil(remainingTimeoutMs / 1000));
 
     const cliArgs = [
       "--input-format",
@@ -608,14 +666,6 @@ export async function runAgyPrompt({
       cliArgs.push("--add-dir", extraDir);
     }
 
-    const childEnv = {
-      ...cleanBaseEnv(env),
-      ...(minimalHome ? { HOME: minimalHome.isolatedHome } : {}),
-      PYTHONUNBUFFERED: "1",
-      TMPDIR: runtimeTmp,
-      ...(policy.enforceHook ? { AGY_RUN_POLICY_FILE: policyPath } : {}),
-    };
-
     const preambleParts = [];
     if (policy.noTools) {
       if (attachmentPaths.length > 0) {
@@ -650,8 +700,6 @@ export async function runAgyPrompt({
     }
 
     const fullPrompt = [...preambleParts, userText].filter(Boolean).join("\n\n");
-
-    verifyAgySignedIn({ binary, cwd: workDir, env: childEnv, timeoutMs });
 
     proc = spawn(binary, cliArgs, {
       cwd: workDir,
@@ -754,7 +802,7 @@ export async function runAgyPrompt({
           proc.kill("SIGTERM");
         } catch {}
         rejectDone(new Error(`agy-run timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      }, remainingTimeoutMs);
 
       proc.on("error", (err) => rejectDone(err));
       proc.on("close", (code, signal) => {

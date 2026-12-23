@@ -1327,7 +1327,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     expect(existsSync(join(darwinNoKcRes.isolatedHome, "Library"))).toBe(false);
   });
 
-  test("fails closed before spawning print mode when agy login --status reports unauthenticated (never launches interactive browser OAuth)", () => {
+  test("fails closed before spawning print mode when agy login --status reports unauthenticated (never launches interactive browser OAuth)", async () => {
     const home = createTestHome("unauth-home");
     const work = join(scratch, "work");
     mkdirSync(work, { recursive: true });
@@ -1354,13 +1354,64 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     const authLog = JSON.parse(readFileSync(authLogFile, "utf8"));
     expect(existsSync(authLog.HOME)).toBe(false);
 
-    expect(() =>
+    await expect(
       verifyAgySignedIn({
         binary: join(scratch, "nonexistent-agy"),
         cwd: work,
         env: { ...process.env, HOME: home },
       }),
-    ).toThrow(/agy auth preflight failed to execute/);
+    ).rejects.toThrow(/agy auth preflight failed to execute/);
+  });
+
+  test("internalDenyPaths denies ~/Library/Keychains reads and writes (direct and symlinked) in Read/Write-enabled restricted sessions", () => {
+    const home = createTestHome("kc-restricted-home");
+    const work = join(scratch, "work");
+    const keychainsDir = join(home, "Library", "Keychains");
+    const keychainDb = join(keychainsDir, "login.keychain-db");
+    const allowedFile = join(work, "notes.txt");
+    const workSymlink = join(work, "kc-link");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(keychainsDir, { recursive: true });
+    writeFileSync(keychainDb, "mock-keychain");
+    writeFileSync(allowedFile, "hello");
+    symlinkSync(keychainsDir, workSymlink);
+
+    const { bin, logFile } = createFakeAgyCli({
+      reply: "done",
+      hookChecks: [
+        { toolCall: { name: "view_file", args: { AbsolutePath: allowedFile } } },
+        { toolCall: { name: "view_file", args: { AbsolutePath: keychainDb } } },
+        { toolCall: { name: "read_file", args: { Path: join(workSymlink, "login.keychain-db") } } },
+        { toolCall: { name: "write_to_file", args: { TargetFile: keychainDb, CodeContent: "x" } } },
+        { toolCall: { name: "write_to_file", args: { TargetFile: join(workSymlink, "login.keychain-db"), CodeContent: "x" } } },
+      ],
+    });
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read,Edit,Write",
+        "--output-format", "json",
+      ],
+      {
+        input: "Inspect",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const log = JSON.parse(readFileSync(logFile, "utf8"));
+    expect(log.hookResults.map((r) => r.output?.decision)).toEqual([
+      "allow",
+      "deny",
+      "deny",
+      "deny",
+      "deny",
+    ]);
   });
 
   test("resolves relative HOME to absolute symlinks, restores real HOME for caller PreToolUse hooks, and keeps real HOME for tool-enabled sessions", () => {
