@@ -36,6 +36,9 @@ step yourself, without agents.
   prepend `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null` to `git` commands; if
   running read-only Python checks via `uv` where `uv`'s cache is read-only, pass
   `--no-cache --no-sync` (in a project `.venv`) or `--no-cache --no-project`.
+- Bound noisy command/test output to avoid disk spills: pass `--quiet` (`cargo test --quiet`,
+  `pytest -q`, etc.) or capture output to a scratch file and inspect only the summary/tail
+  on failure.
 
 ## 2. Look from each angle
 
@@ -58,9 +61,12 @@ can name. Keep a candidate you only half believe; drop one with no nameable fail
    a new precondition, a changed return shape or wording, a new error, a changed order.
 4. **Security and data.** Check input that crosses a trust boundary, secrets in code or
    logs, widened permissions, and destructive commands that lost a check.
-5. **Rules.** Read the instruction files (`GEMINI.md`, `AGENTS.md`, `CLAUDE.md`) that govern the changed files: the user's, the
-   repository root's and those in parent folders of a changed file. Report a breach only
-   when you can quote the rule and the line that breaks it.
+5. **Rules.** Use the global rules already present in your prompt (`<user_rules>` / system
+   instructions) — do **not** re-read global `~/.gemini/config/GEMINI.md` or global
+   `CLAUDE.md` from disk when they are already in context. Read only repo-local instruction
+   files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`) at the repository root and in parent folders
+   of a changed file. Report a breach only when you can quote the rule and the line that
+   breaks it.
 6. **Tests and documents.** Find behavior the diff changes while its tests or documents
    still describe the old behavior, and new risky logic that no test reaches.
 7. **Cleanup.** Find code the diff adds that repeats an existing helper, that is dead or
