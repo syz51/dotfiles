@@ -7,6 +7,8 @@
 // when `stop_hook_active` is true (second stop after a Stop hook continuation), it passes.
 // It fails open when the transcript cannot be read or GUARD_WAKEUP=off is set.
 import { existsSync, readFileSync } from "node:fs";
+import { basename } from "node:path";
+import { visitCommands } from "./shell.js";
 
 const HEADING = /^\s*#{1,6}\s+(.*)$/;
 const OPEN_HEADING = /^\s*#{1,6}\s+(?:\*\*|__|\*)?open items(?:\s*[:：]|(?:\*\*|__|\*)?\s*(?:[:：]|\(|$))/i;
@@ -173,7 +175,13 @@ export function canonicalPrKey(urlOrArgs, maybeArgs = null) {
   return "*";
 }
 
-function prKeyFromWatchOutput(body, args) {
+function prKeyFromWatchOutput(body, args, payload = null) {
+  if (isPlainObject(payload)) {
+    if (typeof payload.url === "string" && payload.url.trim()) return canonicalPrKey(payload.url);
+    if (payload.repository && payload.number !== undefined && payload.number !== null && payload.number !== "") {
+      return canonicalPrKey({ repository: payload.repository, number: payload.number });
+    }
+  }
   // Prefer the resolved repository/number/url returned by watch_pull_request when present.
   const urlMatch = /"url"\s*:\s*"([^"]+)"/.exec(body);
   if (urlMatch) return canonicalPrKey(urlMatch[1]);
@@ -195,8 +203,32 @@ function userText(content) {
 }
 
 const AGY_METADATA_HEADER_RE = /^(?:\s*(?:Created|Completed)\s+At:[^\n]*(?:\r?\n|$))+/i;
+const SHELL_NONZERO_EXIT_RE = /^(?:Command exited with code\s+(?!0(?:\.|\s|$))-?\d+|Exit code\s+(?!0(?:\.|\s|$))-?\d+|Command (?:terminated|timed out)\b)/i;
+const SHELL_ZERO_EXIT_PREFIX_RE = /^(?:Command exited with code 0\.?|Exit code 0\.?)(?:\r?\n(?:Command output:)?\r?\n?)*/i;
 const TASK_ID_JSON_RE = /"taskId"\s*:\s*"((?:[^"\\]|\\.)*)"/;
 const JSON_ERROR_FIELD_RE = /(?:"isError"\s*:\s*true\b|"error"\s*:\s*(?!null\b|false\b|""\s*(?:[,}\r\n]|$)))/;
+const ACP_MCP_RUNNERS = new Set(["acp-mcp-call", "node", "bun", "electron"]);
+const T3_WAKEUP_TOOLS = new Set([
+  "mcp_t3-code_schedule_task",
+  "mcp__t3-code__schedule_task",
+  "mcp_t3-code_watch_pull_request",
+  "mcp__t3-code__watch_pull_request",
+  "mcp_t3-code_unwatch_pull_request",
+  "mcp__t3-code__unwatch_pull_request",
+  "mcp_t3-code_delegate_task",
+  "mcp__t3-code__delegate_task",
+  "mcp_t3-code_t3_thread_send",
+  "mcp__t3-code__t3_thread_send",
+]);
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function isMcpEnvelope(obj) {
+  return isPlainObject(obj)
+    && (typeof obj.isError === "boolean" || Array.isArray(obj.content) || isPlainObject(obj.structuredContent));
+}
 
 function tryParseJsonObject(text) {
   try {
@@ -208,13 +240,253 @@ function tryParseJsonObject(text) {
         return null;
       }
     }
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    return isPlainObject(parsed) ? parsed : null;
   } catch {
     return null;
   }
 }
 
-function hasNonEmptyTaskId(body) {
+const TERMINAL_DELEGATE_STATUSES = new Set(["completed", "done", "failed", "cancelled", "canceled", "error"]);
+
+function scanLineJsonObjects(line, objects) {
+  let i = 0;
+  while (i < line.length) {
+    const start = line.indexOf("{", i);
+    if (start === -1) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let j = start; j < line.length; j += 1) {
+      const ch = line[j];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end === -1) break;
+    const parsed = tryParseJsonObject(line.slice(start, end + 1));
+    if (parsed) {
+      objects.push(parsed);
+      i = end + 1;
+    } else {
+      i = start + 1;
+    }
+  }
+}
+
+function extractJsonObjects(text) {
+  if (typeof text !== "string" || !text) return [];
+  const trimmedAll = text.trim();
+  if (!trimmedAll) return [];
+  const whole = tryParseJsonObject(trimmedAll);
+  if (whole) return [whole];
+
+  const objects = [];
+  const lines = text.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const trimmed = lines[idx].trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      const parsed = tryParseJsonObject(trimmed);
+      if (parsed) {
+        objects.push(parsed);
+        continue;
+      }
+      scanLineJsonObjects(trimmed, objects);
+      continue;
+    }
+    if (trimmed.startsWith("{")) {
+      // Potential multi-line pretty-printed JSON object starting on this line.
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      let chunk = "";
+      let endIdx = -1;
+      for (let k = idx; k < lines.length && k < idx + 500; k += 1) {
+        const l = lines[k];
+        chunk = k === idx ? l.trimStart() : `${chunk}\n${l}`;
+        for (let c = 0; c < l.length; c += 1) {
+          const ch = l[c];
+          if (inString) {
+            if (escaped) escaped = false;
+            else if (ch === "\\") escaped = true;
+            else if (ch === '"') inString = false;
+            continue;
+          }
+          if (ch === '"') inString = true;
+          else if (ch === "{") depth += 1;
+          else if (ch === "}") {
+            depth -= 1;
+            if (depth === 0) {
+              endIdx = k;
+              break;
+            }
+          }
+        }
+        if (endIdx !== -1) break;
+      }
+      if (endIdx !== -1) {
+        const parsed = tryParseJsonObject(chunk);
+        if (parsed) {
+          objects.push(parsed);
+          idx = endIdx;
+          continue;
+        }
+      }
+      scanLineJsonObjects(trimmed, objects);
+      continue;
+    }
+    if (trimmed.includes("{") && trimmed.includes("}")) {
+      scanLineJsonObjects(trimmed, objects);
+    }
+  }
+  return objects;
+}
+
+function parseToolResultBody(body) {
+  if (typeof body !== "string" || !body) return null;
+  const stripped = body.replace(AGY_METADATA_HEADER_RE, "").trim();
+  if (!stripped) return null;
+  const parsed = tryParseJsonObject(stripped);
+  return parsed ? unwrapMcpResultObject(parsed) : null;
+}
+
+function unwrapMcpResultObject(obj) {
+  if (!isPlainObject(obj)) return { isError: false, payload: null, text: "" };
+  if (obj.isError === true || Boolean(obj.error)) {
+    return { isError: true, payload: null, text: "" };
+  }
+  if (isPlainObject(obj.structuredContent)) {
+    const sc = obj.structuredContent;
+    if (sc.isError === true || Boolean(sc.error)) {
+      return { isError: true, payload: null, text: "" };
+    }
+    return { isError: false, payload: sc, text: JSON.stringify(sc) };
+  }
+  if (Array.isArray(obj.content)) {
+    const joined = obj.content
+      .filter((block) => block?.type === "text" && typeof block.text === "string")
+      .map((block) => block.text)
+      .join("\n")
+      .trim();
+    if (joined) {
+      const inner = tryParseJsonObject(joined);
+      if (inner) {
+        if (inner.isError === true || Boolean(inner.error)) {
+          return { isError: true, payload: null, text: "" };
+        }
+        return { isError: false, payload: inner, text: joined };
+      }
+      if (AGY_ERROR_BODY_RE.test(joined) || JSON_ERROR_FIELD_RE.test(joined)) {
+        return { isError: true, payload: null, text: "" };
+      }
+      return { isError: false, payload: null, text: joined };
+    }
+    return { isError: false, payload: null, text: "" };
+  }
+  return { isError: false, payload: obj, text: JSON.stringify(obj) };
+}
+
+function extractShellCommandOutput(rawBody) {
+  if (typeof rawBody !== "string") return { ok: false, output: "" };
+  const stripped = rawBody.replace(AGY_METADATA_HEADER_RE, "").trim();
+  if (SHELL_NONZERO_EXIT_RE.test(stripped)) {
+    return { ok: false, output: "" };
+  }
+  const output = stripped.replace(SHELL_ZERO_EXIT_PREFIX_RE, "").trim();
+  return { ok: true, output };
+}
+
+function isAcpMcpRunner(cmdWord, assignments) {
+  if (typeof cmdWord !== "string" || !cmdWord) return false;
+  if (Array.isArray(assignments) && assignments.some((a) => /^ELECTRON_RUN_AS_NODE=/.test(a))) {
+    return true;
+  }
+  if (/\bT3_ACP_MCP_(?:NODE|CALL)\b/.test(cmdWord)) return true;
+  const base = basename(cmdWord).toLowerCase();
+  if (ACP_MCP_RUNNERS.has(base) || base.startsWith("t3") || base.startsWith("node")) return true;
+  return cmdWord.startsWith("$");
+}
+
+function pipedStdinJsonArg(prevWords) {
+  if (!Array.isArray(prevWords) || prevWords.length < 2) return undefined;
+  const cmd = basename(prevWords[0]).toLowerCase();
+  if (cmd !== "printf" && cmd !== "echo") return undefined;
+  for (let i = prevWords.length - 1; i >= 1; i -= 1) {
+    const w = prevWords[i];
+    if (typeof w === "string" && w.trim().startsWith("{")) {
+      const parsed = tryParseJsonObject(w.trim());
+      if (parsed) return parsed;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts T3 `acp-mcp-call` invocations from a shell command string.
+ * Returns an ordered array of `{ name, args }` normalized via `unwrapMcpTool`.
+ */
+export function extractAcpMcpCalls(command) {
+  if (typeof command !== "string" || !command) return [];
+  const unquoted = command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, "");
+  if (!/acp-mcp-call|T3_ACP_MCP_CALL/i.test(unquoted)) return [];
+  const calls = [];
+  let prevPipedWords = null;
+  visitCommands(command, "/", (words, _dir, meta) => {
+    const prior = meta.piped ? prevPipedWords : null;
+    prevPipedWords = meta.piped && Array.isArray(words) ? words : null;
+    if (!Array.isArray(words) || words.length < 2 || meta.opaque) return undefined;
+    let toolName = "";
+    let rawArg;
+    const firstBase = basename(words[0]).toLowerCase();
+    if (firstBase === "acp-mcp-call" || /\bT3_ACP_MCP_CALL\b/.test(words[0])) {
+      toolName = words[1] ?? "";
+      rawArg = words[2];
+    } else {
+      const idx = words.indexOf("acp-mcp-call", 1);
+      if (idx === -1 || !isAcpMcpRunner(words[0], meta.assignments)) return undefined;
+      toolName = words[idx + 1] ?? "";
+      rawArg = words[idx + 2];
+    }
+    if (!toolName || toolName.startsWith("-")) return undefined;
+    const prefixed =
+      toolName.startsWith("mcp_t3-code_") || toolName.startsWith("mcp__t3-code__")
+        ? toolName
+        : `mcp_t3-code_${toolName}`;
+    let parsedArgs = {};
+    let stdinOpaque = false;
+    if (rawArg === "-") {
+      const piped = pipedStdinJsonArg(prior);
+      if (piped) parsedArgs = piped;
+      else stdinOpaque = true;
+    } else if (rawArg) {
+      parsedArgs = parseObjectArg(rawArg);
+    }
+    const unwrapped = unwrapMcpTool(prefixed, parsedArgs);
+    if (stdinOpaque) unwrapped.stdinOpaque = true;
+    calls.push(unwrapped);
+    return undefined;
+  });
+  return calls;
+}
+
+function hasNonEmptyTaskId(body, payload = null) {
+  if (isPlainObject(payload)) {
+    if (payload.isError === true || payload.error) return false;
+    return typeof payload.taskId === "string" && payload.taskId.trim().length > 0;
+  }
   if (typeof body !== "string" || !body) return false;
   const stripped = body.replace(AGY_METADATA_HEADER_RE, "").trim();
   if (!stripped) return false;
@@ -228,8 +500,31 @@ function hasNonEmptyTaskId(body) {
     }
   }
   if (parsed) {
-    if (parsed.isError === true || parsed.error) return false;
-    return typeof parsed.taskId === "string" && parsed.taskId.trim().length > 0;
+    const unwrapped = unwrapMcpResultObject(parsed);
+    if (unwrapped.isError) return false;
+    if (unwrapped.payload) {
+      return typeof unwrapped.payload.taskId === "string" && unwrapped.payload.taskId.trim().length > 0;
+    }
+    if (unwrapped.text) {
+      if (JSON_ERROR_FIELD_RE.test(unwrapped.text)) return false;
+      const m = TASK_ID_JSON_RE.exec(unwrapped.text);
+      if (!m) return false;
+      try {
+        const value = JSON.parse(`"${m[1]}"`);
+        return typeof value === "string" && value.trim().length > 0;
+      } catch {
+        return m[1].trim().length > 0;
+      }
+    }
+    return false;
+  }
+
+  const objs = extractJsonObjects(stripped);
+  if (objs.length > 0) {
+    return objs.some((obj) => {
+      const unwrapped = unwrapMcpResultObject(obj);
+      return !unwrapped.isError && unwrapped.payload && typeof unwrapped.payload.taskId === "string" && unwrapped.payload.taskId.trim().length > 0;
+    });
   }
 
   if (JSON_ERROR_FIELD_RE.test(stripped)) return false;
@@ -240,6 +535,101 @@ function hasNonEmptyTaskId(body) {
     return typeof value === "string" && value.trim().length > 0;
   } catch {
     return match[1].trim().length > 0;
+  }
+}
+
+function applyT3WakeupTool(name, args, body, state, parsedResult = null, { stdinOpaque = false } = {}) {
+  if (!T3_WAKEUP_TOOLS.has(name)) return false;
+  const resolved = parsedResult ?? parseToolResultBody(body);
+  if (resolved?.isError) return true;
+  const payload = resolved?.payload ?? null;
+  const text = resolved ? resolved.text : body;
+  if (!resolved && JSON_ERROR_FIELD_RE.test(text)) return true;
+
+  if (name === "mcp_t3-code_schedule_task" || name === "mcp__t3-code__schedule_task") {
+    const enabled = unquoteArg(args?.enabled);
+    if (enabled !== false && enabled !== "false" && payload?.enabled !== false) {
+      state.currentTurnHasTimer = true;
+    }
+  } else if (name === "mcp_t3-code_watch_pull_request" || name === "mcp__t3-code__watch_pull_request") {
+    if (payload?.watching !== false && !/"watching"\s*:\s*false/.test(text)) {
+      state.activePrWatches.add(prKeyFromWatchOutput(text, args, payload));
+    }
+  } else if (name === "mcp_t3-code_unwatch_pull_request" || name === "mcp__t3-code__unwatch_pull_request") {
+    const key = prKeyFromWatchOutput(text, args, payload);
+    if (key === "*") {
+      if (!stdinOpaque || state.activePrWatches.size === 1) state.activePrWatches.clear();
+    } else {
+      state.activePrWatches.delete(key);
+    }
+  } else if (name === "mcp_t3-code_delegate_task" || name === "mcp__t3-code__delegate_task") {
+    const mode = unquoteArg(args?.mode ?? payload?.mode ?? "async");
+    const status = typeof payload?.status === "string" ? payload.status.toLowerCase() : "";
+    if (mode !== "wait" && !TERMINAL_DELEGATE_STATUSES.has(status)) {
+      state.currentTurnHasAsync = true;
+    }
+  } else if (name === "mcp_t3-code_t3_thread_send" || name === "mcp__t3-code__t3_thread_send") {
+    if (hasNonEmptyTaskId(text, payload)) state.currentTurnHasAsync = true;
+  }
+  return true;
+}
+
+function selectSingleCallObject(callName, rawObjects, envelopes) {
+  if (envelopes.length === 1) return envelopes[0];
+  if (envelopes.length > 1) return envelopes.at(-1);
+  if (rawObjects.length === 1) return rawObjects[0];
+  if (
+    callName === "mcp_t3-code_watch_pull_request"
+    || callName === "mcp__t3-code__watch_pull_request"
+    || callName === "mcp_t3-code_unwatch_pull_request"
+    || callName === "mcp__t3-code__unwatch_pull_request"
+  ) {
+    return rawObjects.findLast((obj) => Object.hasOwn(obj, "watching")) ?? null;
+  }
+  if (callName === "mcp_t3-code_t3_thread_send" || callName === "mcp__t3-code__t3_thread_send") {
+    return rawObjects.findLast((obj) => Object.hasOwn(obj, "taskId") || Object.hasOwn(obj, "threadId")) ?? null;
+  }
+  if (callName === "mcp_t3-code_schedule_task" || callName === "mcp__t3-code__schedule_task") {
+    return rawObjects.findLast((obj) => Object.hasOwn(obj, "enabled") || Object.hasOwn(obj, "schedule")) ?? null;
+  }
+  if (callName === "mcp_t3-code_delegate_task" || callName === "mcp__t3-code__delegate_task") {
+    return rawObjects.findLast((obj) => Object.hasOwn(obj, "taskId") || Object.hasOwn(obj, "threadId") || Object.hasOwn(obj, "status")) ?? null;
+  }
+  return null;
+}
+
+function applyAcpMcpCalls(command, rawBody, state) {
+  const calls = extractAcpMcpCalls(command);
+  if (calls.length === 0) return;
+  if (!calls.some((c) => T3_WAKEUP_TOOLS.has(c.name))) return;
+
+  const { ok, output } = extractShellCommandOutput(rawBody);
+  if (!ok) return;
+
+  const rawObjects = extractJsonObjects(output);
+  if (rawObjects.length === 0) return;
+
+  const envelopes = rawObjects.filter(isMcpEnvelope);
+  let paired = null;
+  if (envelopes.length === calls.length) {
+    paired = envelopes.map(unwrapMcpResultObject);
+  } else if (rawObjects.length === calls.length) {
+    paired = rawObjects.map(unwrapMcpResultObject);
+  } else if (calls.length === 1) {
+    const chosen = selectSingleCallObject(calls[0].name, rawObjects, envelopes);
+    if (!chosen) return;
+    paired = [unwrapMcpResultObject(chosen)];
+  } else {
+    // Ambiguous multi-call stdout (e.g. redirected or extra unrelated JSON): fail closed
+    // rather than cross-contaminating tool results across sibling calls.
+    return;
+  }
+
+  for (let i = 0; i < calls.length; i += 1) {
+    const call = calls[i];
+    if (!T3_WAKEUP_TOOLS.has(call.name)) continue;
+    const result = paired[i];
+    applyT3WakeupTool(call.name, call.args, result.text, state, result, { stdinOpaque: Boolean(call.stdinOpaque) });
   }
 }
 
@@ -297,8 +687,11 @@ export function activeWakeups(transcriptPath) {
   // Per-turn flags are reserved strictly for mechanisms without persistent IDs/sets:
   // - currentTurnHasTimer: ScheduleWakeup, Monitor, schedule_task, Claude background Bash
   // - currentTurnHasAsync: delegate_task, t3_thread_send (with taskId), run_workflow, Claude background Agent
-  let currentTurnHasTimer = false;
-  let currentTurnHasAsync = false;
+  const wakeState = {
+    activePrWatches,
+    currentTurnHasTimer: false,
+    currentTurnHasAsync: false,
+  };
   let pendingAgyCalls = []; // FIFO queue for matching Antigravity GENERIC outputs to tool_calls
   const pendingClaudeCalls = new Map(); // tool_use id -> { name, input }
   let subagentFallbackSeq = 0;
@@ -316,8 +709,8 @@ export function activeWakeups(transcriptPath) {
 
     // --- Antigravity transcript records ---
     if (rec.type === "USER_INPUT") {
-      currentTurnHasTimer = false;
-      currentTurnHasAsync = false;
+      wakeState.currentTurnHasTimer = false;
+      wakeState.currentTurnHasAsync = false;
       pendingAgyCalls = [];
       clearStoppedPrWatch(activePrWatches, typeof rec.content === "string" ? rec.content : "");
       continue;
@@ -329,8 +722,8 @@ export function activeWakeups(transcriptPath) {
       if (senders.length > 0) {
         // Only treat as a new turn boundary when no tool calls from an in-flight turn are awaiting GENERIC outputs.
         if (pendingAgyCalls.length === 0) {
-          currentTurnHasTimer = false;
-          currentTurnHasAsync = false;
+          wakeState.currentTurnHasTimer = false;
+          wakeState.currentTurnHasAsync = false;
         }
         for (const sender of senders) {
           if (!activeCrons.has(sender)) {
@@ -376,26 +769,13 @@ export function activeWakeups(transcriptPath) {
         }
       }
 
-      if (name === "mcp_t3-code_schedule_task" || name === "mcp__t3-code__schedule_task") {
-        const enabled = unquoteArg(args?.enabled);
-        if (enabled !== false && enabled !== "false") {
-          currentTurnHasTimer = true;
-        }
-      } else if (name === "mcp_t3-code_watch_pull_request" || name === "mcp__t3-code__watch_pull_request") {
-        if (!/"watching"\s*:\s*false/.test(body)) {
-          activePrWatches.add(prKeyFromWatchOutput(body, args));
-        }
-      } else if (name === "mcp_t3-code_unwatch_pull_request" || name === "mcp__t3-code__unwatch_pull_request") {
-        const key = prKeyFromWatchOutput(body, args);
-        if (key === "*") activePrWatches.clear();
-        else activePrWatches.delete(key);
-      } else if (name === "mcp_t3-code_delegate_task" || name === "mcp__t3-code__delegate_task") {
-        const mode = unquoteArg(args?.mode ?? "async");
-        if (mode !== "wait") currentTurnHasAsync = true;
-      } else if (name === "mcp_t3-code_t3_thread_send" || name === "mcp__t3-code__t3_thread_send") {
-        if (hasNonEmptyTaskId(body)) currentTurnHasAsync = true;
+      if (applyT3WakeupTool(name, args, body, wakeState)) {
+        // Handled by shared T3 wakeup tool logic.
+      } else if (name === "run_command" && rec.status !== "RUNNING") {
+        const command = unquoteArg(args?.CommandLine ?? args?.command ?? "");
+        applyAcpMcpCalls(command, body, wakeState);
       } else if (name === "run_workflow") {
-        currentTurnHasAsync = true;
+        wakeState.currentTurnHasAsync = true;
       } else if (name === "invoke_subagent") {
         const subMatch = AGY_SUBAGENT_ID_RE.exec(body);
         activeSubagents.add(subMatch ? subMatch[1] : `subagent-${++subagentFallbackSeq}`);
@@ -443,25 +823,17 @@ export function activeWakeups(transcriptPath) {
           const trBody = userText(tr.content);
           const { name, input } = call;
           if (name === "ScheduleWakeup" || name === "Monitor") {
-            currentTurnHasTimer = true;
-          } else if (name === "mcp__t3-code__schedule_task") {
-            if (input.enabled !== false) currentTurnHasTimer = true;
-          } else if (name === "mcp__t3-code__watch_pull_request") {
-            if (!/"watching"\s*:\s*false/.test(trBody)) {
-              activePrWatches.add(prKeyFromWatchOutput(trBody, input));
-            }
-          } else if (name === "mcp__t3-code__unwatch_pull_request") {
-            const key = prKeyFromWatchOutput(trBody, input);
-            if (key === "*") activePrWatches.clear();
-            else activePrWatches.delete(key);
-          } else if (name === "mcp__t3-code__delegate_task") {
-            if (input.mode !== "wait") currentTurnHasAsync = true;
-          } else if (name === "mcp__t3-code__t3_thread_send" || name === "mcp_t3-code_t3_thread_send") {
-            if (hasNonEmptyTaskId(trBody)) currentTurnHasAsync = true;
+            wakeState.currentTurnHasTimer = true;
+          } else if (applyT3WakeupTool(name, input, trBody, wakeState)) {
+            // Handled by shared T3 wakeup tool logic.
           } else if (name === "Agent" && input.run_in_background === true) {
-            currentTurnHasAsync = true;
-          } else if (name === "Bash" && input.run_in_background === true) {
-            currentTurnHasTimer = true;
+            wakeState.currentTurnHasAsync = true;
+          } else if (name === "Bash") {
+            if (input.run_in_background === true) {
+              wakeState.currentTurnHasTimer = true;
+            } else {
+              applyAcpMcpCalls(typeof input.command === "string" ? input.command : "", trBody, wakeState);
+            }
           }
         }
         continue;
@@ -471,8 +843,8 @@ export function activeWakeups(transcriptPath) {
       if (INJECTED_USER.test(textBody)) continue;
 
       // Both explicit user prompts and system-delivered wakeup turns start a new turn.
-      currentTurnHasTimer = false;
-      currentTurnHasAsync = false;
+      wakeState.currentTurnHasTimer = false;
+      wakeState.currentTurnHasAsync = false;
       pendingClaudeCalls.clear();
       clearStoppedPrWatch(activePrWatches, textBody);
       continue;
@@ -492,8 +864,8 @@ export function activeWakeups(transcriptPath) {
     }
   }
 
-  const hasTimer = activeTimers.size > 0 || activeBgTasks.size > 0 || currentTurnHasTimer;
-  const hasAsync = hasTimer || activePrWatches.size > 0 || activeSubagents.size > 0 || currentTurnHasAsync;
+  const hasTimer = activeTimers.size > 0 || activeBgTasks.size > 0 || wakeState.currentTurnHasTimer;
+  const hasAsync = hasTimer || activePrWatches.size > 0 || activeSubagents.size > 0 || wakeState.currentTurnHasAsync;
   return { hasTimer, hasAsync, readable: true };
 }
 
