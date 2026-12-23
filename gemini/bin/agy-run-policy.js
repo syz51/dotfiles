@@ -442,11 +442,16 @@ function parseSettings(settingsObj) {
 
 export function parseToolsInput(toolsInput) {
   if (toolsInput === undefined || toolsInput === null) return undefined;
-  const list = Array.isArray(toolsInput)
-    ? toolsInput
-    : typeof toolsInput === "string"
-      ? (toolsInput.trim() === "" ? [] : toolsInput.split(",").map((t) => t.trim()))
-      : null;
+  let list = null;
+  if (Array.isArray(toolsInput)) {
+    list = toolsInput;
+  } else if (typeof toolsInput === "string") {
+    const trimmed = toolsInput.trim();
+    list =
+      trimmed === "" || trimmed.toLowerCase() === "none"
+        ? []
+        : trimmed.split(",").map((t) => t.trim());
+  }
   if (!list) throw new Error("tools must be a comma-separated string or array of tool names");
   for (const name of list) {
     if (typeof name !== "string" || !Object.hasOwn(CLAUDE_TO_AGY, name)) {
@@ -680,7 +685,7 @@ function runSettingsPreToolUseHooks(policy, toolName, args, cwd) {
       input: stdinText,
       encoding: "utf8",
       timeout: (hook.timeout ?? 30) * 1000,
-      env: process.env,
+      env: policy.home ? { ...process.env, HOME: policy.home } : process.env,
     });
     if (res.error) {
       return `Settings PreToolUse hook failed to execute: ${res.error.message}`;

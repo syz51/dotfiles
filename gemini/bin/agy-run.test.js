@@ -19,7 +19,11 @@ import {
   evaluateToolCall,
   UNRESTRICTED_CLAUDE_TOOLS,
 } from "./agy-run-policy.js";
-import { extractJsonFromText, runAgyPrompt } from "./agy-run.js";
+import {
+  extractJsonFromText,
+  runAgyPrompt,
+  shouldIsolateGeminiConfig,
+} from "./agy-run.js";
 
 const AGY_RUN = join(import.meta.dir, "agy-run.js");
 const POLICY_HOOK = join(import.meta.dir, "agy-run-policy.js");
@@ -49,7 +53,8 @@ function createFakeAgyCli(behavior = {}) {
     bin,
     `#!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 const behavior = ${JSON.stringify(behavior)};
 const args = process.argv.slice(2);
@@ -61,11 +66,25 @@ const flagVal = (name) => {
 const settingsPath = flagVal("--settings");
 const schemaPath = flagVal("--json-schema");
 const policyPath = process.env.AGY_RUN_POLICY_FILE || null;
+const childHome = process.env.HOME || null;
+const geminiDir = childHome ? join(childHome, ".gemini") : null;
+const configDir = geminiDir ? join(geminiDir, "config") : null;
+const mcpPath = configDir ? join(configDir, "mcp_config.json") : null;
+const hooksPath = configDir ? join(configDir, "hooks.json") : null;
+const cliDirPath = geminiDir ? join(geminiDir, "antigravity-cli") : null;
+const unifiedPath = geminiDir ? join(geminiDir, "antigravity-unified-session") : null;
+
+const symlinkInfo = (p) => {
+  if (!p || !existsSync(p)) return null;
+  const st = lstatSync(p);
+  return st.isSymbolicLink() ? { symlink: true, target: readlinkSync(p) } : { symlink: false };
+};
 
 const log = {
   args,
   cwd: process.cwd(),
   env: {
+    HOME: childHome,
     AGENT_BOARD_HOOKS: process.env.AGENT_BOARD_HOOKS ?? null,
     AGY_RUN_ACTIVE: process.env.AGY_RUN_ACTIVE ?? null,
     AGY_RUN_POLICY_FILE: policyPath,
@@ -73,10 +92,21 @@ const log = {
     GEMINI_HOME: process.env.GEMINI_HOME ?? null,
     SSH_CONNECTION: process.env.SSH_CONNECTION ?? null,
   },
+  geminiConfig: configDir
+    ? {
+        mcpConfig: mcpPath && existsSync(mcpPath) ? JSON.parse(readFileSync(mcpPath, "utf8")) : null,
+        hooksJson: hooksPath && existsSync(hooksPath) ? JSON.parse(readFileSync(hooksPath, "utf8")) : null,
+        hasGeminiMd: existsSync(join(configDir, "GEMINI.md")),
+        hasSkillsDir: existsSync(join(configDir, "skills")),
+        cliDir: symlinkInfo(cliDirPath),
+        unifiedSession: symlinkInfo(unifiedPath),
+      }
+    : null,
   cliSettings: settingsPath && existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : null,
   schema: schemaPath && existsSync(schemaPath) ? JSON.parse(readFileSync(schemaPath, "utf8")) : null,
   policyExists: Boolean(policyPath && existsSync(policyPath)),
   hookResults: [],
+  generatedHookResults: [],
   stdinMessages: [],
 };
 
@@ -91,6 +121,24 @@ if (policyPath && Array.isArray(behavior.hookChecks)) {
       tool: payload.toolCall?.name ?? null,
       path: payload.toolCall?.args?.Path ?? payload.toolCall?.args?.AbsolutePath ?? null,
       status: res.status,
+      output: res.stdout.trim() ? JSON.parse(res.stdout.trim()) : null,
+    });
+  }
+}
+
+if (Array.isArray(behavior.generatedHookChecks) && log.geminiConfig?.hooksJson) {
+  const hookCmd = log.geminiConfig.hooksJson["agy-run-policy"]?.PreToolUse?.[0]?.hooks?.[0]?.command;
+  for (const payload of behavior.generatedHookChecks) {
+    const res = spawnSync("/bin/sh", ["-c", hookCmd], {
+      cwd: process.cwd(),
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      env: process.env,
+    });
+    log.generatedHookResults.push({
+      tool: payload.toolCall?.name ?? null,
+      status: res.status,
+      stderr: res.stderr,
       output: res.stdout.trim() ? JSON.parse(res.stdout.trim()) : null,
     });
   }
@@ -1071,5 +1119,228 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     expect(src).not.toContain("AGY_ACP_FORCE_FILE_STORAGE");
     expect(src).not.toContain("resolveT3ProfileDir");
     expect(src).not.toContain("prepareIsolatedProfile");
+  });
+
+  test("parseToolsInput accepts --tools none as empty tool list while rejecting mixed none", () => {
+    const work = join(scratch, "work");
+    mkdirSync(work, { recursive: true });
+
+    const p1 = buildAgyPolicy({ cwd: work, tools: "none" });
+    expect(p1.noTools).toBe(true);
+    expect(p1.allowedAgyTools).toEqual([]);
+    expect(p1.exposedClaudeTools).toEqual([]);
+
+    const p2 = buildAgyPolicy({ cwd: work, tools: " NONE " });
+    expect(p2.noTools).toBe(true);
+
+    expect(() => buildAgyPolicy({ cwd: work, tools: "Read,none" })).toThrow(/Unsupported tool/);
+  });
+
+  test("shouldIsolateGeminiConfig enables minimal config for noTools, empty settingSources, and finish-only JSON runs only", () => {
+    expect(shouldIsolateGeminiConfig({ policy: { noTools: true } })).toBe(true);
+    expect(shouldIsolateGeminiConfig({ policy: { noTools: false }, settingSources: "" })).toBe(true);
+    expect(
+      shouldIsolateGeminiConfig({
+        policy: { noTools: false },
+        schema: { type: "object" },
+      }),
+    ).toBe(true);
+    expect(
+      shouldIsolateGeminiConfig({
+        policy: { noTools: false },
+        schema: { type: "object" },
+        fullAccess: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldIsolateGeminiConfig({
+        policy: { noTools: false },
+        schema: { type: "object" },
+        permissionMode: "acceptEdits",
+        tools: "Read",
+      }),
+    ).toBe(false);
+    expect(shouldIsolateGeminiConfig({ policy: { noTools: false }, fullAccess: true })).toBe(false);
+  });
+
+  test("isolates .gemini/config (zero MCP, zero skills, no GEMINI.md, --no-server) while preserving auth symlinks, real home integrity, and policy hook enforcement", () => {
+    const home = createTestHome("iso-home");
+    const work = join(scratch, "work");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(join(home, ".gemini", "config", "skills", "heavy-skill"), { recursive: true });
+    mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    writeFileSync(join(home, ".gemini", "config", "GEMINI.md"), "# Huge global rules\n");
+    writeFileSync(join(home, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: { board: { command: "board" } } }));
+    writeFileSync(join(home, ".gemini", "config", "skills", "heavy-skill", "SKILL.md"), "---\nname: heavy\n---\n");
+    const cliMarker = join(home, ".gemini", "antigravity-cli", "state.json");
+    const unifiedSession = join(home, ".gemini", "antigravity-unified-session");
+    writeFileSync(cliMarker, '{"ok":true}');
+    writeFileSync(unifiedSession, "");
+
+    const { bin, logFile } = createFakeAgyCli({
+      structuredOutput: { ok: true },
+      reply: '{"ok":true}',
+      generatedHookChecks: [
+        { cwd: work, toolCall: { name: "finish", args: { ok: true } } },
+        { cwd: work, toolCall: { name: "run_command", args: { CommandLine: "id" } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: cliMarker } } },
+      ],
+    });
+
+    // Run with `--tools none` + `--json-schema`
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--tools", "none",
+        "--json-schema", '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}',
+        "--output-format", "json",
+      ],
+      {
+        input: "Check status",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const log = JSON.parse(readFileSync(logFile, "utf8"));
+    expect(log.args).toContain("--no-server");
+    expect(log.env.HOME).not.toBe(home);
+    expect(log.geminiConfig.mcpConfig).toEqual({ mcpServers: {} });
+    expect(log.geminiConfig.hasGeminiMd).toBe(false);
+    expect(log.geminiConfig.hasSkillsDir).toBe(false);
+    expect(log.geminiConfig.cliDir).toEqual({ symlink: true, target: join(home, ".gemini", "antigravity-cli") });
+    expect(log.geminiConfig.unifiedSession).toEqual({ symlink: true, target: unifiedSession });
+    expect(Object.keys(log.geminiConfig.hooksJson)).toEqual(["agy-run-policy"]);
+    expect(log.generatedHookResults.map((r) => ({ tool: r.tool, status: r.status, decision: r.output?.decision }))).toEqual([
+      { tool: "finish", status: 0, decision: "allow" },
+      { tool: "run_command", status: 0, decision: "deny" },
+      { tool: "view_file", status: 0, decision: "deny" },
+    ]);
+
+    // Real home files and symlink targets must remain untouched after tempRoot cleanup
+    expect(existsSync(cliMarker)).toBe(true);
+    expect(readFileSync(cliMarker, "utf8")).toBe('{"ok":true}');
+    expect(existsSync(unifiedSession)).toBe(true);
+    expect(existsSync(log.env.HOME)).toBe(false);
+  });
+
+  test("single-shot finish-only --json-schema isolates .gemini/config, blocks isolatedHome reads via internalDenyPaths, and restores real HOME for caller PreToolUse hooks", () => {
+    const home = createTestHome("finish-home");
+    const work = join(scratch, "work");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    const homeCheckHook = join(scratch, "check-home-hook.js");
+    writeFileSync(
+      homeCheckHook,
+      `if (process.env.HOME !== ${JSON.stringify(home)}) {
+  console.error("Wrong HOME: " + process.env.HOME);
+  process.exit(2);
+}
+`,
+    );
+
+    // 1. Finish-only --json-schema without --no-tools or widening flags isolates config
+    {
+      const { bin, logFile } = createFakeAgyCli({
+        structuredOutput: { ok: true },
+        reply: '{"ok":true}',
+      });
+      const run = spawnSync(
+        process.execPath,
+        [
+          AGY_RUN,
+          "--json-schema", '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}',
+          "--output-format", "json",
+        ],
+        {
+          input: "Reply ok",
+          encoding: "utf8",
+          env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      const log = JSON.parse(readFileSync(logFile, "utf8"));
+      expect(log.args).toContain("--no-server");
+      expect(log.env.HOME).not.toBe(home);
+      expect(log.geminiConfig.mcpConfig).toEqual({ mcpServers: {} });
+      expect(log.geminiConfig.hasGeminiMd).toBe(false);
+      expect(log.geminiConfig.hasSkillsDir).toBe(false);
+    }
+
+    // 2. --setting-sources "" with Read tool isolates config, blocks isolatedHome reads, and preserves real HOME in caller PreToolUse hooks
+    {
+      const allowedFile = join(work, "notes.txt");
+      writeFileSync(allowedFile, "hello");
+      const { bin, logFile } = createFakeAgyCli({
+        reply: "done",
+        generatedHookChecks: [
+          { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: allowedFile } } },
+          { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: join(home, ".gemini", "antigravity-cli") } } },
+        ],
+      });
+      const run = spawnSync(
+        process.execPath,
+        [
+          AGY_RUN,
+          "--cwd", work,
+          "--setting-sources", "",
+          "--permission-mode", "acceptEdits",
+          "--tools", "Read",
+          "--settings", JSON.stringify({
+            hooks: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: `"${process.execPath}" "${homeCheckHook}"` }] }] },
+          }),
+          "--output-format", "json",
+        ],
+        {
+          input: "Read notes",
+          encoding: "utf8",
+          env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      const log = JSON.parse(readFileSync(logFile, "utf8"));
+      expect(log.args).toContain("--no-server");
+      expect(log.env.HOME).not.toBe(home);
+      expect(log.generatedHookResults.map((r) => ({ tool: r.tool, decision: r.output?.decision }))).toEqual([
+        { tool: "view_file", decision: "allow" },
+        { tool: "view_file", decision: "deny" },
+      ]);
+
+      // Verify policy also denies reading isolatedHome/.gemini/config/hooks.json directly
+      const isoPolicy = buildAgyPolicy({
+        cwd: work,
+        home,
+        permissionMode: "acceptEdits",
+        tools: ["Read"],
+        internalDenyPaths: [log.env.HOME],
+      });
+      expect(
+        evaluateToolCall(isoPolicy, {
+          cwd: work,
+          toolCall: { name: "view_file", args: { AbsolutePath: join(log.env.HOME, ".gemini", "config", "hooks.json") } },
+        }).decision,
+      ).toBe("deny");
+    }
+
+    // 3. Unrestricted --full-access keeps real HOME and does not pass --no-server
+    {
+      const { bin, logFile } = createFakeAgyCli({ reply: "ok" });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--output-format", "json"],
+        {
+          input: "hi",
+          encoding: "utf8",
+          env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      const log = JSON.parse(readFileSync(logFile, "utf8"));
+      expect(log.env.HOME).toBe(home);
+      expect(log.args).not.toContain("--no-server");
+    }
   });
 });

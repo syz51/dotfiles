@@ -18,6 +18,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -303,6 +304,88 @@ export function verifyPolicyHookInstalled(home, workDir) {
   }
 }
 
+function shellSingleQuote(value) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Returns true when an agy-run invocation should run against an isolated minimal
+ * `$HOME/.gemini/config` (zero MCP servers, zero user skills, no GEMINI.md rules,
+ * and only the agy-run-policy PreToolUse hook when restricted).
+ */
+export function shouldIsolateGeminiConfig({
+  policy,
+  settingSources,
+  schema,
+  fullAccess = false,
+  permissionMode,
+  tools,
+  settings,
+} = {}) {
+  if (policy?.noTools) return true;
+  if (typeof settingSources === "string" && settingSources.trim() === "") return true;
+  if (schema && !fullAccess && !permissionMode && tools === undefined && !settings) return true;
+  return false;
+}
+
+/**
+ * Builds an isolated temporary HOME with a minimal `.gemini/config` (zero MCP servers,
+ * no skills, no GEMINI.md) while symlinking native Antigravity CLI state for auth
+ * (never copying or inspecting credential files) and preserving fail-closed PreToolUse
+ * policy enforcement when `enforceHook` is active.
+ */
+function createMinimalGeminiHome({ tempRoot, home, enforceHook }) {
+  const isolatedHome = join(tempRoot, "minimal-home");
+  const isolatedGeminiDir = join(isolatedHome, ".gemini");
+  const isolatedConfigDir = join(isolatedGeminiDir, "config");
+  mkdirSync(isolatedConfigDir, { recursive: true, mode: 0o700 });
+
+  const realCliDir = join(home, ".gemini", "antigravity-cli");
+  if (existsSync(realCliDir)) {
+    symlinkSync(realCliDir, join(isolatedGeminiDir, "antigravity-cli"));
+  }
+  const realUnifiedSession = join(home, ".gemini", "antigravity-unified-session");
+  if (existsSync(realUnifiedSession)) {
+    symlinkSync(realUnifiedSession, join(isolatedGeminiDir, "antigravity-unified-session"));
+  }
+
+  writeFileSync(
+    join(isolatedConfigDir, "mcp_config.json"),
+    `${JSON.stringify({ mcpServers: {} }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+
+  if (enforceHook) {
+    const bunCandidate = join(home, ".bun", "bin", "bun");
+    const bunBin = existsSync(bunCandidate) ? bunCandidate : process.execPath;
+    const policyHookScript = join(import.meta.dir, "agy-run-policy.js");
+    const hookCmd = `/bin/sh -c '[ -n "\${AGY_RUN_POLICY_FILE:-}" ] || { printf "{\\"decision\\":\\"allow\\"}\\n"; exit 0; }; "$1" "$2" --policy "$AGY_RUN_POLICY_FILE" || printf "{\\"decision\\":\\"deny\\",\\"reason\\":\\"agy-run-policy hook execution failed\\"}\\n"' _ ${shellSingleQuote(bunBin)} ${shellSingleQuote(policyHookScript)}`;
+    const minimalHooks = {
+      "agy-run-policy": {
+        PreToolUse: [
+          {
+            matcher: "*",
+            hooks: [
+              {
+                type: "command",
+                command: hookCmd,
+                timeout: 45,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    writeFileSync(
+      join(isolatedConfigDir, "hooks.json"),
+      `${JSON.stringify(minimalHooks, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+  }
+
+  return { isolatedHome, isolatedGeminiDir };
+}
+
 export async function runAgyPrompt({
   prompt,
   contentBlocks,
@@ -317,6 +400,7 @@ export async function runAgyPrompt({
   permissionMode,
   tools,
   settings,
+  settingSources,
   strictMcp = false,
   addDirs = [],
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -380,10 +464,28 @@ export async function runAgyPrompt({
     const runtimeTmp = join(tempRoot, "runtime-tmp");
     mkdirSync(runtimeTmp, { recursive: true, mode: 0o700 });
 
+    const isolateGeminiConfig = shouldIsolateGeminiConfig({
+      policy: preflightPolicy,
+      settingSources,
+      schema,
+      fullAccess,
+      permissionMode,
+      tools,
+      settings,
+    });
+    const minimalHome = isolateGeminiConfig
+      ? createMinimalGeminiHome({
+          tempRoot,
+          home,
+          enforceHook: preflightPolicy.enforceHook,
+        })
+      : null;
+
     const internalDenyPaths = [
       policyPath,
       cliSettingsPath,
       ...(schemaPath ? [schemaPath] : []),
+      ...(minimalHome ? [minimalHome.isolatedHome] : []),
       join(home, ".gemini", "antigravity-cli"),
       join(home, ".gemini", "config"),
       join(home, ".t3", "userdata", "providers", "antigravity"),
@@ -439,6 +541,10 @@ export async function runAgyPrompt({
       cliSettingsPath,
     ];
 
+    if (minimalHome) {
+      cliArgs.push("--no-server");
+    }
+
     if (schemaPath) {
       cliArgs.push("--json-schema", schemaPath);
     }
@@ -459,6 +565,7 @@ export async function runAgyPrompt({
 
     const childEnv = {
       ...cleanBaseEnv(env),
+      ...(minimalHome ? { HOME: minimalHome.isolatedHome } : {}),
       PYTHONUNBUFFERED: "1",
       TMPDIR: runtimeTmp,
       ...(policy.enforceHook ? { AGY_RUN_POLICY_FILE: policyPath } : {}),
@@ -759,7 +866,10 @@ if (import.meta.main) {
     system = readFileSync(sysFile, "utf8");
   }
 
-  const noTools = values["no-tools"] || values.tools === "";
+  const noTools =
+    values["no-tools"] ||
+    values.tools === "" ||
+    (typeof values.tools === "string" && values.tools.trim().toLowerCase() === "none");
   const fullAccess = Boolean(values["full-access"]);
   const permissionMode = values["permission-mode"];
   const resolvedEffort =
@@ -821,6 +931,7 @@ if (import.meta.main) {
       permissionMode,
       tools: values.tools,
       settings: values.settings,
+      settingSources: values["setting-sources"],
       strictMcp: Boolean(values["strict-mcp-config"]),
       addDirs: values["add-dir"] || [],
       timeoutMs: values.timeout ? Number(values.timeout) : DEFAULT_TIMEOUT_MS,
