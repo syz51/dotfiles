@@ -311,40 +311,35 @@ function shellSingleQuote(value) {
 /**
  * Returns true when an agy-run invocation should run against an isolated minimal
  * `$HOME/.gemini/config` (zero MCP servers, zero user skills, no GEMINI.md rules,
- * and only the agy-run-policy PreToolUse hook when restricted).
+ * and only the fail-closed agy-run-policy PreToolUse hook).
+ *
+ * Scoped strictly to tool-less sessions (`policy.noTools`: `--no-tools`, `--tools ""`,
+ * `--tools none`, including single-shot JSON finish-only and image-attachment judge
+ * runs) so tool-enabled sessions never drop `command-guards` or suffer `$HOME`/`~`
+ * resolution mismatches.
  */
-export function shouldIsolateGeminiConfig({
-  policy,
-  settingSources,
-  schema,
-  fullAccess = false,
-  permissionMode,
-  tools,
-  settings,
-} = {}) {
-  if (policy?.noTools) return true;
-  if (typeof settingSources === "string" && settingSources.trim() === "") return true;
-  if (schema && !fullAccess && !permissionMode && tools === undefined && !settings) return true;
-  return false;
+export function shouldIsolateGeminiConfig({ policy } = {}) {
+  return Boolean(policy?.noTools);
 }
 
 /**
  * Builds an isolated temporary HOME with a minimal `.gemini/config` (zero MCP servers,
  * no skills, no GEMINI.md) while symlinking native Antigravity CLI state for auth
  * (never copying or inspecting credential files) and preserving fail-closed PreToolUse
- * policy enforcement when `enforceHook` is active.
+ * policy enforcement pinned directly to `policyPath`.
  */
-function createMinimalGeminiHome({ tempRoot, home, enforceHook }) {
+function createMinimalGeminiHome({ tempRoot, home, policyPath, enforceHook }) {
+  const absHome = resolve(home);
   const isolatedHome = join(tempRoot, "minimal-home");
   const isolatedGeminiDir = join(isolatedHome, ".gemini");
   const isolatedConfigDir = join(isolatedGeminiDir, "config");
   mkdirSync(isolatedConfigDir, { recursive: true, mode: 0o700 });
 
-  const realCliDir = join(home, ".gemini", "antigravity-cli");
+  const realCliDir = join(absHome, ".gemini", "antigravity-cli");
   if (existsSync(realCliDir)) {
     symlinkSync(realCliDir, join(isolatedGeminiDir, "antigravity-cli"));
   }
-  const realUnifiedSession = join(home, ".gemini", "antigravity-unified-session");
+  const realUnifiedSession = join(absHome, ".gemini", "antigravity-unified-session");
   if (existsSync(realUnifiedSession)) {
     symlinkSync(realUnifiedSession, join(isolatedGeminiDir, "antigravity-unified-session"));
   }
@@ -356,10 +351,12 @@ function createMinimalGeminiHome({ tempRoot, home, enforceHook }) {
   );
 
   if (enforceHook) {
-    const bunCandidate = join(home, ".bun", "bin", "bun");
+    const bunCandidate = join(absHome, ".bun", "bin", "bun");
     const bunBin = existsSync(bunCandidate) ? bunCandidate : process.execPath;
     const policyHookScript = join(import.meta.dir, "agy-run-policy.js");
-    const hookCmd = `/bin/sh -c '[ -n "\${AGY_RUN_POLICY_FILE:-}" ] || { printf "{\\"decision\\":\\"allow\\"}\\n"; exit 0; }; "$1" "$2" --policy "$AGY_RUN_POLICY_FILE" || printf "{\\"decision\\":\\"deny\\",\\"reason\\":\\"agy-run-policy hook execution failed\\"}\\n"' _ ${shellSingleQuote(bunBin)} ${shellSingleQuote(policyHookScript)}`;
+    // Ephemeral per-run hook for a restricted session: always fail closed and pin policyPath
+    // directly as an argument so clearing AGY_RUN_POLICY_FILE cannot bypass enforcement.
+    const hookCmd = `/bin/sh -c '"$1" "$2" --policy "$3" || printf "{\\"decision\\":\\"deny\\",\\"reason\\":\\"agy-run-policy hook execution failed\\"}\\n"' _ ${shellSingleQuote(bunBin)} ${shellSingleQuote(policyHookScript)} ${shellSingleQuote(policyPath)}`;
     const minimalHooks = {
       "agy-run-policy": {
         PreToolUse: [
@@ -400,7 +397,6 @@ export async function runAgyPrompt({
   permissionMode,
   tools,
   settings,
-  settingSources,
   strictMcp = false,
   addDirs = [],
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -416,7 +412,7 @@ export async function runAgyPrompt({
     throw new Error(`Invalid timeoutMs for agy-run: ${timeoutMs}`);
   }
   const startedAt = Date.now();
-  const home = env.HOME || homedir();
+  const home = resolve(env.HOME || homedir());
   const callerBase = cwd ? resolve(cwd) : process.cwd();
   const resolvedAddDirs = (addDirs || []).map((dir) => resolve(callerBase, expandHome(dir, home)));
 
@@ -466,17 +462,12 @@ export async function runAgyPrompt({
 
     const isolateGeminiConfig = shouldIsolateGeminiConfig({
       policy: preflightPolicy,
-      settingSources,
-      schema,
-      fullAccess,
-      permissionMode,
-      tools,
-      settings,
     });
     const minimalHome = isolateGeminiConfig
       ? createMinimalGeminiHome({
           tempRoot,
           home,
+          policyPath,
           enforceHook: preflightPolicy.enforceHook,
         })
       : null;
@@ -931,7 +922,6 @@ if (import.meta.main) {
       permissionMode,
       tools: values.tools,
       settings: values.settings,
-      settingSources: values["setting-sources"],
       strictMcp: Boolean(values["strict-mcp-config"]),
       addDirs: values["add-dir"] || [],
       timeoutMs: values.timeout ? Number(values.timeout) : DEFAULT_TIMEOUT_MS,
