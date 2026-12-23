@@ -61,9 +61,12 @@ const VIEW_FIELDS = "number,url,state,isDraft,mergeStateStatus,baseRefName,headR
 // An Actions job's check run links to its job page; the last number is the check run's id.
 const ACTIONS_JOB = /\/actions\/runs\/(\d+)\/job\/(\d+)/;
 // GitHub records each Actions job it never started for billing as a failed check run with no
-// steps and one failure-level annotation, on path .github, whose message starts with this text.
-// GitHub may add notice-level annotations on .github, such as a runner label's migration notice.
-const BILLING = "The job was not started because recent account payments have failed or your spending limit";
+// steps and one failure-level annotation, on path .github, whose message starts with one of these
+// prefixes. GitHub may add notice-level annotations on .github, such as a runner label's migration notice.
+const BILLING_PREFIXES = [
+  "The job was not started because recent account payments have failed or your spending limit",
+  "The job was not started because an Actions budget is preventing further use.",
+];
 // The failed check runs in the head commit's Actions suites, with their steps and annotations.
 // 15368 is the github-actions app on github.com; on another host the call finds no suites, so
 // failed jobs stay failed. The page sizes keep the call at about 12 GraphQL rate-limit points.
@@ -284,9 +287,11 @@ function billingSkippedJobs(query, dir, api, owner, name, oid) {
     if (suite?.app?.slug !== "github-actions") continue;
     for (const run of suite.checkRuns?.nodes ?? []) {
       const annotations = run?.annotations?.nodes ?? [];
-      if (run?.steps?.totalCount !== 0 || annotations.length !== run.annotations.totalCount
+      if (run?.steps?.totalCount !== 0 || annotations.length !== run?.annotations?.totalCount
         || !annotations.every((annotation) => annotation?.path === ".github")) continue;
-      const billing = annotations.filter((annotation) => annotation.annotationLevel === "FAILURE" && annotation.message?.startsWith(BILLING));
+      const billing = annotations.filter((annotation) => annotation.annotationLevel === "FAILURE"
+        && typeof annotation.message === "string"
+        && BILLING_PREFIXES.some((prefix) => annotation.message.startsWith(prefix)));
       if (billing.length === 1 && annotations.every((annotation) => annotation === billing[0] || annotation.annotationLevel === "NOTICE")) {
         skipped.add(String(run.databaseId));
       }
