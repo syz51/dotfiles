@@ -24,13 +24,18 @@
 // the command and shows stderr to Claude. The guard fails open: on a crash, on a script
 // nested too deeply, and when it cannot tell the repository. In a main checkout it also
 // blocks a command xargs supplies, and words xargs adds to a git or gh command that could
-// make it change the branch.
+// make it change the branch. Everywhere (main checkout or linked worktree), it also refuses
+// `git worktree remove <path>` (including `-f`/`--force`) while another local process has its
+// cwd at or under `<path>` (excluding the caller's own process tree) or an active T3 Code
+// thread/run is bound to `<path>` (excluding the caller thread), failing open with a warning
+// if the process or T3 state check errors (dotfiles-423).
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { parseMerge } from "./guard-pr-merge.js";
 import { expands, ghSubcommands, gitAlias, gitGlobalOptions, visitCommands } from "./shell.js";
+import { createWorktreeInUseChecker, parseWorktreeRemoveTargets, resolveWorktreeTarget } from "./worktree-in-use.js";
 
 const OVERRIDE_KEY = "claude.maincheckout"; // git config keys ignore case
 // `git -c claude.mainCheckout=allow <command>`: the user asked for this one change here.
@@ -318,7 +323,7 @@ function lossReason(top, subcommand, args, dir, git) {
     + "Set them aside first with `git -c claude.mainCheckout=allow stash push -m <why>`, which keeps them recoverable, then run the command again.";
 }
 
-function gitCommand(words, cwd, git, tempRoots, appended) {
+function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, worktreeHome) {
   const { dir, settings, otherRepo: unknownRepo, index } = gitGlobalOptions(words, cwd);
   // `-c merge.autostash=true` and the like can turn a fast-forward into something else.
   const configured = settings.length > 0;
@@ -334,6 +339,29 @@ function gitCommand(words, cwd, git, tempRoots, appended) {
       + "a main checkout other threads share. Run the command it stands for instead." } : undefined;
   }
   if (alias !== undefined) [subcommand, ...args] = [...alias.words, ...args];
+  if (subcommand === "worktree") {
+    const remove = parseWorktreeRemoveTargets(args);
+    if (remove && !remove.help) {
+      const checker = getWorktreeChecker();
+      if (remove.targets.length === 0 && appended) {
+        checker.warn(
+          "Warning (guard-main-checkout): `git worktree remove` receives its target from xargs, so active sessions cannot be verified; allowing command (fail open).",
+        );
+      } else {
+        for (const rawTarget of remove.targets) {
+          const targetPath = resolveWorktreeTarget(rawTarget, dir, git, { home: worktreeHome });
+          if (targetPath === null) {
+            checker.warn(
+              `Warning (guard-main-checkout): could not statically resolve \`git worktree remove\` target \`${rawTarget}\`, so active sessions cannot be verified; allowing command (fail open).`,
+            );
+            continue;
+          }
+          const inUseReason = checker.check(targetPath);
+          if (inUseReason) return { reason: inUseReason };
+        }
+      }
+    }
+  }
   if (subcommand === "config" && setsOverride(args))
     return { reason: "claude.mainCheckout in git config is the user's standing switch for the guard-main-checkout hook, and only the user sets it. "
       + `For one change the user asked for in a main checkout, pass it on that git command instead: ${USER_ASKED_ROUTE}` };
@@ -403,11 +431,17 @@ const mergeReason = (top) => `it merges a pull request from ${top}, a main check
 
 /**
  * Returns why `command` run from `cwd` must not run, or undefined when it may. Repositories under
- * `tempRoots` (absolute, resolved paths) are never treated as shared.
+ * `tempRoots` (absolute, resolved paths) are never treated as shared. Optional `worktreeOptions`
+ * customizes the active-session checks for `git worktree remove` (lsof/ps/T3 SQLite and warnings).
  */
-export function findMainCheckoutViolation(command, cwd, git, tempRoots = []) {
+export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], worktreeOptions = {}) {
   const stashDrops = [];
   let stashMutator;
+  let worktreeChecker;
+  const getWorktreeChecker = () => {
+    worktreeChecker ??= createWorktreeInUseChecker(worktreeOptions);
+    return worktreeChecker;
+  };
   const violation = visitCommands(command, cwd, (words, dir, { appended, opaque, remote, dirs, repeating }) => {
     // A command over ssh changes a repository on another host, not a checkout here.
     if (remote) return undefined;
@@ -432,7 +466,7 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = []) {
         const resolved = gitGlobalOptions(words, candidate).dir;
         if (seen.has(resolved)) continue;
         seen.add(resolved);
-        const result = gitCommand(words, candidate, git, tempRoots, appended);
+        const result = gitCommand(words, candidate, git, tempRoots, appended, getWorktreeChecker, worktreeOptions.home);
         if (result?.reason) return `\`${words.join(" ")}\`: ${result.reason}`;
         if (result?.stashDrop) droppedHere = true;
         if (result?.stashMutator) mutatedHere = true;
@@ -498,9 +532,15 @@ function tempRoots() {
 if (import.meta.main) {
   const input = JSON.parse(readFileSync(0, "utf8"));
   const command = input?.tool_input?.command;
-  // A cheap prefilter on the text with quotes and backslashes removed, so g"i"t is seen.
-  if (typeof command === "string" && /\b(?:git|gh)\b/i.test(command.replace(/["'\\]/g, ""))) {
-    const violation = findMainCheckoutViolation(command, typeof input.cwd === "string" ? input.cwd : process.cwd(), runGit, tempRoots());
+  // A cheap prefilter on the text with line continuations, quotes and backslashes removed, so g"i"t is seen.
+  if (typeof command === "string" && /\b(?:git|gh)\b/i.test(command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, ""))) {
+    const violation = findMainCheckoutViolation(
+      command,
+      typeof input.cwd === "string" ? input.cwd : process.cwd(),
+      runGit,
+      tempRoots(),
+      { onWarning: (message) => process.stderr.write(`${message}\n`) },
+    );
     if (violation) {
       process.stderr.write(`Blocked by the guard-main-checkout hook: ${violation}\n`);
       process.exit(2);

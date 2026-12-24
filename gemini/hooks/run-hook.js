@@ -851,7 +851,7 @@ export function translateOutput(event, exitCode, stdout, stderr) {
   return {};
 }
 
-function runInProcessPreToolUse(hookName, command, cwd, runners = {}) {
+function runInProcessPreToolUse(hookName, command, cwd, runners = {}, agyInput = {}) {
   const unquoted = normalizeForPrefilter(command);
   if (hookName === "guard-git-push") {
     if (/\bgit\b/i.test(unquoted) && /\bpush\b|alias\./i.test(unquoted)) {
@@ -867,11 +867,30 @@ function runInProcessPreToolUse(hookName, command, cwd, runners = {}) {
   }
   if (hookName === "guard-main-checkout") {
     if (/\b(?:git|gh|xargs)\b/i.test(unquoted)) {
+      const effectiveEnv = runners.env ?? process.env;
+      const worktreeOptions = {
+        callerThreadId:
+          runners.callerThreadId !== undefined
+            ? runners.callerThreadId
+            : (typeof agyInput?.threadId === "string" && agyInput.threadId
+              ? agyInput.threadId
+              : effectiveEnv?.T3CODE_THREAD_ID),
+        onWarning: runners.onWarning ?? ((message) => process.stderr.write(`${message}\n`)),
+      };
+      if (runners.listProcessCwds !== undefined) worktreeOptions.listProcessCwds = runners.listProcessCwds;
+      if (runners.listProcessParents !== undefined) worktreeOptions.listProcessParents = runners.listProcessParents;
+      if (runners.listT3ActiveWorktrees !== undefined) worktreeOptions.listT3ActiveWorktrees = runners.listT3ActiveWorktrees;
+      if (runners.t3StateDbPath !== undefined) worktreeOptions.t3StateDbPath = runners.t3StateDbPath;
+      if (runners.callerPid !== undefined) worktreeOptions.callerPid = runners.callerPid;
+      if (runners.callerPpid !== undefined) worktreeOptions.callerPpid = runners.callerPpid;
+      if (runners.home !== undefined) worktreeOptions.home = runners.home;
+      if (runners.env !== undefined) worktreeOptions.env = runners.env;
       const violation = findMainCheckoutViolation(
         command,
         cwd,
         runners.gitLenient ?? runGitLenient,
         runners.tempRoots ?? mainCheckoutTempRoots(),
+        worktreeOptions,
       );
       if (violation) return { decision: "deny", reason: `Blocked by the guard-main-checkout hook: ${violation}` };
     }
@@ -1068,7 +1087,7 @@ export function runAdaptedHook(
             continue;
           }
           if (!command) continue;
-          const res = runInProcessPreToolUse(hookName, command, cwd, runners);
+          const res = runInProcessPreToolUse(hookName, command, cwd, runners, agyInput);
           if (res && res.decision === "deny") return res;
           continue;
         }

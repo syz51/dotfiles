@@ -1,0 +1,403 @@
+import { Database } from "bun:sqlite";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  buildCallerProcessTree,
+  canonicalPath,
+  createWorktreeInUseChecker,
+  defaultListT3ActiveWorktrees,
+  isAtOrUnder,
+  parseLsofCwdOutput,
+  parsePsParentsOutput,
+  parseWorktreeRemoveTargets,
+  resolveWorktreeTarget,
+} from "./worktree-in-use.js";
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), "worktree-in-use-")));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+describe("parseWorktreeRemoveTargets", () => {
+  test("extracts target paths across force flags and argument orders", () => {
+    expect(parseWorktreeRemoveTargets(["remove", "/wt/a"])).toEqual({ help: false, targets: ["/wt/a"] });
+    expect(parseWorktreeRemoveTargets(["remove", "--force", "/wt/a"])).toEqual({ help: false, targets: ["/wt/a"] });
+    expect(parseWorktreeRemoveTargets(["remove", "-f", "/wt/a"])).toEqual({ help: false, targets: ["/wt/a"] });
+    expect(parseWorktreeRemoveTargets(["remove", "-ff", "/wt/a"])).toEqual({ help: false, targets: ["/wt/a"] });
+    expect(parseWorktreeRemoveTargets(["remove", "/wt/a", "--force"])).toEqual({ help: false, targets: ["/wt/a"] });
+    expect(parseWorktreeRemoveTargets(["remove", "--no-force", "/wt/a"])).toEqual({ help: false, targets: ["/wt/a"] });
+    expect(parseWorktreeRemoveTargets(["remove", "-f", "--", "-weird-wt"])).toEqual({ help: false, targets: ["-weird-wt"] });
+    expect(parseWorktreeRemoveTargets(["remove"])).toEqual({ help: false, targets: [] });
+  });
+
+  test("marks help invocations as read-only and ignores other git worktree subcommands", () => {
+    expect(parseWorktreeRemoveTargets(["remove", "-h"])).toEqual({ help: true, targets: [] });
+    expect(parseWorktreeRemoveTargets(["remove", "--help"])).toEqual({ help: true, targets: [] });
+    expect(parseWorktreeRemoveTargets(["remove", "--hel"])).toEqual({ help: true, targets: [] });
+    expect(parseWorktreeRemoveTargets(["list"])).toBeNull();
+    expect(parseWorktreeRemoveTargets(["add", "/wt/new", "branch"])).toBeNull();
+    expect(parseWorktreeRemoveTargets(["prune"])).toBeNull();
+    expect(parseWorktreeRemoveTargets(["move", "/wt/a", "/wt/b"])).toBeNull();
+    expect(parseWorktreeRemoveTargets([])).toBeNull();
+  });
+});
+
+describe("path matching and target resolution", () => {
+  test("isAtOrUnder matches exact and nested paths without prefix collisions", () => {
+    expect(isAtOrUnder("/wt/a", "/wt/a", { caseInsensitive: false })).toBe(true);
+    expect(isAtOrUnder("/wt/a/", "/wt/a", { caseInsensitive: false })).toBe(true);
+    expect(isAtOrUnder("/wt/a/sub/dir", "/wt/a", { caseInsensitive: false })).toBe(true);
+    expect(isAtOrUnder("/wt/ab", "/wt/a", { caseInsensitive: false })).toBe(false);
+    expect(isAtOrUnder("/wt/a-2", "/wt/a", { caseInsensitive: false })).toBe(false);
+    expect(isAtOrUnder("/wt/A/sub", "/wt/a", { caseInsensitive: true })).toBe(true);
+    expect(isAtOrUnder("/wt/A/sub", "/wt/a", { caseInsensitive: false })).toBe(false);
+    expect(isAtOrUnder("/anything", "/", { caseInsensitive: false })).toBe(false);
+  });
+
+  test("canonicalPath resolves symlinks and non-existent leaf paths", () => {
+    const realDir = join(root, "real-wt");
+    const linkDir = join(root, "link-wt");
+    mkdirSync(realDir, { recursive: true });
+    symlinkSync(realDir, linkDir);
+    expect(canonicalPath(linkDir)).toBe(realDir);
+    expect(canonicalPath(join(linkDir, "missing", "child"))).toBe(join(realDir, "missing", "child"));
+  });
+
+  test("resolveWorktreeTarget handles absolute, relative, ~, suffix match (even when a non-worktree path exists), globs, and dynamic expansions", () => {
+    const wtDir = join(root, "repo-wt-unique");
+    const repoDir = join(root, "repo-with-same-name-folder");
+    const nonWorktreeFolder = join(repoDir, "repo-wt-unique");
+    mkdirSync(wtDir, { recursive: true });
+    mkdirSync(nonWorktreeFolder, { recursive: true });
+    const fakeGit = (_dir, args) => {
+      if (args[0] === "worktree" && args[1] === "list") {
+        return `worktree ${repoDir}\nHEAD aaa\n\nworktree ${wtDir}\nHEAD bbb\n`;
+      }
+      return undefined;
+    };
+
+    expect(resolveWorktreeTarget(wtDir, undefined, fakeGit)).toBe(wtDir);
+    expect(resolveWorktreeTarget("./repo-wt-unique", root, fakeGit)).toBe(wtDir);
+    expect(resolveWorktreeTarget("~/wt", "/other", fakeGit, { home: root })).toBe(join(root, "wt"));
+    // Unique suffix match via `git worktree list --porcelain` when not directly in cwd.
+    expect(resolveWorktreeTarget("repo-wt-unique", "/elsewhere", fakeGit)).toBe(wtDir);
+    // Non-worktree folder with the same name in `dir` must not shadow the registered worktree suffix match.
+    expect(resolveWorktreeTarget("repo-wt-unique", repoDir, fakeGit)).toBe(wtDir);
+    // Relative path with unknown dir, shell expansion, globs, or find -exec `{}` cannot be statically resolved.
+    expect(resolveWorktreeTarget("relative-wt", undefined, fakeGit)).toBeNull();
+    expect(resolveWorktreeTarget("$WORKTREE", root, fakeGit)).toBeNull();
+    expect(resolveWorktreeTarget("/wt/t3-*", root, fakeGit)).toBeNull();
+    expect(resolveWorktreeTarget("/wt/t3-?", root, fakeGit)).toBeNull();
+    expect(resolveWorktreeTarget("/wt/t3-[0-9]", root, fakeGit)).toBeNull();
+    expect(resolveWorktreeTarget("{}", root, fakeGit)).toBeNull();
+  });
+});
+
+describe("lsof and ps parsers and process tree exclusion", () => {
+  test("parseLsofCwdOutput parses -FpRcn and minimal -Fpn outputs while ignoring non-cwd fds", () => {
+    const full = [
+      "p101",
+      "R100",
+      "czsh",
+      "fcwd",
+      "n/Users/me/worktrees/wt-1",
+      "ftxt",
+      "n/bin/zsh",
+      "p202",
+      "cclaude",
+      "fcwd",
+      "n/Users/me/My Worktree (2)/sub",
+      "",
+    ].join("\n");
+    expect(parseLsofCwdOutput(full)).toEqual([
+      { pid: 101, ppid: 100, command: "zsh", cwd: "/Users/me/worktrees/wt-1" },
+      { pid: 202, ppid: undefined, command: "claude", cwd: "/Users/me/My Worktree (2)/sub" },
+    ]);
+
+    const minimal = ["p303", "fcwd", "n/wt/a", "p404", "n/wt/b"].join("\n");
+    expect(parseLsofCwdOutput(minimal)).toEqual([
+      { pid: 303, ppid: undefined, command: "", cwd: "/wt/a" },
+      { pid: 404, ppid: undefined, command: "", cwd: "/wt/b" },
+    ]);
+  });
+
+  test("parsePsParentsOutput extracts pid, ppid, and command", () => {
+    const out = [
+      "  100     1 /Applications/T3 Code.app/Contents/MacOS/T3 Code",
+      "  200   100 agy",
+      "  300   200 zsh",
+    ].join("\n");
+    const map = parsePsParentsOutput(out);
+    expect(map.get(100)).toEqual({ ppid: 1, command: "/Applications/T3 Code.app/Contents/MacOS/T3 Code" });
+    expect(map.get(200)).toEqual({ ppid: 100, command: "agy" });
+    expect(map.get(300)).toEqual({ ppid: 200, command: "zsh" });
+  });
+
+  test("buildCallerProcessTree excludes caller, ancestors, and descendants, but never siblings", () => {
+    // 1 -> 10 (T3) -> 20 (caller agy) -> 30 (hook) -> 40 (lsof)
+    //              -> 50 (other agy) -> 60 (other zsh)
+    const ppidMap = new Map([
+      [10, 1],
+      [20, 10],
+      [30, 20],
+      [40, 30],
+      [50, 10],
+      [60, 50],
+    ]);
+    const tree = buildCallerProcessTree(30, ppidMap);
+    expect([...tree].sort((a, b) => a - b)).toEqual([10, 20, 30, 40]);
+    expect(tree.has(50)).toBe(false);
+    expect(tree.has(60)).toBe(false);
+    expect(tree.has(1)).toBe(false);
+  });
+});
+
+describe("defaultListT3ActiveWorktrees", () => {
+  test("returns [] cleanly when statev2.sqlite does not exist", () => {
+    expect(defaultListT3ActiveWorktrees({ dbPath: join(root, "does-not-exist.sqlite") })).toEqual([]);
+  });
+
+  test("throws when statev2.sqlite exists but is corrupt", () => {
+    const corrupt = join(root, "corrupt.sqlite");
+    writeFileSync(corrupt, "not a sqlite database");
+    expect(() => defaultListT3ActiveWorktrees({ dbPath: corrupt })).toThrow();
+  });
+
+  test("reads active v2 runs, turns, provider threads, and pending runtime requests", () => {
+    const dbFile = join(root, "v2.sqlite");
+    const db = new Database(dbFile);
+    db.run(`
+      CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        deleted_at TEXT,
+        payload_json TEXT NOT NULL
+      );
+      CREATE TABLE orchestration_v2_projection_runs (
+        run_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        status TEXT NOT NULL
+      );
+      CREATE TABLE orchestration_v2_projection_provider_turns (
+        provider_turn_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        status TEXT NOT NULL
+      );
+      CREATE TABLE orchestration_v2_projection_provider_threads (
+        provider_thread_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        status TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE TABLE orchestration_v2_projection_runtime_requests (
+        runtime_request_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        status TEXT NOT NULL
+      );
+      CREATE TABLE orchestration_v2_projection_subagents (
+        subagent_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        child_thread_id TEXT,
+        status TEXT NOT NULL
+      );
+    `);
+
+    const insertThread = db.query(
+      "INSERT INTO orchestration_v2_projection_threads (thread_id, title, deleted_at, payload_json) VALUES (?, ?, ?, ?)",
+    );
+    insertThread.run("t-run", "Running task", null, JSON.stringify({ worktreePath: "/wt/running" }));
+    insertThread.run("t-done", "Finished task", null, JSON.stringify({ worktreePath: "/wt/done" }));
+    insertThread.run("t-deleted", "Deleted task", "2026-12-01T00:00:00Z", JSON.stringify({ worktreePath: "/wt/deleted" }));
+    insertThread.run("t-turn", "Turn waiting", null, JSON.stringify({ worktreePath: "/wt/turn" }));
+    insertThread.run("t-bg", "Pending bg task", null, JSON.stringify({ worktreePath: "/wt/bg" }));
+    insertThread.run("t-req", "Pending approval", null, JSON.stringify({ worktreePath: "/wt/req" }));
+    insertThread.run("t-sub", "Running subagent", null, JSON.stringify({ worktreePath: "/wt/sub" }));
+    insertThread.run("t-sub-done", "Finished subagent", null, JSON.stringify({ worktreePath: "/wt/sub-done" }));
+
+    db.run("INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 't-run', 'running')");
+    db.run("INSERT INTO orchestration_v2_projection_runs VALUES ('r2', 't-done', 'completed')");
+    db.run("INSERT INTO orchestration_v2_projection_runs VALUES ('r3', 't-deleted', 'running')");
+    db.run("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('pt1', 't-turn', 'waiting')");
+    db.run("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pth1', 't-bg', 'idle', '{\"pendingBackgroundTasks\":[\"bg1\"]}')");
+    db.run("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pth2', 't-done', 'idle', '{\"pendingBackgroundTasks\":[]}')");
+    db.run("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rr1', 't-req', 'pending')");
+    db.run("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rr2', 't-done', 'resolved')");
+    db.run("INSERT INTO orchestration_v2_projection_subagents VALUES ('sub1', 't-parent', 't-sub', 'running')");
+    db.run("INSERT INTO orchestration_v2_projection_subagents VALUES ('sub2', 't-parent', 't-sub-done', 'completed')");
+    db.close();
+
+    const active = defaultListT3ActiveWorktrees({ dbPath: dbFile });
+    const byId = new Map(active.map((entry) => [entry.threadId, entry]));
+    expect([...byId.keys()].sort()).toEqual(["t-bg", "t-req", "t-run", "t-sub", "t-turn"]);
+    expect(byId.get("t-run")).toMatchObject({ status: "running", worktreePath: "/wt/running" });
+    expect(byId.get("t-turn")).toMatchObject({ status: "waiting", worktreePath: "/wt/turn" });
+    expect(byId.get("t-bg")).toMatchObject({ status: "pending_background_tasks", worktreePath: "/wt/bg" });
+    expect(byId.get("t-req")).toMatchObject({ status: "pending_request", worktreePath: "/wt/req" });
+    expect(byId.get("t-sub")).toMatchObject({ status: "running", worktreePath: "/wt/sub" });
+  });
+
+  test("reads legacy v1 projection_threads + projection_thread_sessions", () => {
+    const dbFile = join(root, "v1.sqlite");
+    const db = new Database(dbFile);
+    db.run(`
+      CREATE TABLE projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        worktree_path TEXT,
+        deleted_at TEXT
+      );
+      CREATE TABLE projection_thread_sessions (
+        thread_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        active_turn_id TEXT
+      );
+    `);
+    db.run("INSERT INTO projection_threads VALUES ('legacy-active', 'Active', '/wt/legacy', NULL)");
+    db.run("INSERT INTO projection_threads VALUES ('legacy-idle', 'Idle', '/wt/legacy-idle', NULL)");
+    db.run("INSERT INTO projection_thread_sessions VALUES ('legacy-active', 'running', 'turn-1')");
+    db.run("INSERT INTO projection_thread_sessions VALUES ('legacy-idle', 'idle', NULL)");
+    db.close();
+
+    expect(defaultListT3ActiveWorktrees({ dbPath: dbFile })).toEqual([
+      { threadId: "legacy-active", status: "running", title: "Active", worktreePath: "/wt/legacy" },
+    ]);
+  });
+});
+
+describe("createWorktreeInUseChecker", () => {
+  test("refuses when another process uses the worktree and allows caller tree or unused paths", () => {
+    const checker = createWorktreeInUseChecker({
+      callerPid: 300,
+      callerPpid: 200,
+      callerThreadId: "thread-self",
+      listProcessCwds: () => [
+        { pid: 200, ppid: 100, command: "agy", cwd: "/wt/own" },
+        { pid: 300, ppid: 200, command: "bun", cwd: "/wt/own" },
+        { pid: 301, ppid: 300, command: "lsof", cwd: "/wt/own" },
+        { pid: 400, ppid: 100, command: "zsh", cwd: "/wt/other/sub" },
+      ],
+      listT3ActiveWorktrees: () => [
+        { threadId: "thread-self", status: "running", title: "Self", worktreePath: "/wt/own" },
+      ],
+    });
+
+    // Only caller process tree & caller thread -> allowed
+    expect(checker.check("/wt/own")).toBeUndefined();
+    // Unused worktree -> allowed
+    expect(checker.check("/wt/unused")).toBeUndefined();
+    // Sibling process in subdirectory -> refused naming PID, command, and subdir cwd
+    const reason = checker.check("/wt/other");
+    expect(reason).toContain("PID 400 (zsh, cwd `/wt/other/sub`)");
+    expect(reason).toContain("Leave this worktree in place");
+  });
+
+  test("bridges missing intermediate ancestor via ps parent map and backfills command name", () => {
+    const checker = createWorktreeInUseChecker({
+      callerPid: 300,
+      callerPpid: 250,
+      listProcessCwds: () => [
+        // 200 is an ancestor via root-owned 250 (omitted by lsof)
+        { pid: 200, ppid: undefined, command: "", cwd: "/wt/own" },
+        // 500 is unrelated and lacks a command name in minimal -Fpn lsof output
+        { pid: 500, ppid: undefined, command: "", cwd: "/wt/other" },
+      ],
+      listProcessParents: () => new Map([
+        [250, { ppid: 200, command: "sudo" }],
+        [200, { ppid: 1, command: "claude" }],
+        [500, { ppid: 1, command: "nvim" }],
+      ]),
+      listT3ActiveWorktrees: () => [],
+    });
+
+    expect(checker.check("/wt/own")).toBeUndefined();
+    const reason = checker.check("/wt/other");
+    expect(reason).toContain("PID 500 (nvim)");
+  });
+
+  test("refuses active T3 thread bound to target even with zero active processes, and combines both when present", () => {
+    const checker = createWorktreeInUseChecker({
+      callerPid: 300,
+      callerPpid: 200,
+      callerThreadId: "thread-parent",
+      listProcessCwds: () => [
+        { pid: 777, ppid: 1, command: "agy", cwd: "/wt/both" },
+      ],
+      listT3ActiveWorktrees: () => [
+        { threadId: "mcp:dc3c2494", status: "running", title: "Child", worktreePath: "/wt/t3-only" },
+        { threadId: "mcp:9999", status: "waiting", title: "Both", worktreePath: "/wt/both" },
+        { threadId: "thread-parent", status: "running", title: "Self", worktreePath: "/wt/parent" },
+      ],
+    });
+
+    const t3Only = checker.check("/wt/t3-only");
+    expect(t3Only).toContain("active T3 thread(s): `mcp:dc3c2494` (running)");
+    expect(t3Only).not.toContain("running process");
+
+    const both = checker.check("/wt/both");
+    expect(both).toContain("PID 777 (agy)");
+    expect(both).toContain("`mcp:9999` (waiting)");
+
+    expect(checker.check("/wt/parent")).toBeUndefined();
+  });
+
+  test("fails open with warning on check error while keeping the other check independent", () => {
+    const warnings = [];
+    const checker = createWorktreeInUseChecker({
+      callerPid: 300,
+      listProcessCwds: () => {
+        throw new Error("lsof ENOENT");
+      },
+      listT3ActiveWorktrees: () => [
+        { threadId: "mcp:active", status: "running", title: "Active", worktreePath: "/wt/busy" },
+      ],
+      onWarning: (msg) => warnings.push(msg),
+    });
+
+    // Clean path with failed lsof -> allowed with warning
+    expect(checker.check("/wt/free")).toBeUndefined();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("lsof ENOENT");
+    expect(warnings[0]).toContain("fail open");
+
+    // Busy T3 worktree is STILL refused even though lsof failed (and warning is emitted only once)
+    const busy = checker.check("/wt/busy");
+    expect(busy).toContain("`mcp:active` (running)");
+    expect(warnings).toHaveLength(1);
+
+    // Reverse: SQLite fails, lsof still refuses busy path and allows free path with warning
+    const dbWarnings = [];
+    const dbFailChecker = createWorktreeInUseChecker({
+      callerPid: 300,
+      listProcessCwds: () => [{ pid: 888, ppid: 1, command: "claude", cwd: "/wt/proc-busy" }],
+      listT3ActiveWorktrees: () => {
+        throw new Error("database disk image is malformed");
+      },
+      onWarning: (msg) => dbWarnings.push(msg),
+    });
+
+    expect(dbFailChecker.check("/wt/proc-free")).toBeUndefined();
+    expect(dbWarnings).toHaveLength(1);
+    expect(dbWarnings[0]).toContain("database disk image is malformed");
+    expect(dbFailChecker.check("/wt/proc-busy")).toContain("PID 888 (claude)");
+  });
+
+  test("caches lsof and T3 queries across multiple checks in one invocation", () => {
+    let procCalls = 0;
+    let t3Calls = 0;
+    const checker = createWorktreeInUseChecker({
+      callerPid: 300,
+      listProcessCwds: () => {
+        procCalls += 1;
+        return [];
+      },
+      listT3ActiveWorktrees: () => {
+        t3Calls += 1;
+        return [];
+      },
+    });
+    expect(checker.check("/wt/a")).toBeUndefined();
+    expect(checker.check("/wt/b")).toBeUndefined();
+    expect(procCalls).toBe(1);
+    expect(t3Calls).toBe(1);
+  });
+});

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -2498,6 +2499,185 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
       });
       expect(cliAllow.status).toBe(0);
       expect(JSON.parse(cliAllow.stdout)).toEqual({ decision: "allow" });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("PreToolUse guard-main-checkout blocks git worktree remove when in use by process or T3 thread and fails open with warning on check error (dotfiles-423)", () => {
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-pr-merge,guard-asks";
+    const baseRunners = {
+      tempRoots: [],
+      callerPid: 300,
+      callerPpid: 200,
+      listProcessCwds: () => [
+        { pid: 200, ppid: 100, command: "agy", cwd: "/wt/own" },
+        { pid: 300, ppid: 200, command: "bun", cwd: "/wt/own" },
+        { pid: 301, ppid: 300, command: "lsof", cwd: "/wt/own" },
+        { pid: 950, ppid: 100, command: "zsh", cwd: "/wt/proc-busy" },
+      ],
+      listT3ActiveWorktrees: () => [
+        { threadId: "mcp:child-run", status: "running", title: "Child", worktreePath: "/wt/t3-busy" },
+        { threadId: "mcp:caller-thread", status: "running", title: "Caller", worktreePath: "/wt/own" },
+      ],
+    };
+
+    // 1. Active process refusal
+    const procDenied = runAdaptedHook(
+      "pre-tool-use",
+      combined,
+      {
+        cwd: "/repo",
+        threadId: "mcp:caller-thread",
+        toolCall: { id: "wt1", name: "run_command", args: { CommandLine: "git worktree remove --force /wt/proc-busy" } },
+      },
+      { runners: baseRunners },
+    );
+    expect(procDenied.decision).toBe("deny");
+    expect(procDenied.reason).toContain("guard-main-checkout");
+    expect(procDenied.reason).toContain("PID 950 (zsh)");
+
+    // 2. Caller process tree + caller thread allowed
+    expect(
+      runAdaptedHook(
+        "pre-tool-use",
+        combined,
+        {
+          cwd: "/wt/own",
+          threadId: "mcp:caller-thread",
+          toolCall: { id: "wt2", name: "run_command", args: { CommandLine: "git -C /repo worktree remove /wt/own" } },
+        },
+        { runners: baseRunners },
+      ),
+    ).toEqual({ decision: "allow" });
+
+    // 3. Unused worktree allowed
+    expect(
+      runAdaptedHook(
+        "pre-tool-use",
+        combined,
+        {
+          cwd: "/repo",
+          threadId: "mcp:caller-thread",
+          toolCall: { id: "wt3", name: "run_command", args: { CommandLine: "git worktree remove /wt/unused" } },
+        },
+        { runners: baseRunners },
+      ),
+    ).toEqual({ decision: "allow" });
+
+    // 4. Active T3 running-thread refusal (even with zero processes in the worktree)
+    const t3Denied = runAdaptedHook(
+      "pre-tool-use",
+      combined,
+      {
+        cwd: "/repo",
+        threadId: "mcp:caller-thread",
+        toolCall: { id: "wt4", name: "run_command", args: { CommandLine: "git worktree remove --force /wt/t3-busy" } },
+      },
+      { runners: baseRunners },
+    );
+    expect(t3Denied.decision).toBe("deny");
+    expect(t3Denied.reason).toContain("mcp:child-run");
+
+    // 5. Check failure fails open with warning
+    const warnings = [];
+    const failOpen = runAdaptedHook(
+      "pre-tool-use",
+      combined,
+      {
+        cwd: "/repo",
+        threadId: "mcp:caller-thread",
+        toolCall: { id: "wt5", name: "run_command", args: { CommandLine: "git worktree remove /wt/unused" } },
+      },
+      {
+        runners: {
+          ...baseRunners,
+          listProcessCwds: () => {
+            throw new Error("simulated lsof failure");
+          },
+          listT3ActiveWorktrees: () => {
+            throw new Error("simulated sqlite failure");
+          },
+          onWarning: (msg) => warnings.push(msg),
+        },
+      },
+    );
+    expect(failOpen).toEqual({ decision: "allow" });
+    expect(warnings.some((w) => w.includes("simulated lsof failure"))).toBe(true);
+    expect(warnings.some((w) => w.includes("simulated sqlite failure"))).toBe(true);
+
+    // 6. End-to-end CLI subprocess through run-hook.js with real SQLite + fake lsof
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "run-hook-wt-")));
+    try {
+      const wtDir = join(root, "wt-live");
+      mkdirSync(wtDir, { recursive: true });
+      const t3Home = join(root, "t3");
+      mkdirSync(join(t3Home, "userdata"), { recursive: true });
+      const db = new Database(join(t3Home, "userdata", "statev2.sqlite"));
+      db.run(`
+        CREATE TABLE orchestration_v2_projection_threads (
+          thread_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          deleted_at TEXT,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_runs (
+          run_id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL,
+          status TEXT NOT NULL
+        );
+      `);
+      db.query("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, ?)").run(
+        "mcp:other-active",
+        "Other",
+        JSON.stringify({ worktreePath: wtDir }),
+      );
+      db.run("INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 'mcp:other-active', 'running')");
+      db.close();
+
+      const fakeBin = join(root, "bin");
+      mkdirSync(fakeBin, { recursive: true });
+      writeFileSync(join(fakeBin, "lsof"), "#!/bin/sh\nexit 0\n");
+      chmodSync(join(fakeBin, "lsof"), 0o755);
+
+      const script = join(import.meta.dir, "run-hook.js");
+      const cliDeny = spawnSync(process.execPath, [script, "pre-tool-use", combined], {
+        input: JSON.stringify({
+          cwd: root,
+          toolCall: { id: "wt6", name: "run_command", args: { CommandLine: `git worktree remove --force ${wtDir}` } },
+        }),
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+          T3CODE_HOME: t3Home,
+          T3CODE_THREAD_ID: "mcp:parent",
+        },
+      });
+      expect(cliDeny.status).toBe(0);
+      const parsedDeny = JSON.parse(cliDeny.stdout);
+      expect(parsedDeny.decision).toBe("deny");
+      expect(parsedDeny.reason).toContain("mcp:other-active");
+
+      // Corrupt DB + broken lsof -> allow with warnings on stderr, valid JSON on stdout
+      writeFileSync(join(t3Home, "userdata", "statev2.sqlite"), "not-sqlite");
+      writeFileSync(join(fakeBin, "lsof"), "#!/bin/sh\necho 'boom' >&2\nexit 1\n");
+      const cliWarn = spawnSync(process.execPath, [script, "pre-tool-use", combined], {
+        input: JSON.stringify({
+          cwd: root,
+          toolCall: { id: "wt7", name: "run_command", args: { CommandLine: `git worktree remove ${wtDir}` } },
+        }),
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+          T3CODE_HOME: t3Home,
+          T3CODE_THREAD_ID: "mcp:parent",
+        },
+      });
+      expect(cliWarn.status).toBe(0);
+      expect(JSON.parse(cliWarn.stdout)).toEqual({ decision: "allow" });
+      expect(cliWarn.stderr).toContain("Warning (guard-main-checkout)");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

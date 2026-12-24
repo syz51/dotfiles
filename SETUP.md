@@ -434,7 +434,7 @@ checkout's branch or set its work aside: git `switch`, `checkout` of a branch,
 `--soft`, `merge`, `rebase`, `pull`, `stash`, `bisect`, `gh pr checkout`, and `gh pr merge` without an explicit `-R`/`--repo` flag (with `-R`/`--repo`, `gh` sets `CanDeleteLocalBranch` to false and leaves the local checkout untouched; `GH_REPO` alone does not set the flag, so it stays blocked). Their
 continue, abort, list and show forms, file restores (`git checkout -- <path>`,
 `git reset -- <path>`), fast-forwards, a clean switch back to the default branch and
-every command in a linked worktree still run. A fast-forward is a `merge` or `pull` whose
+branch-changing commands in a linked worktree still run. A fast-forward is a `merge` or `pull` whose
 last of `--ff`, `--no-ff` and `--ff-only` is `--ff-only`, with only output options,
 `--no-edit`, `--no-autostash`, `--no-rebase` or `--rebase=false` beside it, spelled out,
 no refspec that forces (`+a`) or names a destination (`a:b`), and no global `-c`. Any
@@ -444,7 +444,7 @@ switch back is `git switch <name>` or `git checkout <name>` (with `-q` at most) 
 agents may update a shared checkout without asking the user again. A main checkout
 is one whose git directory is the common git directory. Repositories in the temporary
 directory or Claude Code's `/tmp/claude-<uid>` scratch folder are a session's own and
-are not guarded. When the user asked for such a change in that checkout, the agent
+are not guarded for branch switches. When the user asked for such a change in that checkout, the agent
 runs that one git command as `git -c claude.mainCheckout=allow <subcommand> ...`,
 which the guard lets through; the block message tells agents so, and never to hand the
 command back to the user. Even then the guard refuses what could lose another thread's work:
@@ -464,7 +464,15 @@ change the branch, as `echo feature | xargs git checkout` can, but not file rest
 `--`, aborts, continues and stash or bisect reads. Anywhere, it refuses a bare `git` that
 `xargs` supplies the subcommand to, since the added words can hold `-C <path>`, and
 `git config` with added words unless it only reads. It also refuses `gh` when `xargs` supplies its subcommand, and an
-opaque command, in a main checkout. It fails
+opaque command, in a main checkout. Everywhere (main checkouts, linked worktrees, and
+temporary directories), it also uses `claude/hooks/worktree-in-use.js` to refuse
+`git worktree remove <path>` (including `-f`/`--force`) while another local process has its
+cwd at or under `<path>` (checked via `lsof` and `ps`, excluding the caller's own process
+tree) or an active T3 Code thread, run, turn, pending runtime request, or subagent is bound
+to `<path>` (checked read-only against `~/.t3/userdata/statev2.sqlite` / `$T3CODE_HOME` if
+present, excluding `T3CODE_THREAD_ID`); it names the blocking PIDs/commands or thread IDs,
+and fails open with a stderr warning if the process or T3 state check fails or the target
+cannot be statically resolved (dotfiles-423). It fails
 open when it cannot tell the repository, such as with `--git-dir` or a directory held
 in a variable, and for scripts nested too deeply to parse.
 guard-file-writes (Claude Code `Write|Edit` in `claude/settings.json` and Antigravity
