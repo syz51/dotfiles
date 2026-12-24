@@ -76,16 +76,6 @@
             "timeout": 10
           }
         ]
-      },
-      {
-        "matcher": "^(EnterWorktree|Agent|Task)$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.claude/hooks/freshen-base.js\"",
-            "timeout": 90
-          }
-        ]
       }
     ],
     "PostToolUse": [
@@ -110,16 +100,6 @@
             "type": "command",
             "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.claude/hooks/auto-merge.js\"",
             "timeout": 60
-          }
-        ]
-      },
-      {
-        "matcher": "^EnterWorktree$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.claude/hooks/worktree-rule.js\"",
-            "timeout": 5
           }
         ]
       },
@@ -173,37 +153,6 @@
             "type": "command",
             "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.claude/hooks/stale-base.js\"",
             "timeout": 10
-          }
-        ]
-      },
-      {
-        "matcher": "startup|resume|clear|compact",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.claude/hooks/worktree-rule.js\"",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "compact",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.claude/hooks/compact-skills.js\"",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "SubagentStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.claude/hooks/worktree-rule.js\"",
-            "timeout": 5
           }
         ]
       }
@@ -292,8 +241,7 @@
     }
   },
   "enabledPlugins": {
-    "computer-use@dotfiles": true,
-    "lean-prompt@dotfiles": true
+    "computer-use@dotfiles": true
   },
   "skillOverrides": {
     "artifact-capabilities": "name-only",

@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { staleBase } from "./stale-base.js";
+import { BUSY, fetchEnv, git as hookGit, staleBase, withLock } from "./stale-base.js";
 
 const HOOK = join(import.meta.dir, "stale-base.js");
 // Every git call here, the hook's included, ignores the developer's global and system config.
@@ -69,7 +69,7 @@ describe("staleBase", () => {
     expect(check(tree)).toBeUndefined();
   }, GIT_TIMEOUT);
 
-  test("a main checkout is left to config-sync and freshen-base, even when behind", () => {
+  test("a main checkout is left to config-sync, even when behind", () => {
     const { main, advance } = setup();
     advance();
     expect(check(main)).toBeUndefined();
@@ -182,8 +182,47 @@ describe("staleBase", () => {
     git(join(root, "solo"), "worktree", "add", "-q", "-b", "child", join(root, "solo-tree"));
     expect(check(join(root, "solo-tree"))).toBeUndefined();
   }, GIT_TIMEOUT);
-});
+  test("the fetch never prompts or hangs: git's prompt is off, ssh runs in batch mode and stops connecting in time", () => {
+    const { main } = setup();
+    expect(fetchEnv(main, ENV)).toMatchObject({ GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: "ssh -o BatchMode=yes -o ConnectTimeout=4" });
+    git(main, "config", "core.sshCommand", "ssh -i key");
+    expect(fetchEnv(main, ENV).GIT_SSH_COMMAND).toBe("ssh -i key -o BatchMode=yes -o ConnectTimeout=4");
+    expect(fetchEnv(main, { ...ENV, GIT_SSH_COMMAND: "myssh" }).GIT_SSH_COMMAND).toBe("myssh -o BatchMode=yes -o ConnectTimeout=4");
+    expect(fetchEnv(main, ENV, { connectTimeoutMs: 2_500 }).GIT_SSH_COMMAND).toBe("ssh -i key -o BatchMode=yes -o ConnectTimeout=3");
+    expect(fetchEnv(main, { ...ENV, GIT_SSH: "/custom/ssh" }).GIT_SSH_COMMAND).toBeUndefined();
+  }, GIT_TIMEOUT);
 
+  test("withLock serializes in the common git dir, returns BUSY when held, and clears stale locks", () => {
+    const { main, tree } = setup();
+    const lockPath = join(main, ".git", "stale-base.lock");
+    expect(withLock(tree, ENV, () => {
+      expect(existsSync(lockPath)).toBe(true);
+      return "ran";
+    })).toBe("ran");
+    expect(existsSync(lockPath)).toBe(false);
+
+    // An active lock held past waitMs returns BUSY without deleting it.
+    mkdirSync(lockPath);
+    try {
+      expect(withLock(tree, ENV, () => "should-not-run", 150)).toBe(BUSY);
+      expect(existsSync(lockPath)).toBe(true);
+
+      // A stale lock older than 120s is removed and acquired.
+      const old = new Date(Date.now() - 180_000);
+      utimesSync(lockPath, old, old);
+      expect(withLock(tree, ENV, () => "recovered", 500)).toBe("recovered");
+      expect(existsSync(lockPath)).toBe(false);
+    } finally {
+      rmSync(lockPath, { recursive: true, force: true });
+    }
+
+    // Outside git, withLock returns undefined and hookGit reports ok: false.
+    const outside = mkdtempSync(join(tmpdir(), "stale-base-outside-"));
+    roots.push(outside);
+    expect(withLock(outside, ENV, () => "nope")).toBeUndefined();
+    expect(hookGit(outside, ["rev-parse", "--git-dir"], { env: ENV }).ok).toBe(false);
+  }, GIT_TIMEOUT);
+});
 describe("hook process", () => {
   const run = (input) => spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: "utf8", env: ENV });
   const runAsync = (input) => new Promise((resolve) => {
@@ -208,7 +247,7 @@ describe("hook process", () => {
     for (const result of results) {
       expect(JSON.parse(result.stdout).hookSpecificOutput.additionalContext).toMatch(new RegExp(`behind origin/main \\(${tip.slice(0, 12)}\\)\\. Before`));
     }
-    expect(existsSync(join(main, ".git", "freshen-base.lock"))).toBe(false);
+    expect(existsSync(join(main, ".git", "stale-base.lock"))).toBe(false);
   }, GIT_TIMEOUT);
 
   test("gives Claude the note as SessionStart context and exits 0", () => {

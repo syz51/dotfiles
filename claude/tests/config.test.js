@@ -629,12 +629,25 @@ describe("settings", () => {
     expect(settings.worktree).toEqual({ baseRef: "head" });
   });
 
-  // "head" never looks at origin, so a default branch that never pulled hands out old code
-  // (board-feedback-14); the hook fast-forwards it first when that is safe.
-  test("a hook freshens the default branch before a worktree is cut from it", () => {
-    const groups = settings.hooks.PreToolUse.filter((group) => group.hooks.some((hook) => hook.command.includes("hooks/freshen-base.js")));
-    expect(groups.map((group) => group.matcher)).toEqual(["^(EnterWorktree|Agent|Task)$"]);
-    expect(tracked("claude/hooks/freshen-base.js")).toBe(true);
+  // Unused Claude-Code-only hooks (freshen-base, worktree-rule, compact-skills) were retired
+  // once workflows moved to Codex + Antigravity (dotfiles-1044). Keep them untracked and
+  // absent from claude/settings.json while shared hooks stay intact.
+  test("retired Claude-Code-only hooks are untracked and removed from claude/settings.json", () => {
+    for (const script of [
+      "claude/hooks/freshen-base.js",
+      "claude/hooks/freshen-base.test.js",
+      "claude/hooks/worktree-rule.js",
+      "claude/hooks/worktree-rule.test.js",
+      "claude/hooks/compact-skills.js",
+      "claude/hooks/compact-skills.test.js",
+    ]) {
+      expect(tracked(script), script).toBe(false);
+      expect(existsSync(join(REPO, script)), script).toBe(false);
+    }
+    for (const name of ["freshen-base.js", "worktree-rule.js", "compact-skills.js"]) {
+      expect(handlers.some((hook) => hook.command.includes(name)), name).toBe(false);
+    }
+    expect(settings.hooks.SubagentStart).toBeUndefined();
   });
 
   // Agents turned on auto-merge only when they remembered to; the user chose a local hook over a
@@ -669,37 +682,13 @@ describe("settings", () => {
     expect(referenceRules("merge")).toContain("You still run `gh pr update-branch` when the pull request falls BEHIND.");
   });
 
-  // T3's delegate_task and `claude --worktree` cut worktrees without a tool call, so
-  // freshen-base never runs for them (board-feedback-392); the session is warned at start.
+  // Worktrees cut from a local branch (such as T3's delegate_task) can start behind origin
+  // (board-feedback-392); the session is warned at start via stale-base.js.
   test("a session that starts in a worktree behind origin's default branch is warned", () => {
     const groups = settings.hooks.SessionStart.filter((group) => group.hooks.some((hook) => hook.command.includes("hooks/stale-base.js")));
     expect(groups.map((group) => group.matcher)).toEqual(["startup"]);
     expect(groups[0].hooks[0].timeout).toBeLessThanOrEqual(10);
     expect(tracked("claude/hooks/stale-base.js")).toBe(true);
-  });
-
-  // Claude Code's worktree guard runs after every hook and has no off switch, so the forms it
-  // refuses reach the session or subagent when isolation starts, and again after compaction
-  // (dotfiles-111). PostToolUse fires only once EnterWorktree succeeded.
-  test("a hook tells worktree-isolated sessions and subagents which Bash forms the guard refuses", () => {
-    const groups = (event) => settings.hooks[event].filter((group) => group.hooks.some((hook) => hook.command.includes("hooks/worktree-rule.js")));
-    expect(groups("PostToolUse").map((group) => group.matcher)).toEqual(["^EnterWorktree$"]);
-    expect(groups("SubagentStart").map((group) => group.matcher)).toEqual([undefined]);
-    expect(groups("SessionStart").map((group) => group.matcher)).toEqual(["startup|resume|clear|compact"]);
-    expect(tracked("claude/hooks/worktree-rule.js")).toBe(true);
-  });
-
-  // After compaction, Claude Code re-attaches previously invoked skills as "for context only"
-  // guidelines (board-feedback-977, dotfiles-787). This SessionStart hook runs only for source
-  // "compact" so loaded skills' rules stay binding with zero cost on uncompacted turns.
-  test("a SessionStart hook reminds compacted sessions that loaded skills still apply", () => {
-    const groups = settings.hooks.SessionStart.filter((group) => group.hooks.some((hook) => hook.command.includes("hooks/compact-skills.js")));
-    expect(groups.map((group) => group.matcher)).toEqual(["compact"]);
-    expect(groups[0].hooks[0].timeout).toBeLessThanOrEqual(5);
-    const re = new RegExp(groups[0].matcher);
-    expect(re.test("compact")).toBe(true);
-    for (const source of ["startup", "resume", "clear"]) expect(re.test(source), source).toBe(false);
-    expect(tracked("claude/hooks/compact-skills.js")).toBe(true);
   });
 
   // The owner rarely uses the claude.ai connectors (Gmail, Claude Docs), and their tool schemas
@@ -1734,19 +1723,12 @@ describe("rules the live suites test", () => {
     expect(hook).toContain("Move into your own worktree first (EnterWorktree in Claude Code, a worktree thread in T3) and run it there.");
   });
 
-  // Worktree isolation can't be turned off (the worktrees docs say so), and 173 of one week's
-  // Bash errors were its refusals. A broad ban on loops, variables and heredocs did not stop
-  // them (board-feedback-109: 50+ reports from 8 agents), so worktree-rule.js gives the
-  // measured forms when isolation starts, and this line points at it (dotfiles-111). An
-  // explorer started before EnterWorktree had every Bash call refused (board-feedback-247).
-  // The hook's note says that no setting turns isolation off and where other checkouts' work
-  // runs, so the rule keeps what must come before isolation starts (dotfiles-513).
-  test("Workflow points a worktree-isolated session at the hook's list of refused forms", () => {
+  // Worktree isolation can't be turned off in Claude Code (the worktrees docs say so).
+  // The Claude-Code-only worktree-rule.js hook was retired in dotfiles-1044; claude/CLAUDE.md
+  // still keeps its concise rule while Codex omits it.
+  test("Workflow keeps the worktree-isolation note in claude/CLAUDE.md without adding it to Codex", () => {
     const workflow = section("Workflow");
     expect(workflow).toContain("- Enter a worktree before you start subagents. In a worktree-isolated session (after EnterWorktree, or in a subagent with worktree isolation), Claude Code refuses each Bash command it cannot verify stays in the worktree, and a hook lists the refused forms when isolation starts; write around them. Pass long text that may mention git, such as a PR body, through MCP tools (such as `task_add`) or a file.\n");
-    const hook = read("claude/hooks/worktree-rule.js");
-    expect(hook).toContain("No setting turns this off.");
-    expect(hook).toContain("Do that work from a session or delegate started there.");
     // The old ban sent agents to scripts that hide commands from the guard (board-feedback-542).
     expect(workflow).not.toMatch(/without loops, variables/);
     // Codex has no such guard, so its instructions leave the rule out.
@@ -1856,22 +1838,18 @@ describe("computer-use plugin", () => {
   });
 });
 
-// The fixed prompt every session re-reads (dotfiles-116). The Artifact tool's description is
-// about 12k tokens. Turning it off (enableArtifact: false) is off in every layer, so no
-// session could turn it back on; the lean-prompt plugin defers it behind ToolSearch instead,
-// and a session that publishes a page loads it for itself.
+// The fixed prompt trims (dotfiles-116). The Claude-Code-only lean-prompt plugin was retired
+// in dotfiles-1044; skillOverrides and Artifact non-disable pins remain below.
 describe("lean prompt", () => {
   const marketplace = JSON.parse(read(".claude-plugin/marketplace.json"));
   const settings = JSON.parse(read("claude/settings.json"));
 
-  test("the lean-prompt plugin is listed from its folder and enabled", () => {
-    const entry = marketplace.plugins.find((plugin) => plugin.name === "lean-prompt");
-    expect(entry.source).toBe("./claude/marketplace/lean-prompt");
-    const manifest = JSON.parse(read("claude/marketplace/lean-prompt/.claude-plugin/plugin.json"));
-    expect(manifest.name).toBe("lean-prompt");
-    expect(manifest.version).toBeUndefined();
-    expect(JSON.parse(read("claude/marketplace/lean-prompt/hooks/hooks.json"))).toEqual({ modules: ["./register.ts"] });
-    expect(settings.enabledPlugins["lean-prompt@dotfiles"]).toBe(true);
+  test("the Claude-Code-only lean-prompt plugin is retired from the marketplace, settings and setups registry", () => {
+    expect(marketplace.plugins.find((plugin) => plugin.name === "lean-prompt")).toBeUndefined();
+    expect(existsSync(join(REPO, "claude/marketplace/lean-prompt"))).toBe(false);
+    expect(settings.enabledPlugins["lean-prompt@dotfiles"]).toBeUndefined();
+    const setups = Bun.TOML.parse(read("setups.toml")).setup;
+    expect(setups.find((setup) => setup.id === "lean-prompt")).toBeUndefined();
   });
 
   test("Artifact is deferred, not turned off, so a session can still opt in", () => {
