@@ -1162,6 +1162,98 @@ describe("Antigravity hook adapter", () => {
         },
       }),
     ).toEqual({ decision: "allow" });
+
+    // Deferred mcp_t3-code_tool_call / mcp__t3-code__tool_call (direct & nested in call_mcp_tool, object & JSON-string args)
+    for (const toolCall of [
+      { id: "p-obj", name: "mcp_t3-code_tool_call", args: { name: "pull_request_merge", arguments: { number: 12, expectedHeadSha: HEAD } } },
+      { id: "p-str", name: "mcp_t3-code_tool_call", args: { name: "pull_request_merge", arguments: JSON.stringify({ number: 12, expectedHeadSha: HEAD }) } },
+      { id: "p-cc", name: "mcp__t3-code__tool_call", args: { name: "pull_request_merge", arguments: { number: 12, expectedHeadSha: HEAD } } },
+      {
+        id: "p-nested-obj",
+        name: "call_mcp_tool",
+        args: { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "pull_request_merge", arguments: { number: 12, expectedHeadSha: HEAD } } },
+      },
+      {
+        id: "p-nested-str",
+        name: "call_mcp_tool",
+        args: {
+          serverName: "t3-code",
+          toolName: "tool_call",
+          arguments: JSON.stringify({ name: "pull_request_merge", arguments: JSON.stringify({ number: 12, expectedHeadSha: HEAD }) }),
+        },
+      },
+    ]) {
+      expect(
+        runAdaptedHook("pre-tool-use", "guard-pr-merge", { cwd: "/repo", toolCall }, { runners: { gh: makeGh() } }),
+        toolCall.id,
+      ).toEqual({ decision: "allow" });
+
+      const draftProxy = runAdaptedHook(
+        "pre-tool-use",
+        "guard-pr-merge",
+        { cwd: "/repo", toolCall },
+        { runners: { gh: makeGh({ view: { isDraft: true } }) } },
+      );
+      expect(draftProxy.decision, `${toolCall.id} draft`).toBe("deny");
+      expect(draftProxy.reason).toContain("is a draft");
+    }
+
+    // Proxied pull_request_merge with missing expectedHeadSha or omitted arguments is denied
+    for (const args of [
+      { name: "pull_request_merge", arguments: { number: 12 } },
+      { name: "pull_request_merge" },
+    ]) {
+      const noPin = runAdaptedHook(
+        "pre-tool-use",
+        "guard-pr-merge",
+        { cwd: "/repo", toolCall: { id: "p-nopin", name: "mcp_t3-code_tool_call", args } },
+        { runners: { gh: makeGh() } },
+      );
+      expect(noPin.decision).toBe("deny");
+      expect(noPin.reason).toContain(`expectedHeadSha "${HEAD}"`);
+    }
+
+    // Unrelated proxied tool names pass cleanly without calling gh
+    const proxyOtherCalls = [];
+    for (const toolCall of [
+      { id: "o1", name: "mcp_t3-code_tool_call", args: { name: "pull_request_read", arguments: { number: 12 } } },
+      { id: "o2", name: "mcp_t3-code_tool_call", args: { name: "pull_request_create", arguments: { title: "Ship" } } },
+      { id: "o3", name: "mcp__t3-code__tool_call", args: { name: "t3_thread_list", arguments: {} } },
+      {
+        id: "o4",
+        name: "call_mcp_tool",
+        args: { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "watch_pull_request", arguments: { number: 12 } } },
+      },
+    ]) {
+      expect(
+        runAdaptedHook("pre-tool-use", "guard-pr-merge", { cwd: "/repo", toolCall }, { runners: { gh: makeGh({ calls: proxyOtherCalls }) } }),
+        toolCall.id,
+      ).toEqual({ decision: "allow" });
+    }
+    expect(proxyOtherCalls).toEqual([]);
+
+    // Malformed proxy or inner merge arguments fail closed without calling gh
+    const malformedCalls = [];
+    for (const toolCall of [
+      { id: "b1", name: "mcp_t3-code_tool_call", args: "{bad json" },
+      { id: "b2", name: "mcp_t3-code_tool_call", args: null },
+      { id: "b3", name: "mcp_t3-code_tool_call", args: {} },
+      { id: "b4", name: "mcp_t3-code_tool_call", args: { name: "" } },
+      { id: "b5", name: "mcp_t3-code_tool_call", args: { name: "pull_request_merge", arguments: "{bad json" } },
+      { id: "b6", name: "mcp_t3-code_tool_call", args: { name: "pull_request_merge", arguments: null } },
+      { id: "b7", name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName: "tool_call", Arguments: "{bad json" } },
+      { id: "b8", name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "pull_request_merge", arguments: "{bad" } } },
+    ]) {
+      const denied = runAdaptedHook(
+        "pre-tool-use",
+        "guard-pr-merge",
+        { cwd: "/repo", toolCall },
+        { runners: { gh: makeGh({ calls: malformedCalls }) } },
+      );
+      expect(denied.decision, toolCall.id).toBe("deny");
+      expect(denied.reason).toContain("guard-pr-merge");
+    }
+    expect(malformedCalls).toEqual([]);
   });
 
   test("PostToolUse auto-merge handles mcp_t3-code_pull_request_create for eligible syz51 PRs vs draft/private/non-syz51", () => {
@@ -1273,19 +1365,102 @@ describe("Antigravity hook adapter", () => {
       ),
     ).toEqual({});
     expect(foreignCalls.some((a) => a[3] === "graphql")).toBe(false);
+
+    // Deferred mcp_t3-code_tool_call and nested call_mcp_tool -> tool_call -> pull_request_create arm auto-merge
+    for (const toolCall of [
+      { id: "pc-obj", name: "mcp_t3-code_tool_call", args: { name: "pull_request_create", arguments: { title: "Fix", body: "b" } } },
+      {
+        id: "pc-str",
+        name: "mcp_t3-code_tool_call",
+        args: { name: "pull_request_create", arguments: JSON.stringify({ title: "Fix", body: "b" }) },
+      },
+      {
+        id: "pc-nested",
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "t3-code",
+          ToolName: "tool_call",
+          Arguments: JSON.stringify({ name: "pull_request_create", arguments: { title: "Fix", body: "b" } }),
+        },
+      },
+    ]) {
+      const proxyCreateCalls = [];
+      expect(
+        runAdaptedHook(
+          "post-tool-use",
+          "auto-merge",
+          { cwd: "/repo", toolCall, toolResponse: { structuredContent: { url: URL } } },
+          { runners: { gh: makeGh({ calls: proxyCreateCalls }) } },
+        ),
+        toolCall.id,
+      ).toEqual({});
+      expect(proxyCreateCalls.some((a) => a[3] === "graphql" && a.some((x) => x.includes("enablePullRequestAutoMerge")))).toBe(true);
+    }
+
+    // Proxied draft/private create, unrelated proxied tool names, and malformed proxy args skip without calling gh
+    const proxySkipCalls = [];
+    for (const toolCall of [
+      { id: "ps-draft", name: "mcp_t3-code_tool_call", args: { name: "pull_request_create", arguments: { title: "WIP", draft: true } } },
+      {
+        id: "ps-priv",
+        name: "mcp_t3-code_tool_call",
+        args: { name: "pull_request_create", arguments: JSON.stringify({ title: "Priv", private: true }) },
+      },
+      { id: "ps-other", name: "mcp_t3-code_tool_call", args: { name: "pull_request_read", arguments: { number: 12 } } },
+      { id: "ps-bad", name: "mcp_t3-code_tool_call", args: "{bad json" },
+      {
+        id: "ps-nested-bad",
+        name: "call_mcp_tool",
+        args: { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "pull_request_create", arguments: "{bad" } },
+      },
+    ]) {
+      expect(
+        runAdaptedHook(
+          "post-tool-use",
+          "auto-merge",
+          { cwd: "/repo", toolCall, toolResponse: { structuredContent: { url: URL } } },
+          { runners: { gh: makeGh({ calls: proxySkipCalls }) } },
+        ),
+        toolCall.id,
+      ).toEqual({});
+    }
+    expect(proxySkipCalls).toEqual([]);
   });
 
-  test("translateInput and extractors support mcp_t3-code_pull_request_merge and mcp_t3-code_pull_request_create", () => {
+  test("translateInput and extractors support direct and deferred tool_call pull_request_merge and pull_request_create", () => {
     expect(
       extractMcpPrMergeInput({
         toolCall: { name: "mcp_t3-code_pull_request_merge", args: { number: 12, auto: true } },
       }),
     ).toEqual({ number: 12, auto: true });
     expect(
+      extractMcpPrMergeInput({
+        toolCall: { name: "mcp_t3-code_tool_call", args: { name: "pull_request_merge", arguments: JSON.stringify({ number: 12 }) } },
+      }),
+    ).toEqual({ number: 12 });
+    expect(
+      extractMcpPrMergeInput({
+        toolCall: { name: "mcp_t3-code_tool_call", args: { name: "pull_request_read", arguments: { number: 12 } } },
+      }),
+    ).toBeNull();
+    expect(
+      extractMcpPrMergeInput({
+        toolCall: { name: "mcp_t3-code_tool_call", args: { name: "pull_request_merge", arguments: "{bad" } },
+      }),
+    ).toBe(false);
+    expect(
       extractMcpPrCreateInput({
         toolCall: { name: "mcp_t3-code_pull_request_create", args: { title: "T", draft: false } },
       }),
     ).toEqual({ title: "T", draft: false });
+    expect(
+      extractMcpPrCreateInput({
+        toolCall: {
+          name: "call_mcp_tool",
+          args: { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "pull_request_create", arguments: { title: "T" } } },
+        },
+      }),
+    ).toEqual({ title: "T" });
 
     expect(
       translateInput("pre-tool-use", "guard-pr-merge", {
@@ -1297,6 +1472,22 @@ describe("Antigravity hook adapter", () => {
       tool_name: "mcp__t3-code__pull_request_merge",
       tool_input: { number: 12 },
     });
+    expect(
+      translateInput("pre-tool-use", "guard-pr-merge", {
+        cwd: "/repo",
+        toolCall: { name: "mcp_t3-code_tool_call", args: { name: "pull_request_merge", arguments: { number: 12 } } },
+      }),
+    ).toEqual({
+      cwd: "/repo",
+      tool_name: "mcp__t3-code__pull_request_merge",
+      tool_input: { number: 12 },
+    });
+    expect(
+      translateInput("pre-tool-use", "guard-pr-merge", {
+        cwd: "/repo",
+        toolCall: { name: "mcp_t3-code_tool_call", args: { name: "pull_request_read", arguments: { number: 12 } } },
+      }),
+    ).toBeNull();
 
     expect(
       translateInput("post-tool-use", "auto-merge", {
@@ -1309,15 +1500,34 @@ describe("Antigravity hook adapter", () => {
       tool_input: { title: "T" },
       tool_response: {},
     });
+    expect(
+      translateInput("post-tool-use", "auto-merge", {
+        cwd: "/repo",
+        toolCall: { name: "mcp_t3-code_tool_call", args: { name: "pull_request_create", arguments: { title: "T" } } },
+      }),
+    ).toEqual({
+      cwd: "/repo",
+      tool_name: "mcp__t3-code__pull_request_create",
+      tool_input: { title: "T" },
+      tool_response: {},
+    });
+    expect(
+      translateInput("post-tool-use", "auto-merge", {
+        cwd: "/repo",
+        toolCall: { name: "mcp_t3-code_tool_call", args: { name: "pull_request_read", arguments: { number: 12 } } },
+      }),
+    ).toBeNull();
   });
 
-  test("gemini/hooks.json wires mcp_t3-code_pull_request_merge and mcp_t3-code_pull_request_create (including call_mcp_tool)", () => {
+  test("gemini/hooks.json wires mcp_t3-code_pull_request_merge and mcp_t3-code_pull_request_create (including call_mcp_tool and mcp_t3-code_tool_call)", () => {
     const hooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "hooks.json"), "utf8"));
     const mcpMerge = hooksJson["command-guards"].PreToolUse.find((g) => g.matcher.includes("mcp_t3-code_pull_request_merge"));
     expect(mcpMerge).toBeDefined();
     const mergeRe = new RegExp(`^(?:${mcpMerge.matcher})$`);
     expect(mergeRe.test("mcp_t3-code_pull_request_merge")).toBe(true);
+    expect(mergeRe.test("mcp_t3-code_tool_call")).toBe(true);
     expect(mergeRe.test("call_mcp_tool")).toBe(true);
+    expect(mergeRe.test("mcp_t3-code_pull_request_read")).toBe(false);
     expect(mergeRe.test("read_file")).toBe(false);
     expect(mcpMerge.hooks.some((h) => h.command.includes("guard-pr-merge") && h.timeout >= 45)).toBe(true);
 
@@ -1325,7 +1535,9 @@ describe("Antigravity hook adapter", () => {
     expect(mcpCreate).toBeDefined();
     const createRe = new RegExp(`^(?:${mcpCreate.matcher})$`);
     expect(createRe.test("mcp_t3-code_pull_request_create")).toBe(true);
+    expect(createRe.test("mcp_t3-code_tool_call")).toBe(true);
     expect(createRe.test("call_mcp_tool")).toBe(true);
+    expect(createRe.test("mcp_t3-code_pull_request_read")).toBe(false);
     expect(createRe.test("read_file")).toBe(false);
     expect(mcpCreate.hooks.some((h) => h.command.includes("auto-merge") && h.timeout >= 60)).toBe(true);
   });
