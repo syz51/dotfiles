@@ -33,6 +33,7 @@ import { findMainCheckoutViolation } from "../../claude/hooks/guard-main-checkou
 import {
   findMcpMergeViolation,
   findMergeViolation,
+  resolveMcpToolInput,
   runGh,
 } from "../../claude/hooks/guard-pr-merge.js";
 import { findRuntimeViolation } from "../../claude/hooks/guard-runtimes.js";
@@ -561,22 +562,10 @@ function unwrapMcpArgs(rawArgs, { failClosed = false } = {}) {
   return failClosed ? false : {};
 }
 
-function extractMcpToolInput(agyInput, server, tool, directTools, { failClosed = false } = {}) {
+function extractMcpToolInput(agyInput, server, tool, directTools, { onMalformed = "skip" } = {}) {
   const toolName = agyInput?.toolCall?.name ?? "";
   const args = agyInput?.toolCall?.args;
-  if (toolName === "call_mcp_tool") {
-    const serverName = args?.ServerName ?? args?.serverName;
-    const mcpToolName = args?.ToolName ?? args?.toolName;
-    if (serverName !== server || mcpToolName !== tool) {
-      return null;
-    }
-    const rawArgs = args?.Arguments !== undefined ? args.Arguments : args?.arguments;
-    return unwrapMcpArgs(rawArgs, { failClosed });
-  }
-  if (directTools.has(toolName)) {
-    return unwrapMcpArgs(args, { failClosed });
-  }
-  return null;
+  return resolveMcpToolInput(toolName, args, server, tool, directTools, { onMalformed });
 }
 
 /**
@@ -586,24 +575,32 @@ function extractMcpToolInput(agyInput, server, tool, directTools, { failClosed =
  * `mcp_board_ask_user`), or `null` when the tool call is not an MCP `ask_user` call.
  */
 export function extractAskUserInput(agyInput) {
-  return extractMcpToolInput(agyInput, "board", "ask_user", DIRECT_ASK_TOOLS);
+  return extractMcpToolInput(agyInput, "board", "ask_user", DIRECT_ASK_TOOLS, { onMalformed: "empty" });
 }
 
 /**
- * Extracts the T3 `pull_request_merge` argument object from an Antigravity PreToolUse payload.
- * Returns `null` when the tool call is not an MCP `pull_request_merge` call, or `false` when a
- * matching call has malformed non-object arguments so the fail-closed merge guard refuses it.
+ * Extracts the T3 `pull_request_merge` argument object from an Antigravity PreToolUse payload
+ * (direct, deferred `mcp_t3-code_tool_call` / `mcp__t3-code__tool_call`, or nested inside
+ * `call_mcp_tool`). Returns `null` when the tool call is not a `pull_request_merge` call, or
+ * `false` when the envelope, proxy, or merge arguments are malformed so the fail-closed merge
+ * guard refuses it.
  */
 export function extractMcpPrMergeInput(agyInput) {
-  return extractMcpToolInput(agyInput, "t3-code", "pull_request_merge", DIRECT_PR_MERGE_TOOLS, { failClosed: true });
+  return extractMcpToolInput(agyInput, "t3-code", "pull_request_merge", DIRECT_PR_MERGE_TOOLS, {
+    onMalformed: "fail-closed",
+  });
 }
 
 /**
- * Extracts the T3 `pull_request_create` argument object from an Antigravity PostToolUse payload,
- * or `null` when the tool call is not an MCP `pull_request_create` call.
+ * Extracts the T3 `pull_request_create` argument object from an Antigravity PostToolUse payload
+ * (direct, deferred `mcp_t3-code_tool_call` / `mcp__t3-code__tool_call`, or nested inside
+ * `call_mcp_tool`), or `null` when the tool call is not a `pull_request_create` call or has
+ * malformed arguments.
  */
 export function extractMcpPrCreateInput(agyInput) {
-  return extractMcpToolInput(agyInput, "t3-code", "pull_request_create", DIRECT_PR_CREATE_TOOLS);
+  return extractMcpToolInput(agyInput, "t3-code", "pull_request_create", DIRECT_PR_CREATE_TOOLS, {
+    onMalformed: "skip",
+  });
 }
 
 /**
@@ -666,6 +663,7 @@ export function translateInput(event, hookName, agyInput, { runners = {} } = {})
       if (mcpMergeInput !== null) {
         return { cwd, tool_name: "mcp__t3-code__pull_request_merge", tool_input: mcpMergeInput };
       }
+      if (!isShellTool(agyInput)) return null;
     }
     return { cwd, tool_name: "Bash", tool_input: { command: extractCommand(agyInput) } };
   }
@@ -680,6 +678,7 @@ export function translateInput(event, hookName, agyInput, { runners = {} } = {})
           tool_response: extractToolResponse(agyInput) ?? {},
         };
       }
+      if (!isShellTool(agyInput)) return null;
     }
     const command = extractCommand(agyInput);
     const stdout =
@@ -773,14 +772,19 @@ function runInProcessPreToolUse(hookName, command, cwd, runners = {}) {
   return null;
 }
 
+function isShellTool(agyInput) {
+  const toolName = agyInput?.toolCall?.name ?? "";
+  return toolName === "run_command" || toolName === "Bash" || !toolName;
+}
+
 function runInProcessGuardPrMerge(agyInput, command, cwd, runners = {}) {
   // Fail closed if the merge guard throws, matching claude/hooks/guard-pr-merge.js.
-  const mcpMergeInput = extractMcpPrMergeInput(agyInput);
   let violation;
   try {
+    const mcpMergeInput = extractMcpPrMergeInput(agyInput);
     if (mcpMergeInput !== null) {
       violation = findMcpMergeViolation(mcpMergeInput, cwd, runners.gh ?? runGh);
-    } else if (command) {
+    } else if (command && isShellTool(agyInput)) {
       const unquoted = normalizeForPrefilter(command);
       if (/merge|gh|[$`*?[{]/i.test(unquoted)) {
         violation = findMergeViolation(command, cwd, runners.gh ?? runGh);
@@ -967,7 +971,7 @@ export function runAdaptedHook(
           }
           continue;
         }
-        const command = extractCommand(agyInput);
+        const command = isShellTool(agyInput) ? extractCommand(agyInput) : "";
         if (!command || !/gh/i.test(normalizeForPrefilter(command))) {
           continue;
         }

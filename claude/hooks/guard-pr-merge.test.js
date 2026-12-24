@@ -2,7 +2,17 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { circleciRunsOnPullRequests, classifyChecks, findMcpMergeViolation, findMergeViolation, globMatches, parseMerge, runGh, runsOnEveryPullRequest } from "./guard-pr-merge.js";
+import {
+  circleciRunsOnPullRequests,
+  classifyChecks,
+  extractMcpPrMergeInput,
+  findMcpMergeViolation,
+  findMergeViolation,
+  globMatches,
+  parseMerge,
+  runGh,
+  runsOnEveryPullRequest,
+} from "./guard-pr-merge.js";
 
 const HOOK = join(import.meta.dir, "guard-pr-merge.js");
 
@@ -1353,6 +1363,88 @@ describe("the hook", () => {
     expect(ghFailed.code).toBe(2);
     expect(ghFailed.stderr).toContain("gh could not read the pull request (HTTP 502)");
   });
+
+  test("handles deferred mcp__t3-code__tool_call, mcp_t3-code_tool_call, and nested call_mcp_tool PreToolUse inputs (dotfiles-966)", () => {
+    const callTool = (toolName, toolInput, extraEnv) => hook(
+      JSON.stringify({ hook_event_name: "PreToolUse", tool_name: toolName, tool_input: toolInput, cwd: root }),
+      extraEnv,
+    );
+
+    // Passing pinned merge via mcp__t3-code__tool_call (object & JSON-string arguments) and nested call_mcp_tool
+    reply(VIEW);
+    for (const [toolName, toolInput] of [
+      ["mcp__t3-code__tool_call", { name: "pull_request_merge", arguments: { number: 12, repository: "o/r", expectedHeadSha: HEAD } }],
+      ["mcp__t3-code__tool_call", { name: "pull_request_merge", arguments: JSON.stringify({ number: 12, repository: "o/r", expectedHeadSha: HEAD }) }],
+      ["mcp_t3-code_tool_call", { name: "pull_request_merge", arguments: { number: 12, repository: "o/r", expectedHeadSha: HEAD } }],
+      ["call_mcp_tool", { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "pull_request_merge", arguments: { number: 12, repository: "o/r", expectedHeadSha: HEAD } } }],
+      ["call_mcp_tool", { serverName: "t3-code", toolName: "tool_call", arguments: JSON.stringify({ name: "pull_request_merge", arguments: JSON.stringify({ number: 12, repository: "o/r", expectedHeadSha: HEAD }) }) }],
+    ]) {
+      expect(callTool(toolName, toolInput), `${toolName} ${JSON.stringify(toolInput)}`).toEqual({ code: 0, stdout: "", stderr: "" });
+    }
+
+    // Missing expectedHeadSha on proxied merge -> denied
+    const missingPin = callTool("mcp__t3-code__tool_call", { name: "pull_request_merge", arguments: { number: 12, repository: "o/r" } });
+    expect(missingPin.code).toBe(2);
+    expect(missingPin.stderr).toContain(`expectedHeadSha "${HEAD}"`);
+
+    // Omitted arguments on proxied merge still checks current PR and refuses missing pin
+    const omittedArgs = callTool("mcp__t3-code__tool_call", { name: "pull_request_merge" });
+    expect(omittedArgs.code).toBe(2);
+    expect(omittedArgs.stderr).toContain(`expectedHeadSha "${HEAD}"`);
+
+    // Draft PR on proxied merge (direct and nested) -> denied
+    reply({ ...VIEW, isDraft: true });
+    for (const [toolName, toolInput] of [
+      ["mcp__t3-code__tool_call", { name: "pull_request_merge", arguments: { number: 12, repository: "o/r", expectedHeadSha: HEAD } }],
+      ["call_mcp_tool", { ServerName: "t3-code", ToolName: "tool_call", Arguments: JSON.stringify({ name: "pull_request_merge", arguments: { number: 12, expectedHeadSha: HEAD } }) }],
+    ]) {
+      const res = callTool(toolName, toolInput);
+      expect(res.code).toBe(2);
+      expect(res.stderr).toContain("pull_request_merge: pull request #12 is a draft.");
+    }
+
+    // Unrelated proxied tool names pass cleanly without invoking gh
+    rmSync(join(root, "log"), { force: true });
+    for (const [toolName, toolInput] of [
+      ["mcp__t3-code__tool_call", { name: "pull_request_read", arguments: { number: 12 } }],
+      ["mcp__t3-code__tool_call", { name: "pull_request_create", arguments: { title: "Ship" } }],
+      ["mcp_t3-code_tool_call", { name: "t3_thread_list", arguments: {} }],
+      ["call_mcp_tool", { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "pull_request_read", arguments: { number: 12 } } }],
+      ["call_mcp_tool", { ServerName: "board", ToolName: "task_list", Arguments: {} }],
+    ]) {
+      expect(callTool(toolName, toolInput), JSON.stringify(toolInput)).toEqual({ code: 0, stdout: "", stderr: "" });
+    }
+    expect(() => readFileSync(join(root, "log"))).toThrow();
+
+    // Malformed proxy or merge arguments fail closed without invoking gh
+    for (const [toolName, toolInput] of [
+      ["mcp__t3-code__tool_call", "{bad json"],
+      ["mcp__t3-code__tool_call", null],
+      ["mcp__t3-code__tool_call", []],
+      ["mcp__t3-code__tool_call", {}],
+      ["mcp__t3-code__tool_call", { name: "" }],
+      ["mcp__t3-code__tool_call", { name: 123 }],
+      ["mcp__t3-code__tool_call", { name: "pull_request_merge", arguments: "{bad json" }],
+      ["mcp__t3-code__tool_call", { name: "pull_request_merge", arguments: null }],
+      ["mcp__t3-code__tool_call", { name: "pull_request_merge", arguments: [] }],
+      ["call_mcp_tool", "{bad json"],
+      ["call_mcp_tool", { ServerName: "t3-code", ToolName: "tool_call", Arguments: "{bad json" }],
+      ["call_mcp_tool", { ServerName: "t3-code", ToolName: "tool_call", Arguments: {} }],
+      ["call_mcp_tool", { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "pull_request_merge", arguments: "{bad json" } }],
+    ]) {
+      const res = callTool(toolName, toolInput);
+      expect(res.code, `${toolName} ${JSON.stringify(toolInput)}`).toBe(2);
+      expect(res.stderr).toContain("arguments are not an object");
+    }
+    expect(() => readFileSync(join(root, "log"))).toThrow();
+
+    // Non-object stdin JSON fails closed
+    for (const raw of ["null", "[]", '"str"']) {
+      const res = hook(raw);
+      expect(res.code, raw).toBe(2);
+      expect(res.stderr).toContain("the guard failed");
+    }
+  });
 });
 
 describe("T3 MCP pull_request_merge (dotfiles-824)", () => {
@@ -1457,6 +1549,90 @@ describe("T3 MCP pull_request_merge (dotfiles-824)", () => {
     expect(findMcpMergeViolation({ number: 12, expectedHeadSha: HEAD }, "/repo", () => ({ code: 1, stdout: "", stderr: "HTTP 502" }))).toContain("HTTP 502");
     expect(findMcpMergeViolation({ number: 12, expectedHeadSha: HEAD }, "/repo", () => { throw new Error("ETIMEDOUT"); })).toContain("ETIMEDOUT");
     expect(findMcpMergeViolation({ number: 12, expectedHeadSha: HEAD }, "/repo", fakeGh(), { budgetMs: 0 })).toContain("ran out of time");
+  });
+
+  test("extractMcpPrMergeInput unwraps direct, deferred tool_call, and nested call_mcp_tool invocations (dotfiles-966)", () => {
+    // Direct tools
+    expect(extractMcpPrMergeInput("mcp__t3-code__pull_request_merge", { number: 12, expectedHeadSha: HEAD })).toEqual({
+      number: 12,
+      expectedHeadSha: HEAD,
+    });
+    expect(extractMcpPrMergeInput("mcp_t3-code_pull_request_merge", JSON.stringify({ number: 12 }))).toEqual({ number: 12 });
+    expect(extractMcpPrMergeInput("mcp__t3-code__pull_request_merge", undefined)).toEqual({});
+    expect(extractMcpPrMergeInput("mcp__t3-code__pull_request_merge", "{bad")).toBe(false);
+
+    // Deferred tool_call proxy (direct, object/JSON-string args, prefixed name, nested tool_call)
+    for (const toolName of ["mcp__t3-code__tool_call", "mcp_t3-code_tool_call"]) {
+      expect(extractMcpPrMergeInput(toolName, { name: "pull_request_merge", arguments: { number: 12 } })).toEqual({ number: 12 });
+      expect(extractMcpPrMergeInput(toolName, { name: " pull_request_merge ", arguments: JSON.stringify({ number: 12 }) })).toEqual({ number: 12 });
+      expect(extractMcpPrMergeInput(toolName, { name: "mcp__t3-code__pull_request_merge", arguments: { number: 12 } })).toEqual({ number: 12 });
+      expect(extractMcpPrMergeInput(toolName, { name: "pull_request_merge" })).toEqual({});
+      expect(extractMcpPrMergeInput(toolName, JSON.stringify({ name: "pull_request_merge", arguments: { number: 12 } }))).toEqual({ number: 12 });
+      // Nested tool_call inside tool_call unwraps cleanly; excessive nesting fails closed
+      expect(
+        extractMcpPrMergeInput(toolName, {
+          name: "tool_call",
+          arguments: { name: "pull_request_merge", arguments: { number: 12 } },
+        }),
+      ).toEqual({ number: 12 });
+      expect(
+        extractMcpPrMergeInput(toolName, {
+          name: "tool_call",
+          arguments: {
+            name: "tool_call",
+            arguments: {
+              name: "tool_call",
+              arguments: {
+                name: "tool_call",
+                arguments: { name: "pull_request_merge", arguments: { number: 12 } },
+              },
+            },
+          },
+        }),
+      ).toBe(false);
+      // Unrelated proxied tools allow cleanly
+      expect(extractMcpPrMergeInput(toolName, { name: "pull_request_read", arguments: { number: 12 } })).toBeNull();
+      expect(extractMcpPrMergeInput(toolName, { name: "pull_request_create", arguments: { title: "T" } })).toBeNull();
+      // Malformed proxy or inner merge args fail closed
+      expect(extractMcpPrMergeInput(toolName, undefined)).toBe(false);
+      expect(extractMcpPrMergeInput(toolName, null)).toBe(false);
+      expect(extractMcpPrMergeInput(toolName, "{bad")).toBe(false);
+      expect(extractMcpPrMergeInput(toolName, {})).toBe(false);
+      expect(extractMcpPrMergeInput(toolName, { name: "   " })).toBe(false);
+      expect(extractMcpPrMergeInput(toolName, { name: "pull_request_merge", arguments: "{bad" })).toBe(false);
+      expect(extractMcpPrMergeInput(toolName, { name: "pull_request_merge", arguments: null })).toBe(false);
+      expect(extractMcpPrMergeInput(toolName, { name: "pull_request_merge", arguments: '"{ \\"number\\": 12 }"' })).toBe(false);
+    }
+
+    // Nested inside call_mcp_tool
+    expect(
+      extractMcpPrMergeInput("call_mcp_tool", {
+        ServerName: "t3-code",
+        ToolName: "tool_call",
+        Arguments: JSON.stringify({ name: "pull_request_merge", arguments: JSON.stringify({ number: 12, expectedHeadSha: HEAD }) }),
+      }),
+    ).toEqual({ number: 12, expectedHeadSha: HEAD });
+    expect(
+      extractMcpPrMergeInput("call_mcp_tool", {
+        ServerName: "t3-code",
+        ToolName: "tool_call",
+        Arguments: { name: "pull_request_read", arguments: { number: 12 } },
+      }),
+    ).toBeNull();
+    expect(
+      extractMcpPrMergeInput("call_mcp_tool", {
+        ServerName: "board",
+        ToolName: "tool_call",
+        Arguments: { name: "pull_request_merge", arguments: { number: 12 } },
+      }),
+    ).toBeNull();
+    expect(
+      extractMcpPrMergeInput("call_mcp_tool", {
+        ServerName: "t3-code",
+        ToolName: "tool_call",
+        Arguments: "{bad",
+      }),
+    ).toBe(false);
   });
 });
 

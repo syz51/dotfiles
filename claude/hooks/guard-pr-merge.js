@@ -869,7 +869,133 @@ export function findMergeViolation(command, cwd, run, { budgetMs = BUDGET_MS } =
 }
 
 const MCP_MERGE_TOOLS = new Set(["mcp__t3-code__pull_request_merge", "mcp_t3-code_pull_request_merge"]);
+const T3_PROXY_TOOLS = new Set(["mcp_t3-code_tool_call", "mcp__t3-code__tool_call"]);
+const MAX_T3_PROXY_DEPTH = 4;
 const MCP_REPO = /^(?:[^/\s]+\/)?[^/\s]+\/[^/\s]+$/;
+
+function parseMcpObjectArg(rawArgs, onMalformed) {
+  if (rawArgs === undefined) return {};
+  if (typeof rawArgs === "string") {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {
+      // Handled below via onMalformed.
+    }
+  } else if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    return rawArgs;
+  }
+  if (onMalformed === "fail-closed") return false;
+  if (onMalformed === "empty") return {};
+  return null;
+}
+
+function parseMcpEnvelopeObject(rawArgs) {
+  if (typeof rawArgs === "string") {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) return rawArgs;
+  return null;
+}
+
+function unwrapT3ProxyArgs(rawProxyArgs, targetTool, directTools, onMalformed) {
+  let current = rawProxyArgs;
+  for (let depth = 0; depth < MAX_T3_PROXY_DEPTH; depth += 1) {
+    const proxyObj = parseMcpEnvelopeObject(current);
+    if (proxyObj === null) {
+      return onMalformed === "fail-closed" ? false : null;
+    }
+    const rawName = proxyObj.name;
+    if (typeof rawName !== "string" || rawName.trim() === "") {
+      return onMalformed === "fail-closed" ? false : null;
+    }
+    const proxiedName = rawName.trim();
+    const rawInnerArgs = proxyObj.arguments !== undefined ? proxyObj.arguments : proxyObj.Arguments;
+    if (proxiedName === "tool_call" || T3_PROXY_TOOLS.has(proxiedName)) {
+      current = rawInnerArgs;
+      continue;
+    }
+    if (proxiedName === targetTool || directTools.has(proxiedName)) {
+      return parseMcpObjectArg(rawInnerArgs, onMalformed);
+    }
+    return null;
+  }
+  return onMalformed === "fail-closed" ? false : null;
+}
+
+/**
+ * Resolves the argument object for a targeted MCP tool (`server`, `tool`), unwrapping direct tool
+ * names, Antigravity's `call_mcp_tool` wrapper, and T3 Code's deferred `tool_call` proxy (both
+ * direct and nested inside `call_mcp_tool`, with object or JSON-string arguments).
+ *
+ * Returns the argument object when targeting `(server, tool)`, `null` for unrelated tools (or on
+ * malformed arguments when `onMalformed === "skip"`), or `false` when `onMalformed === "fail-closed"`
+ * and the envelope, proxy, or target arguments are malformed.
+ */
+export function resolveMcpToolInput(
+  toolName,
+  rawArgs,
+  server,
+  tool,
+  directTools,
+  { onMalformed = "skip" } = {},
+) {
+  if (typeof toolName !== "string" || !toolName) return null;
+
+  if (toolName === "call_mcp_tool") {
+    const envelope = parseMcpEnvelopeObject(rawArgs);
+    if (envelope === null) {
+      return onMalformed === "fail-closed" ? false : null;
+    }
+    const rawServer = envelope.ServerName !== undefined ? envelope.ServerName : envelope.serverName;
+    const rawTool = envelope.ToolName !== undefined ? envelope.ToolName : envelope.toolName;
+    if (typeof rawServer !== "string" || rawServer.trim() === "" || typeof rawTool !== "string" || rawTool.trim() === "") {
+      return onMalformed === "fail-closed" ? false : null;
+    }
+    const serverName = rawServer.trim();
+    const mcpToolName = rawTool.trim();
+    if (serverName !== server) return null;
+    const innerRaw = envelope.Arguments !== undefined ? envelope.Arguments : envelope.arguments;
+    if (server === "t3-code" && (mcpToolName === "tool_call" || T3_PROXY_TOOLS.has(mcpToolName))) {
+      return unwrapT3ProxyArgs(innerRaw, tool, directTools, onMalformed);
+    }
+    if (mcpToolName === tool || directTools.has(mcpToolName)) {
+      return parseMcpObjectArg(innerRaw, onMalformed);
+    }
+    return null;
+  }
+
+  if (server === "t3-code" && T3_PROXY_TOOLS.has(toolName)) {
+    return unwrapT3ProxyArgs(rawArgs, tool, directTools, onMalformed);
+  }
+
+  if (directTools.has(toolName)) {
+    return parseMcpObjectArg(rawArgs, onMalformed);
+  }
+
+  return null;
+}
+
+/**
+ * Extracts the T3 `pull_request_merge` argument object from a direct, deferred `tool_call`, or
+ * `call_mcp_tool` invocation. Returns `null` for unrelated tool calls, or `false` on malformed
+ * envelope/proxy/merge arguments so the fail-closed merge guard refuses them.
+ */
+export function extractMcpPrMergeInput(toolName, toolInput) {
+  return resolveMcpToolInput(toolName, toolInput, "t3-code", "pull_request_merge", MCP_MERGE_TOOLS, {
+    onMalformed: "fail-closed",
+  });
+}
+
+function isMcpMergeOrProxyTool(toolName) {
+  return MCP_MERGE_TOOLS.has(toolName) || T3_PROXY_TOOLS.has(toolName) || toolName === "call_mcp_tool";
+}
 
 /**
  * Returns why a T3 MCP `pull_request_merge` call with `toolInput` from `cwd` must not run, or
@@ -967,9 +1093,16 @@ if (import.meta.main) {
   let violation;
   try {
     const input = JSON.parse(readFileSync(0, "utf8"));
+    if (input === null || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("stdin hook payload is not a JSON object");
+    }
     const cwd = typeof input.cwd === "string" ? input.cwd : process.cwd();
-    if (MCP_MERGE_TOOLS.has(input?.tool_name)) {
-      violation = findMcpMergeViolation(input?.tool_input, cwd, runGh);
+    const toolName = input?.tool_name;
+    if (isMcpMergeOrProxyTool(toolName)) {
+      const mcpInput = extractMcpPrMergeInput(toolName, input?.tool_input);
+      if (mcpInput !== null) {
+        violation = findMcpMergeViolation(mcpInput, cwd, runGh);
+      }
     } else {
       const command = input?.tool_input?.command;
       // A cheap prefilter. Without quotes and backslashes, m"erge" and m\erge read as merge; a
