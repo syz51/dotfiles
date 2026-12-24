@@ -2732,3 +2732,147 @@ test("activeDelegates coexists cleanly with dotfiles-912 background tasks, dotfi
     },
   );
 });
+
+test("diff-review edge cases for activeDelegates: failed task_status with error field, live follow-up protection, encoded/unbracketed links, and nested status", () => {
+  const agyMeta = "Created At: 2026-12-24T18:25:00+09:00\nCompleted At: 2026-12-24T18:25:01+09:00\n";
+
+  // 1. Failed task_status carrying a truthy `error` field still removes the failed delegate (direct, MCP structuredContent, and prose-prefixed),
+  //    while actual tool errors (isError: true or error-only without terminal status) keep it active.
+  const oneActive = [
+    { type: "USER_INPUT", content: "start d-1" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_delegate_task", args: { task: '"run"' } }] },
+    { type: "GENERIC", status: "DONE", content: '{"taskId":"d-1","status":"running","workState":"working"}' },
+  ];
+  for (const failedStatusBody of [
+    `${agyMeta}{"taskId":"d-1","status":"failed","workState":"result_available","error":"provider timeout"}`,
+    `${agyMeta}{"content":[],"structuredContent":{"taskId":"d-1","status":"failed","workState":"result_available","error":"provider timeout"},"isError":false}`,
+    `Status:\n{"taskId":"d-1","status":"failed","workState":"result_available","error":"provider timeout"}`,
+  ]) {
+    withTranscript(
+      [
+        ...oneActive,
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_task_status", args: { taskId: '"d-1"' } }] },
+        { type: "GENERIC", status: "DONE", content: failedStatusBody },
+      ],
+      (tp) => {
+        expect(activeWakeups(tp), failedStatusBody).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      },
+    );
+  }
+  for (const toolErrBody of [
+    `${agyMeta}{"content":[{"type":"text","text":"{\\"taskId\\":\\"d-1\\",\\"status\\":\\"failed\\"}"}],"isError":true}`,
+    `${agyMeta}{"error":"task_not_found","taskId":"d-1"}`,
+  ]) {
+    withTranscript(
+      [
+        ...oneActive,
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_task_status", args: { taskId: '"d-1"' } }] },
+        { type: "GENERIC", status: "DONE", content: toolErrBody },
+      ],
+      (tp) => {
+        expect(activeWakeups(tp), toolErrBody).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+      },
+    );
+  }
+
+  // 2 & 3. Reading completed t-1 via task_status or receiving a delayed t-1 wake prompt must NOT clear live follow-up t-2 on thread-A.
+  const followUpOnSameThread = [
+    { type: "USER_INPUT", content: "start t-1" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_delegate_task", args: { task: '"step 1"' } }] },
+    { type: "GENERIC", status: "DONE", content: '{"taskId":"task-t-1","childThreadId":"thread-A","status":"running"}' },
+    { type: "USER_INPUT", content: 'Delegated task "Step 1" [turn ended] in child thread thread-A (…-t-1):\nStep 1 done.' },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_t3_thread_send", args: { threadId: '"thread-A"', message: '"step 2"' } }] },
+    { type: "GENERIC", status: "DONE", content: '{"threadId":"thread-A","taskId":"task-t-2","status":"running"}' },
+  ];
+  withTranscript(
+    [
+      ...followUpOnSameThread,
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_task_status", args: { taskId: '"task-t-1"' } }] },
+      { type: "GENERIC", status: "DONE", content: '{"taskId":"task-t-1","childThreadId":"thread-A","status":"completed","workState":"result_available"}' },
+    ],
+    (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+    },
+  );
+  for (const delayedWake of [
+    'Delegated task "Step 1" [turn ended] in child thread thread-A (…-t-1):\nDelayed copy.',
+    'Delegated task "Step 1" [turn ended] in child thread thread-A (…-t-1). Use task_status with taskId task-t-1 to read the result.',
+  ]) {
+    withTranscript(
+      [...followUpOnSameThread, { type: "USER_INPUT", content: delayedWake }],
+      (tp) => {
+        expect(activeWakeups(tp), delayedWake).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+      },
+    );
+  }
+
+  // 4. Double-encoded URL path segment in t3-thread:// link matches wake prompt thread ID even with colliding suffixes.
+  const encodedLinkMatch = [
+    { type: "USER_INPUT", content: "start two tasks with same suffix" },
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "mcp_t3-code_delegate_task", args: { task: '"A"' } },
+        { name: "mcp_t3-code_delegate_task", args: { task: '"B"' } },
+      ],
+    },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: JSON.stringify({
+        taskId: "node:delegated-task:a-same",
+        link: "<t3-thread://v2/proj-1/thread%3Adelegated-task%3Acommand%253Amcp%253A1111%253Adelegate-task%253Aa-same>",
+        status: "running",
+      }),
+    },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: JSON.stringify({
+        taskId: "node:delegated-task:b-same",
+        link: "<t3-thread://v2/proj-1/thread%3Adelegated-task%3Acommand%253Amcp%253A2222%253Adelegate-task%253Ab-same>",
+        status: "running",
+      }),
+    },
+    {
+      type: "USER_INPUT",
+      content: 'Delegated task "A" [turn ended] in child thread thread:delegated-task:command%3Amcp%3A1111%3Adelegate-task%3Aa-same (…same):\nDone A.',
+    },
+    {
+      type: "USER_INPUT",
+      content: 'Delegated task "B" [turn ended] in child thread thread:delegated-task:command%3Amcp%3A2222%3Adelegate-task%3Ab-same (…same):\nDone B.',
+    },
+  ];
+  withTranscript(encodedLinkMatch, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  // 5. Prose-prefixed unparsed JSON with bare t3-thread:// link (no angle brackets) stops before closing quote.
+  const bareLinkProsePrefixed = [
+    { type: "USER_INPUT", content: "start bare-link delegate" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_delegate_task", args: { task: '"bare"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: 'Started:\n{"taskId":"d-bare-1","link":"t3-thread://v2/proj-1/thread-bare","status":"running"}',
+    },
+    { type: "USER_INPUT", content: 'Delegated task "Bare" [turn ended] in child thread thread-bare:\nDone.' },
+  ];
+  withTranscript(bareLinkProsePrefixed, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  // 6. Prose-prefixed JSON omitting top-level `status` with nested `previousTurn.status = "completed"` keeps working task active.
+  const nestedStatusNotTerminal = [
+    { type: "USER_INPUT", content: "check status" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_task_status", args: { taskId: '"d-nested"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: 'Result:\n{"taskId":"d-nested","workState":"working","previousTurn":{"status":"completed"}}',
+    },
+  ];
+  withTranscript(nestedStatusNotTerminal, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+});

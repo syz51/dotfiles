@@ -275,7 +275,7 @@ const TERMINAL_DELEGATE_STATUSES = new Set([
 ]);
 const ACTIVE_DELEGATE_WORK_STATES = new Set(["working", "waiting_for_children"]);
 const TERMINAL_DELEGATE_WORK_STATES = new Set(["result_available"]);
-const T3_THREAD_LINK_RE = /\bt3(?:-thread)?:\/\/[^\s<>()]+/i;
+const T3_THREAD_LINK_RE = /\bt3(?:-thread)?:\/\/[^\s<>()"'`,}\]]+/i;
 const FALLBACK_DELEGATE_KEY_RE = /^delegate-\d+$/;
 
 function scanLineJsonObjects(line, objects) {
@@ -399,16 +399,22 @@ function parseToolResultBody(body) {
 }
 
 function unwrapMcpResultObject(obj) {
-  if (!isPlainObject(obj)) return { isError: false, payload: null, text: "" };
-  if (obj.isError === true || Boolean(obj.error)) {
-    return { isError: true, payload: null, text: "" };
+  if (!isPlainObject(obj)) return { isError: false, mcpError: false, payload: null, text: "" };
+  if (obj.isError === true) {
+    return { isError: true, mcpError: true, payload: null, text: "" };
+  }
+  if (Boolean(obj.error)) {
+    return { isError: true, mcpError: false, payload: obj, text: JSON.stringify(obj) };
   }
   if (isPlainObject(obj.structuredContent)) {
     const sc = obj.structuredContent;
-    if (sc.isError === true || Boolean(sc.error)) {
-      return { isError: true, payload: null, text: "" };
+    if (sc.isError === true) {
+      return { isError: true, mcpError: true, payload: null, text: "" };
     }
-    return { isError: false, payload: sc, text: JSON.stringify(sc) };
+    if (Boolean(sc.error)) {
+      return { isError: true, mcpError: false, payload: sc, text: JSON.stringify(sc) };
+    }
+    return { isError: false, mcpError: false, payload: sc, text: JSON.stringify(sc) };
   }
   if (Array.isArray(obj.content)) {
     const joined = obj.content
@@ -419,19 +425,22 @@ function unwrapMcpResultObject(obj) {
     if (joined) {
       const inner = tryParseJsonObject(joined);
       if (inner) {
-        if (inner.isError === true || Boolean(inner.error)) {
-          return { isError: true, payload: null, text: "" };
+        if (inner.isError === true) {
+          return { isError: true, mcpError: true, payload: null, text: "" };
         }
-        return { isError: false, payload: inner, text: joined };
+        if (Boolean(inner.error)) {
+          return { isError: true, mcpError: false, payload: inner, text: joined };
+        }
+        return { isError: false, mcpError: false, payload: inner, text: joined };
       }
       if (AGY_ERROR_BODY_RE.test(joined) || JSON_ERROR_FIELD_RE.test(joined)) {
-        return { isError: true, payload: null, text: "" };
+        return { isError: true, mcpError: true, payload: null, text: "" };
       }
-      return { isError: false, payload: null, text: joined };
+      return { isError: false, mcpError: false, payload: null, text: joined };
     }
-    return { isError: false, payload: null, text: "" };
+    return { isError: false, mcpError: false, payload: null, text: "" };
   }
-  return { isError: false, payload: obj, text: JSON.stringify(obj) };
+  return { isError: false, mcpError: false, payload: obj, text: JSON.stringify(obj) };
 }
 
 function extractShellCommandOutput(rawBody) {
@@ -531,6 +540,23 @@ function safeDecodeUriComponent(val) {
   }
 }
 
+function canonicalThreadId(val) {
+  let cur = normalizeNonEmptyString(val);
+  for (let i = 0; i < 2; i += 1) {
+    const next = safeDecodeUriComponent(cur);
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+function threadIdsMatch(a, b) {
+  const left = normalizeNonEmptyString(a);
+  const right = normalizeNonEmptyString(b);
+  if (!left || !right) return false;
+  return left === right || canonicalThreadId(left) === canonicalThreadId(right);
+}
+
 function threadIdFromLink(link) {
   if (typeof link !== "string" || !link) return "";
   const match = T3_THREAD_LINK_RE.exec(link);
@@ -538,7 +564,7 @@ function threadIdFromLink(link) {
   const uri = match[0].replace(/[?#].*$/, "").replace(/\/+$/, "");
   const lastSlash = uri.lastIndexOf("/");
   if (lastSlash === -1) return "";
-  return uri.slice(lastSlash + 1).trim();
+  return safeDecodeUriComponent(uri.slice(lastSlash + 1).trim());
 }
 
 function unescapeJsonStringCapture(raw) {
@@ -604,12 +630,15 @@ function extractJsonStringField(payload, text, fieldName) {
   }
   if (typeof text !== "string" || !text || JSON_ERROR_FIELD_RE.test(text)) return "";
   const objs = extractJsonObjects(text);
-  for (let i = objs.length - 1; i >= 0; i -= 1) {
-    const unwrapped = unwrapMcpResultObject(objs[i]);
-    if (!unwrapped.isError && unwrapped.payload && typeof unwrapped.payload[fieldName] === "string") {
-      const value = unwrapped.payload[fieldName].trim();
-      if (value) return value;
+  if (objs.length > 0) {
+    for (let i = objs.length - 1; i >= 0; i -= 1) {
+      const unwrapped = unwrapMcpResultObject(objs[i]);
+      if (!unwrapped.isError && unwrapped.payload && typeof unwrapped.payload[fieldName] === "string") {
+        const value = unwrapped.payload[fieldName].trim();
+        if (value) return value;
+      }
     }
+    return "";
   }
   const re = new RegExp(`"${fieldName}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`);
   const match = re.exec(text);
@@ -659,11 +688,13 @@ function removeActiveDelegate(state, taskId, childThreadId = "") {
     if (removed) return true;
   }
   if (childThreadId) {
-    const targetDecoded = safeDecodeUriComponent(childThreadId);
     let removedAny = false;
     for (const id of [...state.activeDelegates]) {
+      // When an explicit taskId was given and not found, only remove fallback keys
+      // mapped to childThreadId so live follow-up tasks on the same thread stay intact.
+      if (taskId && !FALLBACK_DELEGATE_KEY_RE.test(id)) continue;
       const mapped = state.delegateThreads.get(id);
-      if (mapped && (mapped === childThreadId || safeDecodeUriComponent(mapped) === targetDecoded)) {
+      if (mapped && threadIdsMatch(mapped, childThreadId)) {
         state.activeDelegates.delete(id);
         state.delegateThreads.delete(id);
         removedAny = true;
@@ -674,14 +705,55 @@ function removeActiveDelegate(state, taskId, childThreadId = "") {
   return false;
 }
 
+function extractTerminalDelegateErrorPayload(resolved, body) {
+  if (resolved) {
+    if (resolved.mcpError || !isPlainObject(resolved.payload)) return null;
+    const status = extractJsonStringField(resolved.payload, "", "status").toLowerCase();
+    const workState = extractJsonStringField(resolved.payload, "", "workState").toLowerCase();
+    return isTerminalDelegateState(status, workState) ? resolved.payload : null;
+  }
+  if (typeof body !== "string" || !body) return null;
+  const objs = extractJsonObjects(body);
+  for (let i = objs.length - 1; i >= 0; i -= 1) {
+    const unwrapped = unwrapMcpResultObject(objs[i]);
+    if (unwrapped.mcpError || !isPlainObject(unwrapped.payload)) continue;
+    const status = extractJsonStringField(unwrapped.payload, "", "status").toLowerCase();
+    const workState = extractJsonStringField(unwrapped.payload, "", "workState").toLowerCase();
+    if (isTerminalDelegateState(status, workState)) return unwrapped.payload;
+  }
+  return null;
+}
+
 function applyT3WakeupTool(name, args, body, state, parsedResult = null, { stdinOpaque = false } = {}) {
   const baseName = t3ToolBaseName(name);
   if (!baseName) return false;
   const resolved = parsedResult ?? parseToolResultBody(body);
-  if (resolved?.isError) return true;
+  if (resolved?.isError) {
+    if (baseName === "task_status") {
+      const terminalPayload = extractTerminalDelegateErrorPayload(resolved, body);
+      if (terminalPayload) {
+        const taskId = normalizeNonEmptyString(terminalPayload.taskId)
+          || normalizeNonEmptyString(unquoteArg(args?.taskId));
+        const childThreadId = extractChildThreadId("", terminalPayload, args);
+        if (taskId) removeActiveDelegate(state, taskId, childThreadId);
+      }
+    }
+    return true;
+  }
   const payload = resolved?.payload ?? null;
   const text = resolved ? resolved.text : body;
-  if (!resolved && JSON_ERROR_FIELD_RE.test(text)) return true;
+  if (!resolved && JSON_ERROR_FIELD_RE.test(text)) {
+    if (baseName === "task_status") {
+      const terminalPayload = extractTerminalDelegateErrorPayload(null, text);
+      if (terminalPayload) {
+        const taskId = normalizeNonEmptyString(terminalPayload.taskId)
+          || normalizeNonEmptyString(unquoteArg(args?.taskId));
+        const childThreadId = extractChildThreadId("", terminalPayload, args);
+        if (taskId) removeActiveDelegate(state, taskId, childThreadId);
+      }
+    }
+    return true;
+  }
 
   if (baseName === "schedule_task") {
     const enabled = unquoteArg(args?.enabled);
@@ -1285,26 +1357,50 @@ function removeDelegateByMatch(state, { taskId = "", childThreadId = "", suffix 
       delegateThreads.delete(taskId);
       return;
     }
+    // Explicit taskId was not active: only clear matching fallback keys, never an unrelated live taskId.
+    if (childThreadId) {
+      let removedFallback = false;
+      for (const id of [...activeDelegates]) {
+        if (!FALLBACK_DELEGATE_KEY_RE.test(id)) continue;
+        const mapped = delegateThreads.get(id);
+        if (mapped && threadIdsMatch(mapped, childThreadId)) {
+          activeDelegates.delete(id);
+          delegateThreads.delete(id);
+          removedFallback = true;
+        }
+      }
+      if (removedFallback) return;
+    }
+    if (activeDelegates.size === 1) {
+      const [only] = activeDelegates;
+      if (FALLBACK_DELEGATE_KEY_RE.test(only)) {
+        activeDelegates.delete(only);
+        delegateThreads.delete(only);
+      }
+    }
+    return;
   }
 
   if (childThreadId) {
-    const targetDecoded = safeDecodeUriComponent(childThreadId);
     const matchingByThread = [];
     for (const id of activeDelegates) {
       const mapped = delegateThreads.get(id);
-      if (mapped && (mapped === childThreadId || safeDecodeUriComponent(mapped) === targetDecoded)) {
+      if (mapped && threadIdsMatch(mapped, childThreadId)) {
         matchingByThread.push(id);
       }
     }
     if (matchingByThread.length > 0) {
-      const narrowed = suffix
-        ? matchingByThread.filter((id) => id.endsWith(suffix))
-        : [];
-      const toRemove = narrowed.length > 0 ? narrowed : matchingByThread;
-      for (const id of toRemove) {
-        activeDelegates.delete(id);
-        delegateThreads.delete(id);
+      const toRemove = suffix
+        ? matchingByThread.filter((id) => id.endsWith(suffix) || FALLBACK_DELEGATE_KEY_RE.test(id))
+        : matchingByThread;
+      if (toRemove.length > 0) {
+        for (const id of toRemove) {
+          activeDelegates.delete(id);
+          delegateThreads.delete(id);
+        }
+        return;
       }
+      // Every active task on this thread has an explicit ID contradicting the suffix; do not drop them.
       return;
     }
   }
