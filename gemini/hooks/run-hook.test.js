@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   extractAskUserInput,
+  extractCallMcpServerName,
   extractLastAssistantMessage,
   extractMcpPrCreateInput,
   extractMcpPrMergeInput,
@@ -790,8 +791,8 @@ describe("Antigravity hook adapter", () => {
     expect(cmdGuards).toBeDefined();
     expect(cmdGuards.hooks.some((h) => h.command.includes("guard-asks"))).toBe(true);
 
-    const mcpAskGuard = hooksJson["board-integration"].PreToolUse.find((g) =>
-      g.hooks.some((h) => h.command.includes("guard-asks")),
+    const mcpAskGuard = hooksJson["command-guards"].PreToolUse.find((g) =>
+      g.matcher.includes("call_mcp_tool") && g.hooks.some((h) => h.command.includes("guard-asks")),
     );
     expect(mcpAskGuard).toBeDefined();
     const re = new RegExp(`^(?:${mcpAskGuard.matcher})$`);
@@ -1653,18 +1654,54 @@ describe("Antigravity hook adapter", () => {
     ).toBeNull();
   });
 
-  test("gemini/hooks.json wires mcp_t3-code_pull_request_merge and mcp_t3-code_pull_request_create (including call_mcp_tool and mcp_t3-code_tool_call)", () => {
+  test("gemini/hooks.json consolidates call_mcp_tool PreToolUse guards into one run-hook.js entry and keeps PostToolUse auto-merge + board-hook.sh", () => {
     const hooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "hooks.json"), "utf8"));
-    const mcpMerge = hooksJson["command-guards"].PreToolUse.find((g) => g.matcher.includes("mcp_t3-code_pull_request_merge"));
-    expect(mcpMerge).toBeDefined();
-    const mergeRe = new RegExp(`^(?:${mcpMerge.matcher})$`);
-    expect(mergeRe.test("mcp_t3-code_pull_request_merge")).toBe(true);
-    expect(mergeRe.test("mcp_t3-code_tool_call")).toBe(true);
-    expect(mergeRe.test("call_mcp_tool")).toBe(true);
-    expect(mergeRe.test("mcp_t3-code_pull_request_read")).toBe(false);
-    expect(mergeRe.test("read_file")).toBe(false);
-    expect(mcpMerge.hooks.some((h) => h.command.includes("guard-pr-merge") && h.timeout >= 45)).toBe(true);
 
+    // Exactly one PreToolUse run-hook.js entry across all hook groups matches call_mcp_tool.
+    const preRunHookMcpEntries = Object.values(hooksJson).flatMap((group) =>
+      (group.PreToolUse ?? []).filter((entry) => {
+        const re = entry.matcher === "*" ? /^.*$/ : new RegExp(`^(?:${entry.matcher})$`);
+        return re.test("call_mcp_tool") && (entry.hooks ?? []).some((h) => h.command.includes("run-hook.js"));
+      }),
+    );
+    expect(preRunHookMcpEntries).toHaveLength(1);
+
+    const mcpPre = preRunHookMcpEntries[0];
+    const preRe = new RegExp(`^(?:${mcpPre.matcher})$`);
+    for (const tool of [
+      "call_mcp_tool",
+      "mcp_t3-code_pull_request_merge",
+      "mcp_t3-code_tool_call",
+      "mcp_t3-code_delegate_task",
+      "mcp_t3-code_t3_thread_launch",
+      "mcp_t3-code_create_threads",
+      "mcp_board_ask_user",
+    ]) {
+      expect(preRe.test(tool), tool).toBe(true);
+    }
+    for (const nonTool of ["mcp_t3-code_pull_request_read", "mcp_t3-code_t3_thread_read", "read_file", "run_command"]) {
+      expect(preRe.test(nonTool), nonTool).toBe(false);
+    }
+    expect(
+      mcpPre.hooks.some(
+        (h) =>
+          h.command.includes("run-hook.js") &&
+          h.command.includes("pre-tool-use guard-pr-merge,board-launch,guard-asks") &&
+          h.timeout >= 45,
+      ),
+    ).toBe(true);
+
+    // board-integration PreToolUse keeps run_command board-hook.sh and has no duplicate call_mcp_tool run-hook.js entries.
+    expect(
+      hooksJson["board-integration"].PreToolUse.some((g) => g.hooks.some((h) => h.command.includes("run-hook.js"))),
+    ).toBe(false);
+    expect(
+      hooksJson["board-integration"].PreToolUse.some(
+        (g) => g.matcher === "run_command" && g.hooks.some((h) => h.command.includes("board-hook.sh")),
+      ),
+    ).toBe(true);
+
+    // PostToolUse keeps auto-merge on call_mcp_tool / pull_request_create / tool_call and board-hook.sh on *.
     const mcpCreate = hooksJson["command-guards"].PostToolUse.find((g) => g.matcher.includes("mcp_t3-code_pull_request_create"));
     expect(mcpCreate).toBeDefined();
     const createRe = new RegExp(`^(?:${mcpCreate.matcher})$`);
@@ -1674,26 +1711,286 @@ describe("Antigravity hook adapter", () => {
     expect(createRe.test("mcp_t3-code_pull_request_read")).toBe(false);
     expect(createRe.test("read_file")).toBe(false);
     expect(mcpCreate.hooks.some((h) => h.command.includes("auto-merge") && h.timeout >= 60)).toBe(true);
-  });
 
-  test("gemini/hooks.json wires board-integration T3 launch PreToolUse hook on call_mcp_tool and eager mcp_t3-code_* tools", () => {
-    const hooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "hooks.json"), "utf8"));
-    const launchGroup = hooksJson["board-integration"].PreToolUse.find((g) =>
-      g.matcher.includes("t3_thread_launch"),
-    );
-    expect(launchGroup).toBeDefined();
-    const re = new RegExp(`^(?:${launchGroup.matcher})$`);
-    expect(re.test("call_mcp_tool")).toBe(true);
-    expect(re.test("mcp_t3-code_delegate_task")).toBe(true);
-    expect(re.test("mcp_t3-code_t3_thread_launch")).toBe(true);
-    expect(re.test("mcp_t3-code_create_threads")).toBe(true);
-    expect(re.test("mcp_t3-code_t3_thread_read")).toBe(false);
-    expect(re.test("read_file")).toBe(false);
     expect(
-      launchGroup.hooks.some(
-        (h) => h.command.includes("run-hook.js") && h.command.includes("pre-tool-use board-launch") && h.timeout >= 10,
+      hooksJson["board-integration"].PostToolUse.some(
+        (g) => g.matcher === "*" && g.hooks.some((h) => h.command.includes("board-hook.sh")),
       ),
     ).toBe(true);
+  });
+
+  test("PreToolUse consolidated MCP guards fast-exit on unrelated servers, fail closed on malformed envelopes, and isolate guard errors (dotfiles-1037)", () => {
+    const combined = "guard-pr-merge,board-launch,guard-asks";
+    const HEAD = "abc123";
+    const ok = (value) => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" });
+    const makeGh = ({ isDraft = false, calls = [] } = {}) => (_dir, args) => {
+      calls.push(args);
+      if (args[0] === "pr" && args[1] === "view") {
+        return ok({
+          number: 12,
+          url: "https://github.com/syz51/dotfiles/pull/12",
+          state: "OPEN",
+          isDraft,
+          mergeStateStatus: "CLEAN",
+          baseRefName: "main",
+          headRefOid: HEAD,
+          statusCheckRollup: [{ __typename: "CheckRun", workflowName: "Checks", name: "Portable tests", status: "COMPLETED", conclusion: "SUCCESS" }],
+        });
+      }
+      const path = args[3];
+      if (path === "graphql") return ok({ data: { repository: { head: { oid: HEAD }, workflows: null, baseWorkflows: null, circleci: null } } });
+      if (path.includes("/rules/branches/")) return ok([]);
+      if (path.includes("/branches/")) return ok({ protection: { enabled: false } });
+      if (path.includes("/actions/workflows")) return ok({ total_count: 0, workflows: [] });
+      throw new Error(`unexpected gh call: ${args.join(" ")}`);
+    };
+
+    // 1. extractCallMcpServerName only returns trimmed non-empty strings for valid call_mcp_tool envelopes
+    expect(
+      extractCallMcpServerName({
+        toolCall: { name: "call_mcp_tool", args: { ServerName: "desktop", ToolName: "snapshot", Arguments: {} } },
+      }),
+    ).toBe("desktop");
+    expect(
+      extractCallMcpServerName({
+        toolCall: { name: "call_mcp_tool", args: JSON.stringify({ serverName: "  desktop  ", toolName: "snapshot" }) },
+      }),
+    ).toBe("desktop");
+    for (const invalid of [
+      null,
+      {},
+      { toolCall: { name: "mcp_t3-code_tool_call", args: { name: "pull_request_merge" } } },
+      { toolCall: { name: "mcp_board_ask_user", args: { question: "hi" } } },
+      { toolCall: { name: "call_mcp_tool", args: "{not valid json" } },
+      { toolCall: { name: "call_mcp_tool", args: "[]" } },
+      { toolCall: { name: "call_mcp_tool", args: "null" } },
+      { toolCall: { name: "call_mcp_tool", args: null } },
+      { toolCall: { name: "call_mcp_tool", args: [] } },
+      { toolCall: { name: "call_mcp_tool", args: {} } },
+      { toolCall: { name: "call_mcp_tool", args: { ServerName: "" } } },
+      { toolCall: { name: "call_mcp_tool", args: { ServerName: "   " } } },
+      { toolCall: { name: "call_mcp_tool", args: { ServerName: 123 } } },
+      { toolCall: { name: "call_mcp_tool", args: { ServerName: "", serverName: "desktop" } } },
+    ]) {
+      expect(extractCallMcpServerName(invalid), JSON.stringify(invalid)).toBeNull();
+    }
+
+    // 2. Unrelated MCP servers (object and JSON-string envelopes) early-exit without invoking gh or boardHook
+    const fastCalls = [];
+    for (const args of [
+      { ServerName: "desktop", ToolName: "snapshot", Arguments: {} },
+      JSON.stringify({ serverName: "desktop", toolName: "screenshot", arguments: {} }),
+    ]) {
+      expect(
+        runAdaptedHook(
+          "pre-tool-use",
+          combined,
+          { cwd: "/repo", toolCall: { id: "fast", name: "call_mcp_tool", args } },
+          {
+            runners: {
+              gh: makeGh({ calls: fastCalls }),
+              boardHook: () => {
+                fastCalls.push("boardHook");
+                return { decision: "deny", reason: "should not run" };
+              },
+            },
+          },
+        ),
+      ).toEqual({ decision: "allow" });
+      expect(
+        runAdaptedHook(
+          "post-tool-use",
+          "auto-merge",
+          { cwd: "/repo", toolCall: { id: "fast-post", name: "call_mcp_tool", args } },
+          { runners: { gh: makeGh({ calls: fastCalls }) } },
+        ),
+      ).toEqual({});
+    }
+    expect(fastCalls).toEqual([]);
+
+    // 3. Malformed call_mcp_tool envelopes, missing/empty ServerName, and malformed nested proxies fail closed
+    for (const toolCall of [
+      { id: "m1", name: "call_mcp_tool", args: "{not json" },
+      { id: "m2", name: "call_mcp_tool", args: "[]" },
+      { id: "m3", name: "call_mcp_tool", args: null },
+      { id: "m4", name: "call_mcp_tool", args: {} },
+      { id: "m5", name: "call_mcp_tool", args: { ServerName: "" } },
+      { id: "m6", name: "call_mcp_tool", args: { ServerName: "   " } },
+      { id: "m7", name: "call_mcp_tool", args: { ServerName: "", serverName: "desktop" } },
+      { id: "m8", name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName: "" } },
+      { id: "m9", name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName: "tool_call", Arguments: "{bad" } },
+      { id: "m10", name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "pull_request_merge", arguments: "{bad" } } },
+      { id: "m11", name: "mcp_t3-code_tool_call", args: { name: "pull_request_merge", arguments: "{bad" } },
+    ]) {
+      const denied = runAdaptedHook("pre-tool-use", combined, { cwd: "/repo", toolCall });
+      expect(denied.decision, toolCall.id).toBe("deny");
+      expect(denied.reason, toolCall.id).toContain("guard-pr-merge");
+    }
+
+    // 4. Combined hook preserves allow/deny for guard-pr-merge (direct + nested tool_call), board-launch, and guard-asks
+    expect(
+      runAdaptedHook(
+        "pre-tool-use",
+        combined,
+        {
+          cwd: "/repo",
+          toolCall: {
+            id: "ok-merge",
+            name: "call_mcp_tool",
+            args: { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "pull_request_merge", arguments: { number: 12, expectedHeadSha: HEAD } } },
+          },
+        },
+        { runners: { gh: makeGh() } },
+      ),
+    ).toEqual({ decision: "allow" });
+
+    const draftNested = runAdaptedHook(
+      "pre-tool-use",
+      combined,
+      {
+        cwd: "/repo",
+        toolCall: {
+          id: "deny-merge",
+          name: "call_mcp_tool",
+          args: { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "pull_request_merge", arguments: { number: 12, expectedHeadSha: HEAD } } },
+        },
+      },
+      { runners: { gh: makeGh({ isDraft: true }) } },
+    );
+    expect(draftNested.decision).toBe("deny");
+    expect(draftNested.reason).toContain("is a draft");
+
+    const launchDenied = runAdaptedHook(
+      "pre-tool-use",
+      combined,
+      {
+        cwd: "/repo",
+        toolCall: {
+          id: "deny-launch",
+          name: "call_mcp_tool",
+          args: { ServerName: "t3-code", ToolName: "t3_thread_launch", Arguments: { title: "Child" } },
+        },
+      },
+      { runners: { boardHook: () => ({ decision: "deny", reason: "device limit reached" }) } },
+    );
+    expect(launchDenied).toEqual({ decision: "deny", reason: "device limit reached" });
+
+    const askDenied = runAdaptedHook("pre-tool-use", combined, {
+      cwd: "/repo",
+      toolCall: {
+        id: "deny-ask",
+        name: "call_mcp_tool",
+        args: { ServerName: "board", ToolName: "ask_user", Arguments: { kind: "decision", question: "Pick A?" } },
+      },
+    });
+    expect(askDenied.decision).toBe("deny");
+    expect(askDenied.reason).toContain("guard-asks");
+
+    expect(
+      runAdaptedHook("pre-tool-use", combined, {
+        cwd: "/repo",
+        toolCall: {
+          id: "allow-ask",
+          name: "call_mcp_tool",
+          args: { ServerName: "board", ToolName: "ask_user", Arguments: { kind: "decision", question: "Reason: design\nPick A?" } },
+        },
+      }),
+    ).toEqual({ decision: "allow" });
+
+    // 5. Guard isolation: throwing board-launch fails open and never prevents guard-pr-merge from failing closed
+    expect(
+      runAdaptedHook(
+        "pre-tool-use",
+        "board-launch,guard-pr-merge,guard-asks",
+        {
+          cwd: "/repo",
+          toolCall: { id: "iso-launch", name: "mcp_t3-code_delegate_task", args: { task: "Work" } },
+        },
+        {
+          runners: {
+            boardHook: () => {
+              throw new Error("simulated board-launch error");
+            },
+          },
+        },
+      ),
+    ).toEqual({ decision: "allow" });
+
+    const isoFailClosed = runAdaptedHook(
+      "pre-tool-use",
+      "board-launch,guard-pr-merge,guard-asks",
+      {
+        cwd: "/repo",
+        toolCall: { id: "iso-merge", name: "call_mcp_tool", args: { ServerName: "" } },
+      },
+      {
+        runners: {
+          boardHook: () => {
+            throw new Error("simulated board-launch error");
+          },
+        },
+      },
+    );
+    expect(isoFailClosed.decision).toBe("deny");
+    expect(isoFailClosed.reason).toContain("guard-pr-merge");
+
+    // 6. CLI subprocess: consolidated spec fails closed on empty/malformed stdin & malformed envelopes, allows desktop
+    const script = join(import.meta.dir, "run-hook.js");
+    for (const badStdin of ["", "{ bad json", "null", "[]"]) {
+      const res = spawnSync(process.execPath, [script, "pre-tool-use", combined], {
+        input: badStdin,
+        encoding: "utf8",
+      });
+      expect(res.status).toBe(0);
+      const parsed = JSON.parse(res.stdout);
+      expect(parsed.decision, badStdin).toBe("deny");
+      expect(parsed.reason, badStdin).toContain("Blocked by the guard-pr-merge hook");
+    }
+
+    const cliDesktop = spawnSync(process.execPath, [script, "pre-tool-use", combined], {
+      input: JSON.stringify({
+        cwd: "/tmp",
+        toolCall: { id: "cli-d1", name: "call_mcp_tool", args: { ServerName: "desktop", ToolName: "snapshot", Arguments: {} } },
+      }),
+      encoding: "utf8",
+    });
+    expect(cliDesktop.status).toBe(0);
+    expect(JSON.parse(cliDesktop.stdout)).toEqual({ decision: "allow" });
+
+    // 7. Lazy-load proof: unrelated call_mcp_tool (Pre + Post), non-ask board call_mcp_tool, and non-gh PostToolUse
+    // load zero claude/hooks/*.js modules in a fresh Bun VM.
+    const probe = spawnSync(
+      process.execPath,
+      [
+        "-e",
+        `
+          import { runAdaptedHook } from ${JSON.stringify(script)};
+          const calls = [
+            ["pre-tool-use", "guard-pr-merge,board-launch,guard-asks", { cwd: "/tmp", toolCall: { name: "call_mcp_tool", args: { ServerName: "desktop", ToolName: "snapshot", Arguments: {} } } }],
+            ["pre-tool-use", "guard-pr-merge,board-launch,guard-asks", { cwd: "/tmp", toolCall: { name: "call_mcp_tool", args: JSON.stringify({ serverName: "desktop", toolName: "click", arguments: {} }) } }],
+            ["pre-tool-use", "guard-pr-merge,board-launch,guard-asks", { cwd: "/tmp", toolCall: { name: "call_mcp_tool", args: { ServerName: "board", ToolName: "task_list", Arguments: {} } } }],
+            ["post-tool-use", "auto-merge", { cwd: "/tmp", toolCall: { name: "call_mcp_tool", args: { ServerName: "desktop", ToolName: "snapshot", Arguments: {} } } }],
+            ["post-tool-use", "auto-merge", { cwd: "/tmp", toolCall: { name: "call_mcp_tool", args: { ServerName: "board", ToolName: "task_show", Arguments: {} } } }],
+            ["post-tool-use", "auto-merge", { cwd: "/tmp", toolCall: { name: "run_command", args: { CommandLine: "ls -la" } } }],
+          ];
+          const results = calls.map(([ev, spec, input]) => runAdaptedHook(ev, spec, input));
+          const loaded = Object.keys(require.cache).filter((k) => k.includes("/claude/hooks/"));
+          process.stdout.write(JSON.stringify({ results, loaded }));
+        `,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(probe.status, probe.stderr).toBe(0);
+    const { results, loaded } = JSON.parse(probe.stdout);
+    expect(results).toEqual([
+      { decision: "allow" },
+      { decision: "allow" },
+      { decision: "allow" },
+      {},
+      {},
+      {},
+    ]);
+    expect(loaded).toEqual([]);
   });
 
   test("PreToolUse board-launch normalizes lazy call_mcp_tool and eager T3 launch payloads and skips non-launch calls", () => {

@@ -16,41 +16,22 @@
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import {
-  pullRequestUrls,
-  report as autoMergeReport,
-  reportMcpCreate as autoMergeMcpReport,
-} from "../../claude/hooks/auto-merge.js";
-import {
-  askViolation,
-  findBoardAskViolation,
-  loadAskPolicy,
-} from "../../claude/hooks/guard-asks.js";
-import {
-  classifyFileTool,
-  extractFilePathArg,
-  findFileWriteViolation,
-} from "../../claude/hooks/guard-file-writes.js";
-import { findViolation as findGitPushViolation } from "../../claude/hooks/guard-git-push.js";
-import { findMainCheckoutViolation } from "../../claude/hooks/guard-main-checkout.js";
-import {
-  findMcpMergeViolation,
-  findMergeViolation,
-  resolveMcpToolInput,
-  runGh,
-} from "../../claude/hooks/guard-pr-merge.js";
-import { findRuntimeViolation } from "../../claude/hooks/guard-runtimes.js";
-import {
-  expands,
-  ghSubcommands,
-  gitGlobalOptions,
-  parseScript,
-  visitCommands,
-} from "../../claude/hooks/shell.js";
 
 const HOOKS_DIR = resolve(dirname(import.meta.path), "..", "..", "claude", "hooks");
+const requireHook = createRequire(import.meta.url);
+const loadedHookModules = new Map();
+
+function loadHookModule(name) {
+  let mod = loadedHookModules.get(name);
+  if (!mod) {
+    mod = requireHook(`../../claude/hooks/${name}.js`);
+    loadedHookModules.set(name, mod);
+  }
+  return mod;
+}
 
 function runGitStrict(dir, args) {
   const result = spawnSync("git", ["-C", dir, ...args], {
@@ -156,10 +137,12 @@ const PREFIX_KEYWORDS = new Set([
 const SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
 
 function isValidLiteralValue(val) {
+  const { expands } = loadHookModule("shell");
   return typeof val === "string" && val.length > 0 && !val.startsWith("-") && !expands(val) && !GLOB.test(val);
 }
 
 function parseCreate(args, initialRepo) {
+  const { expands } = loadHookModule("shell");
   const parsed = {
     repoSeen: initialRepo !== undefined,
     repo: initialRepo,
@@ -233,6 +216,7 @@ function parseCreate(args, initialRepo) {
 function detectEnvOverrides(source, depth = 0) {
   const flags = { setsRepo: false, setsHost: false, setsGitDir: false };
   if (depth > 8 || !source) return flags;
+  const { parseScript } = loadHookModule("shell");
   const record = (name) => {
     if (name === "GH_REPO") flags.setsRepo = true;
     else if (name === "GH_HOST") flags.setsHost = true;
@@ -343,6 +327,7 @@ function detectEnvOverrides(source, depth = 0) {
 }
 
 function switchesBranch(words, dir) {
+  const { ghSubcommands, gitGlobalOptions } = loadHookModule("shell");
   const name = basename(words[0]).toLowerCase();
   if (name === "git") {
     const { dir: gitDir, index } = gitGlobalOptions(words, dir);
@@ -380,6 +365,7 @@ function switchesBranch(words, dir) {
  */
 export function extractPrCreateTargets(command, cwd) {
   if (!command || !/gh/i.test(normalizeForPrefilter(command))) return [];
+  const { ghSubcommands, visitCommands } = loadHookModule("shell");
   const envOverrides = detectEnvOverrides(command);
   if (envOverrides.setsHost) return [];
 
@@ -446,9 +432,11 @@ export function extractPrCreateTargets(command, cwd) {
  * Antigravity PostToolUse does not pass command stdout; resolve each created PR's URL via
  * `gh pr view` in the command's target directory/repo/head (skipping unknown targets).
  */
-export function resolveCreatedPrStdout(command, cwd, ghRunner = runGh) {
+export function resolveCreatedPrStdout(command, cwd, ghRunner) {
   const targets = extractPrCreateTargets(command, cwd);
   if (targets.length === 0) return "";
+  const run = ghRunner ?? loadHookModule("guard-pr-merge").runGh;
+  const { pullRequestUrls } = loadHookModule("auto-merge");
   const urls = new Set();
   for (const target of targets) {
     const args = [
@@ -463,7 +451,7 @@ export function resolveCreatedPrStdout(command, cwd, ghRunner = runGh) {
     ];
     let res;
     try {
-      res = ghRunner(target.dir ?? cwd, args, 5000);
+      res = run(target.dir ?? cwd, args, 5000);
     } catch {
       continue;
     }
@@ -634,6 +622,7 @@ function normalizeForPrefilter(command) {
 const DIRECT_ASK_TOOLS = new Set(["mcp_board_ask_user", "mcp__board__ask_user", "ask_user"]);
 const DIRECT_PR_MERGE_TOOLS = new Set(["mcp_t3-code_pull_request_merge", "mcp__t3-code__pull_request_merge"]);
 const DIRECT_PR_CREATE_TOOLS = new Set(["mcp_t3-code_pull_request_create", "mcp__t3-code__pull_request_create"]);
+const T3_PROXY_TOOLS = new Set(["mcp_t3-code_tool_call", "mcp__t3-code__tool_call"]);
 const BOARD_LAUNCH_TOOLS = new Set(["delegate_task", "t3_thread_launch", "create_threads"]);
 const DIRECT_BOARD_LAUNCH_TOOLS = new Map([
   ["mcp_t3-code_delegate_task", "delegate_task"],
@@ -644,25 +633,84 @@ const DIRECT_BOARD_LAUNCH_TOOLS = new Map([
   ["mcp__t3-code__create_threads", "create_threads"],
 ]);
 
-function unwrapMcpArgs(rawArgs) {
-  if (rawArgs === undefined) return {};
+const PRE_MCP_SERVERS = {
+  "guard-pr-merge": "t3-code",
+  "board-launch": "t3-code",
+  "guard-asks": "board",
+};
+const POST_MCP_SERVERS = {
+  "auto-merge": "t3-code",
+};
+
+function parseMcpEnvelopeObject(rawArgs) {
   if (typeof rawArgs === "string") {
     try {
       const parsed = JSON.parse(rawArgs);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
     } catch {
-      return {};
+      return null;
     }
-    return {};
+    return null;
   }
   if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) return rawArgs;
-  return {};
+  return null;
+}
+
+function unwrapMcpArgs(rawArgs) {
+  if (rawArgs === undefined) return {};
+  return parseMcpEnvelopeObject(rawArgs) ?? {};
+}
+
+/**
+ * Extracts the trimmed non-empty MCP server name from a valid `call_mcp_tool` payload.
+ * Returns `null` for non-`call_mcp_tool` calls, malformed envelopes, or missing/empty
+ * `ServerName`/`serverName` so fail-closed guards are never bypassed on malformed inputs.
+ */
+export function extractCallMcpServerName(agyInput) {
+  if (!agyInput || typeof agyInput !== "object" || Array.isArray(agyInput)) return null;
+  if (agyInput.toolCall?.name !== "call_mcp_tool") return null;
+  const envelope = parseMcpEnvelopeObject(agyInput.toolCall?.args);
+  if (envelope === null) return null;
+  const rawServer = envelope.ServerName !== undefined ? envelope.ServerName : envelope.serverName;
+  if (typeof rawServer !== "string" || rawServer.trim() === "") return null;
+  return rawServer.trim();
+}
+
+function canEarlyExitCallMcpTool(event, hookNames, agyInput) {
+  const serverMap = event === "pre-tool-use" ? PRE_MCP_SERVERS : event === "post-tool-use" ? POST_MCP_SERVERS : null;
+  if (!serverMap || hookNames.length === 0) return false;
+  if (!hookNames.every((name) => Object.hasOwn(serverMap, name))) return false;
+  const serverName = extractCallMcpServerName(agyInput);
+  if (serverName === null) return false;
+  return hookNames.every((name) => serverMap[name] !== serverName);
+}
+
+function isPotentialT3McpTarget(agyInput, targetTool, directTools, { failClosed = false } = {}) {
+  const toolName = agyInput?.toolCall?.name ?? "";
+  if (typeof toolName !== "string" || !toolName) return false;
+  if (toolName === "call_mcp_tool") {
+    const envelope = parseMcpEnvelopeObject(agyInput?.toolCall?.args);
+    if (envelope === null) return failClosed;
+    const rawServer = envelope.ServerName !== undefined ? envelope.ServerName : envelope.serverName;
+    if (typeof rawServer !== "string" || rawServer.trim() === "") return failClosed;
+    if (rawServer.trim() !== "t3-code") return false;
+    const rawTool = envelope.ToolName !== undefined ? envelope.ToolName : envelope.toolName;
+    if (typeof rawTool !== "string" || rawTool.trim() === "") return failClosed;
+    const mcpToolName = rawTool.trim();
+    return (
+      mcpToolName === "tool_call" ||
+      T3_PROXY_TOOLS.has(mcpToolName) ||
+      mcpToolName === targetTool ||
+      directTools.has(mcpToolName)
+    );
+  }
+  return T3_PROXY_TOOLS.has(toolName) || directTools.has(toolName);
 }
 
 function extractMcpToolInput(agyInput, server, tool, directTools, { onMalformed = "skip" } = {}) {
   const toolName = agyInput?.toolCall?.name ?? "";
   const args = agyInput?.toolCall?.args;
-  return resolveMcpToolInput(toolName, args, server, tool, directTools, { onMalformed });
+  return loadHookModule("guard-pr-merge").resolveMcpToolInput(toolName, args, server, tool, directTools, { onMalformed });
 }
 
 /**
@@ -672,7 +720,25 @@ function extractMcpToolInput(agyInput, server, tool, directTools, { onMalformed 
  * `mcp_board_ask_user`), or `null` when the tool call is not an MCP `ask_user` call.
  */
 export function extractAskUserInput(agyInput) {
-  return extractMcpToolInput(agyInput, "board", "ask_user", DIRECT_ASK_TOOLS, { onMalformed: "empty" });
+  const toolName = agyInput?.toolCall?.name ?? "";
+  if (typeof toolName !== "string" || !toolName) return null;
+  const rawArgs = agyInput?.toolCall?.args;
+  if (toolName === "call_mcp_tool") {
+    const envelope = parseMcpEnvelopeObject(rawArgs);
+    if (envelope === null) return null;
+    const rawServer = envelope.ServerName !== undefined ? envelope.ServerName : envelope.serverName;
+    if (typeof rawServer !== "string" || rawServer.trim() !== "board") return null;
+    const rawTool = envelope.ToolName !== undefined ? envelope.ToolName : envelope.toolName;
+    if (typeof rawTool !== "string" || rawTool.trim() === "") return null;
+    const mcpToolName = rawTool.trim();
+    if (mcpToolName !== "ask_user" && !DIRECT_ASK_TOOLS.has(mcpToolName)) return null;
+    const innerRaw = envelope.Arguments !== undefined ? envelope.Arguments : envelope.arguments;
+    return unwrapMcpArgs(innerRaw);
+  }
+  if (DIRECT_ASK_TOOLS.has(toolName)) {
+    return unwrapMcpArgs(rawArgs);
+  }
+  return null;
 }
 
 /**
@@ -683,6 +749,9 @@ export function extractAskUserInput(agyInput) {
  * guard refuses it.
  */
 export function extractMcpPrMergeInput(agyInput) {
+  if (!isPotentialT3McpTarget(agyInput, "pull_request_merge", DIRECT_PR_MERGE_TOOLS, { failClosed: true })) {
+    return null;
+  }
   return extractMcpToolInput(agyInput, "t3-code", "pull_request_merge", DIRECT_PR_MERGE_TOOLS, {
     onMalformed: "fail-closed",
   });
@@ -695,6 +764,9 @@ export function extractMcpPrMergeInput(agyInput) {
  * malformed arguments.
  */
 export function extractMcpPrCreateInput(agyInput) {
+  if (!isPotentialT3McpTarget(agyInput, "pull_request_create", DIRECT_PR_CREATE_TOOLS, { failClosed: false })) {
+    return null;
+  }
   return extractMcpToolInput(agyInput, "t3-code", "pull_request_create", DIRECT_PR_CREATE_TOOLS, {
     onMalformed: "skip",
   });
@@ -764,6 +836,7 @@ export function translateInput(event, hookName, agyInput, { runners = {} } = {})
     }
     if (hookName === "guard-file-writes") {
       const toolName = agyInput?.toolCall?.name ?? "";
+      const { classifyFileTool, extractFilePathArg } = loadHookModule("guard-file-writes");
       const op = classifyFileTool(toolName);
       if (!op) return null;
       const filePath = extractFilePathArg(agyInput?.toolCall?.args);
@@ -791,7 +864,7 @@ export function translateInput(event, hookName, agyInput, { runners = {} } = {})
     const command = extractCommand(agyInput);
     const stdout =
       hookName === "auto-merge" && !agyInput?.error && command
-        ? resolveCreatedPrStdout(command, cwd, runners.gh ?? runGh)
+        ? resolveCreatedPrStdout(command, cwd, runners.gh)
         : "";
     return {
       cwd,
@@ -855,18 +928,21 @@ function runInProcessPreToolUse(hookName, command, cwd, runners = {}, agyInput =
   const unquoted = normalizeForPrefilter(command);
   if (hookName === "guard-git-push") {
     if (/\bgit\b/i.test(unquoted) && /\bpush\b|alias\./i.test(unquoted)) {
+      const { findViolation: findGitPushViolation } = loadHookModule("guard-git-push");
       const violation = findGitPushViolation(command, cwd, runners.gitStrict ?? runGitStrict);
       if (violation) return { decision: "deny", reason: `Blocked by the guard-git-push hook: ${violation}` };
     }
     return { decision: "allow" };
   }
   if (hookName === "guard-runtimes") {
+    const { findRuntimeViolation } = loadHookModule("guard-runtimes");
     const violation = findRuntimeViolation(command, cwd);
     if (violation) return { decision: "deny", reason: `Blocked by the guard-runtimes hook: ${violation}` };
     return { decision: "allow" };
   }
   if (hookName === "guard-main-checkout") {
     if (/\b(?:git|gh|xargs)\b/i.test(unquoted)) {
+      const { findMainCheckoutViolation } = loadHookModule("guard-main-checkout");
       const effectiveEnv = runners.env ?? process.env;
       const worktreeOptions = {
         callerThreadId:
@@ -910,10 +986,12 @@ function runInProcessGuardPrMerge(agyInput, command, cwd, runners = {}) {
   try {
     const mcpMergeInput = extractMcpPrMergeInput(agyInput);
     if (mcpMergeInput !== null) {
+      const { findMcpMergeViolation, runGh } = loadHookModule("guard-pr-merge");
       violation = findMcpMergeViolation(mcpMergeInput, cwd, runners.gh ?? runGh);
     } else if (command && isShellTool(agyInput)) {
       const unquoted = normalizeForPrefilter(command);
       if (/merge|gh|[$`*?[{]/i.test(unquoted)) {
+        const { findMergeViolation, runGh } = loadHookModule("guard-pr-merge");
         violation = findMergeViolation(command, cwd, runners.gh ?? runGh);
       }
     }
@@ -928,12 +1006,14 @@ function runInProcessGuardAsks(agyInput, command, cwd, runners = {}) {
   const toolName = agyInput?.toolCall?.name ?? "";
   if (toolName === "run_command" || toolName === "Bash" || (!toolName && command)) {
     if (!command) return { decision: "allow" };
+    const { findBoardAskViolation } = loadHookModule("guard-asks");
     const violation = findBoardAskViolation(command, cwd, runners.askPolicy);
     if (violation) return { decision: "deny", reason: `Blocked by the guard-asks hook: ${violation}` };
     return { decision: "allow" };
   }
   const askInput = extractAskUserInput(agyInput);
   if (askInput === null) return { decision: "allow" };
+  const { askViolation, loadAskPolicy } = loadHookModule("guard-asks");
   const policy = runners.askPolicy ?? loadAskPolicy();
   const violation = askViolation(askInput, policy);
   if (violation) return { decision: "deny", reason: `Blocked by the guard-asks hook: ${violation}` };
@@ -942,6 +1022,7 @@ function runInProcessGuardAsks(agyInput, command, cwd, runners = {}) {
 
 function runInProcessGuardFileWrites(agyInput, cwd, runners = {}) {
   const toolName = agyInput?.toolCall?.name ?? "";
+  const { classifyFileTool, extractFilePathArg, findFileWriteViolation } = loadHookModule("guard-file-writes");
   const operation = classifyFileTool(toolName);
   if (!operation) return { decision: "allow" };
   const filePath = extractFilePathArg(agyInput?.toolCall?.args);
@@ -1057,6 +1138,9 @@ export function runAdaptedHook(
   }
 
   const useInProcess = hooksDir === HOOKS_DIR;
+  if (useInProcess && canEarlyExitCallMcpTool(event, hookNames, agyInput)) {
+    return event === "pre-tool-use" ? { decision: "allow" } : {};
+  }
   const cwd = typeof agyInput?.cwd === "string" && agyInput.cwd ? agyInput.cwd : process.cwd();
 
   if (event === "pre-tool-use") {
@@ -1112,11 +1196,13 @@ export function runAdaptedHook(
         const mcpCreateInput = extractMcpPrCreateInput(agyInput);
         if (mcpCreateInput !== null) {
           try {
+            const { reportMcpCreate: autoMergeMcpReport } = loadHookModule("auto-merge");
+            const ghRunner = runners.gh ?? loadHookModule("guard-pr-merge").runGh;
             const text = autoMergeMcpReport(
               mcpCreateInput,
               extractToolResponse(agyInput),
               cwd,
-              (args, timeout) => (runners.gh ?? runGh)(cwd, args, timeout),
+              (args, timeout) => ghRunner(cwd, args, timeout),
             );
             if (text) process.stderr.write(`${text}\n`);
           } catch (err) {
@@ -1128,10 +1214,11 @@ export function runAdaptedHook(
         if (!command || !/gh/i.test(normalizeForPrefilter(command))) {
           continue;
         }
-        const ghRunner = runners.gh ?? runGh;
-        const stdout = resolveCreatedPrStdout(command, cwd, ghRunner);
+        const stdout = resolveCreatedPrStdout(command, cwd, runners.gh);
         if (!stdout || !stdout.includes("/pull/")) continue;
+        const ghRunner = runners.gh ?? loadHookModule("guard-pr-merge").runGh;
         try {
+          const { report: autoMergeReport } = loadHookModule("auto-merge");
           const text = autoMergeReport(command, cwd, stdout, (args, timeout) =>
             ghRunner(cwd, args, timeout),
           );

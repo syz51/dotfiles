@@ -26,11 +26,11 @@
         ]
       },
       {
-        "matcher": "call_mcp_tool|mcp_t3-code_pull_request_merge|mcp_t3-code_tool_call",
+        "matcher": "call_mcp_tool|mcp_t3-code_(pull_request_merge|tool_call|delegate_task|t3_thread_launch|create_threads)|mcp_board_ask_user",
         "hooks": [
           {
             "type": "command",
-            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" pre-tool-use guard-pr-merge",
+            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" pre-tool-use guard-pr-merge,board-launch,guard-asks",
             "timeout": 45
           }
         ]
@@ -104,26 +104,6 @@
             "type": "command",
             "command": "/bin/sh \"$HOME/.config/claude/hooks/board-hook.sh\" pre-tool-use antigravity",
             "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "call_mcp_tool|mcp_t3-code_(delegate_task|t3_thread_launch|create_threads)",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" pre-tool-use board-launch",
-            "timeout": 10
-          }
-        ]
-      },
-      {
-        "matcher": "call_mcp_tool|mcp_board_ask_user",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" pre-tool-use guard-asks",
-            "timeout": 10
           }
         ]
       }
