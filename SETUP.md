@@ -393,7 +393,7 @@ its 60-second `settings.json` timeout. The user chose this hook over a GitHub wo
 guard-main-checkout (Claude Code and Antigravity via `gemini/hooks/run-hook.js`) blocks commands that switch, move or reset a main
 checkout's branch or set its work aside: git `switch`, `checkout` of a branch,
 `checkout -f`, `reset` to another commit or with `--hard`, `--keep`, `--merge` or
-`--soft`, `merge`, `rebase`, `pull`, `stash`, `bisect`, `gh pr checkout` and `gh pr merge`. Their
+`--soft`, `merge`, `rebase`, `pull`, `stash`, `bisect`, `gh pr checkout`, and `gh pr merge` without an explicit `-R`/`--repo` flag (with `-R`/`--repo`, `gh` sets `CanDeleteLocalBranch` to false and leaves the local checkout untouched; `GH_REPO` alone does not set the flag, so it stays blocked). Their
 continue, abort, list and show forms, file restores (`git checkout -- <path>`,
 `git reset -- <path>`), fast-forwards, a clean switch back to the default branch and
 every command in a linked worktree still run. A fast-forward is a `merge` or `pull` whose
