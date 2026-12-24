@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  applyReport, caller, callerName, checkCredit, decide, lifetime, MAX_BACKOFF_MS, MAX_DEPTH, mergedSettings, parseReport, plan, readArgs, readSettings,
+  applyReport, caller, callerName, checkCredit, decide, keyFile, lifetime, MAX_BACKOFF_MS, MAX_DEPTH, mergedSettings, parseReport, plan, readArgs, readSettings,
   logResultCost, realClaude, runCost, spendLines, spendSummary, TTL_MS,
 } from "../bin/api-first.js";
 
@@ -63,6 +63,13 @@ function report(input, { plannedAt = 0, at = Date.now(), keyHash = KEY_HASH, run
   utimesSync(file, at / 1000, at / 1000);
 }
 const state = () => JSON.parse(readFileSync(join(root, "state", "state.json"), "utf8"));
+
+describe("keyFile", () => {
+  test("defaults to ~/.local/share/claude/anthropic-api-key and honors API_FIRST_KEY_FILE", () => {
+    expect(keyFile({ HOME: "/home/user" })).toBe("/home/user/.local/share/claude/anthropic-api-key");
+    expect(keyFile({ HOME: "/home/user", API_FIRST_KEY_FILE: "/custom/key" })).toBe("/custom/key");
+  });
+});
 const loggedModes = () => readFileSync(join(root, "state", "decisions.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
 const claudeCodeGated = (headers) => String(headers["anthropic-beta"] ?? "").split(",").includes("claude-code-20250219") ? response(400, LOW_CREDIT) : response(200, {});
 

@@ -8,7 +8,7 @@
 
 ## Skills
 
-- 11 skills in `~/.gemini/config/skills/` (`~/.gemini/config/SKILLS_CATALOG.md`); read matching `SKILL.md` first: `typescript`, `rust`, `tauri`, `content-research-writer`, `find-skills`, `headless-browser`, `cheat-sheets`, `ui-climb`, `diff-review`, `full-stop`, `work-stages`. Skip unrelated language skills.
+- 6 skills in `~/.gemini/config/skills/` (`~/.gemini/config/SKILLS_CATALOG.md`); read matching `SKILL.md` first: `headless-browser`, `cheat-sheets`, `ui-climb`, `diff-review`, `full-stop`, `work-stages`.
 - Web UI design/taste live per-project in `ui-brief.md` (`ui-climb` for climbs); global anti-pattern lists optional.
 
 ## Workflow
@@ -60,7 +60,7 @@
 
 ## Feedback
 
-- Report setup friction once via `feedback` MCP or `board feedback --about <setup> --activity <activity> '<what>'` & continue: setup id (`~/.config/setups.toml`/`other`), activity, error/cost, workaround; report in reply if filing fails; subagents->parent. Setup only (bugs->repo board; skills->skill's own feedback capture).
+- Report setup friction once via `feedback` MCP or `board feedback --about <setup> --activity <activity> '<what>'` & continue: setup id (`~/.config/setups.toml`/`other`), activity, error/cost, workaround; report in reply if filing fails; subagents->parent. Setup only (bugs->repo board).
 
 ## Basic safeguards
 

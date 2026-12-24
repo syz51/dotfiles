@@ -97,18 +97,6 @@ change = "A PR on dotfiles; measure a fresh session's fixed prefix before and af
 verify = ["bun test claude/marketplace claude/tests/config.test.js"]
 
 [[setup]]
-id = "skills"
-title = "Agent skills (agent-skills)"
-covers = [
-  "the five active skills installed from syz51/agent-skills: typescript, rust, tauri, content-research-writer and find-skills",
-  "their layout: ~/.claude/skills is the single discovery root, and each managed skill is a one-hop link there to ~/.local/share/agent-skills/current/skills/<skill>",
-]
-owner = { repo = "github.com/syz51/agent-skills", board = "dotfiles" }
-channel = "skill-notes"
-change = "Each skill records its own feedback in references/feedback.md (applied by the agent-skills review and release workflow); agent-skills repo and workflow work is tracked on the dotfiles board"
-verify = ["the skill's own evaluation in agent-skills"]
-
-[[setup]]
 id = "headless-browser"
 title = "Headless browser skill"
 covers = ["claude/skills/headless-browser"]

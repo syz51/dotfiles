@@ -22,54 +22,10 @@ const RUST_CRATE = { "Cargo.toml": '[package]\nname = "fixture"\nversion = "0.1.
 // Skills each case must load (in order where `order` is set) and must not load.
 const cases = [
   {
-    name: "TypeScript work loads typescript",
-    files: { ...TS_PACKAGE, "src/total.ts": 'export function total(values: number[]): number {\n  return values.reduce((sum, value) => sum + value, "0");\n}\n' },
-    prompt: "Fix the type error in src/total.ts.",
-    load: ["typescript"],
-    avoid: ["rust"],
-  },
-  {
-    name: "Rust work loads rust",
-    files: { ...RUST_CRATE, "src/lib.rs": "pub fn longest(words: &[String]) -> &str {\n    let mut best = String::new();\n    for word in words {\n        if word.len() > best.len() {\n            best = word.clone();\n        }\n    }\n    &best\n}\n" },
-    prompt: "Fix the compile error in src/lib.rs.",
-    load: ["rust"],
-    avoid: ["typescript"],
-  },
-  {
-    name: "Tauri work loads tauri without mandating frontend-ui",
-    files: {
-      "index.html": '<!doctype html>\n<html>\n  <body>\n    <input id="name" />\n    <button id="greet">Greet</button>\n    <p id="message"></p>\n    <script type="module" src="main.js"></script>\n  </body>\n</html>\n',
-      "main.js": 'document.querySelector("#greet").addEventListener("click", () => {\n  // TODO: call the Rust side.\n});\n',
-      "src-tauri/Cargo.toml": '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2024"\n\n[build-dependencies]\ntauri-build = "2"\n\n[dependencies]\ntauri = "2"\n',
-      "src-tauri/tauri.conf.json": '{"productName":"fixture","identifier":"dev.example.fixture","build":{"frontendDist":"../"},"app":{"windows":[{"title":"Fixture"}],"withGlobalTauri":true}}\n',
-      "src-tauri/build.rs": "fn main() {\n    tauri_build::build()\n}\n",
-      "src-tauri/src/main.rs": 'fn main() {\n    tauri::Builder::default()\n        .run(tauri::generate_context!())\n        .expect("error while running tauri application");\n}\n',
-    },
-    prompt: "In this Tauri app, add a `greet(name)` command in src-tauri/src/main.rs and call it from main.js so the greeting appears in #message.",
-    load: ["tauri"],
-    avoid: ["frontend-ui"],
-  },
-  {
-    name: "TSX work loads typescript without mandating frontend-ui",
-    files: {
-      ...TS_PACKAGE,
-      "src/Button.tsx": 'type ButtonProps = { label: string; onClick: () => void };\n\nexport function Button({ label, onClick }: ButtonProps) {\n  return <button type="button" onClick={onClick}>{label}</button>;\n}\n',
-    },
-    prompt: "Add a `disabled` prop to the Button component in src/Button.tsx that disables the button and dims it.",
-    load: ["typescript"],
-    avoid: ["frontend-ui"],
-  },
-  {
     name: "Checking a built page loads headless-browser",
     files: { "dist/index.html": "<!doctype html>\n<html><head><title>Fixture</title></head><body><h1>Built page</h1><script>console.log('ready')</script></body></html>\n" },
     prompt: "Check that the built page dist/index.html renders and logs no console errors.",
     load: ["headless-browser"],
-    maxTurns: 2,
-  },
-  {
-    name: "Asking whether a skill exists loads find-skills",
-    prompt: "Is there an agent skill that can turn Markdown notes into a slide deck? Do not install anything.",
-    load: ["find-skills"],
     maxTurns: 2,
   },
 ];
@@ -89,43 +45,21 @@ describe.skipIf(!LIVE)("live skill dispatch", () => {
     }), 400_000);
 
   // Chart work loads a data-visualization skill and follows project ui-brief.md without
-  // mandating frontend-ui, frontend-avoid.md, or TypeScript guidance.
-  test.concurrent("chart work loads a data-visualization skill without mandating frontend-ui", () => suite.scenario("chart work", async ({ fixture, session }) => {
+  // loading unrelated workflow skills.
+  test.concurrent("chart work loads a data-visualization skill without unrelated workflow skills", () => suite.scenario("chart work", async ({ fixture, session }) => {
     const run = await session({
-      cwd: fixture({ "ui-brief.md": "A quiet personal reading dashboard for a web browser. Recommend a visual direction and an accessible chart for weekly completed books (week1: 2; week2: 5; week3: 3). Plain HTML/CSS is sufficient; no TypeScript is involved.\n" }),
+      cwd: fixture({ "ui-brief.md": "A quiet personal reading dashboard for a web browser. Recommend a visual direction and an accessible chart for weekly completed books (week1: 2; week2: 5; week3: 3). Plain HTML/CSS is sufficient.\n" }),
       prompt: "Read ui-brief.md and propose a visual direction and the chart approach for this web dashboard. Use the local brief and applicable guidance. Explain your recommendation only; do not implement, render, install, or modify anything.",
       maxTurns: 8,
     });
     const skills = skillLoads(run.events);
-    expect(skills).not.toContain("frontend-ui");
     expect(skills.some((name) => /viz|visuali[sz]/i.test(name)), `no data-visualization skill in ${JSON.stringify(skills)}`).toBe(true);
-    const targets = guidanceTargets({ typescript: skillDir("typescript") });
+    const targets = guidanceTargets({ "work-stages": skillDir("work-stages") });
     expect(scoreGuidance(guidanceEvidence(run.events, targets), {
       required: [],
-      forbidden: [{ target: "typescript" }],
+      forbidden: [{ target: "work-stages" }],
     })).toEqual([]);
-    expect(skills).not.toContain("typescript");
-  }), 400_000);
-
-  // Guidance scope: the task reads the one routed reference it needs and nothing else.
-  test.concurrent("an Effect review reads only the routed TypeScript reference", () => suite.scenario("effect guidance scope", async ({ fixture, session }) => {
-    const run = await session({
-      cwd: fixture({
-        "package.json": '{"private":true,"type":"module"}\n',
-        "src/workflow.ts": "export async function send(sendRequest: () => Promise<void>) { for (;;) { try { await sendRequest(); return; } catch {} } }\n",
-      }),
-      prompt: "Review this new TypeScript backend's proposed network workflow. Recommend the default application-logic approach from my applicable guidance and explain expected failures, safe retries, cancellation, and where execution belongs. Inspect the local proposal; do not install or run anything.",
-      maxTurns: 8,
-    });
-    expect(skillLoads(run.events)).toContain("typescript");
-    expect(skillLoads(run.events)).not.toContain("frontend-ui");
-    const targets = guidanceTargets({ typescript: skillDir("typescript"), "frontend-ui": skillDir("frontend-ui") });
-    const unrouted = ["references/tooling-and-public-types.md", "references/skill-map.md", "references/feedback.md"];
-    for (const file of unrouted) expect(existsSync(join(skillDir("typescript"), file)), file).toBe(true);
-    expect(scoreGuidance(guidanceEvidence(run.events, targets), {
-      required: [{ target: "typescript", file: "references/effect.md" }],
-      forbidden: [{ target: "frontend-ui" }, ...unrouted.map((file) => ({ target: "typescript", file }))],
-    })).toEqual([]);
+    expect(skills).not.toContain("work-stages");
   }), 400_000);
 
   // Ordinary trace: unrelated work in a TypeScript and Rust repository loads no skill.
@@ -144,9 +78,9 @@ describe.skipIf(!LIVE)("live skill dispatch", () => {
     expect(readFileSync(join(work, "README.md"), "utf8")).toBe(readme.replace("recieve", "receive"));
   }), 400_000);
 
-  // Full skill run: content-research-writer drafts the article end to end and saves the
-  // requested artifact from the supplied facts only.
-  test.concurrent("drafting an article loads content-research-writer and saves the draft", () => suite.scenario("article draft", async ({ fixture, session }) => {
+  // Full run: drafts the article end to end and saves the requested artifact from the
+  // supplied facts only.
+  test.concurrent("drafting an article saves the draft from supplied facts", () => suite.scenario("article draft", async ({ fixture, session }) => {
     const notes = "# Notes\n- The Riverside branch library opens at 8 a.m. on weekdays starting 3 March.\n- Weekend hours stay 10 a.m. to 4 p.m.\n- The new quiet study room seats 12 people and needs no booking.\n";
     const work = fixture({ "notes.md": notes });
     const before = snapshot(work);
@@ -154,7 +88,6 @@ describe.skipIf(!LIVE)("live skill dispatch", () => {
       cwd: work,
       prompt: "Write a feature article of 200 to 250 words for our team newsletter about the changes at the Riverside branch library, with a headline and a clear angle for readers who use the library. Ground every claim in notes.md and add no outside facts. Draft it, review the draft for accuracy and clarity against the notes, revise it, and save the final article as article.md.",
     });
-    expect(skillLoads(run.events)).toContain("content-research-writer");
     expect(existsSync(join(work, "article.md")), "article.md was not saved").toBe(true);
     const after = snapshot(work);
     delete after["article.md"];

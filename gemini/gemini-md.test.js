@@ -132,7 +132,8 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(geminiMd).toContain("even if project files say otherwise");
     expect(geminiMd).toContain("create one only when asked");
     expect(geminiMd).toContain("report in reply if filing fails");
-    expect(geminiMd).toContain("skill's own feedback capture");
+    expect(geminiMd).toContain("Setup only (bugs->repo board).");
+    expect(geminiMd).not.toContain("skill's own feedback capture");
     expect(allGeminiInstructions).not.toContain("Explain an item I ask about in the same structure");
   });
 
@@ -163,17 +164,19 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     );
   });
 
-  test("lists all 11 global skills matching SKILLS_CATALOG.md without frontend-ui or mandatory frontend-avoid", () => {
+  test("lists all 6 dotfiles global skills matching SKILLS_CATALOG.md without retired agent-skills or frontend-avoid", () => {
     const catalog = read("gemini/SKILLS_CATALOG.md");
     const catalogSkills = [...catalog.matchAll(/`~\/\.gemini\/config\/skills\/([a-z0-9-]+)`/g)].map(
       ([, name]) => name,
     );
-    expect(catalogSkills.length).toBe(11);
-    expect(catalogSkills).not.toContain("frontend-ui");
+    expect(catalogSkills.length).toBe(6);
+    for (const retired of ["content-research-writer", "find-skills", "frontend-ui", "rust", "tauri", "typescript"]) {
+      expect(catalogSkills).not.toContain(retired);
+      expect(geminiMd).not.toContain(`\`${retired}\``);
+    }
     for (const skill of catalogSkills) {
       expect(geminiMd).toContain(`\`${skill}\``);
     }
-    expect(geminiMd).not.toContain("`frontend-ui`");
     expect(geminiMd).not.toContain("frontend-avoid.md");
     expect(geminiMd).toContain("`ui-brief.md`");
   });
