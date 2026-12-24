@@ -662,8 +662,23 @@ const AGY_BG_TASK_ID_RE = /Tool is running as a background task with task id:\s*
 const AGY_BG_CRON_RE = /Task Description:\s*Cron:/i;
 const AGY_SUBAGENT_ID_RE = /"conversationId"\s*:\s*"([^"]+)"/;
 const AGY_ERROR_BODY_RE = /(?:^|\n)(?:Error:|Tool error|Encountered error|Blocked by\b|MCP error\b)/i;
+const SEND_MESSAGE_ERROR_RE = /^(?:Failed to\b|Cannot send\b|Unable to send\b|Unknown recipient\b|Recipient\b[^\n]*\bnot found\b)/i;
+const SUBAGENT_IDLE_STATES = new Set([
+  "idle",
+  "waiting",
+  "unspecified",
+  "paused",
+  "stopped",
+  "done",
+  "completed",
+  "failed",
+  "error",
+  "cancelled",
+  "canceled",
+]);
+const SUBAGENT_DEAD_STATES = new Set(["killed", "terminated"]);
 
-function parseAgySystemMessages(body, activeSubagents) {
+function parseAgySystemMessages(body, activeSubagents, knownSubagents) {
   if (typeof body !== "string" || !body) return [];
   const messages = [];
   for (const line of body.split(/\r?\n/)) {
@@ -678,7 +693,7 @@ function parseAgySystemMessages(body, activeSubagents) {
       contentFirstLine: (match[2] ?? "").trim(),
     });
     // Subagent replies can contain arbitrary multi-line prose/quotes after their header line.
-    if (activeSubagents.has(sender)) break;
+    if (activeSubagents.has(sender) || knownSubagents.has(sender)) break;
   }
   return messages;
 }
@@ -821,6 +836,95 @@ function applyManageTaskList(body, sets) {
     const idMatch = /\b(\S+\/task-\d+)\b/.exec(line);
     if (idMatch && !daemonTasks.has(idMatch[1]) && !endedTasks.has(idMatch[1])) {
       activeBgTasks.add(idMatch[1]);
+    }
+  }
+}
+
+function classifyManageSubagentItem(item) {
+  if (!isPlainObject(item)) return null;
+  const id = typeof item.conversationId === "string" ? item.conversationId.trim() : "";
+  if (!id) return null;
+  const state = typeof item.state === "string" ? item.state.trim().toLowerCase() : "";
+  return {
+    id,
+    isRunning: state === "running",
+    isIdle: SUBAGENT_IDLE_STATES.has(state),
+    isDead: SUBAGENT_DEAD_STATES.has(state),
+  };
+}
+
+function applyManageSubagentsList(body, { activeSubagents, knownSubagents }) {
+  const { text, truncated } = stripAgyToolOutputPrefix(body);
+  if (!text) return;
+
+  if (/^(?:No active subagents\b|You have 0 active subagent\(s\)\b)/i.test(text)) {
+    activeSubagents.clear();
+    knownSubagents.clear();
+    return;
+  }
+
+  const jsonArrayMatch = /^\s*\[/m.exec(text);
+  if (!jsonArrayMatch) return;
+
+  const jsonStart = jsonArrayMatch.index + jsonArrayMatch[0].indexOf("[");
+  const tail = text.slice(jsonStart).trim();
+  let parsed = null;
+  try {
+    const candidate = JSON.parse(tail);
+    if (Array.isArray(candidate)) parsed = candidate;
+  } catch {
+    const lastBracket = tail.lastIndexOf("]");
+    if (lastBracket > 0) {
+      try {
+        const candidate = JSON.parse(tail.slice(0, lastBracket + 1));
+        if (Array.isArray(candidate)) parsed = candidate;
+      } catch {
+        // Fall through to partial object extraction below.
+      }
+    }
+  }
+
+  if (parsed && !truncated) {
+    if (parsed.length === 0) {
+      activeSubagents.clear();
+      knownSubagents.clear();
+      return;
+    }
+    const nextKnown = new Set();
+    const nextActive = new Set();
+    let matchedAny = false;
+    for (const item of parsed) {
+      const info = classifyManageSubagentItem(item);
+      if (!info) continue;
+      matchedAny = true;
+      if (info.isDead) continue;
+      nextKnown.add(info.id);
+      if (info.isRunning || (!info.isIdle && activeSubagents.has(info.id))) {
+        nextActive.add(info.id);
+      }
+    }
+    if (!matchedAny) return;
+    knownSubagents.clear();
+    for (const id of nextKnown) knownSubagents.add(id);
+    activeSubagents.clear();
+    for (const id of nextActive) activeSubagents.add(id);
+    return;
+  }
+
+  // Truncated or partial JSON array: update any intact entries without clearing unrelated state.
+  for (const obj of extractJsonObjects(tail)) {
+    const info = classifyManageSubagentItem(obj);
+    if (!info) continue;
+    if (info.isDead) {
+      knownSubagents.delete(info.id);
+      activeSubagents.delete(info.id);
+      continue;
+    }
+    knownSubagents.add(info.id);
+    if (info.isRunning) {
+      activeSubagents.add(info.id);
+    } else if (info.isIdle) {
+      activeSubagents.delete(info.id);
     }
   }
 }
@@ -1027,7 +1131,8 @@ export function activeWakeups(transcriptPath) {
   const activeBgTasks = new Set(); // Antigravity non-daemon background task IDs (RUNNING)
   const daemonTasks = new Set(); // Antigravity daemon run_command task IDs (never wakeups)
   const endedTasks = new Set(); // Antigravity task IDs confirmed finished/killed (never re-activated)
-  const activeSubagents = new Set(); // Antigravity subagent conversationIds
+  const activeSubagents = new Set(); // Antigravity subagent conversationIds currently running
+  const knownSubagents = new Set(); // Antigravity live direct subagent conversationIds (survive replies until killed)
   const activePrWatches = new Set(); // Canonical PR watch keys across turns
 
   // Per-turn flags are reserved strictly for mechanisms without persistent IDs/sets:
@@ -1064,7 +1169,7 @@ export function activeWakeups(transcriptPath) {
 
     if (rec.type === "SYSTEM_MESSAGE") {
       const body = typeof rec.content === "string" ? rec.content : "";
-      const messages = parseAgySystemMessages(body, activeSubagents);
+      const messages = parseAgySystemMessages(body, activeSubagents, knownSubagents);
       if (messages.length > 0) {
         // Only treat as a new turn boundary when no tool calls from an in-flight turn are awaiting GENERIC outputs.
         if (pendingAgyCalls.length === 0) {
@@ -1076,6 +1181,7 @@ export function activeWakeups(transcriptPath) {
             !activeTimers.has(sender) &&
             !activeCrons.has(sender) &&
             !activeSubagents.has(sender) &&
+            !knownSubagents.has(sender) &&
             AGY_STILL_RUNNING_CONTENT_RE.test(contentFirstLine);
           if (isStillRunningNotice) {
             if (!daemonTasks.has(sender) && !endedTasks.has(sender)) {
@@ -1140,7 +1246,26 @@ export function activeWakeups(transcriptPath) {
         wakeState.currentTurnHasAsync = true;
       } else if (name === "invoke_subagent") {
         const subMatch = AGY_SUBAGENT_ID_RE.exec(body);
-        activeSubagents.add(subMatch ? subMatch[1] : `subagent-${++subagentFallbackSeq}`);
+        if (subMatch) {
+          const subId = subMatch[1].trim();
+          if (subId) {
+            knownSubagents.add(subId);
+            activeSubagents.add(subId);
+          } else {
+            activeSubagents.add(`subagent-${++subagentFallbackSeq}`);
+          }
+        } else {
+          activeSubagents.add(`subagent-${++subagentFallbackSeq}`);
+        }
+      } else if (name === "send_message") {
+        const { text: strippedBody } = stripAgyToolOutputPrefix(body);
+        if (!parseToolResultBody(body)?.isError && !SEND_MESSAGE_ERROR_RE.test(strippedBody)) {
+          const rawRecipient = unquoteArg(args?.Recipient ?? args?.recipient ?? "");
+          const recipient = typeof rawRecipient === "string" ? rawRecipient.trim() : "";
+          if (recipient && knownSubagents.has(recipient)) {
+            activeSubagents.add(recipient);
+          }
+        }
       } else if (name === "manage_task") {
         const action = String(unquoteArg(args?.Action ?? "")).trim().toLowerCase();
         const taskId = String(unquoteArg(args?.TaskId ?? "")).trim();
@@ -1167,9 +1292,10 @@ export function activeWakeups(transcriptPath) {
           applyManageTaskList(body, { activeBgTasks, activeTimers, activeCrons, daemonTasks, endedTasks });
         }
       } else if (name === "manage_subagents") {
-        const action = unquoteArg(args?.Action ?? "");
+        const action = String(unquoteArg(args?.Action ?? "")).trim().toLowerCase();
         if (action === "kill_all") {
           activeSubagents.clear();
+          knownSubagents.clear();
         } else if (action === "kill") {
           let ids = args?.ConversationIds;
           if (typeof ids === "string") {
@@ -1180,8 +1306,15 @@ export function activeWakeups(transcriptPath) {
             }
           }
           if (Array.isArray(ids)) {
-            for (const id of ids) activeSubagents.delete(String(id));
+            for (const id of ids) {
+              const sid = String(id).trim();
+              if (!sid) continue;
+              activeSubagents.delete(sid);
+              knownSubagents.delete(sid);
+            }
           }
+        } else if (action === "list") {
+          applyManageSubagentsList(body, { activeSubagents, knownSubagents });
         }
       }
       continue;
