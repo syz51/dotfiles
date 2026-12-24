@@ -114,6 +114,10 @@ describe("guard-file-writes helpers", () => {
     expect(
       parseWorktreePaths("/Users/me/.t3/worktrees/app/wt-1/.claude/worktrees/phantom/file.ts", t3Root),
     ).toHaveLength(2);
+
+    if (process.platform === "darwin") {
+      expect(parseWorktreePaths("/work/app/.Claude/Worktrees/phantom/file.ts", t3Root)).toHaveLength(1);
+    }
   });
 });
 
@@ -215,6 +219,13 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
       );
       expect(resolveRealPath(linkToMainNew, "/", home)).toBe(join(mainRepo, "docs", "brand-new.md"));
       expect(resolveRealPath("~/.config/local/fleet.md", "/", home)).toBe(
+        join(mainRepo, "docs", "agent-ops", "fleet.md"),
+      );
+      // Missing segment followed by `..` resumes symlink traversal instead of staying lexical
+      expect(resolveRealPath(`${configRepo}/no-such/../local/fleet.md`, "/", home)).toBe(
+        join(mainRepo, "docs", "agent-ops", "fleet.md"),
+      );
+      expect(resolveRealPath(`${configRepo}/no-such/sub/../../local/fleet.md`, "/", home)).toBe(
         join(mainRepo, "docs", "agent-ops", "fleet.md"),
       );
     });
@@ -371,6 +382,51 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
       );
       expect(reasonDangling).toBeDefined();
       expect(reasonDangling).toContain(join(mainRepo, "docs", "brand-new.md"));
+
+      // Missing segment + `..` before a gitignored symlink still resolves into the shared main checkout
+      const reasonBacktrack = findFileWriteViolation(
+        { toolName: "edit_file", filePath: `${configRepo}/no-such/../local/fleet.md`, cwd: configRepo },
+        opts(),
+      );
+      expect(reasonBacktrack).toBeDefined();
+      expect(reasonBacktrack).toContain("shared main checkout");
+      expect(reasonBacktrack).toContain(mainRepo);
+    });
+
+    test("allows writes in a git submodule inside a linked worktree while still blocking submodules inside a shared main checkout", () => {
+      const subOrigin = join(root, "sub-origin");
+      runGitChecked(root, "init", "-q", subOrigin);
+      writeFileSync(join(subOrigin, "lib.ts"), "export const v = 1;\n");
+      runGitChecked(subOrigin, "add", ".");
+      runGitChecked(subOrigin, "commit", "-q", "-m", "sub init");
+
+      const parentMain = join(devDir, "parent-with-sub");
+      runGitChecked(root, "init", "-q", parentMain);
+      writeFileSync(join(parentMain, "README.md"), "parent\n");
+      runGitChecked(parentMain, "add", ".");
+      runGitChecked(parentMain, "commit", "-q", "-m", "parent init");
+      runGitChecked(parentMain, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin, "deps/sub");
+      runGitChecked(parentMain, "commit", "-q", "-m", "add submodule");
+
+      const parentWt = join(t3Root, "parent-with-sub", "wt-sub");
+      runGitChecked(parentMain, "worktree", "add", "-q", parentWt, "-b", "feat-sub");
+      runGitChecked(parentWt, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q");
+
+      // Submodule inside linked worktree: Part B allows normal edits, Part C still blocks unignored secrets
+      expect(
+        findFileWriteViolation({ toolName: "edit_file", filePath: join(parentWt, "deps", "sub", "lib.ts"), cwd: parentWt }, opts()),
+      ).toBeUndefined();
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: join(parentWt, "deps", "sub", ".env"), cwd: parentWt }, opts()),
+      ).toContain("unignored secret-like file");
+
+      // Submodule inside shared main checkout: Part B still denies
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(parentMain, "deps", "sub", "lib.ts"), cwd: parentMain },
+          opts(),
+        ),
+      ).toContain("shared main checkout");
     });
 
     test("allows gitignored files, linked worktrees, temp/scratch repos, and claude.mainCheckout=allow repos", () => {
@@ -564,10 +620,12 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
       expect(partB.stderr).toContain("shared main checkout");
       expect(partB.stderr).toContain(mainRepo);
 
-      // Part B allow-once via CLI grants exactly one edit
+      // Part B allow-once via CLI grants exactly one edit even when allow-once and hook use different TMPDIRs
+      const grantTmp = join(root, "grant-tmpdir");
+      mkdirSync(grantTmp, { recursive: true });
       const grantRes = spawnSync(process.execPath, [HOOK, "allow-once", join(configRepo, "local", "fleet.md")], {
         encoding: "utf8",
-        env: { ...GIT_ENV, HOME: home, TMPDIR: isolatedTmp },
+        env: { ...GIT_ENV, HOME: home, TMPDIR: grantTmp },
       });
       expect(grantRes.status).toBe(0);
       expect(grantRes.stdout).toContain("Authorized one edit/write");

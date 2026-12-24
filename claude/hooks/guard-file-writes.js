@@ -29,7 +29,7 @@
 // Exit 2 blocks the tool call and prints the reason to stderr (Claude Code). Antigravity calls
 // `findFileWriteViolation` in-process from `gemini/hooks/run-hook.js`. Fails open on crashes.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -138,12 +138,31 @@ export function resolveRealPath(rawPath, baseDir = "/", home = homedir()) {
         } catch (baseErr) {
           if (baseErr?.code !== "ENOENT" && baseErr?.code !== "ENOTDIR") throw baseErr;
         }
-        let tailCur = base;
-        for (let j = i; j < segments.length; j++) {
+        const missing = [seg];
+        let resumed = false;
+        for (let j = i + 1; j < segments.length; j++) {
           const tailSeg = segments[j];
           if (!tailSeg || tailSeg === ".") continue;
-          if (tailSeg === "..") tailCur = dirname(tailCur);
-          else tailCur = tailCur === "/" ? `/${tailSeg}` : `${tailCur}/${tailSeg}`;
+          if (tailSeg === "..") {
+            if (missing.length > 0) {
+              missing.pop();
+            } else {
+              base = dirname(base);
+            }
+            if (missing.length === 0 && j + 1 < segments.length) {
+              cur = base;
+              i = j;
+              resumed = true;
+              break;
+            }
+          } else {
+            missing.push(tailSeg);
+          }
+        }
+        if (resumed) continue;
+        let tailCur = base;
+        for (const m of missing) {
+          tailCur = tailCur === "/" ? `/${m}` : `${tailCur}/${m}`;
         }
         return tailCur;
       }
@@ -199,7 +218,13 @@ export function runGit(dir, args) {
   return { status: result.status ?? 1, stdout: result.stdout ?? "" };
 }
 
-function defaultGrantFile() {
+function defaultGrantFile(home = homedir()) {
+  if (process.env.GUARD_FILE_WRITES_GRANT_FILE) {
+    return process.env.GUARD_FILE_WRITES_GRANT_FILE;
+  }
+  if (home && existsSync(home)) {
+    return join(home, ".cache", "guard-file-writes-allow.json");
+  }
   return join(tmpdir(), `guard-file-writes-allow-${userInfo().uid}.json`);
 }
 
@@ -223,6 +248,7 @@ function readGrants(grantFile, now) {
 }
 
 function writeGrants(grantFile, grants) {
+  mkdirSync(dirname(grantFile), { recursive: true, mode: 0o700 });
   writeFileSync(grantFile, `${JSON.stringify({ grants }, null, 2)}\n`, { mode: 0o600 });
   try {
     chmodSync(grantFile, 0o600);
@@ -237,7 +263,7 @@ function writeGrants(grantFile, grants) {
  */
 export function grantAllowOnce(
   rawPath,
-  { cwd = process.cwd(), home = homedir(), grantFile = defaultGrantFile(), now = Date.now(), ttlMs = ALLOW_ONCE_TTL_MS } = {},
+  { cwd = process.cwd(), home = homedir(), grantFile = defaultGrantFile(home), now = Date.now(), ttlMs = ALLOW_ONCE_TTL_MS } = {},
 ) {
   if (typeof rawPath !== "string" || !rawPath.trim()) {
     throw new Error("Path argument is required for allow-once");
@@ -254,7 +280,7 @@ export function grantAllowOnce(
 }
 
 /** Consumes a matching unexpired single-use Part B override for `realPath`, if present. */
-export function consumeAllowOnce(realPath, { grantFile = defaultGrantFile(), now = Date.now() } = {}) {
+export function consumeAllowOnce(realPath, { home = homedir(), grantFile = defaultGrantFile(home), now = Date.now() } = {}) {
   const grants = readGrants(grantFile, now);
   if (grants.length === 0) return false;
   const idx = grants.findIndex((entry) => samePath(entry.path, realPath));
@@ -294,9 +320,10 @@ export function parseWorktreePaths(realPath, t3WorktreesRoot) {
     }
   }
 
+  const eqSeg = (a, b) => (CASE_INSENSITIVE ? a.toLowerCase() === b.toLowerCase() : a === b);
   const segs = cleanTarget.split("/");
   for (let i = 1; i < segs.length - 2; i++) {
-    if (segs[i] === ".claude" && segs[i + 1] === "worktrees" && segs[i + 2]) {
+    if (eqSeg(segs[i], ".claude") && eqSeg(segs[i + 1], "worktrees") && segs[i + 2]) {
       const containerRoot = segs.slice(0, i + 2).join("/") || "/";
       const dir = segs[i + 2];
       const worktreeDir = `${containerRoot}/${dir}`;
@@ -398,6 +425,36 @@ function findNearestExistingDir(realPath) {
   }
 }
 
+function isGitFile(dir) {
+  try {
+    return lstatSync(join(dir, ".git")).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveMainCheckoutFlag(top, isMainCheckout, { git, home }) {
+  if (!isMainCheckout || !isGitFile(top)) return isMainCheckout;
+  let curTop = top;
+  for (let depth = 0; depth < 8; depth++) {
+    const superRes = git(curTop, ["rev-parse", "--path-format=absolute", "--show-superproject-working-tree"]);
+    const superTopRaw = superRes && superRes.status === 0 ? superRes.stdout.trim() : "";
+    if (!superTopRaw) return true;
+    const superTop = resolveRealPath(superTopRaw, "/", home);
+    if (samePath(superTop, curTop)) return true;
+    const revRes = git(superTop, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"]);
+    if (!revRes || revRes.status !== 0) return true;
+    const lines = revRes.stdout.trim().split("\n").filter(Boolean);
+    if (lines.length !== 3) return true;
+    const superGitDir = resolveRealPath(lines[0], "/", home);
+    const superCommonDir = resolveRealPath(lines[1], "/", home);
+    if (!samePath(superGitDir, superCommonDir)) return false;
+    curTop = resolveRealPath(lines[2], "/", home);
+    if (!isGitFile(curTop)) return true;
+  }
+  return true;
+}
+
 function findGitCheckout(realPath, { git, nearestExistingDir, home }) {
   const dir = nearestExistingDir(realPath);
   if (!dir) return null;
@@ -414,7 +471,7 @@ function findGitCheckout(realPath, { git, nearestExistingDir, home }) {
           top,
           gitDir,
           commonDir,
-          isMainCheckout: samePath(gitDir, commonDir),
+          isMainCheckout: resolveMainCheckoutFlag(top, samePath(gitDir, commonDir), { git, home }),
           insideGitDir: false,
         };
       }
@@ -463,7 +520,7 @@ export function findFileWriteViolation(
     git = runGit,
     hasGitEntry = defaultHasGitEntry,
     nearestExistingDir = findNearestExistingDir,
-    grantFile = defaultGrantFile(),
+    grantFile = defaultGrantFile(home),
     now = Date.now(),
   } = {},
 ) {
