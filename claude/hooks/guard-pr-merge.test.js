@@ -72,9 +72,10 @@ const isCiQuery = (args) => args.some((arg) => arg.startsWith("query=") && arg.i
 const PR_WORKFLOW = "name: Checks\non: [push, pull_request]\njobs: {}\n";
 
 // A stubbed gh. `view` overrides the pull request fields; `branch`, `rules`, `workflows`, `ci`
-// (ciFiles' options, or a function returning gh's result) and `graphql` (the failed-jobs query)
-// are the API answers (undefined: none). `calls` records { dir, args } for each call.
-function fakeGh({ view = {}, branch, rules, workflows, ci, graphql, calls = [] } = {}) {
+// (ciFiles' options, or a function returning gh's result), `actionsRuns` (the Actions runs REST
+// answer, or a function) and `graphql` (the failed-jobs query) are the API answers (undefined:
+// none). `calls` records { dir, args } for each call.
+function fakeGh({ view = {}, branch, rules, workflows, ci, actionsRuns, graphql, calls = [] } = {}) {
   return (dir, args) => {
     calls.push({ dir, args });
     if (args[0] === "pr") return ok({ ...VIEW, ...view });
@@ -87,6 +88,10 @@ function fakeGh({ view = {}, branch, rules, workflows, ci, graphql, calls = [] }
     if (path.includes("/rules/branches/")) return rules === undefined ? ok([]) : ok(rules);
     if (path.includes("/branches/")) return ok(branch ?? { protection: { enabled: false } });
     if (path.includes("/actions/workflows")) return workflows === undefined ? ok({ total_count: 0, workflows: [] }) : ok(workflows);
+    if (path.includes("/actions/runs")) {
+      if (typeof actionsRuns === "function") return actionsRuns();
+      return ok(actionsRuns ?? { total_count: 0, workflow_runs: [] });
+    }
     throw new Error(`unexpected gh call: ${args.join(" ")}`);
   };
 }
@@ -333,6 +338,385 @@ describe("allows", () => {
     expect(classifyChecks([first, attempt("", "0001-01-01T00:00:00Z", 3, "QUEUED")]).pending).toEqual(["Checks / t"]);
     // a failed re-run still fails
     expect(classifyChecks([second, attempt("FAILURE", "2026-11-08T12:00:00Z", 4)]).failed).toEqual(["Checks / t (FAILURE)"]);
+  });
+
+  // Same-event supersession across different Actions workflow runs on the same head commit
+  // (dotfiles-868: superseded pull_request FAILURE; dotfiles-396: superseded CANCELLED).
+  describe("superseded same-event Actions runs (dotfiles-868, dotfiles-396)", () => {
+    const actionsCheck = (name, runId, jobId, conclusion, { workflowName = "Agent Context Budget", status = "COMPLETED", startedAt = "2026-11-25T01:25:49Z", ...extra } = {}) =>
+      run(name, status, conclusion, {
+        workflowName,
+        detailsUrl: `https://github.com/o/r/actions/runs/${runId}/job/${jobId}`,
+        startedAt,
+        ...extra,
+      });
+    const wfRun = (id, event, run_started_at, extra = {}) => ({
+      id,
+      event,
+      head_sha: HEAD,
+      workflow_id: 100,
+      run_number: id,
+      run_started_at,
+      created_at: run_started_at,
+      html_url: `https://github.com/o/r/actions/runs/${id}`,
+      ...extra,
+    });
+    const runMap = (...runs) => new Map(runs.map((r) => [String(r.id), {
+      event: r.event,
+      startedAt: r.run_started_at ?? r.created_at,
+      workflowId: r.workflow_id,
+      runNumber: r.run_number,
+      htmlUrl: r.html_url,
+    }]));
+    const runsCalls = (calls) => calls.filter((call) => call.args[3]?.includes("/actions/runs"));
+    const graphCalls = (calls) => calls.filter((call) => call.args[3] === "graphql" && !isCiQuery(call.args));
+
+    test("passes a CANCELLED Actions job superseded by a later passing same-event run (pull_request, pull_request_target, push)", () => {
+      // pull_request opened cancelled by concurrency when labeled started (syz51/t3code#14)
+      const cancelledPr = actionsCheck("Agent context budget", 10, 1001, "CANCELLED", { startedAt: "2026-11-11T10:23:30Z" });
+      const passedPr = actionsCheck("Agent context budget", 11, 1002, "SUCCESS", { startedAt: "2026-11-11T10:23:35Z" });
+      const prRuns = [wfRun(10, "pull_request", "2026-11-11T10:23:29Z"), wfRun(11, "pull_request", "2026-11-11T10:23:32Z")];
+      expect(classifyChecks([cancelledPr, passedPr], new Set(), runMap(...prRuns))).toEqual({ pending: [], failed: [], actionsFailed: 0 });
+      const calls = [];
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [cancelledPr, passedPr] },
+        actionsRuns: { total_count: 2, workflow_runs: prRuns },
+        calls,
+      })).toBeUndefined();
+      expect(runsCalls(calls)).toHaveLength(1);
+      expect(runsCalls(calls)[0].args).toEqual(["api", "--hostname", "github.com", `repos/o/r/actions/runs?head_sha=${HEAD}&per_page=100`]);
+      expect(graphCalls(calls)).toHaveLength(0);
+
+      // pull_request_target synchronize cancelled by ready_for_review in the same second, with
+      // SUCCESS and SKIPPED passing twins (syz51/t3code#71)
+      const syncCancelled = actionsCheck("Collect PR targets", 20, 2001, "CANCELLED", { workflowName: "PR Vouch", startedAt: "2026-11-27T02:24:45Z" });
+      const readyPassed = actionsCheck("Collect PR targets", 21, 2002, "SUCCESS", { workflowName: "PR Vouch", startedAt: "2026-11-27T02:24:47Z" });
+      const syncSkippedCancelled = actionsCheck("Sync PR size label definitions", 20, 2003, "CANCELLED", { workflowName: "PR Vouch", startedAt: "2026-11-27T02:24:45Z" });
+      const readySkipped = actionsCheck("Sync PR size label definitions", 21, 2004, "SKIPPED", { workflowName: "PR Vouch", startedAt: "2026-11-27T02:24:55Z" });
+      const targetRuns = [
+        wfRun(20, "pull_request_target", "2026-11-27T02:24:43Z", { workflow_id: 200, run_number: 139 }),
+        wfRun(21, "pull_request_target", "2026-11-27T02:24:43Z", { workflow_id: 200, run_number: 140 }),
+      ];
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [syncCancelled, readyPassed, syncSkippedCancelled, readySkipped] },
+        actionsRuns: { total_count: 2, workflow_runs: targetRuns },
+      })).toBeUndefined();
+
+      // push CANCELLED superseded by a later passing push run
+      const pushCancelled = actionsCheck("Test", 30, 3001, "CANCELLED", { workflowName: "CI", startedAt: null });
+      const pushPassed = actionsCheck("Test", 31, 3002, "NEUTRAL", { workflowName: "CI", startedAt: "2026-11-27T03:00:10Z" });
+      const pushRuns = [
+        wfRun(30, "push", null, { created_at: "2026-11-27T03:00:00Z" }),
+        wfRun(31, "push", "2026-11-27T03:00:05Z"),
+      ];
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [pushCancelled, pushPassed] },
+        actionsRuns: { total_count: 2, workflow_runs: pushRuns },
+      })).toBeUndefined();
+
+      // MCP pull_request_merge shares the same superseded-CANCELLED handling
+      expect(findMcpMergeViolation(
+        { number: 12, expectedHeadSha: HEAD },
+        "/repo",
+        fakeGh({ view: { statusCheckRollup: [cancelledPr, passedPr] }, actionsRuns: { total_count: 2, workflow_runs: prRuns } }),
+      )).toBeUndefined();
+    });
+
+    test("passes a FAILURE pull_request Actions job superseded by a later passing pull_request run", () => {
+      // syz51/t3code#65: opened failed before labeled passed seconds later
+      const openedFail = actionsCheck("Agent context budget", 40, 4001, "FAILURE", { startedAt: "2026-11-25T01:25:49Z" });
+      const labeledPass = actionsCheck("Agent context budget", 41, 4002, "SUCCESS", { startedAt: "2026-11-25T01:26:04Z" });
+      const runs = [
+        wfRun(40, "pull_request", "2026-11-25T01:25:44Z", { run_number: 110 }),
+        wfRun(41, "pull_request", "2026-11-25T01:26:02Z", { run_number: 111 }),
+      ];
+      expect(classifyChecks([openedFail, labeledPass], new Set(), runMap(...runs))).toEqual({ pending: [], failed: [], actionsFailed: 0 });
+      const calls = [];
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [openedFail, labeledPass] },
+        actionsRuns: { total_count: 2, workflow_runs: runs },
+        calls,
+      })).toBeUndefined();
+      expect(runsCalls(calls)).toHaveLength(1);
+      expect(graphCalls(calls)).toHaveLength(0);
+
+      // syz51/t3code#69: opened failed and labeled passed within the exact same second for both
+      // workflow run_started_at and job startedAt; per-workflow run_number breaks the tie
+      const tieFail = actionsCheck("Agent context budget", 50, 5001, "FAILURE", { startedAt: "2026-11-26T07:42:52Z" });
+      const tiePass = actionsCheck("Agent context budget", 51, 5002, "SUCCESS", { startedAt: "2026-11-26T07:42:52Z" });
+      const tieRuns = [
+        wfRun(50, "pull_request", "2026-11-26T07:42:50Z", { workflow_id: 410, run_number: 120 }),
+        wfRun(51, "pull_request", "2026-11-26T07:42:50Z", { workflow_id: 410, run_number: 121 }),
+      ];
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [tieFail, tiePass] },
+        actionsRuns: { total_count: 2, workflow_runs: tieRuns },
+      })).toBeUndefined();
+
+      // Same-second run_started_at tie without run_number falls back to job-level startedAt
+      const jobTieFail = actionsCheck("Agent context budget", 52, 5003, "FAILURE", { startedAt: "2026-11-26T07:42:51Z" });
+      const jobTiePass = actionsCheck("Agent context budget", 53, 5004, "SUCCESS", { startedAt: "2026-11-26T07:42:52Z" });
+      const noRunNumberRuns = [
+        { id: 52, event: "pull_request", head_sha: HEAD, run_started_at: "2026-11-26T07:42:50Z" },
+        { id: 53, event: "pull_request", head_sha: HEAD, run_started_at: "2026-11-26T07:42:50Z" },
+      ];
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [jobTieFail, jobTiePass] },
+        actionsRuns: { total_count: 2, workflow_runs: noRunNumberRuns },
+      })).toBeUndefined();
+
+      // Stuck non-COMPLETED status with final conclusions (dotfiles-360) still supersedes cleanly
+      const stuckFail = actionsCheck("Agent context budget", 40, 4001, "FAILURE", { status: "IN_PROGRESS", startedAt: "2026-11-25T01:25:49Z" });
+      const stuckPass = actionsCheck("Agent context budget", 41, 4002, "SUCCESS", { status: "IN_PROGRESS", startedAt: "2026-11-25T01:26:04Z" });
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [stuckFail, stuckPass] },
+        actionsRuns: { total_count: 2, workflow_runs: runs },
+      })).toBeUndefined();
+
+      // MCP pull_request_merge shares the same superseded pull_request FAILURE handling
+      expect(findMcpMergeViolation(
+        { number: 12, expectedHeadSha: HEAD },
+        "/repo",
+        fakeGh({ view: { statusCheckRollup: [openedFail, labeledPass] }, actionsRuns: { total_count: 2, workflow_runs: runs } }),
+      )).toBeUndefined();
+    });
+
+    test("resolves a superseded CANCELLED job alongside a billing-skipped FAILURE job and reports pending jobs accurately", () => {
+      const cancelled = actionsCheck("Lint", 60, 6001, "CANCELLED", { workflowName: "Checks", startedAt: "2026-11-25T01:00:00Z" });
+      const passed = actionsCheck("Lint", 61, 6002, "SUCCESS", { workflowName: "Checks", startedAt: "2026-11-25T01:01:00Z" });
+      const billingFailed = job("build", 11, "FAILURE");
+      const runs = [
+        wfRun(60, "pull_request", "2026-11-25T01:00:00Z"),
+        wfRun(61, "pull_request", "2026-11-25T01:01:00Z"),
+      ];
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [cancelled, passed, billingFailed, context("ci/circleci: build", "SUCCESS")] },
+        actionsRuns: { total_count: 2, workflow_runs: runs },
+        graphql: graph([billingRun(11)]),
+      })).toBeUndefined();
+
+      // When another job is still running, clearing the superseded CANCELLED job reports "still running"
+      const pendingJob = actionsCheck("Tests", 61, 6003, "", { workflowName: "Checks", status: "IN_PROGRESS" });
+      const pendingViolation = verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [cancelled, passed, pendingJob] },
+        actionsRuns: { total_count: 2, workflow_runs: runs },
+      });
+      expect(pendingViolation).toContain("checks are still running on pull request #12's head commit: Checks / Tests");
+      expect(pendingViolation).not.toContain("checks failed");
+    });
+
+    test.each([
+      ["push CANCELLED vs later pull_request SUCCESS", "CANCELLED", "push", "pull_request"],
+      ["push FAILURE vs later pull_request SUCCESS", "FAILURE", "push", "pull_request"],
+      ["pull_request CANCELLED vs later push SUCCESS", "CANCELLED", "pull_request", "push"],
+      ["pull_request FAILURE vs later push SUCCESS", "FAILURE", "pull_request", "push"],
+      ["pull_request_target CANCELLED vs later pull_request SUCCESS", "CANCELLED", "pull_request_target", "pull_request"],
+      ["pull_request CANCELLED vs later pull_request_target SUCCESS", "CANCELLED", "pull_request", "pull_request_target"],
+      ["pull_request_target FAILURE vs later pull_request SUCCESS", "FAILURE", "pull_request_target", "pull_request"],
+      ["pull_request FAILURE vs later workflow_dispatch SUCCESS", "FAILURE", "pull_request", "workflow_dispatch"],
+      // FAILURE supersession is restricted to pull_request runs; push / pull_request_target / workflow_dispatch FAILURE stay refused
+      ["push FAILURE vs later push SUCCESS", "FAILURE", "push", "push"],
+      ["pull_request_target FAILURE vs later pull_request_target SUCCESS", "FAILURE", "pull_request_target", "pull_request_target"],
+      ["workflow_dispatch FAILURE vs later workflow_dispatch SUCCESS", "FAILURE", "workflow_dispatch", "workflow_dispatch"],
+    ])("refuses cross-event or non-pull_request FAILURE: %s", (_, conclusion, badEvent, passEvent) => {
+      const bad = actionsCheck("Test", 70, 7001, conclusion, { workflowName: "CI", startedAt: "2026-11-25T01:00:00Z" });
+      const pass = actionsCheck("Test", 71, 7002, "SUCCESS", { workflowName: "CI", startedAt: "2026-11-25T01:05:00Z" });
+      const runs = [wfRun(70, badEvent, "2026-11-25T01:00:00Z"), wfRun(71, passEvent, "2026-11-25T01:05:00Z")];
+      expect(classifyChecks([bad, pass], new Set(), runMap(...runs)).failed).toEqual([`CI / Test (${conclusion})`]);
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [bad, pass] },
+        actionsRuns: { total_count: 2, workflow_runs: runs },
+        graphql: graph([]),
+      })).toContain(`CI / Test (${conclusion})`);
+    });
+
+    test.each(["CANCELLED", "FAILURE"])("refuses %s when the only passing same-event twin started earlier, tied without ordering, or lacks timestamps", (conclusion) => {
+      const earlierPass = actionsCheck("Agent context budget", 80, 8001, "SUCCESS", { startedAt: "2026-11-25T01:00:05Z" });
+      const laterBad = actionsCheck("Agent context budget", 81, 8002, conclusion, { startedAt: "2026-11-25T01:05:05Z" });
+      // Earlier passing run
+      const earlierRuns = [
+        wfRun(80, "pull_request", "2026-11-25T01:00:00Z", { run_number: 10 }),
+        wfRun(81, "pull_request", "2026-11-25T01:05:00Z", { run_number: 11 }),
+      ];
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [earlierPass, laterBad] },
+        actionsRuns: { total_count: 2, workflow_runs: earlierRuns },
+        graphql: graph([]),
+      })).toContain(`Agent Context Budget / Agent context budget (${conclusion})`);
+
+      // Rerun of an older failed run (run_number 10) that ran AFTER the passing run (run_number 11):
+      // run_started_at is later on the failed run, so it must stay refused
+      const rerunFailRuns = [
+        wfRun(81, "pull_request", "2026-11-25T01:35:52Z", { created_at: "2026-11-25T01:25:44Z", run_number: 10 }),
+        wfRun(80, "pull_request", "2026-11-25T01:26:02Z", { created_at: "2026-11-25T01:26:02Z", run_number: 11 }),
+      ];
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [earlierPass, laterBad] },
+        actionsRuns: { total_count: 2, workflow_runs: rerunFailRuns },
+        graphql: graph([]),
+      })).toContain(`Agent Context Budget / Agent context budget (${conclusion})`);
+
+      // Same-second tie where passing run has LOWER run_number -> refused
+      const reverseTieRuns = [
+        wfRun(80, "pull_request", "2026-11-26T07:42:50Z", { workflow_id: 410, run_number: 120 }),
+        wfRun(81, "pull_request", "2026-11-26T07:42:50Z", { workflow_id: 410, run_number: 121 }),
+      ];
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [earlierPass, laterBad] },
+        actionsRuns: { total_count: 2, workflow_runs: reverseTieRuns },
+        graphql: graph([]),
+      })).toContain(`Agent Context Budget / Agent context budget (${conclusion})`);
+
+      // Exact tie on both run_started_at and job startedAt with no run_number -> fails closed
+      const tiedPass = actionsCheck("Agent context budget", 80, 8001, "SUCCESS", { startedAt: "2026-11-26T07:42:52Z" });
+      const tiedBad = actionsCheck("Agent context budget", 81, 8002, conclusion, { startedAt: "2026-11-26T07:42:52Z" });
+      const tiedRuns = [
+        { id: 80, event: "pull_request", head_sha: HEAD, run_started_at: "2026-11-26T07:42:50Z" },
+        { id: 81, event: "pull_request", head_sha: HEAD, run_started_at: "2026-11-26T07:42:50Z" },
+      ];
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [tiedPass, tiedBad] },
+        actionsRuns: { total_count: 2, workflow_runs: tiedRuns },
+        graphql: graph([]),
+      })).toContain(`Agent Context Budget / Agent context budget (${conclusion})`);
+
+      // Missing / zero-time timestamps everywhere -> fails closed
+      const zeroPass = actionsCheck("Agent context budget", 80, 8001, "SUCCESS", { startedAt: "0001-01-01T00:00:00Z" });
+      const zeroBad = actionsCheck("Agent context budget", 81, 8002, conclusion, { startedAt: null });
+      const zeroRuns = [
+        { id: 80, event: "pull_request", head_sha: HEAD, run_started_at: null, created_at: null },
+        { id: 81, event: "pull_request", head_sha: HEAD, run_started_at: "0001-01-01T00:00:00Z", created_at: null },
+      ];
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [zeroPass, zeroBad] },
+        actionsRuns: { total_count: 2, workflow_runs: zeroRuns },
+        graphql: graph([]),
+      })).toContain(`Agent Context Budget / Agent context budget (${conclusion})`);
+    });
+
+    test("refuses non-Actions checks, status contexts, mismatched workflows/URLs/SHAs, and non-CANCELLED/FAILURE conclusions", () => {
+      const prPass = actionsCheck("build", 91, 9101, "SUCCESS", { workflowName: "Checks", startedAt: "2026-11-25T01:05:00Z" });
+      const runs = [
+        wfRun(90, "pull_request", "2026-11-25T01:00:00Z", { workflow_id: 100 }),
+        wfRun(91, "pull_request", "2026-11-25T01:05:00Z", { workflow_id: 100 }),
+      ];
+
+      // Non-Actions CheckRun with CANCELLED or FAILURE stays refused without calling actions/runs
+      for (const conclusion of ["CANCELLED", "FAILURE"]) {
+        const calls = [];
+        const nonActionsBad = run("build", "COMPLETED", conclusion, { workflowName: "Checks", detailsUrl: "https://ci.example/1", startedAt: "2026-11-25T01:00:00Z" });
+        expect(verdict(pinned("gh pr merge 12"), {
+          view: { statusCheckRollup: [nonActionsBad, prPass] },
+          actionsRuns: { total_count: 2, workflow_runs: runs },
+          calls,
+        })).toContain(`Checks / build (${conclusion})`);
+        expect(runsCalls(calls)).toHaveLength(0);
+      }
+
+      // StatusContext with FAILURE or ERROR stays refused without calling actions/runs
+      for (const state of ["FAILURE", "ERROR"]) {
+        const calls = [];
+        expect(verdict(pinned("gh pr merge 12"), {
+          view: { statusCheckRollup: [context("ci/build", state), context("ci/build", "SUCCESS")] },
+          actionsRuns: { total_count: 2, workflow_runs: runs },
+          calls,
+        })).toContain(`ci/build (${state})`);
+        expect(runsCalls(calls)).toHaveLength(0);
+      }
+
+      // TIMED_OUT Actions job is never superseded and does not trigger actions/runs
+      const timedOutCalls = [];
+      const timedOut = actionsCheck("build", 90, 9001, "TIMED_OUT", { workflowName: "Checks", startedAt: "2026-11-25T01:00:00Z" });
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [timedOut, prPass] },
+        actionsRuns: { total_count: 2, workflow_runs: runs },
+        calls: timedOutCalls,
+      })).toContain("Checks / build (TIMED_OUT)");
+      expect(runsCalls(timedOutCalls)).toHaveLength(0);
+
+      // Different workflowName, different job name, or empty workflowName stay refused
+      const diffWorkflow = actionsCheck("build", 90, 9001, "CANCELLED", { workflowName: "Other", startedAt: "2026-11-25T01:00:00Z" });
+      const diffJob = actionsCheck("lint", 90, 9001, "CANCELLED", { workflowName: "Checks", startedAt: "2026-11-25T01:00:00Z" });
+      const emptyWorkflow = actionsCheck("build", 90, 9001, "CANCELLED", { workflowName: "", startedAt: "2026-11-25T01:00:00Z" });
+      const emptyWorkflowPass = actionsCheck("build", 91, 9101, "SUCCESS", { workflowName: "", startedAt: "2026-11-25T01:05:00Z" });
+      for (const rollup of [[diffWorkflow, prPass], [diffJob, prPass], [emptyWorkflow, emptyWorkflowPass]]) {
+        const calls = [];
+        expect(verdict(pinned("gh pr merge 12"), {
+          view: { statusCheckRollup: rollup },
+          actionsRuns: { total_count: 2, workflow_runs: runs },
+          calls,
+        })).toContain("(CANCELLED)");
+        expect(runsCalls(calls)).toHaveLength(0);
+      }
+
+      // Different workflow_id sharing the same display workflowName stays refused
+      const sameNameCancelled = actionsCheck("build", 90, 9001, "CANCELLED", { workflowName: "Checks", startedAt: "2026-11-25T01:00:00Z" });
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [sameNameCancelled, prPass] },
+        actionsRuns: {
+          total_count: 2,
+          workflow_runs: [
+            wfRun(90, "pull_request", "2026-11-25T01:00:00Z", { workflow_id: 100 }),
+            wfRun(91, "pull_request", "2026-11-25T01:05:00Z", { workflow_id: 200 }),
+          ],
+        },
+      })).toContain("Checks / build (CANCELLED)");
+
+      // Spoofed detailsUrl on another host does not match run.html_url -> refused
+      const spoofedPass = run("build", "COMPLETED", "SUCCESS", {
+        workflowName: "Checks",
+        detailsUrl: "https://evil.example/o/r/actions/runs/91/job/9101",
+        startedAt: "2026-11-25T01:05:00Z",
+      });
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [sameNameCancelled, spoofedPass] },
+        actionsRuns: { total_count: 2, workflow_runs: runs },
+      })).toContain("Checks / build (CANCELLED)");
+
+      // Actions run belonging to a different head_sha is ignored -> refused
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [sameNameCancelled, prPass] },
+        actionsRuns: {
+          total_count: 2,
+          workflow_runs: [
+            wfRun(90, "pull_request", "2026-11-25T01:00:00Z"),
+            wfRun(91, "pull_request", "2026-11-25T01:05:00Z", { head_sha: "different-sha" }),
+          ],
+        },
+      })).toContain("Checks / build (CANCELLED)");
+
+      // Missing run or missing event in API response -> refused
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [sameNameCancelled, prPass] },
+        actionsRuns: { total_count: 1, workflow_runs: [wfRun(90, "", "2026-11-25T01:00:00Z")] },
+      })).toContain("Checks / build (CANCELLED)");
+    });
+
+    test.each([
+      ["gh exits with an error", () => ({ code: 1, stdout: "", stderr: "HTTP 502 Bad Gateway" }), "gh could not read the head commit's Actions workflow runs (HTTP 502 Bad Gateway)"],
+      ["gh times out", () => { throw new Error("spawnSync gh ETIMEDOUT"); }, "gh could not read the head commit's Actions workflow runs (spawnSync gh ETIMEDOUT)"],
+      ["gh prints no JSON", () => ({ code: 0, stdout: "<html>", stderr: "" }), "not JSON when asked to read the head commit's Actions workflow runs"],
+    ])("fails closed when the Actions runs API query %s", (_, actionsRuns, reason) => {
+      const cancelled = actionsCheck("Agent context budget", 10, 1001, "CANCELLED", { startedAt: "2026-11-11T10:23:30Z" });
+      const passed = actionsCheck("Agent context budget", 11, 1002, "SUCCESS", { startedAt: "2026-11-11T10:23:35Z" });
+      const violation = verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [cancelled, passed] },
+        actionsRuns,
+      });
+      expect(violation).toContain(reason);
+      expect(violation).toContain("The guard refuses a merge it cannot check");
+    });
+
+    test("makes no Actions runs API call when an un-resolvable failure is also present", () => {
+      const cancelled = actionsCheck("Agent context budget", 10, 1001, "CANCELLED", { startedAt: "2026-11-11T10:23:30Z" });
+      const passed = actionsCheck("Agent context budget", 11, 1002, "SUCCESS", { startedAt: "2026-11-11T10:23:35Z" });
+      const calls = [];
+      expect(verdict(pinned("gh pr merge 12"), {
+        view: { statusCheckRollup: [cancelled, passed, context("ci/other", "FAILURE")] },
+        calls,
+      })).toContain("ci/other (FAILURE)");
+      expect(runsCalls(calls)).toHaveLength(0);
+    });
   });
 
   // GitHub can leave a check run at status IN_PROGRESS after recording a final conclusion (dotfiles-360).
