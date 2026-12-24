@@ -30,12 +30,12 @@
 // mover before an unpinned or selector-less merge, stays refused. Within one Actions workflow run only the latest
 // attempt of each job counts, so a passing re-run replaces a failed attempt. Across different
 // workflow runs on the same head commit, a CANCELLED Actions job counts as passed when a later
-// passing Actions job from a different run started by the same event (e.g. pull_request or
-// pull_request_target) has the same workflow and job name, and a FAILURE pull_request Actions job
-// counts as passed when superseded by a later passing pull_request run of the same workflow and
-// job name; one REST call to the Actions runs API reads each run's event and start time when a
-// passing twin exists and can decide the merge. Cross-event failures/cancellations, earlier-only
-// passes, and non-Actions checks stay refused. A failed Actions job
+// passing Actions job (SUCCESS, NEUTRAL, or SKIPPED) from a different run started by the same
+// event (e.g. pull_request or pull_request_target) has the same workflow and job name, and a
+// FAILURE pull_request Actions job counts as passed when superseded by a later SUCCESS
+// pull_request run of the same workflow and job name; one REST call to the Actions runs API reads
+// each run's event and start time when a qualifying twin exists and can decide the merge.
+// Cross-event failures/cancellations, earlier-only passes, and non-Actions checks stay refused. A failed Actions job
 // that GitHub never started for billing, with no steps, the billing annotation and at most
 // GitHub's notices besides, counts as passed when a passing non-Actions check is named
 // "<context>: <job name>", such as "ci/circleci: build", or another passing Actions check on the
@@ -186,17 +186,26 @@ function parseTime(value) {
 const matchesRunUrl = (check, runInfo) => !runInfo?.htmlUrl
   || (check.detailsUrl ?? "").toLowerCase().startsWith(`${runInfo.htmlUrl.toLowerCase()}/job/`);
 
+const supersedesConclusion = (check, other) => (check.conclusion === "FAILURE"
+  ? other.conclusion === "SUCCESS"
+  : PASSED.has(other.conclusion));
+
 /**
  * Whether Actions job `other` (in workflow run `otherRun`) started strictly after Actions job
- * `check` (in workflow run `checkRun`). Compares workflow run start times first, breaking exact
- * 1-second ties with GitHub's per-workflow monotonic `runNumber` (when both belong to the same
- * `workflowId`) and then job-level `startedAt`. Fails closed when ordering cannot be established.
+ * `check` (in workflow run `checkRun`). Rejects any passing job whose job-level `startedAt`
+ * predates `check`'s job or workflow run start time (e.g. an untouched passing job from a
+ * partially re-run workflow whose `run_started_at` advanced on `gh run rerun --failed`), then
+ * compares workflow run start times, breaking exact 1-second ties with GitHub's per-workflow
+ * monotonic `runNumber` (when both belong to the same `workflowId`) and job-level `startedAt`.
+ * Fails closed when ordering cannot be established.
  */
 function startedAfter(other, check, otherRun, checkRun) {
   const otherRunStart = parseTime(otherRun?.startedAt);
   const checkRunStart = parseTime(checkRun?.startedAt);
   const otherJobStart = parseTime(other.startedAt);
   const checkJobStart = parseTime(check.startedAt);
+  if (otherJobStart !== undefined && checkJobStart !== undefined && otherJobStart < checkJobStart) return false;
+  if (otherJobStart !== undefined && checkRunStart !== undefined && otherJobStart < checkRunStart) return false;
   if (otherRunStart !== undefined && checkRunStart !== undefined) {
     if (otherRunStart !== checkRunStart) return otherRunStart > checkRunStart;
     if (otherRun.workflowId !== undefined && otherRun.workflowId === checkRun.workflowId
@@ -211,7 +220,7 @@ function startedAfter(other, check, otherRun, checkRun) {
 
 /**
  * Whether `check` is a CANCELLED Actions job superseded by a later passing same-event Actions job,
- * or a FAILURE pull_request Actions job superseded by a later passing pull_request Actions job,
+ * or a FAILURE pull_request Actions job superseded by a later SUCCESS pull_request Actions job,
  * of the same workflow and job name from a different workflow run on the same head commit.
  */
 function isSuperseded(check, checks, actionsRuns) {
@@ -225,7 +234,7 @@ function isSuperseded(check, checks, actionsRuns) {
   // CANCELLED supersession applies to any same-event pair (e.g. pull_request or pull_request_target).
   if (check.conclusion === "FAILURE" && runInfo.event !== "pull_request") return false;
   return checks.some((other) => {
-    if (other === check || !isFinished(other) || !PASSED.has(other.conclusion)) return false;
+    if (other === check || !isFinished(other) || !supersedesConclusion(check, other)) return false;
     if (other.workflowName !== check.workflowName || other.name !== check.name) return false;
     const otherRunId = actionsRun(other);
     if (otherRunId === undefined || otherRunId === runId) return false;
@@ -242,7 +251,7 @@ function hasPassingActionsTwin(check, checks) {
   const runId = actionsRun(check);
   if (runId === undefined) return false;
   return checks.some((other) => other !== check
-    && isFinished(other) && PASSED.has(other.conclusion)
+    && isFinished(other) && supersedesConclusion(check, other)
     && other.workflowName === check.workflowName && other.name === check.name
     && actionsRun(other) !== undefined && actionsRun(other) !== runId);
 }

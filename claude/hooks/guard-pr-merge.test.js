@@ -479,6 +479,22 @@ describe("allows", () => {
         "/repo",
         fakeGh({ view: { statusCheckRollup: [openedFail, labeledPass] }, actionsRuns: { total_count: 2, workflow_runs: runs } }),
       )).toBeUndefined();
+
+      // SKIPPED or NEUTRAL on a later pull_request run did not pass the check and must not
+      // supersede a FAILURE (unlike CANCELLED, where SKIPPED/NEUTRAL twins are valid)
+      for (const conclusion of ["SKIPPED", "NEUTRAL"]) {
+        const nonSuccessLater = actionsCheck("Agent context budget", 41, 4002, conclusion, { startedAt: "2026-11-25T01:26:04Z" });
+        expect(classifyChecks([openedFail, nonSuccessLater], new Set(), runMap(...runs)).failed)
+          .toEqual(["Agent Context Budget / Agent context budget (FAILURE)"]);
+        const skipCalls = [];
+        expect(verdict(pinned("gh pr merge 12"), {
+          view: { statusCheckRollup: [openedFail, nonSuccessLater] },
+          actionsRuns: { total_count: 2, workflow_runs: runs },
+          graphql: graph([]),
+          calls: skipCalls,
+        })).toContain("Agent Context Budget / Agent context budget (FAILURE)");
+        expect(runsCalls(skipCalls)).toHaveLength(0);
+      }
     });
 
     test("resolves a superseded CANCELLED job alongside a billing-skipped FAILURE job and reports pending jobs accurately", () => {
@@ -592,6 +608,25 @@ describe("allows", () => {
         actionsRuns: { total_count: 2, workflow_runs: zeroRuns },
         graphql: graph([]),
       })).toContain(`Agent Context Budget / Agent context budget (${conclusion})`);
+
+      // Partial re-run (`gh run rerun --failed`) on an earlier workflow run #10 advances run #10's
+      // run_started_at to 10:05:00Z while its untouched passing job A keeps startedAt 10:00:05Z;
+      // job A must NOT supersede run #11's newer 10:02:05Z failure/cancellation (or a queued cancel
+      // whose workflow run started at 10:02:00Z)
+      const stalePassingJob = actionsCheck("Agent context budget", 80, 8001, "SUCCESS", { startedAt: "2026-11-25T10:00:05Z" });
+      const newerBadJob = actionsCheck("Agent context budget", 81, 8002, conclusion, { startedAt: "2026-11-25T10:02:05Z" });
+      const queuedBadJob = actionsCheck("Agent context budget", 81, 8002, conclusion, { startedAt: null });
+      const partialRerunRuns = [
+        wfRun(80, "pull_request", "2026-11-25T10:05:00Z", { created_at: "2026-11-25T10:00:00Z", run_number: 10 }),
+        wfRun(81, "pull_request", "2026-11-25T10:02:00Z", { created_at: "2026-11-25T10:02:00Z", run_number: 11 }),
+      ];
+      for (const bad of [newerBadJob, queuedBadJob]) {
+        expect(verdict(pinned("gh pr merge 12"), {
+          view: { statusCheckRollup: [stalePassingJob, bad] },
+          actionsRuns: { total_count: 2, workflow_runs: partialRerunRuns },
+          graphql: graph([]),
+        })).toContain(`Agent Context Budget / Agent context budget (${conclusion})`);
+      }
     });
 
     test("refuses non-Actions checks, status contexts, mismatched workflows/URLs/SHAs, and non-CANCELLED/FAILURE conclusions", () => {
