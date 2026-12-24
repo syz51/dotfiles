@@ -119,13 +119,14 @@ function parseWorktreeListPorcelain(output) {
 
 /**
  * Resolves a `<worktree>` argument to `git worktree remove` to a canonical absolute path, or
- * `null` when it cannot be resolved statically (e.g., shell expansion or relative path with
- * unknown `dir`). Falls back to `git worktree list --porcelain` unique-suffix matching when the
- * literal path does not exist on disk (matching git's `find_worktree_by_suffix` behavior).
+ * `null` when it cannot be resolved statically (e.g., shell expansion, globs, `find -exec` `{}`
+ * placeholder, or relative path with unknown `dir`). Matches git's `find_worktree()` order:
+ * exact match against `git worktree list --porcelain` first, then unique-suffix match even if a
+ * non-worktree file or directory with the same name exists in `dir`.
  */
 export function resolveWorktreeTarget(rawTarget, dir, git, { home = homedir() } = {}) {
   if (typeof rawTarget !== "string" || !rawTarget) return null;
-  if (expands(rawTarget)) return null;
+  if (expands(rawTarget) || /[*?[]/.test(rawTarget) || rawTarget.includes("{}")) return null;
   const expanded = expandHome(rawTarget, home);
   let candidate;
   if (isAbsolute(expanded)) {
@@ -136,22 +137,30 @@ export function resolveWorktreeTarget(rawTarget, dir, git, { home = homedir() } 
     return null;
   }
 
-  if (!existsSync(candidate) && dir !== undefined && typeof git === "function") {
+  const canonicalCandidate = canonicalPath(candidate, "/", home);
+
+  if (dir !== undefined && typeof git === "function") {
     const porcelain = git(dir, ["worktree", "list", "--porcelain"]);
     const worktrees = parseWorktreeListPorcelain(porcelain);
     if (worktrees.length > 0) {
-      const needle = normalizePath(rawTarget);
-      const matches = worktrees.filter((wt) => {
-        const normWt = normalizePath(wt);
-        return normWt === needle || normWt.endsWith(`/${needle}`);
-      });
-      if (matches.length === 1) {
-        return canonicalPath(matches[0], "/", home);
+      const canonicalWorktrees = worktrees.map((wt) => canonicalPath(wt, "/", home));
+      const normCandidate = normalizePath(canonicalCandidate);
+      const exact = canonicalWorktrees.find((wt) => normalizePath(wt) === normCandidate);
+      if (exact !== undefined) return exact;
+
+      const stripped = rawTarget.replace(/^(?:\.\/)+/, "");
+      const needle = normalizePath(stripped);
+      if (needle && needle !== "/") {
+        const matches = canonicalWorktrees.filter((wt) => {
+          const normWt = normalizePath(wt);
+          return normWt === needle || normWt.endsWith(`/${needle}`);
+        });
+        if (matches.length === 1) return matches[0];
       }
     }
   }
 
-  return canonicalPath(candidate, "/", home);
+  return canonicalCandidate;
 }
 
 /**
@@ -357,7 +366,9 @@ export function defaultListT3ActiveWorktrees({ dbPath, home = homedir(), env = p
 
       if (tables.has("orchestration_v2_projection_provider_threads")) {
         const rows = db.query(`
-          SELECT DISTINCT pt.thread_id, pt.status, t.title,
+          SELECT DISTINCT pt.thread_id,
+            CASE WHEN pt.status = 'active' THEN 'active' ELSE 'pending_background_tasks' END AS status,
+            t.title,
             json_extract(t.payload_json, '$.worktreePath') AS worktree_path
           FROM orchestration_v2_projection_provider_threads pt
           JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
@@ -372,6 +383,21 @@ export function defaultListT3ActiveWorktrees({ dbPath, home = homedir(), env = p
             AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
         `).all();
         for (const row of rows) record(row, "active");
+      }
+
+      if (tables.has("orchestration_v2_projection_subagents")) {
+        const rows = db.query(`
+          SELECT DISTINCT s.child_thread_id AS thread_id, s.status, t.title,
+            json_extract(t.payload_json, '$.worktreePath') AS worktree_path
+          FROM orchestration_v2_projection_subagents s
+          JOIN orchestration_v2_projection_threads t ON t.thread_id = s.child_thread_id
+          WHERE s.status IN (${ACTIVE_TURN_STATUSES})
+            AND s.child_thread_id IS NOT NULL
+            AND t.deleted_at IS NULL
+            AND json_valid(t.payload_json)
+            AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
+        `).all();
+        for (const row of rows) record(row, "running");
       }
 
       if (tables.has("orchestration_v2_projection_runtime_requests")) {

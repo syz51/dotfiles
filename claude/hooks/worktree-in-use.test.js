@@ -63,12 +63,15 @@ describe("path matching and target resolution", () => {
     expect(canonicalPath(join(linkDir, "missing", "child"))).toBe(join(realDir, "missing", "child"));
   });
 
-  test("resolveWorktreeTarget handles absolute, relative, ~, suffix match, and dynamic expansions", () => {
+  test("resolveWorktreeTarget handles absolute, relative, ~, suffix match (even when a non-worktree path exists), globs, and dynamic expansions", () => {
     const wtDir = join(root, "repo-wt-unique");
+    const repoDir = join(root, "repo-with-same-name-folder");
+    const nonWorktreeFolder = join(repoDir, "repo-wt-unique");
     mkdirSync(wtDir, { recursive: true });
+    mkdirSync(nonWorktreeFolder, { recursive: true });
     const fakeGit = (_dir, args) => {
       if (args[0] === "worktree" && args[1] === "list") {
-        return `worktree ${join(root, "main")}\nHEAD aaa\n\nworktree ${wtDir}\nHEAD bbb\n`;
+        return `worktree ${repoDir}\nHEAD aaa\n\nworktree ${wtDir}\nHEAD bbb\n`;
       }
       return undefined;
     };
@@ -78,9 +81,15 @@ describe("path matching and target resolution", () => {
     expect(resolveWorktreeTarget("~/wt", "/other", fakeGit, { home: root })).toBe(join(root, "wt"));
     // Unique suffix match via `git worktree list --porcelain` when not directly in cwd.
     expect(resolveWorktreeTarget("repo-wt-unique", "/elsewhere", fakeGit)).toBe(wtDir);
-    // Relative path with unknown dir or shell expansion cannot be statically resolved.
+    // Non-worktree folder with the same name in `dir` must not shadow the registered worktree suffix match.
+    expect(resolveWorktreeTarget("repo-wt-unique", repoDir, fakeGit)).toBe(wtDir);
+    // Relative path with unknown dir, shell expansion, globs, or find -exec `{}` cannot be statically resolved.
     expect(resolveWorktreeTarget("relative-wt", undefined, fakeGit)).toBeNull();
     expect(resolveWorktreeTarget("$WORKTREE", root, fakeGit)).toBeNull();
+    expect(resolveWorktreeTarget("/wt/t3-*", root, fakeGit)).toBeNull();
+    expect(resolveWorktreeTarget("/wt/t3-?", root, fakeGit)).toBeNull();
+    expect(resolveWorktreeTarget("/wt/t3-[0-9]", root, fakeGit)).toBeNull();
+    expect(resolveWorktreeTarget("{}", root, fakeGit)).toBeNull();
   });
 });
 
@@ -185,6 +194,12 @@ describe("defaultListT3ActiveWorktrees", () => {
         thread_id TEXT NOT NULL,
         status TEXT NOT NULL
       );
+      CREATE TABLE orchestration_v2_projection_subagents (
+        subagent_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        child_thread_id TEXT,
+        status TEXT NOT NULL
+      );
     `);
 
     const insertThread = db.query(
@@ -196,6 +211,8 @@ describe("defaultListT3ActiveWorktrees", () => {
     insertThread.run("t-turn", "Turn waiting", null, JSON.stringify({ worktreePath: "/wt/turn" }));
     insertThread.run("t-bg", "Pending bg task", null, JSON.stringify({ worktreePath: "/wt/bg" }));
     insertThread.run("t-req", "Pending approval", null, JSON.stringify({ worktreePath: "/wt/req" }));
+    insertThread.run("t-sub", "Running subagent", null, JSON.stringify({ worktreePath: "/wt/sub" }));
+    insertThread.run("t-sub-done", "Finished subagent", null, JSON.stringify({ worktreePath: "/wt/sub-done" }));
 
     db.run("INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 't-run', 'running')");
     db.run("INSERT INTO orchestration_v2_projection_runs VALUES ('r2', 't-done', 'completed')");
@@ -205,15 +222,18 @@ describe("defaultListT3ActiveWorktrees", () => {
     db.run("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pth2', 't-done', 'idle', '{\"pendingBackgroundTasks\":[]}')");
     db.run("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rr1', 't-req', 'pending')");
     db.run("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rr2', 't-done', 'resolved')");
+    db.run("INSERT INTO orchestration_v2_projection_subagents VALUES ('sub1', 't-parent', 't-sub', 'running')");
+    db.run("INSERT INTO orchestration_v2_projection_subagents VALUES ('sub2', 't-parent', 't-sub-done', 'completed')");
     db.close();
 
     const active = defaultListT3ActiveWorktrees({ dbPath: dbFile });
     const byId = new Map(active.map((entry) => [entry.threadId, entry]));
-    expect([...byId.keys()].sort()).toEqual(["t-bg", "t-req", "t-run", "t-turn"]);
+    expect([...byId.keys()].sort()).toEqual(["t-bg", "t-req", "t-run", "t-sub", "t-turn"]);
     expect(byId.get("t-run")).toMatchObject({ status: "running", worktreePath: "/wt/running" });
     expect(byId.get("t-turn")).toMatchObject({ status: "waiting", worktreePath: "/wt/turn" });
-    expect(byId.get("t-bg")).toMatchObject({ worktreePath: "/wt/bg" });
+    expect(byId.get("t-bg")).toMatchObject({ status: "pending_background_tasks", worktreePath: "/wt/bg" });
     expect(byId.get("t-req")).toMatchObject({ status: "pending_request", worktreePath: "/wt/req" });
+    expect(byId.get("t-sub")).toMatchObject({ status: "running", worktreePath: "/wt/sub" });
   });
 
   test("reads legacy v1 projection_threads + projection_thread_sessions", () => {

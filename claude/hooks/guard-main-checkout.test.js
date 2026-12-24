@@ -1093,6 +1093,26 @@ describe("git worktree remove while worktree is in use (dotfiles-423)", () => {
     expect(dynWarnings).toHaveLength(1);
     expect(dynWarnings[0]).toContain("could not statically resolve");
 
+    const globWarnings = [];
+    expect(
+      findMainCheckoutViolation("git worktree remove /wt/busy*", "/main", gitWithWorktrees, ["/scratch"], {
+        ...baseOptions,
+        onWarning: (msg) => globWarnings.push(msg),
+      }),
+    ).toBeUndefined();
+    expect(globWarnings).toHaveLength(1);
+    expect(globWarnings[0]).toContain("could not statically resolve");
+
+    const findWarnings = [];
+    expect(
+      findMainCheckoutViolation("find /wt -maxdepth 1 -name 'busy' -exec git worktree remove -f {} \\;", "/linked", gitWithWorktrees, ["/scratch"], {
+        ...baseOptions,
+        onWarning: (msg) => findWarnings.push(msg),
+      }),
+    ).toBeUndefined();
+    expect(findWarnings).toHaveLength(1);
+    expect(findWarnings[0]).toContain("could not statically resolve");
+
     const xargsWarnings = [];
     expect(
       findMainCheckoutViolation("echo /wt/busy | xargs git worktree remove -f", "/linked", gitWithWorktrees, ["/scratch"], {
