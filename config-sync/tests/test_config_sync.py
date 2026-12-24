@@ -573,7 +573,9 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(agent["ProgramArguments"][-2:], ["/repo/config-sync/config_sync.py", "check"])
         self.assertLessEqual(agent["StartInterval"], 3600)
         self.assertTrue(agent["RunAtLoad"])
-        self.assertIn(str(Path.home() / ".cargo" / "bin"), agent["EnvironmentVariables"]["PATH"].split(":"))
+        search_entries = agent["EnvironmentVariables"]["PATH"].split(":")
+        self.assertIn(str(Path.home() / ".cargo" / "bin"), search_entries)
+        self.assertIn(str(Path.home() / ".bun" / "bin"), search_entries)
         plistlib.dumps(agent)
 
     def test_install_dry_run_prints_the_plist(self):
@@ -947,6 +949,145 @@ class ExtraReposTests(Sandbox):
         self.assertEqual(runner.reports()[0][9], "config-sync:repos-file")
         # Previous extra repo state is preserved across transient read errors.
         self.assertIn(sync.short(extra["checkout"]), self.state_json()["repos"])
+
+
+class HeadlessBrowserSyncTests(Sandbox):
+    """Keep headless-browser Playwright package and headless shell binary synced (dotfiles-984)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cache = Path(self.temp.name) / "ms-playwright"
+        self.cache.mkdir()
+        env_patch = mock.patch.dict(sync.os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(self.cache)}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.commit_skill("1.65.2")
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.install_local("1.65.2", "1255", with_browser=True)
+
+    def commit_skill(self, version):
+        skill = self.upstream / "claude" / "skills" / "headless-browser"
+        (skill / "scripts").mkdir(parents=True, exist_ok=True)
+        (skill / "package.json").write_text(json.dumps({"name": "headless-browser", "dependencies": {"playwright": version}}) + "\n")
+        (skill / "scripts" / "setup.sh").write_text("#!/bin/sh\nexit 0\n")
+        git(self.upstream, "add", "claude/skills/headless-browser")
+        git(self.upstream, "commit", "-m", f"playwright {version}")
+        git(self.upstream, "push", "origin", "HEAD:main")
+        return git(self.upstream, "rev-parse", "HEAD")
+
+    def install_local(self, version, revision, *, with_browser=True):
+        skill = self.repo / "claude" / "skills" / "headless-browser"
+        pw = skill / "node_modules" / "playwright"
+        pw_core = skill / "node_modules" / "playwright-core"
+        pw.mkdir(parents=True, exist_ok=True)
+        pw_core.mkdir(parents=True, exist_ok=True)
+        (pw / "package.json").write_text(json.dumps({"name": "playwright", "version": version}) + "\n")
+        (pw_core / "browsers.json").write_text(
+            json.dumps({"browsers": [{"name": "chromium-headless-shell", "revision": revision}]}) + "\n"
+        )
+        if with_browser:
+            marker = self.cache / f"chromium_headless_shell-{revision}" / "INSTALLATION_COMPLETE"
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("")
+
+    def setup_calls(self, runner):
+        return [call for call in runner.calls if call[0] == "sh"]
+
+    def test_synced_headless_browser_runs_no_setup(self):
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(self.setup_calls(runner), [])
+        self.assertEqual(runner.reports(), [])
+        self.assertFalse((self.state / "events.jsonl").exists())
+
+    def test_playwright_version_bump_pull_runs_setup_sh(self):
+        target = self.commit_skill("1.66.1")
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(self.head(), target)
+        self.assertEqual(self.setup_calls(runner), [["sh", str(self.repo / sync.HEADLESS_BROWSER_SETUP)]])
+        self.assertEqual(runner.reports(), [])
+        self.assertIn("synced headless-browser (playwright 1.65.2 != 1.66.1)", self.stdout.getvalue())
+        event = json.loads((self.state / "events.jsonl").read_text())
+        self.assertEqual(event["pulled"][1], target)
+        self.assertEqual(event["headless_browser_synced"], "playwright 1.65.2 != 1.66.1")
+
+    def test_missing_browser_binary_runs_setup_sh_even_without_pull(self):
+        (self.cache / "chromium_headless_shell-1255" / "INSTALLATION_COMPLETE").unlink()
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(self.setup_calls(runner), [["sh", str(self.repo / sync.HEADLESS_BROWSER_SETUP)]])
+        self.assertEqual(runner.reports(), [])
+        event = json.loads((self.state / "events.jsonl").read_text())
+        self.assertEqual(event["headless_browser_synced"], "missing chromium_headless_shell-1255")
+
+    def test_failed_setup_sh_reports_once_and_clears_on_recovery(self):
+        self.commit_skill("1.66.1")
+        failing = Runner(fail={"sh"})
+        self.check(failing)
+        self.check(failing, NOW + timedelta(minutes=30))
+        reports = failing.reports()
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0][9], "config-sync:headless-browser-setup")
+        self.assertIn("claude/skills/headless-browser/scripts/setup.sh failed", reports[0][11])
+
+        recovering = Runner()
+        self.check(recovering, NOW + timedelta(hours=1))
+        self.assertEqual(self.setup_calls(recovering), [["sh", str(self.repo / sync.HEADLESS_BROWSER_SETUP)]])
+        self.assertEqual(recovering.reports(), [])
+        self.assertEqual(self.state_json()["reported"], [])
+
+    def test_dirty_or_offline_or_locked_checkout_skips_setup_sh(self):
+        (self.cache / "chromium_headless_shell-1255" / "INSTALLATION_COMPLETE").unlink()
+
+        # Dirty checkout leaves headless-browser alone.
+        (self.repo / "claude" / "CLAUDE.md").write_text("dirty\n")
+        dirty_runner = Runner()
+        self.check(dirty_runner)
+        self.assertEqual(self.setup_calls(dirty_runner), [])
+        git(self.repo, "checkout", "--", ".")
+
+        # Offline fetch skips setup.sh rather than failing immediately.
+        url = git(self.repo, "remote", "get-url", "origin")
+        git(self.repo, "remote", "set-url", "origin", str(Path(self.temp.name) / "gone.git"))
+        offline_runner = Runner()
+        self.check(offline_runner)
+        self.assertEqual(self.setup_calls(offline_runner), [])
+        git(self.repo, "remote", "set-url", "origin", url)
+
+        # Held live-suite lock skips setup.sh too.
+        lock = self.state / "locks" / "live-suite-1.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(f"{os.getpid()}\n")
+        stamp = (NOW - timedelta(minutes=1)).timestamp()
+        os.utime(lock, (stamp, stamp))
+        locked_runner = Runner()
+        self.check(locked_runner)
+        self.assertEqual(self.setup_calls(locked_runner), [])
+        lock.unlink()
+
+    def test_extra_repo_never_runs_headless_browser_setup(self):
+        root = Path(self.temp.name) / "extra-hb"
+        origin = root / "origin.git"
+        upstream = root / "upstream"
+        checkout = root / "checkout"
+        root.mkdir()
+        git(root, "init", "--bare", "-b", "main", str(origin))
+        git(root, "clone", str(origin), str(upstream))
+        skill = upstream / "claude" / "skills" / "headless-browser"
+        (skill / "scripts").mkdir(parents=True)
+        (skill / "package.json").write_text(json.dumps({"dependencies": {"playwright": "1.66.1"}}) + "\n")
+        (skill / "scripts" / "setup.sh").write_text("#!/bin/sh\nexit 0\n")
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-m", "init")
+        git(upstream, "push", "origin", "HEAD:main")
+        git(root, "clone", str(origin), str(checkout))
+        repos_file = self.state / "repos.txt"
+        repos_file.parent.mkdir(parents=True, exist_ok=True)
+        repos_file.write_text(f"{checkout}\n")
+        runner = Runner()
+        self.check(runner, repos_file=repos_file)
+        self.assertEqual(self.setup_calls(runner), [])
 
 
 if __name__ == "__main__":
