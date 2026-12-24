@@ -28,7 +28,14 @@
 // gh command (such as `gh pr edit --base`, `gh api` writes, `gh repo edit`, `gh pr create`,
 // `gh pr checkout`, `git switch`, `git remote`, `git config`, or `gh repo set-default`), and any
 // mover before an unpinned or selector-less merge, stays refused. Within one Actions workflow run only the latest
-// attempt of each job counts, so a passing re-run replaces a failed attempt. A failed Actions job
+// attempt of each job counts, so a passing re-run replaces a failed attempt. Across different
+// workflow runs on the same head commit, a CANCELLED Actions job counts as passed when a later
+// passing Actions job (SUCCESS, NEUTRAL, or SKIPPED) from a different run started by the same
+// event (e.g. pull_request or pull_request_target) has the same workflow and job name, and a
+// FAILURE pull_request Actions job counts as passed when superseded by a later SUCCESS
+// pull_request run of the same workflow and job name; one REST call to the Actions runs API reads
+// each run's event and start time when a qualifying twin exists and can decide the merge.
+// Cross-event failures/cancellations, earlier-only passes, and non-Actions checks stay refused. A failed Actions job
 // that GitHub never started for billing, with no steps, the billing annotation and at most
 // GitHub's notices besides, counts as passed when a passing non-Actions check is named
 // "<context>: <job name>", such as "ci/circleci: build", or another passing Actions check on the
@@ -163,6 +170,117 @@ export function parseMerge(args, repo) {
 
 /** The id of the Actions job that check `check` reports, or undefined for any other check. */
 const actionsJob = (check) => (check.__typename === "CheckRun" ? ACTIONS_JOB.exec(check.detailsUrl ?? "")?.[2] : undefined);
+/** The id of the Actions workflow run that check `check` belongs to, or undefined for any other check. */
+const actionsRun = (check) => (check.__typename === "CheckRun" ? ACTIONS_JOB.exec(check.detailsUrl ?? "")?.[1] : undefined);
+// GitHub can leave a check run's status at IN_PROGRESS after recording a final conclusion;
+// treat any non-empty conclusion (or COMPLETED status) as finished and judge by conclusion.
+const isFinished = (check) => check.status === "COMPLETED" || (typeof check.conclusion === "string" && check.conclusion.trim() !== "");
+
+/** Parses an ISO-8601 timestamp into positive epoch milliseconds, ignoring GitHub's zero time. */
+function parseTime(value) {
+  if (typeof value !== "string" || value.startsWith("0001-")) return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+}
+
+const matchesRunUrl = (check, runInfo) => !runInfo?.htmlUrl
+  || (check.detailsUrl ?? "").toLowerCase().startsWith(`${runInfo.htmlUrl.toLowerCase()}/job/`);
+
+const supersedesConclusion = (check, other) => (check.conclusion === "FAILURE"
+  ? other.conclusion === "SUCCESS"
+  : PASSED.has(other.conclusion));
+
+/**
+ * Whether Actions job `other` (in workflow run `otherRun`) started strictly after Actions job
+ * `check` (in workflow run `checkRun`). Rejects any passing job whose job-level `startedAt`
+ * predates `check`'s job or workflow run start time (e.g. an untouched passing job from a
+ * partially re-run workflow whose `run_started_at` advanced on `gh run rerun --failed`), then
+ * compares workflow run start times, breaking exact 1-second ties with GitHub's per-workflow
+ * monotonic `runNumber` (when both belong to the same `workflowId`) and job-level `startedAt`.
+ * Fails closed when ordering cannot be established.
+ */
+function startedAfter(other, check, otherRun, checkRun) {
+  const otherRunStart = parseTime(otherRun?.startedAt);
+  const checkRunStart = parseTime(checkRun?.startedAt);
+  const otherJobStart = parseTime(other.startedAt);
+  const checkJobStart = parseTime(check.startedAt);
+  if (otherJobStart !== undefined && checkJobStart !== undefined && otherJobStart < checkJobStart) return false;
+  if (otherJobStart !== undefined && checkRunStart !== undefined && otherJobStart < checkRunStart) return false;
+  if (otherRunStart !== undefined && checkRunStart !== undefined) {
+    if (otherRunStart !== checkRunStart) return otherRunStart > checkRunStart;
+    if (otherRun.workflowId !== undefined && otherRun.workflowId === checkRun.workflowId
+      && Number.isInteger(otherRun.runNumber) && Number.isInteger(checkRun.runNumber)
+      && otherRun.runNumber !== checkRun.runNumber) {
+      return otherRun.runNumber > checkRun.runNumber;
+    }
+    return otherJobStart !== undefined && checkJobStart !== undefined && otherJobStart > checkJobStart;
+  }
+  return otherJobStart !== undefined && checkJobStart !== undefined && otherJobStart > checkJobStart;
+}
+
+/**
+ * Whether `check` is a CANCELLED Actions job superseded by a later passing same-event Actions job,
+ * or a FAILURE pull_request Actions job superseded by a later SUCCESS pull_request Actions job,
+ * of the same workflow and job name from a different workflow run on the same head commit.
+ */
+function isSuperseded(check, checks, actionsRuns) {
+  if (!isFinished(check) || (check.conclusion !== "CANCELLED" && check.conclusion !== "FAILURE")) return false;
+  if (!check.workflowName || !check.name) return false;
+  const runId = actionsRun(check);
+  if (runId === undefined) return false;
+  const runInfo = actionsRuns.get(runId);
+  if (!runInfo || typeof runInfo.event !== "string" || runInfo.event === "" || !matchesRunUrl(check, runInfo)) return false;
+  // FAILURE supersession applies only to pull_request runs (e.g. opened failed before labeled passed);
+  // CANCELLED supersession applies to any same-event pair (e.g. pull_request or pull_request_target).
+  if (check.conclusion === "FAILURE" && runInfo.event !== "pull_request") return false;
+  return checks.some((other) => {
+    if (other === check || !isFinished(other) || !supersedesConclusion(check, other)) return false;
+    if (other.workflowName !== check.workflowName || other.name !== check.name) return false;
+    const otherRunId = actionsRun(other);
+    if (otherRunId === undefined || otherRunId === runId) return false;
+    const otherRunInfo = actionsRuns.get(otherRunId);
+    if (!otherRunInfo || otherRunInfo.event !== runInfo.event || !matchesRunUrl(other, otherRunInfo)) return false;
+    if ((runInfo.workflowId !== undefined || otherRunInfo.workflowId !== undefined)
+      && runInfo.workflowId !== otherRunInfo.workflowId) return false;
+    return startedAfter(other, check, otherRunInfo, runInfo);
+  });
+}
+
+function hasPassingActionsTwin(check, checks) {
+  if (!check.workflowName || !check.name) return false;
+  const runId = actionsRun(check);
+  if (runId === undefined) return false;
+  return checks.some((other) => other !== check
+    && isFinished(other) && supersedesConclusion(check, other)
+    && other.workflowName === check.workflowName && other.name === check.name
+    && actionsRun(other) !== undefined && actionsRun(other) !== runId);
+}
+
+/**
+ * Whether querying the head commit's Actions workflow runs can help decide the merge: at least one
+ * CANCELLED or FAILURE Actions job has a passing Actions twin from a different workflow run, and
+ * no un-resolvable failure (non-Actions check, status context, other conclusion, or CANCELLED job
+ * without a passing twin) will refuse the merge regardless.
+ */
+function needsActionsRuns(rollup) {
+  const checks = latestChecks(rollup);
+  let hasCandidate = false;
+  for (const check of checks) {
+    if (check.__typename === "CheckRun") {
+      if (!isFinished(check) || PASSED.has(check.conclusion)) continue;
+      if (actionsRun(check) === undefined) return false;
+      if (check.conclusion === "CANCELLED") {
+        if (!hasPassingActionsTwin(check, checks)) return false;
+        hasCandidate = true;
+      } else if (check.conclusion === "FAILURE") {
+        if (hasPassingActionsTwin(check, checks)) hasCandidate = true;
+      } else return false;
+    } else if (check.__typename === "StatusContext") {
+      if (check.state !== "PENDING" && check.state !== "EXPECTED" && check.state !== "SUCCESS") return false;
+    } else return false;
+  }
+  return hasCandidate;
+}
 
 /**
  * The checks on the head commit that count. Runs of different workflow runs all count: a later
@@ -174,7 +292,7 @@ function latestChecks(rollup) {
   const started = (check) => (!check.startedAt || check.startedAt.startsWith("0001-") ? "9999" : check.startedAt);
   const latest = new Map();
   for (const check of rollup) {
-    const run = check.__typename === "CheckRun" ? ACTIONS_JOB.exec(check.detailsUrl ?? "")?.[1] : undefined;
+    const run = actionsRun(check);
     const key = run === undefined ? Symbol("check") : `${run}\0${check.workflowName}\0${check.name}`;
     if (!latest.has(key) || started(check) >= started(latest.get(key))) latest.set(key, check);
   }
@@ -189,22 +307,26 @@ function latestChecks(rollup) {
  * named "<context>: <job name>" succeeded, and waits while one is pending; without one it
  * fails. A non-Actions check cannot stand for a skipped job when a skipped job of another
  * workflow has the same name, because the guard cannot tell which workflow it stands for.
+ * `actionsRuns` maps each Actions workflow run id on the head commit to `{ event, startedAt,
+ * workflowId, runNumber, htmlUrl }` from the Actions runs API so a CANCELLED Actions job (any
+ * event) or a FAILURE pull_request Actions job superseded by a later passing same-event run of
+ * the same workflow and job name passes while cross-event and earlier-only runs stay refused.
  */
-export function classifyChecks(rollup, billingSkipped = new Set()) {
+export function classifyChecks(rollup, billingSkipped = new Set(), actionsRuns = new Map()) {
   const pending = [];
   const failed = [];
   let actionsFailed = 0;
   const checks = latestChecks(rollup);
-  // GitHub can leave a check run's status at IN_PROGRESS after recording a final conclusion;
-  // treat any non-empty conclusion (or COMPLETED status) as finished and judge by conclusion.
-  const isFinished = (check) => check.status === "COMPLETED" || (typeof check.conclusion === "string" && check.conclusion.trim() !== "");
-  const isSkipped = (check) => isFinished(check) && check.conclusion === "FAILURE" && billingSkipped.has(actionsJob(check));
+  const isSupersededCheck = (check) => isSuperseded(check, checks, actionsRuns);
+  const isSkipped = (check) => isFinished(check) && check.conclusion === "FAILURE"
+    && billingSkipped.has(actionsJob(check)) && !isSupersededCheck(check);
   const workflowsOf = new Map();
   for (const check of checks.filter(isSkipped)) workflowsOf.set(check.name, (workflowsOf.get(check.name) ?? new Set()).add(check.workflowName));
   for (const check of checks) {
     if (check.__typename === "CheckRun") {
       const name = check.workflowName ? `${check.workflowName} / ${check.name}` : check.name;
       if (!isFinished(check)) pending.push(name);
+      else if (isSupersededCheck(check)) continue;
       else if (isSkipped(check)) {
         const ambiguousName = workflowsOf.get(check.name).size > 1;
         const actionsFallbacks = check.workflowName && check.name
@@ -270,6 +392,28 @@ function requiresChecks(query, dir, api, repo, base) {
   if (required && required.enforcement_level !== "off" && ((required.contexts ?? []).length > 0 || (required.checks ?? []).length > 0)) return true;
   const rules = query(dir, [...api, `${repo}/rules/branches/${branch}`], "read the base branch's rulesets", []);
   return Array.isArray(rules) && rules.some((rule) => rule.type === "required_status_checks");
+}
+
+/**
+ * Metadata for Actions workflow runs on commit `oid` of `repo`, keyed by workflow run id:
+ * trigger `event`, start time (`run_started_at`, falling back to `created_at`), `workflowId`,
+ * `runNumber`, and `htmlUrl`. Runs whose `head_sha` does not match `oid` are ignored.
+ */
+function actionsRunsForCommit(query, dir, api, repo, oid) {
+  const answer = query(dir, [...api, `${repo}/actions/runs?head_sha=${encodeURIComponent(oid)}&per_page=100`],
+    "read the head commit's Actions workflow runs");
+  const runs = new Map();
+  for (const run of Array.isArray(answer?.workflow_runs) ? answer.workflow_runs : []) {
+    if (run?.id === undefined || run?.id === null) continue;
+    if (run.head_sha !== undefined && run.head_sha !== oid) continue;
+    const event = typeof run.event === "string" && run.event !== "" ? run.event : undefined;
+    const startedAt = parseTime(run.run_started_at) !== undefined ? run.run_started_at : run.created_at;
+    const workflowId = typeof run.workflow_id === "number" && Number.isFinite(run.workflow_id) ? run.workflow_id : undefined;
+    const runNumber = typeof run.run_number === "number" && Number.isInteger(run.run_number) ? run.run_number : undefined;
+    const htmlUrl = typeof run.html_url === "string" && run.html_url !== "" ? run.html_url.replace(/\/+$/, "") : undefined;
+    runs.set(String(run.id), { event, startedAt, workflowId, runNumber, htmlUrl });
+  }
+  return runs;
 }
 
 /**
@@ -573,10 +717,15 @@ function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead
   }
   const rollup = view.statusCheckRollup ?? [];
   let checks = classifyChecks(rollup);
+  let actionsRuns = new Map();
+  if (checks.failed.length > 0 && needsActionsRuns(rollup)) {
+    actionsRuns = actionsRunsForCommit(query, where, api, repo, head);
+    checks = classifyChecks(rollup, undefined, actionsRuns);
+  }
   // The GraphQL call costs time and rate-limit points, so it runs only when billing can decide
-  // the merge: every failed check is a failed Actions job.
+  // the merge: every remaining failed check is a failed Actions job.
   if (checks.failed.length > 0 && checks.failed.length === checks.actionsFailed) {
-    checks = classifyChecks(rollup, billingSkippedJobs(query, where, api, owner, name, head));
+    checks = classifyChecks(rollup, billingSkippedJobs(query, where, api, owner, name, head), actionsRuns);
   }
   const { pending, failed } = checks;
   if (failed.length > 0) {
