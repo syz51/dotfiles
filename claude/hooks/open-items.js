@@ -55,7 +55,7 @@ function readTranscriptLines(transcriptPath) {
   }
 }
 
-function scanTranscriptTail(transcriptPath, scanLines, initialBytes = INITIAL_READ_BYTES) {
+export function scanTranscriptTail(transcriptPath, scanLines, initialBytes = INITIAL_READ_BYTES) {
   if (typeof transcriptPath !== "string" || !transcriptPath || !existsSync(transcriptPath)) return undefined;
   let fd;
   try {

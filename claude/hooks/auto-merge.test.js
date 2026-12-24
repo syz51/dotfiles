@@ -26,6 +26,7 @@ const REF_UPDATE_RULE = { requiredStatusCheckContexts: ["Portable tests"], requi
 function fakeGh({
   view = {},
   repo = {},
+  branchProtectionRule = null,
   refUpdateRule = REF_UPDATE_RULE,
   rules = [],
   read,
@@ -50,6 +51,7 @@ function fakeGh({
               ...VIEW,
               ...view,
               baseRef: {
+                branchProtectionRule,
                 refUpdateRule,
                 rules: { nodes: rules },
               },
@@ -95,7 +97,33 @@ describe("turns on auto-merge", () => {
   });
 
   test.each([
-    ["required reviews in branch protection", { refUpdateRule: { requiredStatusCheckContexts: [], requiredApprovingReviewCount: 1 } }],
+    ["required reviews in refUpdateRule", { refUpdateRule: { requiredStatusCheckContexts: [], requiredApprovingReviewCount: 1 } }],
+    [
+      "required checks in branchProtectionRule when admin-bypass refUpdateRule is empty",
+      {
+        refUpdateRule: { requiredStatusCheckContexts: [], requiredApprovingReviewCount: 0 },
+        branchProtectionRule: {
+          requiresStatusChecks: true,
+          requiredStatusCheckContexts: ["Infra API Merge Gate"],
+          requiredStatusChecks: [],
+          requiresApprovingReviews: false,
+          requiredApprovingReviewCount: 0,
+        },
+      },
+    ],
+    [
+      "required reviews in branchProtectionRule when admin-bypass refUpdateRule is empty",
+      {
+        refUpdateRule: { requiredStatusCheckContexts: [], requiredApprovingReviewCount: 0 },
+        branchProtectionRule: {
+          requiresStatusChecks: false,
+          requiredStatusCheckContexts: [],
+          requiredStatusChecks: [],
+          requiresApprovingReviews: true,
+          requiredApprovingReviewCount: 1,
+        },
+      },
+    ],
     ["a required-checks ruleset", { refUpdateRule: null, rules: [{ type: "REQUIRED_STATUS_CHECKS" }] }],
     ["a required-workflow-checks ruleset", { refUpdateRule: null, rules: [{ type: "REQUIRED_WORKFLOW_STATUS_CHECKS" }] }],
     ["a ruleset that requires an approval", { refUpdateRule: null, rules: [{ type: "PULL_REQUEST", parameters: { requiredApprovingReviewCount: 1 } }] }],
@@ -133,6 +161,20 @@ describe("does nothing", () => {
     ["allow_auto_merge off", { repo: { allow_auto_merge: false } }, "does not allow auto-merge"],
     ["a base without protection or rulesets", { refUpdateRule: null }, "requires no checks or reviews"],
     ["a base whose protection requires neither checks nor approvals", { refUpdateRule: { requiredStatusCheckContexts: [], requiredApprovingReviewCount: 0 } }, "requires no checks or reviews"],
+    [
+      "a branchProtectionRule with requiresStatusChecks=false and requiredApprovingReviewCount=0",
+      {
+        refUpdateRule: null,
+        branchProtectionRule: {
+          requiresStatusChecks: false,
+          requiredStatusCheckContexts: ["stale-check"],
+          requiredStatusChecks: [{ context: "stale-check" }],
+          requiresApprovingReviews: true,
+          requiredApprovingReviewCount: 0,
+        },
+      },
+      "requires no checks or reviews",
+    ],
     ["a ruleset that requires a pull request but no approval", { refUpdateRule: null, rules: [{ type: "PULL_REQUEST", parameters: { requiredApprovingReviewCount: 0 } }] }, "requires no checks or reviews"],
     ["no merge method allowed", { repo: { allow_merge_commit: false, allow_squash_merge: false, allow_rebase_merge: false } }, "allows no merge method"],
     // gh would merge a CLEAN or UNSTABLE pull request at once; only guard-pr-merge may let that through

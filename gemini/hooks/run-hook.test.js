@@ -2657,7 +2657,32 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
       expect(deckBlock.reason).toContain("deck-view hook");
       expect(deckBlock.reason).toContain(deck);
 
-      // stop_hook_active (continuation) fast-exits without loading any Stop hook modules.
+      // Per-hook error isolation: if open-items throws (e.g. unreadable OPEN_ITEMS config),
+      // deck-view still runs and blocks on the stale deck.
+      const isolatedDeckBlock = runCombinedStop(
+        [
+          { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Edit slides" },
+          { type: "GENERIC", content: `edited ${deck}` },
+          { type: "PLANNER_RESPONSE", content: "Updated slides.\n\nOpen items: none." },
+        ],
+        {},
+        { OPEN_ITEMS: "/nonexistent/open-items.json" },
+      );
+      expect(isolatedDeckBlock.decision).toBe("continue");
+      expect(isolatedDeckBlock.reason).toContain("deck-view hook");
+
+      // Transcript-detected stop_hook_active (continuationActive omitted) fast-exits the entire
+      // combined Stop loop without invoking guard-wakeup, open-items, or deck-view.
+      const transcriptContinuation = runCombinedStop([
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Edit slides" },
+        { type: "GENERIC", content: `edited ${deck}` },
+        { type: "PLANNER_RESPONSE", content: "Checking back in 4 minutes." },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "Stop hook blocked termination: open-items" },
+        { type: "PLANNER_RESPONSE", content: "Checking back in 4 minutes." },
+      ]);
+      expect(transcriptContinuation).toEqual({ decision: "allow" });
+
+      // stop_hook_active (continuationActive: true) fast-exits without loading any Stop hook modules.
       const probe = spawnSync(
         process.execPath,
         [

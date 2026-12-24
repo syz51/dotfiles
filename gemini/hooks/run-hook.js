@@ -16,7 +16,7 @@
  * hook scripts.
  */
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -485,48 +485,9 @@ const AGY_SYSTEM_ENVELOPE_RE =
   /^(?:The following is a <SYSTEM_MESSAGE>[^\n]*\r?\n(?:\r?\n)?)?<SYSTEM_MESSAGE>\r?\n/;
 const AGY_MESSAGE_RE = /^\[Message\][^\n]*\bsender=/;
 const AGY_STOP_BLOCK_RE = /^Stop hook blocked termination:/;
-const TRANSCRIPT_TAIL_INITIAL_BYTES = 65_536;
 
-/**
- * Tail-reads `transcriptPath` starting with `initialBytes` (64 KB) and progressively expands the
- * window (4x per step up to full file) until `scanLines(lines, { isStartOfFile })` returns
- * `{ done: true, value }` or reaches byte 0. Drops the partial leading line when `start > 0`.
- */
-function scanTranscriptTail(transcriptPath, scanLines, initialBytes = TRANSCRIPT_TAIL_INITIAL_BYTES) {
-  if (typeof transcriptPath !== "string" || !transcriptPath || !existsSync(transcriptPath)) return undefined;
-  let fd;
-  try {
-    fd = openSync(transcriptPath, "r");
-    const size = fstatSync(fd).size;
-    if (size === 0) return scanLines([], { isStartOfFile: true }).value;
-    let windowBytes = Math.min(size, initialBytes);
-    while (true) {
-      const start = Math.max(0, size - windowBytes);
-      const length = size - start;
-      const buf = Buffer.allocUnsafe(length);
-      let offset = 0;
-      while (offset < length) {
-        const bytesRead = readSync(fd, buf, offset, length - offset, start + offset);
-        if (bytesRead <= 0) break;
-        offset += bytesRead;
-      }
-      const rawLines = buf.subarray(0, offset).toString("utf8").split("\n");
-      const lines = start > 0 ? rawLines.slice(1) : rawLines;
-      const res = scanLines(lines, { isStartOfFile: start === 0 });
-      if (res.done || start === 0) return res.value;
-      windowBytes = Math.min(size, windowBytes * 4);
-    }
-  } catch {
-    return undefined;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Ignore close error
-      }
-    }
-  }
+function scanTranscriptTail(transcriptPath, scanLines) {
+  return loadHookModule("open-items").scanTranscriptTail(transcriptPath, scanLines);
 }
 
 function systemMessageBody(content) {

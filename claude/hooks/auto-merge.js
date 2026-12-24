@@ -49,6 +49,13 @@ const READ_AUTO_MERGE = `query($owner: String!, $name: String!, $number: Int!) {
       mergeStateStatus
       autoMergeRequest { enabledAt }
       baseRef {
+        branchProtectionRule {
+          requiresStatusChecks
+          requiredStatusCheckContexts
+          requiredStatusChecks { context }
+          requiresApprovingReviews
+          requiredApprovingReviewCount
+        }
         refUpdateRule {
           requiredStatusCheckContexts
           requiredApprovingReviewCount
@@ -112,9 +119,9 @@ const firstLine = (text) => (text ?? "").trim().split("\n")[0] || "no output";
 
 class GhFailure extends Error {}
 
-/** Runs gh through `run(args, timeoutMs)`; returns the parsed JSON, or `missing` on HTTP 404. */
+/** Runs gh through `run(args, timeoutMs)` and returns the parsed JSON response. */
 function makeQuery(run, deadline) {
-  return (args, what, missing) => {
+  return (args, what) => {
     const left = deadline - Date.now();
     if (left <= 0) throw new GhFailure(`gh ran out of time to ${what}`);
     let result;
@@ -124,7 +131,6 @@ function makeQuery(run, deadline) {
       throw new GhFailure(`gh could not ${what} (${error.message})`);
     }
     if (result.code !== 0) {
-      if (missing !== undefined && /HTTP 404/.test(result.stderr ?? "")) return missing;
       throw new GhFailure(`gh could not ${what} (${firstLine(result.stderr)})`);
     }
     let parsed;
@@ -142,6 +148,16 @@ function makeQuery(run, deadline) {
 
 /** Whether `baseRef` from the GraphQL pull-request read requires status checks or approving reviews. */
 function requiresChecksOrReviews(baseRef) {
+  const protection = baseRef?.branchProtectionRule;
+  if (
+    protection?.requiresStatusChecks &&
+    ((protection.requiredStatusCheckContexts ?? []).length > 0 || (protection.requiredStatusChecks ?? []).length > 0)
+  ) {
+    return true;
+  }
+  if (protection?.requiresApprovingReviews && (protection.requiredApprovingReviewCount ?? 0) > 0) {
+    return true;
+  }
   const rule = baseRef?.refUpdateRule;
   if ((rule?.requiredStatusCheckContexts ?? []).length > 0) return true;
   if ((rule?.requiredApprovingReviewCount ?? 0) > 0) return true;
