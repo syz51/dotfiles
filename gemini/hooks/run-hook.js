@@ -487,39 +487,131 @@ export function isAbnormalStop(agyInput) {
   return false;
 }
 
-export function extractLastAssistantMessage(transcriptPath) {
-  if (!transcriptPath || !existsSync(transcriptPath)) return "";
+const AGY_SYSTEM_ENVELOPE_RE =
+  /^(?:The following is a <SYSTEM_MESSAGE>[^\n]*\r?\n(?:\r?\n)?)?<SYSTEM_MESSAGE>\r?\n/;
+const AGY_MESSAGE_RE = /^\[Message\][^\n]*\bsender=/;
+const AGY_STOP_BLOCK_RE = /^Stop hook blocked termination:/;
+
+function readTranscriptLines(transcriptPath) {
+  if (typeof transcriptPath !== "string" || !transcriptPath || !existsSync(transcriptPath)) return null;
   try {
-    const lines = readFileSync(transcriptPath, "utf8").split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      let rec;
-      try {
-        rec = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      // Stop at turn boundaries, errors, tool execution, or prior Stop blocks so a previous turn's
-      // reply or an intermediate pre-tool message never bleeds into an empty/failed current turn.
-      if (rec.type === "USER_INPUT" || rec.type === "GENERIC" || rec.type === "ERROR_MESSAGE") return "";
-      if (
-        rec.type === "SYSTEM_MESSAGE" &&
-        rec.source !== "SYSTEM_SDK" &&
-        typeof rec.content === "string" &&
-        (/\[Message\][^\n]*\bsender=/.test(rec.content) || /Stop hook blocked termination:/.test(rec.content))
-      ) {
-        return "";
-      }
-      if (rec.type === "PLANNER_RESPONSE") {
-        if (Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) return "";
-        return typeof rec.content === "string" && rec.content.trim() ? rec.content : "";
-      }
-    }
+    return readFileSync(transcriptPath, "utf8").split("\n");
   } catch {
-    return "";
+    return null;
+  }
+}
+
+function systemMessageBody(content) {
+  if (typeof content !== "string") return "";
+  return content.trimStart().replace(AGY_SYSTEM_ENVELOPE_RE, "").trimStart();
+}
+
+function isAgySystemMessage(rec) {
+  return rec.type === "SYSTEM_MESSAGE" && rec.source !== "SYSTEM_SDK" && typeof rec.content === "string";
+}
+
+function isAgyMessageRecord(rec) {
+  return isAgySystemMessage(rec) && AGY_MESSAGE_RE.test(systemMessageBody(rec.content));
+}
+
+function isAgyStopHookBlockRecord(rec) {
+  return isAgySystemMessage(rec) && AGY_STOP_BLOCK_RE.test(systemMessageBody(rec.content));
+}
+
+function isPositiveExecutionNum(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value > 0;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) return Number(value.trim()) > 0;
+  return false;
+}
+
+function isStopHookPayloadActive(agyInput) {
+  if (!agyInput || typeof agyInput !== "object") return false;
+  if (
+    agyInput.continuationActive === true ||
+    agyInput.continuation_active === true ||
+    agyInput.stopHookActive === true ||
+    agyInput.stop_hook_active === true
+  ) {
+    return true;
+  }
+  return isPositiveExecutionNum(agyInput.executionNum) || isPositiveExecutionNum(agyInput.execution_num);
+}
+
+function hasStopHookBlockInCurrentTurnLines(lines) {
+  if (!lines) return false;
+  let seenAgyMessage = false;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!rec || typeof rec !== "object" || rec.isSidechain || rec.forkedFrom) continue;
+    if (rec.type === "USER_INPUT") return false;
+    if (rec.type === "ERROR_MESSAGE" && rec.source === "SYSTEM_SDK") return false;
+    if (isAgyStopHookBlockRecord(rec)) return true;
+    if (isAgyMessageRecord(rec)) {
+      seenAgyMessage = true;
+      continue;
+    }
+    if (rec.type === "PLANNER_RESPONSE") {
+      if (Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) continue;
+      if (rec.status === "ERROR") continue;
+      // A completed no-tool PLANNER_RESPONSE before a `[Message] ... sender=` wakeup ended the previous turn.
+      if (seenAgyMessage) return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether the Antigravity transcript's current turn already contains a Stop-hook block
+ * (`SYSTEM_MESSAGE` with `Stop hook blocked termination:` after the latest turn boundary).
+ */
+export function hasStopHookBlockInCurrentTurn(transcriptPath) {
+  return hasStopHookBlockInCurrentTurnLines(readTranscriptLines(transcriptPath));
+}
+
+/**
+ * Whether an Antigravity Stop hook invocation is already a Stop-hook continuation.
+ * Checks explicit payload fields (`continuationActive`, `stopHookActive`/`stop_hook_active`,
+ * positive `executionNum`) and falls back to scanning the current turn in `transcriptPath` so
+ * Antigravity ACP builds that omit or clear `continuationActive` still enforce once-only Stop hooks.
+ */
+export function isStopHookActive(agyInput, transcriptPath = agyInput?.transcriptPath) {
+  if (isStopHookPayloadActive(agyInput)) return true;
+  return hasStopHookBlockInCurrentTurn(transcriptPath);
+}
+
+function extractLastAssistantMessageLines(lines) {
+  if (!lines) return "";
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!rec || typeof rec !== "object" || rec.isSidechain || rec.forkedFrom) continue;
+    // Stop at turn boundaries, errors, tool execution, or prior Stop blocks so a previous turn's
+    // reply or an intermediate pre-tool message never bleeds into an empty/failed current turn.
+    if (rec.type === "USER_INPUT" || rec.type === "GENERIC" || rec.type === "ERROR_MESSAGE") return "";
+    if (isAgyMessageRecord(rec) || isAgyStopHookBlockRecord(rec)) return "";
+    if (rec.type === "PLANNER_RESPONSE") {
+      if (Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) return "";
+      return typeof rec.content === "string" && rec.content.trim() ? rec.content : "";
+    }
   }
   return "";
+}
+
+export function extractLastAssistantMessage(transcriptPath) {
+  return extractLastAssistantMessageLines(readTranscriptLines(transcriptPath));
 }
 
 function extractCommand(agyInput) {
@@ -697,14 +789,14 @@ export function translateInput(event, hookName, agyInput, { runners = {} } = {})
   }
   if (event === "stop") {
     const transcriptPath = typeof agyInput?.transcriptPath === "string" ? agyInput.transcriptPath : "";
+    const needsLastMessage = hookName === "open-items" || hookName === "guard-wakeup";
+    const payloadActive = isStopHookPayloadActive(agyInput);
+    const lines = !payloadActive || needsLastMessage ? readTranscriptLines(transcriptPath) : null;
     return {
       cwd,
-      stop_hook_active: Boolean(agyInput?.continuationActive),
+      stop_hook_active: payloadActive || hasStopHookBlockInCurrentTurnLines(lines),
       transcript_path: transcriptPath,
-      last_assistant_message:
-        hookName === "open-items" || hookName === "guard-wakeup"
-          ? extractLastAssistantMessage(transcriptPath)
-          : "",
+      last_assistant_message: needsLastMessage ? extractLastAssistantMessageLines(lines) : "",
     };
   }
   return { cwd };
