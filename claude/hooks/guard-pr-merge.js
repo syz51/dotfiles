@@ -14,8 +14,10 @@
 // a direct merge. It also refuses `gh api` calls to the pulls/<n>/merge endpoint and the
 // mergePullRequest and enablePullRequestAutoMerge mutations, which skip these checks. shell.js
 // follows the shell syntax around the command, so `cd`, `sh -c`, wrappers, substitutions and
-// `ssh` are seen; any merge argument the shell fills in, arguments xargs adds, options before
-// `merge` other than -R, a command that sets GH_HOST, and one that sets GH_REPO without a literal
+// `ssh` are seen; any merge argument the shell fills in, arguments xargs adds (except read-only
+// subcommands and strictly read-only `gh api` GET calls under a single replace-only `xargs` `-I`/
+// standalone `-i`/`--replace` whose placeholder is embedded after a non-`-` literal prefix in the
+// endpoint argument), options before `merge` other than -R, a command that sets GH_HOST, and one that sets GH_REPO without a literal
 // -R are refused, as are GIT_DIR, GIT_WORK_TREE and a glob in the command name, selector or
 // subcommand. The hook runs once before the whole command, so it refuses a second merge in the
 // same command and piped or backgrounded forms with a non-read-only git or gh command (bare
@@ -881,10 +883,35 @@ const GIT_TAG_READ_ONLY_FLAGS = new Set(["--ignore-case", "--no-ignore-case", "-
   "--no-column", "--no-color", "--no-sort", "--no-format", "--no-points-at"]);
 const GIT_TAG_READ_ONLY_VALUE_FLAGS = new Set(["--sort", "--format", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged"]);
 const GIT_TAG_READ_ONLY_INLINE_VALUE_FLAGS = new Set(["--column", "--color"]);
-// gh subcommands that change nothing a merge depends on; `gh api` is checked by its method.
+// gh subcommands that change nothing a merge depends on; `gh api` is checked by its method and flags.
 const GH_READ_ONLY = { pr: ["checks", "diff", "list", "status", "view"], run: ["list", "view", "watch"], repo: ["list", "view"],
   issue: ["list", "view"], auth: ["status"] };
-const API_FIELDS = /^(?:-[fF]|--field|--raw-field|--input)(?:=|$)|^-[fF]./;
+// `gh api --help`: read-only boolean flags, read-only value flags, and field flags.
+const GH_API_BOOL_FLAGS = new Set(["--allow-escape-sequences", "--include", "--paginate", "--silent", "--slurp", "--verbose", "--help"]);
+const GH_API_VALUE_FLAGS = new Set(["--cache", "--header", "--hostname", "--jq", "--preview", "--template"]);
+const GH_API_STRICT_VALUE_FLAGS = new Set(["--cache", "--hostname", "--preview"]);
+const GH_API_SHORT_BOOL_FLAGS = new Set(["i", "h"]);
+const GH_API_SHORT_VALUE_FLAGS = new Set(["H", "q", "p", "t"]);
+const GH_API_FIELD_FLAGS = new Set(["--field", "--raw-field"]);
+const GH_API_SHORT_FIELD_FLAGS = new Set(["f", "F"]);
+const PFLAG_BOOL_VALUE = /^(?:0|1|t|f|T|F|true|false|TRUE|FALSE|True|False)$/;
+const XARGS_PLACEHOLDER = "${xargs}";
+
+/**
+ * Whether an unquoted glob in `word` could expand to a pathname starting with `-` (which could
+ * inject a mutating option such as `-XPUT` when `word` is a space-separated flag value). Allows
+ * jq/template brackets like `[.check_runs[] | .name]` whose leading character class cannot match `-`.
+ */
+function canGlobDash(word) {
+  if (word === "") return false;
+  if (word[0] === "*" || word[0] === "?") return true;
+  if (word[0] !== "[") return false;
+  if (word[1] === "!" || word[1] === "^") return true;
+  const close = word.indexOf("]", 2);
+  if (close === -1) return false;
+  const cls = word.slice(1, close);
+  return cls.includes("-") || cls.includes("[:");
+}
 // Pull request selectors that name a specific pull request rather than the current or a named branch.
 const PR_NUMBER = /^[1-9]\d*$/;
 const PR_URL = /^https?:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/[1-9]\d*(?:[/?#]|$)/;
@@ -958,11 +985,106 @@ function isReadOnlyGitTag(args, appended) {
 }
 
 /**
+ * Whether `words` is a strictly read-only `gh api` GET command.
+ * Under `xargs` (`appended`), only a single replace-only `xargs` (`xargsReplaceOnly`) is allowed,
+ * payload/field flags (`-f`/`-F`/`--field`/`--raw-field`/`--input`) are always refused, and any
+ * `${xargs}` placeholder may appear only inside a single non-`graphql` endpoint argument after a
+ * non-`-` literal prefix (never in flags, flag values, or at the start of an argument).
+ * Outside `xargs`, `-f`/`-F`/`--field`/`--raw-field` are allowed only when an explicit `-X GET`
+ * or `--method GET` is present (and every `-X`/`--method` is `GET`).
+ */
+function isReadOnlyGhApi(words, { appended = false, xargsReplaceOnly = false } = {}) {
+  if (appended && !xargsReplaceOnly) return false;
+  if (words.some((word) => MERGE_ENDPOINT.test(word) || MERGE_MUTATIONS.test(word))) return false;
+  const { path: [group], next, repo, other } = ghSubcommands(words, 1);
+  if (group !== "api" || other !== undefined || repo !== undefined) return false;
+  const args = words.slice(next);
+  const positionals = [];
+  let hasGetMethod = false;
+  let hasFields = false;
+  let hasHelp = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") {
+      for (let k = i + 1; k < args.length; k += 1) positionals.push(args[k]);
+      break;
+    }
+    if (arg.startsWith("--")) {
+      const equals = arg.indexOf("=");
+      const name = equals === -1 ? arg : arg.slice(0, equals);
+      const inline = equals === -1 ? undefined : arg.slice(equals + 1);
+      if (name === "--method") {
+        const value = equals === -1 ? args[++i] : inline;
+        if (value === undefined || expands(value) || value.toUpperCase() !== "GET") return false;
+        hasGetMethod = true;
+      } else if (GH_API_FIELD_FLAGS.has(name)) {
+        const value = equals === -1 ? args[++i] : inline;
+        if (appended || value === undefined || expands(value) || (equals === -1 && canGlobDash(value))) return false;
+        hasFields = true;
+      } else if (name === "--input") {
+        return false;
+      } else if (GH_API_VALUE_FLAGS.has(name)) {
+        const value = equals === -1 ? args[++i] : inline;
+        if (value === undefined || expands(value)) return false;
+        if (equals === -1 && (GH_API_STRICT_VALUE_FLAGS.has(name) ? GLOB.test(value) : canGlobDash(value))) return false;
+      } else if (GH_API_BOOL_FLAGS.has(name)) {
+        if (inline !== undefined && !PFLAG_BOOL_VALUE.test(inline)) return false;
+        if (name === "--help") hasHelp = true;
+      } else {
+        return false;
+      }
+    } else if (arg.startsWith("-") && arg.length > 1) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k];
+        if (GH_API_SHORT_BOOL_FLAGS.has(ch)) {
+          if (ch === "h") hasHelp = true;
+          continue;
+        }
+        const rest = arg.slice(k + 1);
+        const separate = k + 1 === arg.length;
+        const value = separate ? args[++i] : rest.length > 1 && rest.startsWith("=") ? rest.slice(1) : rest;
+        if (ch === "X") {
+          if (value === undefined || expands(value) || value.toUpperCase() !== "GET") return false;
+          hasGetMethod = true;
+          break;
+        }
+        if (GH_API_SHORT_FIELD_FLAGS.has(ch)) {
+          if (appended || value === undefined || expands(value) || (separate && canGlobDash(value))) return false;
+          hasFields = true;
+          break;
+        }
+        if (GH_API_SHORT_VALUE_FLAGS.has(ch)) {
+          if (value === undefined || expands(value)) return false;
+          if (separate && (ch === "p" ? GLOB.test(value) : canGlobDash(value))) return false;
+          break;
+        }
+        return false;
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
+  if (hasFields && !hasGetMethod) return false;
+  if (positionals.length === 0) return hasHelp;
+  if (positionals.length !== 1) return false;
+  const [endpoint] = positionals;
+  if (endpoint === "" || endpoint.startsWith("-") || GLOB.test(endpoint[0])) return false;
+  if (appended) {
+    if (endpoint.startsWith(XARGS_PLACEHOLDER)) return false;
+    if (expands(endpoint.replaceAll(XARGS_PLACEHOLDER, ""))) return false;
+  } else if (expands(endpoint)) {
+    return false;
+  }
+  if (/^\/?graphql(?:$|[/?#])/i.test(endpoint)) return false;
+  return true;
+}
+
+/**
  * Whether `words`, a command other than `gh pr merge`, may push a new head or change which pull
  * request or repository a merge without a selector picks: anything but a read-only git or gh
  * command, and any command whose name the shell fills in.
  */
-function mayMoveHead(words, appended) {
+function mayMoveHead(words, appended, xargsReplaceOnly = false) {
   if (expands(words[0])) return true;
   if (runs(words[0], "git")) {
     let i = 1;
@@ -979,14 +1101,10 @@ function mayMoveHead(words, appended) {
     return !GIT_READ_ONLY.has(words[i]);
   }
   if (!runs(words[0], "gh")) return false;
+  const { path: [first] } = ghSubcommands(words, 1);
+  if (first === undefined) return appended;
+  if (first === "api") return !isReadOnlyGhApi(words, { appended, xargsReplaceOnly });
   const { path: [group, subcommand], other } = ghSubcommands(words, 2);
-  if (group === undefined) return false;
-  if (group === "api") {
-    // gh api sends GET unless -X/--method says otherwise or fields make it a POST.
-    const index = words.findIndex((word) => /^(?:-X|--method)(?:=|$)|^-X./.test(word));
-    const method = index === -1 ? undefined : words[index].replace(/^(?:-X=?|--method=?)/, "") || words[index + 1];
-    return method === undefined ? words.some((word) => API_FIELDS.test(word)) : method.toUpperCase() !== "GET";
-  }
   return other !== undefined || !(GH_READ_ONLY[group] ?? []).includes(subcommand);
 }
 
@@ -1058,17 +1176,18 @@ function isPinnedExplicitMerge(merge) {
     && typeof merge.selector === "string" && (PR_NUMBER.test(merge.selector) || PR_URL.test(merge.selector));
 }
 
+const isApiMerge = (words, source) =>
+  words.some((word) => MERGE_ENDPOINT.test(word) || MERGE_MUTATIONS.test(word))
+  || (words.includes("api") && MERGE_MUTATIONS.test(source));
+
 /**
- * Checks gh command `words`. Returns why it must not run, or undefined. A `gh pr merge` that
- * passes the checks on its words is added to `merges` with a `check()` that queries GitHub,
- * so the caller can first see the rest of the command.
+ * Checks gh command `words` (after `findMergeViolation` has already checked `isApiMerge`).
+ * Returns why it must not run, or undefined. A `gh pr merge` that passes the checks on its words
+ * is added to `merges` with a `check()` that queries GitHub, so the caller can first see the rest
+ * of the command.
  */
 function ghCommand(words, dir, query, state, merges, context) {
   const fail = (reason) => `${quoted(words)}: ${reason}`;
-  // gh reads options anywhere, so the API check looks at every word, not only after `api`.
-  if (words.some((word) => MERGE_ENDPOINT.test(word) || MERGE_MUTATIONS.test(word)) || (words.includes("api") && MERGE_MUTATIONS.test(state.source))) {
-    return fail("it merges a pull request through the API, which skips the guard's checks. Use `gh pr merge <number>` instead.");
-  }
   const { path: [group, subcommand], next, repo, other } = ghSubcommands(words, 2);
   if (group !== undefined && unsure(group)) return fail(`the shell fills in the gh subcommand \`${group}\`, so the guard cannot see whether it merges.`);
   if (other !== undefined && words.includes("pr") && words.includes("merge")) {
@@ -1109,7 +1228,7 @@ export function findMergeViolation(command, cwd, run, { budgetMs = BUDGET_MS } =
     setsGitDir: /\bGIT_(?:DIR|WORK_TREE)\b/.test(command) };
   const merges = [];
   const movers = [];
-  const violation = visitCommands(command, cwd, (words, dir, { appended, opaque, remote, topLevel, piped, background }) => {
+  const violation = visitCommands(command, cwd, (words, dir, { appended, xargsReplaceOnly, opaque, remote, topLevel, piped, background }) => {
     if (opaque) {
       return `${quoted(words)}: xargs runs the words it reads as a command or script the guard cannot see, so it may merge a pull request. `
         + 'Write the command out literally, pass each item as an argument (`xargs -I{} sh -c \'… "$1" …\' _ {}`), or loop with `while read`.';
@@ -1118,11 +1237,17 @@ export function findMergeViolation(command, cwd, run, { budgetMs = BUDGET_MS } =
     // macOS volumes ignore case, so GH and Gh run gh too, and a glob such as [g]h can name it.
     const name = basename(words[0]).toLowerCase();
     const isGh = name === "gh" || (GLOB.test(name) && globMatches(name, "gh"));
+    if (isGh && isApiMerge(words, env.source)) {
+      return `${quoted(words)}: it merges a pull request through the API, which skips the guard's checks. Use \`gh pr merge <number>\` instead.`;
+    }
     // The words xargs adds can be the subcommand, the pull request or any option, such as --admin;
-    // after a read-only subcommand they only change what it reads.
+    // after a read-only subcommand they only change what it reads, and a single replace-only xargs
+    // (`-I`, standalone `-i`, `--replace`) can only substitute within existing words of a strictly
+    // read-only `gh api` GET call.
     if (isGh && appended) {
       const { path: [group, subcommand], other } = ghSubcommands(words, 2);
-      if (other !== undefined || !(GH_READ_ONLY[group] ?? []).includes(subcommand)) {
+      const readOnlySubcommand = other === undefined && (GH_READ_ONLY[group] ?? []).includes(subcommand);
+      if (!readOnlySubcommand && !isReadOnlyGhApi(words, { appended, xargsReplaceOnly })) {
         return `${quoted(words)}: xargs adds arguments the guard cannot see, so it cannot tell whether this gh command merges a pull request. `
           + "Write the gh command out literally, such as `gh pr merge <number>`.";
       }
@@ -1132,7 +1257,7 @@ export function findMergeViolation(command, cwd, run, { budgetMs = BUDGET_MS } =
     else if (expands(words[0]) && ((words.includes("pr") && words.includes("merge")) || words.some((word) => MERGE_ENDPOINT.test(word) || MERGE_MUTATIONS.test(word)))) {
       reason = `${quoted(words)}: the shell fills in the command name \`${words[0]}\`, so the guard cannot see whether it merges a pull request. Run \`gh\` by name.`;
     }
-    if (reason === undefined && merges.length === before && mayMoveHead(words, appended)) {
+    if (reason === undefined && merges.length === before && mayMoveHead(words, appended, xargsReplaceOnly)) {
       movers.push({ words, appended, piped, background, afterMerge: merges.length > 0 });
     }
     return reason;

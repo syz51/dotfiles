@@ -67,8 +67,8 @@ const WRAPPERS = {
   sudo: ["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "--chdir"],
   time: ["-f", "-o"],
   timeout: ["-s", "-k", "--signal", "--kill-after"],
-  xargs: ["-a", "-d", "-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s", "--arg-file", "--delimiter", "--eof",
-    "--max-lines", "--max-args", "--max-procs", "--max-chars"],
+  xargs: ["-a", "-d", "-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s", "--arg-file", "--delimiter",
+    "--max-args", "--max-procs", "--max-chars"],
   xcrun: ["--sdk", "--toolchain"],
 };
 // ssh options that take a value (`man ssh`).
@@ -82,6 +82,13 @@ const SSH_NO_STDIN = new Set(["-n", "-f", "-N"]);
 // What a word that holds xargs' replace string (`-I {}`) reads as: the input fills it in, so
 // `expands` reports it as unknown.
 const FILLED = "${xargs}";
+// Options allowed on a single replace-only `xargs` (`-I`, standalone `-i`, or `--replace[=<str>]`)
+// that preserve single-word substitution and cannot revert xargs to appending/splicing.
+const XARGS_GLOB = /[*?[]/;
+const XARGS_SAFE_SHORT_BOOL = new Set(["0", "o", "p", "r", "t", "x"]);
+const XARGS_SAFE_SHORT_VALUE = new Set(["a", "d", "E", "P", "R", "S", "s"]);
+const XARGS_SAFE_LONG_BOOL = new Set(["--null", "--open-tty", "--interactive", "--no-run-if-empty", "--verbose", "--exit"]);
+const XARGS_SAFE_LONG_VALUE = new Set(["--arg-file", "--delimiter", "--max-procs", "--max-chars"]);
 // find actions that run a command up to `;` or `+`.
 const FIND_EXEC = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 
@@ -1003,12 +1010,78 @@ function sshProgram(argv, i, dir, dirs) {
 }
 
 /**
+ * Whether `rawArgs` (the option words passed to a single `xargs` invocation, before its utility)
+ * configures replace-only substitution (`-I <str>`, standalone `-i`, or `--replace[=<str>]`) with
+ * a literal non-empty non-expanding replace string and only known non-expanding options that
+ * cannot revert `xargs` to appending/splicing (`-J`, `-n`, `-L`, `--max-args`, `--max-lines`, etc.).
+ */
+function isXargsReplaceOnly(rawArgs) {
+  let replaceStr;
+  let replaceCount = 0;
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const word = rawArgs[i];
+    if (word === "--") {
+      if (i !== rawArgs.length - 1) return false;
+      break;
+    }
+    if (expands(word) || XARGS_GLOB.test(word)) return false;
+    if (word === "-i" || word === "--replace") {
+      replaceStr = "{}";
+      replaceCount += 1;
+      continue;
+    }
+    if (word.startsWith("--")) {
+      const equals = word.indexOf("=");
+      const name = equals === -1 ? word : word.slice(0, equals);
+      if (name === "--replace") {
+        const value = word.slice(equals + 1);
+        if (value === "" || expands(value) || XARGS_GLOB.test(value)) return false;
+        replaceStr = value;
+        replaceCount += 1;
+      } else if (name === "--eof") {
+        if (equals === -1) return false;
+      } else if (XARGS_SAFE_LONG_VALUE.has(name)) {
+        if (equals === -1) {
+          const value = rawArgs[++i];
+          if (value === undefined || expands(value) || XARGS_GLOB.test(value)) return false;
+        }
+      } else if (XARGS_SAFE_LONG_BOOL.has(name)) {
+        if (equals !== -1) return false;
+      } else {
+        return false;
+      }
+      continue;
+    }
+    if (!word.startsWith("-") || word.length === 1) return false;
+    for (let k = 1; k < word.length; k += 1) {
+      const ch = word[k];
+      if (ch === "I") {
+        const value = k + 1 < word.length ? word.slice(k + 1) : rawArgs[++i];
+        if (value === undefined || value === "" || expands(value) || XARGS_GLOB.test(value)) return false;
+        replaceStr = value;
+        replaceCount += 1;
+        break;
+      }
+      if (XARGS_SAFE_SHORT_VALUE.has(ch)) {
+        const value = k + 1 < word.length ? word.slice(k + 1) : rawArgs[++i];
+        if (value === undefined || expands(value) || XARGS_GLOB.test(value)) return false;
+        break;
+      }
+      if (!XARGS_SAFE_SHORT_BOOL.has(ch)) return false;
+    }
+  }
+  return replaceCount === 1 && replaceStr !== undefined && replaceStr !== "";
+}
+
+/**
  * Skips assignments, shell keywords, and wrappers, collecting command strings that wrappers run.
  * On another host (`remote`), a wrapper's directory change leaves the directory unknown.
  */
 function program(argv, dir, remote = false, dirs = undefined) {
   const chdir = (path) => { ({ dir, dirs } = moveDir(dir, dirs, path, remote)); };
   let appended = false; // xargs adds words read from standard input
+  let xargsCount = 0; // number of xargs wrappers seen in this command
+  let xargsReplaceOnly = false; // single replace-only xargs (-I, standalone -i, --replace) with no unsafe options
   let repeating = false; // a repeating wrapper (`xargs` or `watch`) may run the command more than once
   // Whether a skipped word runs the words after it as a command: a wrapper, an assignment, or
   // a second xargs. The first xargs alone runs echo.
@@ -1022,6 +1095,10 @@ function program(argv, dir, remote = false, dirs = undefined) {
   while (i < argv.length) {
     const name = basename(argv[i]);
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[i]) || SHELL_KEYWORDS.has(argv[i])) {
+      if (replace !== undefined && argv[i].includes(replace)) {
+        xargsReplaceOnly = false;
+        if (SHELL_KEYWORDS.has(argv[i]) || !/^[A-Za-z_][A-Za-z0-9_]*=/.test(fill(argv[i]))) filled = true;
+      }
       if (!SHELL_KEYWORDS.has(argv[i])) {
         runner = true;
         assignments.push(argv[i]);
@@ -1031,25 +1108,33 @@ function program(argv, dir, remote = false, dirs = undefined) {
     }
     if (name === "coproc") {
       // `coproc NAME { …; }` names the coprocess; `coproc command …` runs the command.
-      i += argv[i + 2] === "{" ? 2 : 1;
+      const step = argv[i + 2] === "{" ? 2 : 1;
+      if (replace !== undefined) {
+        xargsReplaceOnly = false;
+        if (argv.slice(i, i + step).some((word) => word.includes(replace))) filled = true;
+      }
+      i += step;
       continue;
     }
     if (name === "ssh") {
       const remote = sshProgram(argv, i, dir, dirs);
-      return { ...remote, appended, repeating, assignments: assignments.map(fill) };
+      return { ...remote, appended, xargsReplaceOnly: false, repeating, assignments: assignments.map(fill) };
     }
     if (name === "watch") {
       // watch runs its remaining words through `sh -c`, or directly via exec with `-x`/`--exec`.
       const { next, options } = skipOptions(argv, i + 1, (option) => ["-n", "--interval", "-q", "--equexit"].includes(option));
       const exec = options.some(([option]) => option === "-x" || option === "--exec");
       const rest = argv.slice(next);
-      return { words: [], nested: [exec ? quote(rest) : rest.join(" ")], dir, dirs, appended, reparses: true, repeating: true, assignments: assignments.map(fill) };
+      return { words: [], nested: [exec ? quote(rest) : rest.join(" ")], dir, dirs, appended, xargsReplaceOnly: false, reparses: true, repeating: true, assignments: assignments.map(fill) };
     }
     if (name === "command") {
       // `command -v NAME` and `command -V NAME` look a command up without running it.
       let j = i + 1;
       while (j < argv.length && /^-[A-Za-z]+$/.test(argv[j]) && !/[vV]/.test(argv[j])) j += 1;
-      if (/^-[A-Za-z]*[vV]/.test(argv[j] ?? "")) return { words: [], nested: [], dir, dirs, appended, repeating, assignments: assignments.map(fill) };
+      if (/^-[A-Za-z]*[vV]/.test(argv[j] ?? "")) {
+        const commandFilled = replace !== undefined && argv.slice(i, j + 1).some((word) => word.includes(replace));
+        return { words: [], nested: [], dir, dirs, appended, xargsReplaceOnly: false, fills: filled || commandFilled, repeating, assignments: assignments.map(fill) };
+      }
     }
     if (!Object.hasOwn(WRAPPERS, name)) break;
     runner = name !== "xargs" || appended;
@@ -1057,6 +1142,17 @@ function program(argv, dir, remote = false, dirs = undefined) {
     const start = i;
     const { next, options } = skipOptions(argv, i + 1, (option) => values.includes(option));
     i = next;
+    if (replace !== undefined) {
+      const skipped = argv.slice(start, name === "timeout" ? Math.min(i + 1, argv.length) : i);
+      if (skipped.some((word) => word.includes(replace))) {
+        xargsReplaceOnly = false;
+        if (skipped[0].includes(replace)
+          || skipped.slice(1).some((word) => word.startsWith("-") && word.includes(replace))
+          || (name === "timeout" && (argv[i] ?? "").includes(replace))) {
+          filled = true;
+        }
+      }
+    }
     if (name === "env") {
       // env puts the words of an `env -S` string where the option was and parses them again,
       // so they come before the words after it, which reach the command as its arguments.
@@ -1084,6 +1180,8 @@ function program(argv, dir, remote = false, dirs = undefined) {
     if (name === "xargs") {
       appended = true;
       repeating = true;
+      xargsCount += 1;
+      xargsReplaceOnly = xargsCount === 1 && isXargsReplaceOnly(argv.slice(start + 1, next));
       for (const [option, value] of options) {
         if (option === "-I" || option === "-J" || option === "--replace") replace = value || "{}";
         else if (option === "-i") replace = "{}";
@@ -1096,7 +1194,7 @@ function program(argv, dir, remote = false, dirs = undefined) {
   const words = argv.slice(i).map(fill);
   // `fills`: the input fills in the command's name or an `env -S` string.
   const fills = filled || (words[0] ?? "").includes(FILLED);
-  return { words, nested: [], dir, dirs, appended, bare, fills, repeating, assignments: assignments.map(fill) };
+  return { words, nested: [], dir, dirs, appended, xargsReplaceOnly, bare, fills, repeating, assignments: assignments.map(fill) };
 }
 
 /** The scripts of `sh -c <script>` and fish's `--command` and `--init-command`, skipping options that take a value. */
@@ -1318,6 +1416,8 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   // 'gh pr merge 12'`. They join the script's text, which the shell parses again, so the guard
   // cannot tell which command gets them and treats every command in it as getting more words.
   const added = state.appended === true;
+  // Whether this script runs inside an enclosing `xargs` invocation (e.g. `xargs sh -c ...`).
+  const inXargs = state.inXargs === true;
   // Whether an enclosing repeating wrapper (`xargs`, `find -exec`, or `watch`) may run this script more than once.
   const inRepeating = state.repeating === true;
   const { commands } = parseScript(source);
@@ -1405,7 +1505,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     const background = pipeline.at(-1).command.next === "&";
     const readerInShell = reader !== -1 && !background && reader === pipeline.length - 1 && !here
       && sourceTarget(pipeline[reader].run.words) !== undefined;
-    for (const [index, { command: { argv, inputs, substitutions, processSubs }, meta: { grouped, piped, background: inBackground }, run: { words, nested, local, dir, dirs, remote, printed: text, appended, reparses, bare, fills, repeating, assignments = [] }, before, beforeDirs }] of pipeline.entries()) {
+    for (const [index, { command: { argv, inputs, substitutions, processSubs }, meta: { grouped, piped, background: inBackground }, run: { words, nested, local, dir, dirs, remote, printed: text, appended, xargsReplaceOnly, reparses, bare, fills, repeating, assignments = [] }, before, beforeDirs }] of pipeline.entries()) {
       const name = words.length > 0 ? basename(words[0]) : "";
       const lastInShell = !background && index === pipeline.length - 1 && !here;
       const topLevel = depth === 0 && !grouped && !piped && !inBackground;
@@ -1418,20 +1518,20 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       const scripts = [
         ...substitutions.map((script) => ({ script, dir: before, dirs: beforeDirs, remote: here })),
         ...processSubs.map((script) => ({ script, dir: before, dirs: beforeDirs, remote: here, piped: true, background: true })),
-        ...nested.map((script) => ({ script, dir, dirs, remote: here || Boolean(remote), appended, repeating: repeating === true })),
-        ...(local ?? []).map((entry) => ({ ...entry, remote: here, repeating: repeating === true })),
+        ...nested.map((script) => ({ script, dir, dirs, remote: here || Boolean(remote), appended, inXargs: appended, repeating: repeating === true })),
+        ...(local ?? []).map((entry) => ({ ...entry, remote: here, inXargs: appended, repeating: repeating === true })),
       ];
-      if (SHELLS.has(name)) scripts.push(...shellScripts(words).map((script) => ({ script, dir, dirs, remote: here, repeating: repeating === true })));
+      if (SHELLS.has(name)) scripts.push(...shellScripts(words).map((script) => ({ script, dir, dirs, remote: here, inXargs: appended, repeating: repeating === true })));
       if (name === "eval") {
         const evalWords = words[1] === "--" || words[1] === "-" ? words.slice(2) : words.slice(1);
-        scripts.push({ script: evalWords.join(" "), dir, dirs, remote: here, sameShell: lastInShell, repeating: repeating === true });
+        scripts.push({ script: evalWords.join(" "), dir, dirs, remote: here, sameShell: lastInShell, inXargs: appended, repeating: repeating === true });
       }
       const sourced = sourceTarget(words);
       if (sourced !== undefined) {
         const inline = processSubScript(sourced);
-        if (inline !== undefined) scripts.push({ script: inline, dir, dirs, remote: here, sameShell: lastInShell, repeating: repeating === true });
+        if (inline !== undefined) scripts.push({ script: inline, dir, dirs, remote: here, sameShell: lastInShell, inXargs: appended, repeating: repeating === true });
       }
-      if (name === "find") scripts.push(...findScripts(words, dir, dirs).map((entry) => ({ ...entry, remote: here, repeating: true })));
+      if (name === "find") scripts.push(...findScripts(words, dir, dirs).map((entry) => ({ ...entry, remote: here, inXargs: appended, repeating: true })));
       if (reader !== -1) {
         const pipedScripts = index < reader ? [...inputs, ...text] : inputs;
         const targetRun = pipeline[reader].run;
@@ -1441,16 +1541,18 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           dirs: targetRun.dirs,
           remote: here || Boolean(targetRun.remote),
           sameShell: readerInShell,
+          inXargs: targetRun.appended === true,
           repeating: targetRun.repeating === true,
         })));
       }
-      for (const { script, dir: where, dirs: whereDirs, remote: onRemote, appended: adds, sameShell, piped: scriptPiped, background: scriptBg, repeating: scriptRepeating } of scripts) {
+      for (const { script, dir: where, dirs: whereDirs, remote: onRemote, appended: adds, inXargs: scriptInXargs, sameShell, piped: scriptPiped, background: scriptBg, repeating: scriptRepeating } of scripts) {
         if (script === undefined) continue;
         const child = {
           dir: where,
           dirs: whereDirs ? [...whereDirs] : undefined,
           remote: onRemote,
           appended: added || adds === true,
+          inXargs: inXargs || scriptInXargs === true,
           piped: piped || scriptPiped === true,
           background: inBackground || scriptBg === true,
           repeating: inRepeating || scriptRepeating === true,
@@ -1476,7 +1578,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       if (opaque) {
         const opaqueDir = dir !== undefined || dirs !== undefined ? dir : before;
         const opaqueDirs = dir !== undefined || dirs !== undefined ? dirs : beforeDirs;
-        const violation = visit(argv, opaqueDir, { appended: true, opaque: true, remote: here, topLevel, piped, background: inBackground, repeating: isRepeating, ...(opaqueDirs !== undefined && { dirs: opaqueDirs }) });
+        const violation = visit(argv, opaqueDir, { appended: true, xargsReplaceOnly: false, opaque: true, remote: here, topLevel, piped, background: inBackground, repeating: isRepeating, ...(opaqueDirs !== undefined && { dirs: opaqueDirs }) });
         if (violation) return violation;
       }
       if (name === "cd" || name === "pushd" || name === "popd") {
@@ -1501,7 +1603,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           }
         }
       } else if (words.length > 0) {
-        const violation = visit(words, dir, { appended: added || appended, opaque: false, remote: here, topLevel, piped, background: inBackground, repeating: isRepeating, assignments, ...(dirs !== undefined && { dirs }) });
+        const violation = visit(words, dir, { appended: added || appended, xargsReplaceOnly: !added && !inXargs && xargsReplaceOnly === true, opaque: false, remote: here, topLevel, piped, background: inBackground, repeating: isRepeating, assignments, ...(dirs !== undefined && { dirs }) });
         if (violation) return violation;
       } else if (assignments.length > 0 && onAssignments) {
         const violation = onAssignments(assignments, dir, { remote: here, words });
@@ -1515,11 +1617,15 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
 }
 
 /**
- * Calls `visit(words, dir, { appended, opaque, remote, topLevel, piped, background, repeating, assignments, dirs })` for every command `source` would run,
+ * Calls `visit(words, dir, { appended, xargsReplaceOnly, opaque, remote, topLevel, piped, background, repeating, assignments, dirs })` for every command `source` would run,
  * after wrappers, through shells, substitutions, `eval`, `source`, `find -exec` and `ssh`; `dir` is its
  * directory when known, and always undefined for a command on another host or when a `cd` inside `eval`,
  * `source` or a non-last piped compound command leaves the directory uncertain (in which case `dirs` lists
- * the known candidate directories), `appended` says that xargs adds arguments the guard cannot see, and
+ * the known candidate directories), `appended` says that xargs adds arguments the guard cannot see,
+ * `xargsReplaceOnly` says that the only xargs wrapping this command uses replace-only single-word
+ * substitution (`-I`, standalone `-i`, or `--replace[=<str>]` with a literal non-empty non-expanding
+ * replace string, no `-J`/`-n`/`-L`/`--max-args`/`--max-lines` or unknown/expanding options, and not
+ * nested inside another `xargs` or reparsed `ssh`/`watch`), and
  * `remote` says that it runs on another host over `ssh`. `topLevel` says that the command runs directly
  * in the top-level sequential list (not nested inside a loop, function body, group, subshell, pipeline,
  * background job, or inner script); `piped` and `background` say whether the command (or an enclosing

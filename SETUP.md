@@ -386,7 +386,14 @@ once, so the guard checks it as a direct merge. It also refuses `gh api` calls t
 `pulls/<n>/merge` and the `mergePullRequest` and `enablePullRequestAutoMerge` mutations. It
 refuses any merge argument or subcommand that the shell fills in, any gh command that `xargs`
 adds arguments to, such as `echo 'merge 12' | xargs gh pr`, unless its visible subcommand is
-read-only, as in `xargs gh pr view`, any opaque command, options other than `-R` before the subcommand, `GH_HOST` set in the command,
+read-only, as in `xargs gh pr view`, or it is a strictly read-only `gh api` GET call under a
+single replace-only `xargs` (`-I`, standalone `-i`, or `--replace` with a literal non-empty
+non-expanding replace string, no `-J`/`-n`/`-L`/`--max-args`/`--max-lines` or unknown/expanding
+`xargs` options, and not nested inside another `xargs` or reparsed `ssh`/`watch`) with no options
+before `api`, no `pulls/<n>/merge` or merge mutations, no `graphql`, no payload/field flags
+(`-f`/`-F`/`--field`/`--raw-field`/`--input`), no non-GET or expanding `-X`/`--method`, no
+unknown flags, and any placeholder embedded after a non-`-` literal prefix in the endpoint
+argument (as in `echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs`), any opaque command, options other than `-R` before the subcommand, `GH_HOST` set in the command,
 `GH_REPO` set without `-R`, `GIT_DIR` and `GIT_WORK_TREE`, and a glob that can name gh or
 fill in its subcommand or selector. It runs once before the whole command, so it refuses a
 merge in a command that also runs another merge, or a piped or backgrounded form with a
