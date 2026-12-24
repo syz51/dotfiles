@@ -8,7 +8,7 @@ import { readJson, readJsonl } from "../lib/state.js";
 import { Rollout, writeRollouts } from "../lib/testing/codex.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
 import { AGENT, checkFindings, feedbackText, filedItems, judgeSchema, judgeSystem, LABEL, liveItems, matchItems, plist, run, unresolvedItems } from "./cli.js";
-import { claudeTurns, codexTurns, digest, filedFeedback, signals } from "./turns.js";
+import { claudeTurns, codexTurns, digest, filedFeedback, resolvedFeedback, signals } from "./turns.js";
 
 const FAKE_CLAUDE = join(import.meta.dir, "..", "lib", "testing", "fake-claude.js");
 const NOW = Date.parse("2026-11-01T12:00:00Z");
@@ -333,6 +333,37 @@ describe("turns", () => {
     expect(filedFeedback({ calls: [{ name: "mcp_board_feedback", input: {}, ok: true, output: "filed" }] })).toBe(true);
     expect(filedFeedback(antigravityTurns(failedFeedback).turns[0])).toBe(false);
 
+    const cliResolve = writeAntigravity(brain, "cli-resolve", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:00:00Z", content: "<user_request>Triage feedback</user_request>" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:00:01Z", tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("~/.cargo/bin/board resolve --routed dotfiles-97 board-feedback-100") } }] },
+      { type: "GENERIC", created_at: "2026-11-01T10:00:02Z", status: "DONE", content: "Created At: ...\nCommand exited with code 0.\n\nCommand output:\nresolved board-feedback-100" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:00:03Z", content: "Resolved." },
+    ]);
+    const mcpLazyResolve = writeAntigravity(brain, "mcp-lazy-resolve", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:00:00Z", content: "<user_request>Triage via MCP</user_request>" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:00:01Z", tool_calls: [{ name: "call_mcp_tool", args: { ServerName: JSON.stringify("board"), ToolName: JSON.stringify("feedback_resolve"), Arguments: JSON.stringify({ id: "board-feedback-100", kind: "routed", task: "dotfiles-97" }) } }] },
+      { type: "GENERIC", created_at: "2026-11-01T10:00:02Z", status: "DONE", content: "resolved" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:00:03Z", content: "Resolved." },
+    ]);
+    const failedResolve = writeAntigravity(brain, "failed-resolve", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:00:00Z", content: "<user_request>Bad resolve</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-01T10:00:01Z",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: JSON.stringify("board resolve --routed dotfiles-97 board-feedback-100") } },
+          { name: "call_mcp_tool", args: { ServerName: JSON.stringify("board"), ToolName: JSON.stringify("feedback_resolve"), Arguments: JSON.stringify({ id: "board-feedback-100" }) } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-01T10:00:02Z", status: "DONE", content: "Command exited with code 2.\n\nCommand output:\nerror: unexpected argument\r\n" },
+      { type: "GENERIC", created_at: "2026-11-01T10:00:03Z", status: "ERROR", error: "invalid arguments", content: "Encountered error in step execution: error: invalid arguments" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:00:04Z", content: "Failed." },
+    ]);
+    expect(resolvedFeedback(antigravityTurns(cliResolve).turns[0])).toBe(true);
+    expect(resolvedFeedback(antigravityTurns(mcpLazyResolve).turns[0])).toBe(true);
+    expect(resolvedFeedback({ calls: [{ name: "mcp_board_feedback_resolve", input: {}, ok: true, output: "resolved" }] })).toBe(true);
+    expect(resolvedFeedback(antigravityTurns(failedResolve).turns[0])).toBe(false);
+
     // Server-counted board errors via Antigravity run_command (\r\n) and MCP (step execution prefix) score 0 alone.
     const serverOnly = writeAntigravity(brain, "server-only", [
       { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:00:00Z", content: "<user_request>Claim</user_request>" },
@@ -389,6 +420,27 @@ describe("turns", () => {
     const rejected = { name: "Bash", ok: false, input: { command: "board feedback --about hooks --activity build 'x'" }, output: "error: unexpected argument '--about'" };
     expect(filedFeedback({ calls: [rejected, { name: "mcp__board__feedback", ok: false, input: {} }] })).toBe(false);
     expect(filedFeedback({ calls: [rejected, { ...rejected, ok: true }] })).toBe(true);
+  });
+
+  test("a turn that called feedback_resolve or ran board resolve has resolved feedback", () => {
+    expect(resolvedFeedback({ calls: [{ name: "mcp__board__feedback_resolve", input: {} }] })).toBe(true);
+    expect(resolvedFeedback({ calls: [{ name: "board.feedback_resolve", input: {} }] })).toBe(true);
+    expect(resolvedFeedback({ calls: [{ name: "mcp_board_feedback_resolve", input: {} }] })).toBe(true);
+    expect(resolvedFeedback({ calls: [{ name: "feedback_resolve", input: {} }] })).toBe(true);
+    expect(resolvedFeedback({ calls: [{ name: "call_mcp_tool", input: { ServerName: "board", ToolName: "feedback_resolve", Arguments: { id: "board-feedback-1" } } }] })).toBe(true);
+    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "~/.cargo/bin/board resolve --routed dotfiles-97 board-feedback-100" } }] })).toBe(true);
+    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "board --agent t3:abc --json resolve --duplicate board-feedback-56 board-feedback-100" } }] })).toBe(true);
+    expect(resolvedFeedback({ calls: [{ name: "exec", input: { input: "await exec('board resolve --declined dup board-feedback-100')" } }] })).toBe(true);
+    // Calls that do not resolve feedback: other board subcommands, --help, text mentions, search patterns.
+    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "board ls --board board-feedback" } }, { name: "mcp__board__task_show", input: { id: "board-feedback-100" } }] })).toBe(false);
+    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "board resolve --help" } }, { name: "Bash", input: { command: "board resolve -h" } }] })).toBe(false);
+    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: 'rg -n "board resolve" claude/' } }] })).toBe(false);
+    expect(resolvedFeedback({ calls: [{ name: "Edit", input: { file_path: "SETUP.md", new_string: "skip turns that ran `board resolve`" } }] })).toBe(false);
+    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "git status", description: "Check before board resolve" } }] })).toBe(false);
+    // A resolve call that failed resolved nothing; a retry that worked did.
+    const rejected = { name: "Bash", ok: false, input: { command: "board resolve --routed dotfiles-97 board-feedback-100" }, output: "error: server unreachable" };
+    expect(resolvedFeedback({ calls: [rejected, { name: "mcp__board__feedback_resolve", ok: false, input: {} }] })).toBe(false);
+    expect(resolvedFeedback({ calls: [rejected, { ...rejected, ok: true }] })).toBe(true);
   });
 
   test("only the agent's own friction phrases count, in English and Chinese", () => {
@@ -689,9 +741,119 @@ describe("friction run", () => {
     const filed = feedbackCalls();
     expect(filed).toHaveLength(1);
     expect(filed[0].at(-1)).toContain("Captured from Antigravity session agy-friction, turn 1.");
-    expect(console.log.mock.calls.flat().join("\n")).toContain("skipped 0 automation sessions, 1 turns that filed feedback");
+    expect(console.log.mock.calls.flat().join("\n")).toContain("skipped 0 automation sessions, 1 turns that filed feedback, 0 triage turns");
     const cursor = readJson(join(scratch, "state", "friction-state.json")).cursor;
     expect(Date.parse(cursor)).toBeLessThan(Date.parse("2026-11-01T10:03:06Z"));
+  }, FRICTION_TIMEOUT);
+
+  test("skips triage-shaped turns that resolve feedback across Claude Code, Codex, and Antigravity, while still judging turns whose resolve failed", async () => {
+    // Claude Code triage turns: reading quoted feedback reports, hitting a failed call of
+    // their own and echoing friction phrases, then resolving via MCP or CLI.
+    const claudeMcpTriage = new Transcript({ cwd: PROJECT })
+      .prompt("Triage board-feedback-100 and -101")
+      .tool("mcp__board__task_show", { id: "board-feedback-100" }, "Per the reported task, the agent had to work around a hook refusal.")
+      .tool("mcp__board__task_note", { id: "dotfiles-97", text: "note" }, "error: invalid arguments: bad field", { isError: true })
+      .tool("mcp__board__task_note", { id: "dotfiles-97", text: "note" }, "error: invalid arguments: bad field", { isError: true })
+      .text("Reading the report, the agent had to work around the live suite guard.")
+      .tool("mcp__board__feedback_resolve", { id: "board-feedback-100", kind: "routed", task: "dotfiles-97" }, "resolved")
+      .stop();
+    const claudeCliTriage = new Transcript({ cwd: PROJECT })
+      .prompt("Triage board-feedback-101")
+      .tool("Bash", { command: "board show board-feedback-101" }, "Hook kept blocking legitimate work")
+      .tool("Bash", { command: "board note dotfiles-97 'x'" }, "error: connection refused", { isError: true })
+      .tool("Bash", { command: "~/.cargo/bin/board resolve --duplicate board-feedback-57 board-feedback-101" }, "resolved")
+      .text("Resolved duplicate report.")
+      .stop();
+    // Claude Code turn where resolve itself failed: not skipped, so broken resolve is still judged.
+    const claudeFailedResolve = new Transcript({ cwd: PROJECT })
+      .prompt("Triage board-feedback-102")
+      .tool("mcp__board__feedback_resolve", { id: "board-feedback-102", kind: "routed", task: "dotfiles-97" }, "error: server answered 502", { isError: true })
+      .tool("mcp__board__feedback_resolve", { id: "board-feedback-102", kind: "routed", task: "dotfiles-97" }, "error: server answered 502", { isError: true })
+      .text("feedback_resolve kept failing for some reason.")
+      .stop();
+    const claudeRoot = writeProjects(
+      [{ transcript: claudeMcpTriage }, { transcript: claudeCliTriage }, { transcript: claudeFailedResolve }],
+      join(scratch, "triage-claude"),
+    );
+
+    // Codex triage turn resolving via CLI in exec.
+    const codexTriage = new Rollout({ cwd: "/Users/test/codex" });
+    codexTriage.prompt("Triage feedback in Codex")
+      .exec("await exec('board show board-feedback-200')", "Script failed: board: connection refused")
+      .exec("await exec('board resolve --routed dotfiles-97 board-feedback-200')", "Script completed\nOutput:\nresolved")
+      .complete();
+    const codexRoot = writeRollouts([codexTriage], join(scratch, "triage-codex"));
+
+    // Antigravity triage turns: lazy call_mcp_tool, direct mcp_board_feedback_resolve, and run_command board resolve.
+    const brain = join(scratch, "triage-agy");
+    writeAntigravity(brain, "agy-triage-lazy", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:00:00Z", content: "<user_request>Triage board-feedback-300</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-01T10:00:02Z",
+        tool_calls: [
+          { name: "call_mcp_tool", args: { ServerName: JSON.stringify("board"), ToolName: JSON.stringify("task_show"), Arguments: JSON.stringify({ id: "board-feedback-300" }) } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("board claim board-feedback-300") } },
+          { name: "call_mcp_tool", args: { ServerName: JSON.stringify("board"), ToolName: JSON.stringify("feedback_resolve"), Arguments: JSON.stringify({ id: "board-feedback-300", kind: "routed", task: "dotfiles-97" }) } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-01T10:00:03Z", status: "DONE", content: "Per the report, the hook kept failing." },
+      { type: "GENERIC", created_at: "2026-11-01T10:00:04Z", status: "DONE", content: "Command exited with code 1.\n\nCommand output:\nerror: server unreachable" },
+      { type: "GENERIC", created_at: "2026-11-01T10:00:05Z", status: "DONE", content: "resolved board-feedback-300" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:00:06Z", content: "Per the report read this turn, the agent had to work around the guard." },
+    ]);
+    writeAntigravity(brain, "agy-triage-direct", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:01:00Z", content: "<user_request>Triage board-feedback-301</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-01T10:01:02Z",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: JSON.stringify("board show board-feedback-301") } },
+          { name: "mcp_board_feedback_resolve", args: { id: JSON.stringify("board-feedback-301"), kind: JSON.stringify("declined"), reason: JSON.stringify("not setup friction") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-01T10:01:03Z", status: "DONE", content: "Command exited with code 1.\n\nCommand output:\nerror: server unreachable" },
+      { type: "GENERIC", created_at: "2026-11-01T10:01:04Z", status: "DONE", content: "resolved board-feedback-301" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:01:05Z", content: "I had to work around the issue described in the report." },
+    ]);
+    writeAntigravity(brain, "agy-triage-cli", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:02:00Z", content: "<user_request>Triage board-feedback-302</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-01T10:02:02Z",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: JSON.stringify("board note dotfiles-97 'evidence'") } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("~/.cargo/bin/board --json resolve --routed dotfiles-97 board-feedback-302") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-01T10:02:03Z", status: "DONE", content: "Command exited with code 1.\n\nCommand output:\nerror: server unreachable" },
+      { type: "GENERIC", created_at: "2026-11-01T10:02:04Z", status: "DONE", content: "Command exited with code 0.\n\nCommand output:\n{\"id\":\"board-feedback-302\",\"status\":\"done\"}" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:02:05Z", content: "Routed board-feedback-302." },
+    ]);
+    // Antigravity turn whose resolve failed: still judged.
+    writeAntigravity(brain, "agy-failed-resolve", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:03:00Z", content: "<user_request>Triage board-feedback-303</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-01T10:03:02Z",
+        tool_calls: [
+          { name: "call_mcp_tool", args: { ServerName: JSON.stringify("board"), ToolName: JSON.stringify("feedback_resolve"), Arguments: JSON.stringify({ id: "board-feedback-303", kind: "routed", task: "dotfiles-97" }) } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-01T10:03:03Z", status: "ERROR", error: "server answered 502", content: "Encountered error in step execution: error: server answered 502" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:03:04Z", content: "Resolve failed for some reason." },
+    ]);
+
+    const roots = { claudeRoot, codexRoot, antigravityRoots: [brain] };
+    expect(await run(["run"], context(roots))).toBe(0);
+    const judged = log("claude.jsonl");
+    // Only the two turns where resolve failed are judged; none of the 6 triage turns are.
+    expect(judged).toHaveLength(2);
+    expect(judged.every((call) => call.stdin.includes("board-feedback-102") || call.stdin.includes("board-feedback-303"))).toBe(true);
+    for (const skippedId of ["board-feedback-100", "board-feedback-101", "board-feedback-200", "board-feedback-300", "board-feedback-301", "board-feedback-302"])
+      expect(judged.some((call) => call.stdin.includes(skippedId))).toBe(false);
+    expect(feedbackCalls()).toHaveLength(2);
+    expect(console.log.mock.calls.flat().join("\n")).toContain("skipped 0 automation sessions, 0 turns that filed feedback, 6 triage turns");
   }, FRICTION_TIMEOUT);
 });
 

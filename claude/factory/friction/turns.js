@@ -166,9 +166,18 @@ const effectiveName = (call) => {
 // A call that filed feedback: the board's MCP tool, or `board feedback` run in a shell. A
 // call that failed (an older `board` rejecting its options, say) filed nothing, so the
 // capture still judges that turn.
+const BOARD_FLAGS = "(?:\\s+(?:--agent(?:=|\\s+)(?:\"[^\"]*\"|'[^']*'|\\S+)|--register|--json))*";
 const FEEDBACK_TOOL = /(?:^|__|\.)feedback$|^mcp_board_feedback$/;
-const FEEDBACK_COMMAND = /\bboard\s+feedback\b/;
+const FEEDBACK_COMMAND = new RegExp(`\\bboard${BOARD_FLAGS}\\s+feedback\\b(?!\\s+(?:-h|--help)\\b)`);
 export const filedFeedback = (turn) => turn.calls.some((call) => call.ok !== false && (FEEDBACK_TOOL.test(effectiveName(call)) || FEEDBACK_COMMAND.test(commandText(call))));
+
+// A call that resolved feedback (a triage turn): the board's MCP tool, or `board resolve`
+// run in a shell. Triage turns read quoted feedback reports and would otherwise have those
+// reports re-filed as new friction. A call that failed resolved nothing, so capture still
+// judges a turn where `board resolve` itself broke.
+const RESOLVE_TOOL = /(?:^|__|\.)feedback_resolve$|^mcp_board_feedback_resolve$/;
+const RESOLVE_COMMAND = new RegExp(`\\bboard${BOARD_FLAGS}\\s+resolve\\b(?=\\s+(?!(?:-h|--help)\\b)\\S)`);
+export const resolvedFeedback = (turn) => turn.calls.some((call) => call.ok !== false && (RESOLVE_TOOL.test(effectiveName(call)) || RESOLVE_COMMAND.test(commandText(call))));
 
 const BOARD_CALL = /(?:^|__|\.)board(?:__|\.)|^mcp_board_|^board$/;
 const BOARD_COMMAND = /(?:^|[\s;&|(/"'])board\s+[a-z]/;

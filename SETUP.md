@@ -713,8 +713,11 @@ the `t3code` board, and `t3-scripts` is the routines in `t3code/` here.
 
 Most friction never gets reported, so `friction run` looks for it. It reads the main
 sessions of Antigravity (`~/.t3/userdata/providers/antigravity`), Claude Code and Codex turns that ended since its last run (at most 48 hours
-back), skipping automation, the factory's own runs and turns that ran the `feedback` tool
-or `board feedback`. A turn has ended at the next prompt, when Claude Code's Stop hooks let
+back), skipping automation, the factory's own runs, turns that ran the `feedback` tool
+or `board feedback`, and triage turns that succeeded in calling `feedback_resolve` or
+`board resolve` (skipping the whole triage turn, including any failed calls of its own, so
+quoted feedback reports read during triage are never re-filed as new friction; turns where
+every resolve call failed are still judged). A turn has ended at the next prompt, when Claude Code's Stop hooks let
 it end, when Antigravity writes a non-empty `PLANNER_RESPONSE`, or when Codex marks it complete; one with no such mark counts as ended after 6 hours
 without activity, and until then holds the cursor. Turns with board or other failed calls
 (a search that found nothing does not count), hook blocks, retries of the same program, or
