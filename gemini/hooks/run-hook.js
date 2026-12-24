@@ -797,11 +797,42 @@ export function extractMcpPrCreateInput(agyInput) {
   });
 }
 
+const MAX_T3_PROXY_DEPTH = 4;
+
+function resolveCanonicalBoardLaunchTool(toolName) {
+  if (typeof toolName !== "string") return null;
+  const trimmed = toolName.trim();
+  if (BOARD_LAUNCH_TOOLS.has(trimmed)) return trimmed;
+  return DIRECT_BOARD_LAUNCH_TOOLS.get(trimmed) ?? null;
+}
+
+function unwrapBoardLaunchProxy(rawProxyArgs) {
+  let current = rawProxyArgs;
+  for (let depth = 0; depth < MAX_T3_PROXY_DEPTH; depth += 1) {
+    const proxyObj = parseMcpEnvelopeObject(current);
+    if (proxyObj === null) return null;
+    const rawName = proxyObj.name;
+    if (typeof rawName !== "string" || rawName.trim() === "") return null;
+    const proxiedName = rawName.trim();
+    const rawInnerArgs = proxyObj.arguments !== undefined ? proxyObj.arguments : proxyObj.Arguments;
+    if (proxiedName === "tool_call" || T3_PROXY_TOOLS.has(proxiedName)) {
+      current = rawInnerArgs;
+      continue;
+    }
+    const canonicalTool = resolveCanonicalBoardLaunchTool(proxiedName);
+    if (canonicalTool === null) return null;
+    return { canonicalTool, unwrappedArgs: unwrapMcpArgs(rawInnerArgs) };
+  }
+  return null;
+}
+
 /**
  * Normalizes an Antigravity PreToolUse payload for a T3 thread launch tool (`delegate_task`,
- * `t3_thread_launch`, or `create_threads`), unwrapping lazy `call_mcp_tool` invocations into the
- * eager `mcp_t3-code_<tool>` shape expected by `board hook pre-tool-use --runtime antigravity`.
- * Returns `null` when the tool call is not a T3 launch tool.
+ * `t3_thread_launch`, or `create_threads`), unwrapping lazy `call_mcp_tool` invocations and
+ * deferred `mcp_t3-code_tool_call` / `mcp__t3-code__tool_call` proxies (direct or nested inside
+ * `call_mcp_tool`) into the eager `mcp_t3-code_<tool>` shape expected by
+ * `board hook pre-tool-use --runtime antigravity`. Returns `null` when the tool call is not a T3
+ * launch tool.
  */
 export function normalizeBoardLaunchInput(agyInput) {
   const toolName = agyInput?.toolCall?.name ?? "";
@@ -810,14 +841,29 @@ export function normalizeBoardLaunchInput(agyInput) {
   let unwrappedArgs = null;
 
   if (toolName === "call_mcp_tool") {
-    const serverName = args?.ServerName ?? args?.serverName;
-    const mcpToolName = args?.ToolName ?? args?.toolName;
-    if (serverName !== "t3-code" || !BOARD_LAUNCH_TOOLS.has(mcpToolName)) {
-      return null;
+    const envelope = parseMcpEnvelopeObject(args);
+    if (envelope === null) return null;
+    const rawServer = envelope.ServerName !== undefined ? envelope.ServerName : envelope.serverName;
+    if (typeof rawServer !== "string" || rawServer.trim() !== "t3-code") return null;
+    const rawTool = envelope.ToolName !== undefined ? envelope.ToolName : envelope.toolName;
+    if (typeof rawTool !== "string" || rawTool.trim() === "") return null;
+    const mcpToolName = rawTool.trim();
+    const rawInner = envelope.Arguments !== undefined ? envelope.Arguments : envelope.arguments;
+    if (mcpToolName === "tool_call" || T3_PROXY_TOOLS.has(mcpToolName)) {
+      const unwrapped = unwrapBoardLaunchProxy(rawInner);
+      if (unwrapped === null) return null;
+      canonicalTool = unwrapped.canonicalTool;
+      unwrappedArgs = unwrapped.unwrappedArgs;
+    } else {
+      canonicalTool = resolveCanonicalBoardLaunchTool(mcpToolName);
+      if (canonicalTool === null) return null;
+      unwrappedArgs = unwrapMcpArgs(rawInner);
     }
-    canonicalTool = mcpToolName;
-    const rawArgs = args?.Arguments !== undefined ? args.Arguments : args?.arguments;
-    unwrappedArgs = unwrapMcpArgs(rawArgs);
+  } else if (T3_PROXY_TOOLS.has(toolName)) {
+    const unwrapped = unwrapBoardLaunchProxy(args);
+    if (unwrapped === null) return null;
+    canonicalTool = unwrapped.canonicalTool;
+    unwrappedArgs = unwrapped.unwrappedArgs;
   } else if (DIRECT_BOARD_LAUNCH_TOOLS.has(toolName)) {
     canonicalTool = DIRECT_BOARD_LAUNCH_TOOLS.get(toolName);
     unwrappedArgs = unwrapMcpArgs(args);

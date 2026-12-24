@@ -2132,11 +2132,105 @@ describe("Antigravity hook adapter", () => {
       toolCall: { id: "tc-cc", name: "mcp_t3-code_create_threads", args: { threads: [{ title: "T" }] } },
     });
 
-    // Non-launch MCP calls and unrelated tools return null
+    // Deferred mcp_t3-code_tool_call / mcp__t3-code__tool_call (direct & nested inside call_mcp_tool,
+    // object, JSON-string, and malformed inner args falling back to {} so board counts 1 thread).
+    expect(
+      normalizeBoardLaunchInput({
+        conversationId: "conv-def-1",
+        cwd: "/repo",
+        toolCall: {
+          id: "tc-def-1",
+          name: "mcp_t3-code_tool_call",
+          args: { name: "t3_thread_launch", arguments: { projectId: "p1", title: "Worker", message: "Do task" } },
+        },
+      }),
+    ).toEqual({
+      conversationId: "conv-def-1",
+      cwd: "/repo",
+      toolCall: {
+        id: "tc-def-1",
+        name: "mcp_t3-code_t3_thread_launch",
+        args: { projectId: "p1", title: "Worker", message: "Do task" },
+      },
+    });
+    expect(
+      normalizeBoardLaunchInput({
+        toolCall: {
+          id: "tc-def-2",
+          name: "mcp__t3-code__tool_call",
+          args: JSON.stringify({
+            name: "create_threads",
+            arguments: JSON.stringify({ threads: [{ title: "A" }, { title: "B" }] }),
+          }),
+        },
+      }),
+    ).toEqual({
+      toolCall: {
+        id: "tc-def-2",
+        name: "mcp_t3-code_create_threads",
+        args: { threads: [{ title: "A" }, { title: "B" }] },
+      },
+    });
+    expect(
+      normalizeBoardLaunchInput({
+        toolCall: {
+          id: "tc-def-bad",
+          name: "mcp_t3-code_tool_call",
+          args: { name: "delegate_task", arguments: "{not json" },
+        },
+      }),
+    ).toEqual({
+      toolCall: { id: "tc-def-bad", name: "mcp_t3-code_delegate_task", args: {} },
+    });
+    expect(
+      normalizeBoardLaunchInput({
+        conversationId: "conv-nested-1",
+        toolCall: {
+          id: "tc-nested-1",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "t3-code",
+            ToolName: "tool_call",
+            Arguments: { name: "t3_thread_launch", arguments: { title: "Nested" } },
+          },
+        },
+      }),
+    ).toEqual({
+      conversationId: "conv-nested-1",
+      toolCall: {
+        id: "tc-nested-1",
+        name: "mcp_t3-code_t3_thread_launch",
+        args: { title: "Nested" },
+      },
+    });
+    expect(
+      normalizeBoardLaunchInput({
+        toolCall: {
+          id: "tc-nested-str",
+          name: "call_mcp_tool",
+          args: JSON.stringify({
+            serverName: "t3-code",
+            toolName: "tool_call",
+            arguments: JSON.stringify({ name: "delegate_task", arguments: "{bad json" }),
+          }),
+        },
+      }),
+    ).toEqual({
+      toolCall: { id: "tc-nested-str", name: "mcp_t3-code_delegate_task", args: {} },
+    });
+
+    // Non-launch MCP calls (including deferred non-launch proxies and malformed envelopes) return null
     for (const toolCall of [
       { name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName: "t3_thread_read", Arguments: {} } },
       { name: "call_mcp_tool", args: { ServerName: "board", ToolName: "task_list", Arguments: {} } },
       { name: "call_mcp_tool", args: { ServerName: "other", ToolName: "delegate_task", Arguments: {} } },
+      { name: "call_mcp_tool", args: { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "t3_thread_read", arguments: {} } } },
+      { name: "call_mcp_tool", args: { ServerName: "board", ToolName: "tool_call", Arguments: { name: "delegate_task", arguments: {} } } },
+      { name: "call_mcp_tool", args: "{not json" },
+      { name: "mcp_t3-code_tool_call", args: { name: "t3_thread_read", arguments: {} } },
+      { name: "mcp_t3-code_tool_call", args: { name: "pull_request_merge", arguments: { number: 12 } } },
+      { name: "mcp_t3-code_tool_call", args: "{not json" },
+      { name: "mcp_t3-code_tool_call", args: {} },
       { name: "read_file", args: { Path: "/tmp/a" } },
     ]) {
       expect(normalizeBoardLaunchInput({ toolCall }), JSON.stringify(toolCall)).toBeNull();
@@ -2298,6 +2392,82 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
           args: { projectId: "p1", title: "Child", message: "Do work" },
         },
       });
+
+      // Direct deferred mcp_t3-code_tool_call launch delegates through the consolidated hook spec
+      rmSync(stdinLog);
+      const deferredRes = spawnSync(
+        process.execPath,
+        [script, "pre-tool-use", "guard-pr-merge,board-launch,guard-asks"],
+        {
+          input: JSON.stringify({
+            conversationId: "conv-deferred",
+            cwd: home,
+            toolCall: {
+              id: "t-deferred",
+              name: "mcp_t3-code_tool_call",
+              args: {
+                name: "t3_thread_launch",
+                arguments: JSON.stringify({ projectId: "p1", title: "Deferred", message: "Run" }),
+              },
+            },
+          }),
+          encoding: "utf8",
+          env: { ...process.env, HOME: home, AGENT_BOARD_HOOKS: "" },
+        },
+      );
+      expect(deferredRes.status).toBe(0);
+      expect(JSON.parse(deferredRes.stdout)).toEqual({ decision: "deny", reason: "device limit reached" });
+      expect(JSON.parse(readFileSync(stdinLog, "utf8"))).toEqual({
+        conversationId: "conv-deferred",
+        cwd: home,
+        toolCall: {
+          id: "t-deferred",
+          name: "mcp_t3-code_t3_thread_launch",
+          args: { projectId: "p1", title: "Deferred", message: "Run" },
+        },
+      });
+
+      // Nested call_mcp_tool -> tool_call launch also delegates to board-hook.sh
+      rmSync(stdinLog);
+      const nestedRes = runCli({
+        conversationId: "conv-nested",
+        cwd: home,
+        toolCall: {
+          id: "t-nested",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "t3-code",
+            ToolName: "tool_call",
+            Arguments: { name: "create_threads", arguments: { threads: [{ title: "A" }] } },
+          },
+        },
+      });
+      expect(nestedRes.status).toBe(0);
+      expect(JSON.parse(nestedRes.stdout)).toEqual({ decision: "deny", reason: "device limit reached" });
+      expect(JSON.parse(readFileSync(stdinLog, "utf8"))).toEqual({
+        conversationId: "conv-nested",
+        cwd: home,
+        toolCall: {
+          id: "t-nested",
+          name: "mcp_t3-code_create_threads",
+          args: { threads: [{ title: "A" }] },
+        },
+      });
+
+      // Non-launch deferred mcp_t3-code_tool_call skips without spawning board
+      rmSync(stdinLog);
+      const nonLaunchDeferred = runCli({
+        conversationId: "conv-def-skip",
+        cwd: home,
+        toolCall: {
+          id: "t-def-skip",
+          name: "mcp_t3-code_tool_call",
+          args: { name: "t3_thread_read", arguments: { threadId: "t1" } },
+        },
+      });
+      expect(nonLaunchDeferred.status).toBe(0);
+      expect(JSON.parse(nonLaunchDeferred.stdout)).toEqual({ decision: "allow" });
+      expect(existsSync(stdinLog)).toBe(false);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
