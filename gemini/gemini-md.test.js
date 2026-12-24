@@ -376,6 +376,7 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
 
   test("qualifies the --auto head-commit pin rule in GEMINI.md and delegation-and-t3.md (dotfiles-395)", () => {
     const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
+    expect(geminiMd).toContain("pin direct merges (`--match-head-commit <SHA>`)");
     for (const [name, text] of [["gemini/GEMINI.md", geminiMd], ["gemini/docs/delegation-and-t3.md", delegationDoc]]) {
       expect(text, name).toContain("`--auto` skips `--match-head-commit` only while GitHub");
       expect(text, name).toContain("`CLEAN`/`HAS_HOOKS`/`UNSTABLE`");
