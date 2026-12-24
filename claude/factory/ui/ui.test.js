@@ -181,9 +181,35 @@ describe("config v2", () => {
     [{ jobChecks: [{ id: "bad", screen: "nonexistent", assertion: "x" }] }, 'does not match "all"'],
     [{ judge: { model: "gemini-4-neon", effort: "turbo" } }, "effort must be one of"],
     [{ budgetUsd: { call: 20, round: 10 } }, "call must not exceed"],
+    [{ screens: [{ id: "home", title: "Home", path: "/", views: ["desktop-light"], steps: [{ fill: "input[name=q]" }] }] }, "must be SELECTOR=TEXT"],
+    [{ screens: [{ id: "home", title: "Home", path: "/", views: ["desktop-light"], steps: [{ fill: "data-testid=team-invite-email" }] }] }, "must be SELECTOR=TEXT"],
+    [{ screens: [{ id: "home", title: "Home", path: "/", views: ["desktop-light"], steps: [{ fill: "=hello" }] }] }, "must be SELECTOR=TEXT"],
   ])("rejects invalid config %j", (extra, message) => {
     expect(() => validateConfig(base(extra), FILE, { briefText: BRIEF })).toThrow(ConfigError);
     expect(() => validateConfig(base(extra), FILE, { briefText: BRIEF })).toThrow(message);
+  });
+
+  test("accepts fill steps with CSS attribute selectors containing '='", () => {
+    const config = validateConfig(
+      base({
+        screens: [{
+          id: "home",
+          title: "Home",
+          path: "/",
+          views: ["desktop-light"],
+          steps: [
+            { fill: "[data-testid='team-invite-email']=alex@example.com" },
+            { fill: 'textarea[aria-label="a=b"]=x=y' },
+          ],
+        }],
+      }),
+      FILE,
+      { briefText: BRIEF },
+    );
+    expect(config.screens[0].steps).toEqual([
+      { kind: "fill", arg: "[data-testid='team-invite-email']=alex@example.com" },
+      { kind: "fill", arg: 'textarea[aria-label="a=b"]=x=y' },
+    ]);
   });
 
   test("enforces MAX_IMAGES across two pairwise versions", () => {
