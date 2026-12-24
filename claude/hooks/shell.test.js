@@ -839,3 +839,80 @@ test("heredocs inside $(...) skip body text without misreading quotes, parens, o
   expect(commands(`echo "$(cat <<'EOF' | sh\nmake c\nEOF\n)"`).map(([cmd]) => cmd))
     .toContain("make c");
 });
+
+test("visit distinguishes single replace-only xargs from appending, splicing, nested, or unsafe xargs (dotfiles-979)", () => {
+  const inspectXargs = (source) => {
+    const seen = [];
+    visitCommands(source, "/repo", (words, _dir, { appended, xargsReplaceOnly, opaque }) => {
+      seen.push({ cmd: words.join(" "), appended, xargsReplaceOnly, opaque });
+    });
+    return seen;
+  };
+  const ghEntry = (source) => inspectXargs(source).find(({ cmd, opaque }) => !opaque && cmd.startsWith("gh "));
+
+  // Allowed single replace-only xargs forms keep appended=true and set xargsReplaceOnly=true
+  for (const source of [
+    "echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I {} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I % -P 4 -r -0 gh api repos/o/r/check-suites/%/check-runs",
+    "echo 12345 | xargs -0rI{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -i gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs --replace gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs --replace=% gh api repos/o/r/check-suites/%/check-runs",
+    "echo 12345 | xargs -I{} -- gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -E EOF -d '\\n' -R -1 -S 1024 -s 4096 --eof=END -I{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | sudo xargs -I{} gh api repos/o/r/check-suites/{}/check-runs",
+  ]) {
+    expect(ghEntry(source), source).toMatchObject({ appended: true, xargsReplaceOnly: true, opaque: false });
+  }
+
+  // Bare xargs, -J, -n/-L/--max-args/--max-lines, non-standalone -i, empty/expanding/globbed
+  // replace strings, unknown/expanding options, chained/nested xargs, and post-xargs placeholder
+  // substitutions in wrappers keep appended=true and set xargsReplaceOnly=false
+  for (const source of [
+    "echo 12345 | xargs gh api repos/o/r/issues",
+    "echo 12345 | xargs -J{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} -J% gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -J% -I{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} -n1 gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -n 1 -I{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} -L1 gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} --max-args=1 gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} --max-lines=1 gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} --max-lines gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -i% gh api repos/o/r/check-suites/%/check-runs",
+    "echo 12345 | xargs -ir gh api repos/o/r/check-suites/r/check-runs",
+    "echo 12345 | xargs -0i gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs --replace= gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I '' gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I\"$R\" gh api repos/o/r/check-suites/1/check-runs",
+    "echo 12345 | xargs -I \"$R\" gh api repos/o/r/check-suites/1/check-runs",
+    "echo 12345 | xargs --replace=$R gh api repos/o/r/check-suites/1/check-runs",
+    "echo 12345 | xargs -I* gh api repos/o/r/check-suites/*/check-runs",
+    "echo 12345 | xargs -I{} -I% gh api repos/o/r/check-suites/%/check-runs",
+    "echo 12345 | xargs --unknown -I{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs --process-slot-var=GH_HOST -I{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -P $N -I{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs --eof -I{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} xargs -I% gh api repos/o/r/check-suites/%/check-runs",
+    "echo 12345 | xargs xargs -I{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} sh -c 'echo \"$1\" | xargs -I% gh api repos/o/r/check-suites/%/check-runs' _ {}",
+    "echo 12345 | xargs -I{} env FOO={} gh api repos/o/r/check-suites/1/check-runs",
+  ]) {
+    expect(ghEntry(source), source).toMatchObject({ appended: true, xargsReplaceOnly: false, opaque: false });
+  }
+
+  // Reparsed ssh/watch and placeholder inside a post-xargs wrapper flag stay opaque and non-replaceOnly
+  for (const source of [
+    "echo 12345 | xargs -I{} ssh host 'gh api repos/o/r/check-suites/{}/check-runs'",
+    "echo 12345 | xargs -I{} watch gh api repos/o/r/check-suites/{}/check-runs",
+    "echo \"S 'gh pr merge 12 --admin'\" | xargs -I{} env -{} gh api repos/o/r/check-suites/1/check-runs",
+  ]) {
+    const entries = inspectXargs(source);
+    expect(entries.some(({ opaque, xargsReplaceOnly }) => opaque && !xargsReplaceOnly), source).toBe(true);
+    expect(entries.some(({ xargsReplaceOnly }) => xargsReplaceOnly), source).toBe(false);
+  }
+
+  // Non-xargs commands have appended=false and xargsReplaceOnly=false
+  expect(ghEntry("gh api repos/o/r/issues")).toMatchObject({ appended: false, xargsReplaceOnly: false, opaque: false });
+});

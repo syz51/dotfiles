@@ -2514,3 +2514,136 @@ describe("commands xargs supplies or extends (dotfiles-338)", () => {
     expect(reason).toContain("`while read`");
   });
 });
+
+describe("read-only gh api with replace-only xargs -I (dotfiles-979)", () => {
+  test.each([
+    "echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I {} gh api repos/o/r/check-suites/{}/check-runs --jq '.check_runs[] | .name'",
+    "echo 12345 | xargs -I{} gh api -q '.check_runs[].conclusion' --paginate repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} gh api -X GET repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} gh api --method=GET --paginate --slurp -i --cache 1h -H 'Accept: application/vnd.github+json' repos/{owner}/{repo}/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} gh api 'repos/o/r/check-suites/{}/check-runs?per_page=100' --jq '[.check_runs[] | .name]'",
+    "echo 12345 | xargs -0 -r -P 4 -I% gh api repos/o/r/check-suites/%/check-runs",
+    "echo 12345 | xargs -0rI{} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -i gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs --replace gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs --replace={} gh api repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} -- gh api -- repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} gh api -iXGET repos/o/r/check-suites/{}/check-runs",
+    "echo 12345 | xargs -I{} gh api --paginate=true repos/o/r/check-suites/{}/check-runs | jq '.check_runs'",
+    "echo 12345 | xargs -I{} gh api --help",
+    // chained with a passing pinned merge: read-only gh api under replace-only xargs is not a mover
+    `echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs && gh pr merge 12 --squash --match-head-commit ${HEAD}`,
+    // non-xargs mutating gh api (non-merge endpoint) remains allowed on its own
+    "gh api -X POST repos/o/r/issues/12/comments -f body=hi",
+    // non-xargs gh api -X GET with -f query params remains read-only alongside a merge
+    `gh api -X GET repos/o/r/issues -f state=open && gh pr merge 12 --squash --match-head-commit ${HEAD}`,
+    `gh api --method=GET repos/o/r/issues -F per_page=10 && gh pr merge 12 --squash --match-head-commit ${HEAD}`,
+  ])("allows %s", (command) => {
+    expect(verdict(command)).toBeUndefined();
+  });
+
+  test("still runs GitHub checks on a merge chained with read-only xargs -I gh api", () => {
+    expect(verdict(`echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs && gh pr merge 12 --squash --match-head-commit ${HEAD}`, { view: { isDraft: true } }))
+      .toContain("is a draft");
+  });
+
+  test.each([
+    // bare xargs and BSD -J
+    ["echo 12345 | xargs gh api repos/o/r/check-suites/12345/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -J{} gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    // -I combined with -J/-n/-L/--max-args/--max-lines or unsafe/expanding xargs options
+    ["echo 12345 | xargs -I{} -J% gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} -n1 gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -n1 -I{} gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} -L1 gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} --max-args=1 gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} --max-lines=1 gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} --max-lines gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -i% gh api repos/o/r/check-suites/%/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -ir gh api repos/o/r/check-suites/r/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -0i gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs --replace= gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I '' gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I\"$R\" gh api repos/o/r/check-suites/1/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I \"$R\" gh api repos/o/r/check-suites/1/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs --replace=$R gh api repos/o/r/check-suites/1/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs --unknown -I{} gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs --process-slot-var=GH_HOST -I{} gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -P $N -I{} gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    // chained or nested xargs and reparsed ssh/watch
+    ["echo 12345 | xargs -I{} xargs -I% gh api repos/o/r/check-suites/%/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} sh -c 'echo \"$1\" | xargs -I% gh api repos/o/r/check-suites/%/check-runs' _ {}", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} ssh host 'gh api repos/o/r/check-suites/{}/check-runs'", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} watch gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo \"S 'gh pr merge 12 --admin'\" | xargs -I{} env -{} gh api repos/o/r/check-suites/1/check-runs", "xargs runs the words it reads"],
+    // options before `api`
+    ["echo 12345 | xargs -I{} gh -X PUT api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh --method=GET api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh -R o/r api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    // merge endpoints and GraphQL mutations / endpoint
+    ["echo 12 | xargs -I{} gh api repos/o/r/pulls/{}/merge", "through the API"],
+    ["echo 12 | xargs -I{} gh api {} repos/o/r/pulls/12/merge", "through the API"],
+    ["echo 12 | xargs -I{} gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'", "through the API"],
+    ["echo 12 | xargs -I{} gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'", "through the API"],
+    ["echo 12 | xargs -I{} gh api graphql", "xargs adds arguments"],
+    ["echo 12 | xargs -I{} gh api /graphql?x={}", "xargs adds arguments"],
+    // leading/whole-word placeholders or non-${xargs} expansions
+    ["echo -XPUT | xargs -I{} gh api {} repos/o/r/issues", "xargs adds arguments"],
+    ["echo -XPUT | xargs -I{} gh api {}", "xargs adds arguments"],
+    ["echo -XPUT | xargs -I{} gh api {}/check-runs", "xargs adds arguments"],
+    ["echo XPUT | xargs -I{} gh api -{} repos/o/r/issues", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api repos/o/r/pulls/$N/reviews", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs --jq \"$JQ\"", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs --jq '{}'", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs -H '{}'", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs --hostname {}", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api ?X repos/o/r/issues", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api *", "xargs adds arguments"],
+    // unknown flags, mutating/payload flags, bundled short flags, and non-GET/expanding/repeated -X/--method
+    ["echo 12345 | xargs -I{} gh api --unknown repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -Z repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --paginate=maybe repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --paginate={} repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs -f state=open", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -X GET repos/o/r/check-suites/{}/check-runs -f state=open", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs -F count=1", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs --field count=1", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs --raw-field a=b", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs --input body.json", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -X GET repos/o/r/check-suites/{}/check-runs --input body.json", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -if a=b repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -iF a=b repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -iXPUT repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -iX=PUT repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -iX PUT repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -q= -X PUT repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -X POST repos/o/r/check-suites/{}/rerequest", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -X PUT repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --method PATCH repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --method=DELETE repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -X {} repos/o/r/check-suites/1/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -X $M repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -X GET -X PUT repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --method GET --method PATCH repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -X= repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    // mayMoveHead consistency: mutating/ambiguous non-xargs gh api before a merge stays refused as a mover
+    [`gh api -X GET -X PUT repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api -X GET -X PUT"],
+    [`gh api --method GET --method POST repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api --method GET --method POST"],
+    [`gh api -iXPUT repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api -iXPUT"],
+    [`gh api -if state=closed repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api -if state=closed"],
+    [`gh api -iF state=closed repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api -iF state=closed"],
+    [`gh api -X GET repos/o/r/issues --input body.json && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api -X GET repos/o/r/issues --input body.json"],
+    [`gh api --unknown repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api --unknown"],
+    [`gh -X POST api repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh -X POST api"],
+    [`gh --method=GET api repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh --method=GET api"],
+    [`gh api graphql && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api graphql"],
+    [`gh api $OPT repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api $OPT"],
+  ])("refuses %s", (command, reason) => {
+    const calls = [];
+    const violation = verdict(command, { calls });
+    expect(violation).toBeString();
+    expect(violation).toContain(reason);
+    expect(calls).toHaveLength(0);
+  });
+});
