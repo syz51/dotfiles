@@ -2,7 +2,8 @@
 // Drive a headless Chromium: open a page, run steps in order, save screenshots,
 // and report what the page logged. Prints one JSON object on stdout.
 
-import { existsSync, mkdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -106,6 +107,162 @@ export function parseElementArg(arg: string): { selector: string; path?: string 
     : { selector: arg };
 }
 
+export type SetupResult = { ok: boolean; exitCode: number | null; detail: string };
+export type SetupRunner = (setupScript: string) => SetupResult;
+
+export class MissingBrowserError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MissingBrowserError';
+  }
+}
+
+export function sanitizePlaywrightError(message: string): string {
+  return message.replace(/\bnpx(\s+playwright\b)/gi, 'bunx$1');
+}
+
+export function isMissingBrowserError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return (
+    /Executable doesn't exist/i.test(msg) ||
+    /No chromium-based browser found/i.test(msg) ||
+    /Please run the following command to download/i.test(msg)
+  );
+}
+
+export function formatMissingBrowserError(
+  setupScript: string,
+  opts: { cause?: unknown; setupDetail?: string } = {},
+): string {
+  const skillDir = resolve(dirname(setupScript), '..');
+  const lines = [
+    `Playwright Chromium browser binary is missing. Run: sh ${setupScript}`,
+    `Or run in ${skillDir}: bunx playwright install chromium-headless-shell`,
+  ];
+  if (opts.setupDetail) {
+    lines.push(`Auto-setup failed: ${sanitizePlaywrightError(opts.setupDetail)}`);
+  }
+  if (opts.cause !== undefined) {
+    const firstLine = (opts.cause instanceof Error ? opts.cause.message : String(opts.cause))
+      .split('\n')
+      .map((line) => line.replace(/[╔╗╚╝═║]/g, '').trim())
+      .find(Boolean);
+    if (firstLine) lines.push(`Launch error: ${sanitizePlaywrightError(firstLine)}`);
+  }
+  return lines.join('\n');
+}
+
+export function readPlaywrightVersionDrift(skillDir: string): { declared: string; installed: string } | null {
+  const readObject = (file: string): Record<string, unknown> | null => {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const pkg = readObject(join(skillDir, 'package.json'));
+  const deps = pkg && typeof pkg.dependencies === 'object' && pkg.dependencies !== null && !Array.isArray(pkg.dependencies)
+    ? (pkg.dependencies as Record<string, unknown>)
+    : null;
+  const declared = typeof deps?.playwright === 'string' ? deps.playwright.trim() : '';
+  if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(declared)) return null;
+  const installedPkg = readObject(join(skillDir, 'node_modules', 'playwright', 'package.json'));
+  const installed = typeof installedPkg?.version === 'string' ? installedPkg.version.trim() : '';
+  if (!installed || installed === declared) return null;
+  return { declared, installed };
+}
+
+export function runSetupScript(setupScript: string, timeoutMs = 90_000): SetupResult {
+  const res = spawnSync('sh', [setupScript], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: timeoutMs,
+  });
+  if (res.error) {
+    return { ok: false, exitCode: res.status, detail: sanitizePlaywrightError(res.error.message) };
+  }
+  if (res.status === 0) {
+    return { ok: true, exitCode: 0, detail: '' };
+  }
+  const stderr = (res.stderr ?? '').trim();
+  const stdout = (res.stdout ?? '').trim();
+  const output = stderr || stdout;
+  const detail = output ? output.slice(-300) : `exit ${res.status ?? 'unknown'}`;
+  return { ok: false, exitCode: res.status, detail: sanitizePlaywrightError(detail) };
+}
+
+export function ensurePlaywrightSynced(
+  skillDir: string,
+  setupScript: string,
+  opts: { autoSetup?: boolean; runSetup?: SetupRunner } = {},
+): { attempted: boolean; detail?: string } {
+  if (opts.autoSetup === false) return { attempted: false };
+  const drift = readPlaywrightVersionDrift(skillDir);
+  if (!drift) return { attempted: false };
+  const runSetup = opts.runSetup ?? runSetupScript;
+  const setup = runSetup(setupScript);
+  if (setup.ok) return { attempted: true };
+  return { attempted: true, detail: setup.detail || `exit ${setup.exitCode ?? 'unknown'}` };
+}
+
+export async function launchBrowser<T>(
+  launch: () => Promise<T>,
+  opts: {
+    setupScript: string;
+    autoSetup?: boolean;
+    setupAlreadyAttempted?: boolean;
+    priorSetupDetail?: string;
+    runSetup?: SetupRunner;
+  },
+): Promise<T> {
+  try {
+    return await launch();
+  } catch (firstError) {
+    if (!isMissingBrowserError(firstError)) {
+      const raw = firstError instanceof Error ? firstError.message : String(firstError);
+      throw new Error(sanitizePlaywrightError(raw), { cause: firstError });
+    }
+    if (opts.autoSetup === false) {
+      throw new MissingBrowserError(formatMissingBrowserError(opts.setupScript, { cause: firstError }));
+    }
+    if (opts.setupAlreadyAttempted) {
+      throw new MissingBrowserError(
+        formatMissingBrowserError(opts.setupScript, {
+          cause: firstError,
+          setupDetail: opts.priorSetupDetail ?? 'setup.sh completed, but the browser binary is still missing',
+        }),
+      );
+    }
+    const runSetup = opts.runSetup ?? runSetupScript;
+    const setup = runSetup(opts.setupScript);
+    if (!setup.ok) {
+      throw new MissingBrowserError(
+        formatMissingBrowserError(opts.setupScript, {
+          cause: firstError,
+          setupDetail: setup.detail || `exit ${setup.exitCode ?? 'unknown'}`,
+        }),
+      );
+    }
+    try {
+      return await launch();
+    } catch (retryError) {
+      if (isMissingBrowserError(retryError)) {
+        throw new MissingBrowserError(
+          formatMissingBrowserError(opts.setupScript, {
+            cause: retryError,
+            setupDetail: 'setup.sh completed, but the browser binary is still missing',
+          }),
+        );
+      }
+      const raw = retryError instanceof Error ? retryError.message : String(retryError);
+      throw new Error(sanitizePlaywrightError(raw), { cause: retryError });
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (!args.length || args[0] === '-h' || args[0] === '--help') {
@@ -113,13 +270,15 @@ async function main(): Promise<void> {
     process.exit(args.length ? 0 : 2);
   }
 
+  const skillDir = resolve(import.meta.dir, '..');
+  const setupScript = join(import.meta.dir, 'setup.sh');
+
   // Check for the pinned install first: without node_modules, Bun would quietly
   // auto-install an unpinned Playwright whose browser build may not be present.
-  if (!existsSync(join(import.meta.dir, '..', 'node_modules', 'playwright'))) {
-    console.error(`playwright is not installed. Run: sh ${join(import.meta.dir, 'setup.sh')}`);
+  if (!existsSync(join(skillDir, 'node_modules', 'playwright'))) {
+    console.error(`playwright is not installed. Run: sh ${setupScript}`);
     process.exit(3);
   }
-  const playwright = await import('playwright');
 
   const opts = { width: 1280, height: 900, scale: 1, scheme: undefined as 'light' | 'dark' | undefined, reducedMotion: false, timeout: 15000, strict: false, dir: join(process.env.TMPDIR ?? tmpdir(), 'headless-browser') };
   const steps: Step[] = [];
@@ -187,7 +346,26 @@ async function main(): Promise<void> {
     error: null as string | null,
   };
 
-  const browser = await playwright.chromium.launch();
+  const autoSetup = process.env.HEADLESS_BROWSER_NO_AUTO_SETUP !== '1';
+  const preSync = ensurePlaywrightSynced(skillDir, setupScript, { autoSetup });
+  const playwright = await import('playwright');
+
+  let browser;
+  try {
+    browser = await launchBrowser(() => playwright.chromium.launch(), {
+      setupScript,
+      autoSetup,
+      setupAlreadyAttempted: preSync.attempted,
+      priorSetupDetail: preSync.detail,
+    });
+  } catch (e) {
+    if (e instanceof MissingBrowserError) {
+      console.error(e.message);
+      process.exit(3);
+    }
+    console.error(sanitizePlaywrightError(e instanceof Error ? e.message : String(e)));
+    process.exit(1);
+  }
   try {
     const page = await browser.newPage({
       viewport: { width: opts.width, height: opts.height },
@@ -252,7 +430,7 @@ async function main(): Promise<void> {
     report.url = page.url();
     report.title = await page.title();
   } catch (e) {
-    report.error = e instanceof Error ? e.message.split('\n')[0] : String(e);
+    report.error = sanitizePlaywrightError(e instanceof Error ? e.message.split('\n')[0] : String(e));
   } finally {
     await browser.close();
   }
