@@ -559,8 +559,8 @@ function applyT3WakeupTool(name, args, body, state, parsedResult = null, { stdin
     const key = prKeyFromWatchOutput(text, args, payload);
     if (key === "*") {
       if (!stdinOpaque || state.activePrWatches.size === 1) state.activePrWatches.clear();
-    } else {
-      state.activePrWatches.delete(key);
+    } else if (!state.activePrWatches.delete(key)) {
+      state.activePrWatches.delete("*");
     }
   } else if (name === "mcp_t3-code_delegate_task" || name === "mcp__t3-code__delegate_task") {
     const mode = unquoteArg(args?.mode ?? payload?.mode ?? "async");
@@ -634,7 +634,13 @@ function applyAcpMcpCalls(command, rawBody, state) {
 }
 
 const PR_STOPPED_WATCH_RE = /\bso T3 Code stopped watching it\b/i;
-const PR_URL_RE = /https?:\/\/[^\s)]+\/pull\/\d+/i;
+const PR_STOPPED_EXHAUSTED_LINE_RE = /^T3 Code stopped watching\b/i;
+const PR_ACTIVE_FOOTER_RE = /^(?:Look into each item[^\n]*\s+)?(?:This PR|Each PR T3 Code still watches)\s+stays linked and watched\b/i;
+const PR_STAYS_WATCHED_SENTENCE_RE = /(?:^|[\n.!?:]\s+)(?:This PR|Each PR T3 Code still watches)\s+stays linked and watched\b/i;
+const PR_UPDATE_HEADER_RE = /^Update on pull request #\d+(?:\s*\((https?:\/\/[^\s)]+\/pull\/\d+[^)\s]*)\))?(?:,?\s*which T3 Code is watching for you)?:?\s*$/i;
+const PR_END_LINE_RE = /^Pull request #\d+(?:\s*\((https?:\/\/[^\s)]+\/pull\/\d+[^)\s]*)\))?[^\n]*\bso T3 Code stopped watching it\b/i;
+const PR_URL_RE = /https?:\/\/[^\s)]+\/pull\/\d+[^)\s]*/i;
+const T3_DELEGATED_PREFIX_RE = /^\[T3 Code: the agent in T3 thread\b/;
 const AGY_MSG_LINE_RE = /^\[Message\][^\n]*?\bsender=([^\s\]]+)(?:[^\n]*?\bcontent=([^\n]*))?/;
 const AGY_STILL_RUNNING_CONTENT_RE = /^(?:Background\s+(?:command|task)\s+(?:is\s+)?still\s+running|Task\s+id\s+"[^"]+"\s+is\s+still\s+running)\b/i;
 const AGY_TRUNCATED_PREVIEW_RE = /^The tool's output was truncated due to being too long\.[^\n]*\r?\n\r?\nHere is a preview[^\n]*:\r?\n/i;
@@ -831,14 +837,109 @@ function isTruthyArg(val) {
   return u === true || u === "true";
 }
 
-function clearStoppedPrWatch(activePrWatches, text) {
-  if (!PR_STOPPED_WATCH_RE.test(text)) return;
-  const m = PR_URL_RE.exec(text);
-  if (m) {
-    const key = canonicalPrKey(m[0]);
-    if (activePrWatches.delete(key)) return;
+function extractUserPromptBody(text) {
+  if (typeof text !== "string" || !text) return "";
+  let body = text.trim();
+  const outer = /^<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/.exec(body);
+  if (outer) body = outer[1].trim();
+  body = body.replace(/^<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*/, "");
+  const inner = /^<user_request>\r?\n?([\s\S]*?)\r?\n?<\/user_request>/.exec(body);
+  if (inner) body = inner[1].trim();
+  return body;
+}
+
+function stripQuotedPromptText(text) {
+  if (typeof text !== "string" || !text) return "";
+  const kept = [];
+  let fenced = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced) continue;
+    if (/^\s*>/.test(line)) continue;
+    const cleaned = line
+      .replace(/`[^`\n]*`/g, " ")
+      .replace(/"[^"\n]*"/g, " ")
+      .replace(/\u201c[^\u201d\n]*\u201d/g, " ")
+      .replace(/(^|[\s([:])'[^'\n]*'(?=$|[\s.,;:!?)])/g, "$1 ");
+    kept.push(cleaned);
   }
-  if (activePrWatches.size === 1) activePrWatches.clear();
+  return kept.join("\n");
+}
+
+function removePrWatch(activePrWatches, url) {
+  if (url) {
+    const key = canonicalPrKey(url);
+    if (activePrWatches.delete(key)) return;
+    activePrWatches.delete("*");
+    return;
+  }
+  if (activePrWatches.size === 1) {
+    activePrWatches.clear();
+  } else {
+    activePrWatches.delete("*");
+  }
+}
+
+function reconcilePrWatchPrompt(activePrWatches, rawText) {
+  const body = extractUserPromptBody(rawText);
+  if (!body || T3_DELEGATED_PREFIX_RE.test(body)) return;
+
+  const nonEmptyLines = body
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  if (nonEmptyLines.length === 0) return;
+
+  if (PR_UPDATE_HEADER_RE.test(nonEmptyLines[0]) || PR_END_LINE_RE.test(nonEmptyLines[0])) {
+    let hasActiveFooter = false;
+    if (nonEmptyLines.length > 1 && PR_ACTIVE_FOOTER_RE.test(nonEmptyLines.at(-1))) {
+      hasActiveFooter = true;
+      nonEmptyLines.pop();
+    }
+
+    const sections = [];
+    for (const line of nonEmptyLines) {
+      const endMatch = PR_END_LINE_RE.exec(line);
+      if (endMatch) {
+        sections.push({ kind: "end", url: endMatch[1] ?? null });
+        continue;
+      }
+      const updateMatch = PR_UPDATE_HEADER_RE.exec(line);
+      if (updateMatch) {
+        sections.push({ kind: "update", url: updateMatch[1] ?? null, lastLine: "" });
+        continue;
+      }
+      if (sections.length > 0 && sections.at(-1).kind === "update") {
+        sections.at(-1).lastLine = line;
+      }
+    }
+
+    for (const sec of sections) {
+      if (sec.kind === "end") {
+        removePrWatch(activePrWatches, sec.url);
+      } else if (PR_STOPPED_EXHAUSTED_LINE_RE.test(sec.lastLine)) {
+        removePrWatch(activePrWatches, sec.url);
+      } else if (hasActiveFooter || PR_ACTIVE_FOOTER_RE.test(sec.lastLine)) {
+        activePrWatches.add(sec.url ? canonicalPrKey(sec.url) : "*");
+      }
+    }
+    return;
+  }
+
+  // Fallback for shorter / non-standard PR-watch prompt formats (ignoring quoted/code snippets).
+  const unquoted = stripQuotedPromptText(body);
+  if (PR_STOPPED_WATCH_RE.test(unquoted)) {
+    const m = PR_URL_RE.exec(unquoted);
+    removePrWatch(activePrWatches, m ? m[0] : null);
+    return;
+  }
+  if (PR_STAYS_WATCHED_SENTENCE_RE.test(unquoted)) {
+    const m = PR_URL_RE.exec(unquoted);
+    activePrWatches.add(m ? canonicalPrKey(m[0]) : "*");
+  }
 }
 
 /**
@@ -893,7 +994,7 @@ export function activeWakeups(transcriptPath) {
       wakeState.currentTurnHasTimer = false;
       wakeState.currentTurnHasAsync = false;
       pendingAgyCalls = [];
-      clearStoppedPrWatch(activePrWatches, typeof rec.content === "string" ? rec.content : "");
+      reconcilePrWatchPrompt(activePrWatches, typeof rec.content === "string" ? rec.content : "");
       continue;
     }
 
@@ -1060,7 +1161,7 @@ export function activeWakeups(transcriptPath) {
       wakeState.currentTurnHasTimer = false;
       wakeState.currentTurnHasAsync = false;
       pendingClaudeCalls.clear();
-      clearStoppedPrWatch(activePrWatches, textBody);
+      reconcilePrWatchPrompt(activePrWatches, textBody);
       continue;
     }
 
