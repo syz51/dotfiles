@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { render, sha256, shown, viewerHtml } from "../bin/deck-view.js";
-import { staleDecks } from "./deck-view.js";
+import { checkDeckView, staleDecks } from "./deck-view.js";
 
 const HOOK = join(import.meta.dir, "deck-view.js");
 const BIN = join(import.meta.dir, "../bin/deck-view");
@@ -122,4 +122,24 @@ test("the hook fails open on unreadable state", () => {
   const run = hook({ transcript_path: transcript });
   expect(run.exitCode).toBe(0);
   expect(run.stderr.toString()).toContain("deck-view hook skipped");
+});
+
+test("checkDeckView runs in-process and skips reading transcript when no shown deck exists on disk", () => {
+  const deck = deckFile();
+  render(deck, tools);
+  const transcript = join(dir, "t.jsonl");
+  writeFileSync(transcript, `{"text":"edit ${deck}"}\n`);
+
+  expect(checkDeckView({ transcript_path: transcript })).toEqual({ block: false });
+  writeFileSync(deck, "v2");
+  const blocked = checkDeckView({ transcript_path: transcript });
+  expect(blocked.block).toBe(true);
+  expect(blocked.reason).toContain(deck);
+  expect(checkDeckView({ transcript_path: transcript, stop_hook_active: true })).toEqual({ block: false });
+
+  // Remove the shown deck from disk: checkDeckView must not even read transcript_path (a directory).
+  rmSync(deck);
+  const dirAsTranscript = join(dir, "transcript-is-dir");
+  mkdirSync(dirAsTranscript);
+  expect(checkDeckView({ transcript_path: dirAsTranscript })).toEqual({ block: false });
 });

@@ -17,9 +17,11 @@
 // turns it off in open-items.json. Like board-hook.sh, it does nothing with AGENT_BOARD_HOOKS=off
 // (test, benchmark and nested `claude -p` sessions) or without the installed board. It fails open:
 // when the board cannot answer or the transcript cannot be read, the stop goes through.
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+
+const INITIAL_READ_BYTES = 65_536;
 
 // An ask as "ask #31", or "ask 31" when no word follows (so "ask 3 reviewers" is not one).
 const ASK = /\bask\s*#\d+\b|\bask \d+\b(?!\s+\p{L})/iu;
@@ -50,6 +52,43 @@ function readTranscriptLines(transcriptPath) {
     return readFileSync(transcriptPath, "utf8").split("\n");
   } catch {
     return null;
+  }
+}
+
+function scanTranscriptTail(transcriptPath, scanLines, initialBytes = INITIAL_READ_BYTES) {
+  if (typeof transcriptPath !== "string" || !transcriptPath || !existsSync(transcriptPath)) return undefined;
+  let fd;
+  try {
+    fd = openSync(transcriptPath, "r");
+    const size = fstatSync(fd).size;
+    if (size === 0) return scanLines([], { isStartOfFile: true }).value;
+    let windowBytes = Math.min(size, initialBytes);
+    while (true) {
+      const start = Math.max(0, size - windowBytes);
+      const length = size - start;
+      const buf = Buffer.allocUnsafe(length);
+      let offset = 0;
+      while (offset < length) {
+        const bytesRead = readSync(fd, buf, offset, length - offset, start + offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+      }
+      const rawLines = buf.subarray(0, offset).toString("utf8").split("\n");
+      const lines = start > 0 ? rawLines.slice(1) : rawLines;
+      const res = scanLines(lines, { isStartOfFile: start === 0 });
+      if (res.done || start === 0) return res.value;
+      windowBytes = Math.min(size, windowBytes * 4);
+    }
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
   }
 }
 
@@ -89,11 +128,61 @@ function isAgySubagentLines(lines) {
  * message and never receive `USER_INPUT`.
  */
 export function isAgySubagentTranscript(transcriptPath) {
+  if (typeof transcriptPath !== "string" || !transcriptPath || !existsSync(transcriptPath)) return false;
+  let fd;
+  try {
+    fd = openSync(transcriptPath, "r");
+    const size = fstatSync(fd).size;
+    if (size === 0) return false;
+    const headLen = Math.min(size, INITIAL_READ_BYTES);
+    const buf = Buffer.allocUnsafe(headLen);
+    let offset = 0;
+    while (offset < headLen) {
+      const bytesRead = readSync(fd, buf, offset, headLen - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    const rawLines = buf.subarray(0, offset).toString("utf8").split("\n");
+    const completeHead = headLen < size ? rawLines.slice(0, -1) : rawLines;
+    let sawAgyParentMessage = false;
+    for (const rawLine of completeHead) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let record;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!record || typeof record !== "object" || record.isSidechain || record.forkedFrom) continue;
+      if (record.type === "USER_INPUT" || record.type === "user" || record.type === "assistant") {
+        return false;
+      }
+      if (
+        record.type === "SYSTEM_MESSAGE" &&
+        record.source !== "SYSTEM_SDK" &&
+        typeof record.content === "string" &&
+        AGY_MESSAGE.test(record.content)
+      ) {
+        sawAgyParentMessage = true;
+      }
+    }
+    if (headLen >= size) return sawAgyParentMessage;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
   return isAgySubagentLines(readTranscriptLines(transcriptPath));
 }
 
-function turnUsedToolsLines(lines) {
-  if (!lines) return false;
+function scanTurnUsedToolsLines(lines, isStartOfFile) {
   let seenAgyMessage = false;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim();
@@ -106,11 +195,11 @@ function turnUsedToolsLines(lines) {
     }
     if (!record || typeof record !== "object" || record.isSidechain || record.forkedFrom) continue;
     // Antigravity transcript records.
-    if (record.type === "USER_INPUT") return false;
+    if (record.type === "USER_INPUT") return { done: true, value: false };
     if (record.type === "ERROR_MESSAGE") {
       // PreInvocation hook terminations (SYSTEM_SDK) end the turn; transient mid-turn API retry
       // records (source: "SYSTEM") do not erase the active turn's tools.
-      if (record.source === "SYSTEM_SDK") return false;
+      if (record.source === "SYSTEM_SDK") return { done: true, value: false };
       continue;
     }
     if (record.type === "SYSTEM_MESSAGE") {
@@ -123,35 +212,35 @@ function turnUsedToolsLines(lines) {
       }
       continue;
     }
-    if (record.type === "GENERIC") return true;
+    if (record.type === "GENERIC") return { done: true, value: true };
     if (record.type === "PLANNER_RESPONSE") {
-      if (Array.isArray(record.tool_calls) && record.tool_calls.length > 0) return true;
+      if (Array.isArray(record.tool_calls) && record.tool_calls.length > 0) return { done: true, value: true };
       if (record.status === "ERROR") continue;
       // A completed no-tool PLANNER_RESPONSE before a `[Message] ... sender=` wakeup ended the previous turn.
-      if (seenAgyMessage) return false;
+      if (seenAgyMessage) return { done: true, value: false };
       continue;
     }
     // Claude Code transcript records.
     if (record.type === "assistant") {
       const content = record.message?.content;
-      if (Array.isArray(content) && content.some((block) => block?.type === "tool_use")) return true;
+      if (Array.isArray(content) && content.some((block) => block?.type === "tool_use")) return { done: true, value: true };
       continue;
     }
     if (record.type === "user") {
       if (record.isMeta || record.isCompactSummary || record.isVisibleInTranscriptOnly) continue;
       const content = record.message?.content;
-      if (Array.isArray(content) && content.some((block) => block?.type === "tool_result")) return true;
+      if (Array.isArray(content) && content.some((block) => block?.type === "tool_result")) return { done: true, value: true };
       if (record.promptSource === "system") continue;
       if (INJECTED_USER.test(userText(content))) continue;
-      return false;
+      return { done: true, value: false };
     }
   }
-  return false;
+  return { done: isStartOfFile, value: false };
 }
 
 /** Whether tools ran in the transcript's latest turn (Claude Code or Antigravity JSONL). */
 export function turnUsedTools(transcriptPath) {
-  return turnUsedToolsLines(readTranscriptLines(transcriptPath));
+  return scanTranscriptTail(transcriptPath, (lines, { isStartOfFile }) => scanTurnUsedToolsLines(lines, isStartOfFile)) === true;
 }
 
 /**
@@ -310,38 +399,41 @@ function ask(board, args, cwd) {
   }
 }
 
-if (import.meta.main) {
-  const input = JSON.parse(readFileSync(0, "utf8"));
-  const config = JSON.parse(readFileSync(process.env.OPEN_ITEMS ?? join(import.meta.dir, "open-items.json"), "utf8"));
-  const board = process.env.BOARD_BIN ?? join(homedir(), ".cargo/bin/board");
-  const message = input.last_assistant_message;
-  const active = config.enabled && process.env.AGENT_BOARD_HOOKS !== "off" && !input.stop_hook_active;
-  if (!active || typeof message !== "string" || !message.trim() || !existsSync(board)) process.exit(0);
+/** Evaluates a Stop hook payload in-process. Returns `{ block: boolean, reason?: string }`. */
+export function checkOpenItems(input, { configPath, boardBin, env = process.env } = {}) {
+  const resolvedConfigPath = configPath ?? env.OPEN_ITEMS ?? join(import.meta.dir, "open-items.json");
+  const config = JSON.parse(readFileSync(resolvedConfigPath, "utf8"));
+  const board = boardBin ?? env.BOARD_BIN ?? join(homedir(), ".cargo/bin/board");
+  const message = input?.last_assistant_message;
+  const active = config.enabled && env.AGENT_BOARD_HOOKS !== "off" && !input?.stop_hook_active;
+  if (!active || typeof message !== "string" || !message.trim() || !existsSync(board)) {
+    return { block: false };
+  }
 
   const section = openItemsSection(message, config);
   const needsTranscript = !section.present;
   const hasCandidateIssue = section.empty || section.items.length > 0;
-  if (!needsTranscript && !hasCandidateIssue) process.exit(0);
+  if (!needsTranscript && !hasCandidateIssue) return { block: false };
 
-  const transcriptLines = readTranscriptLines(input.transcript_path);
-  if (isAgySubagentLines(transcriptLines)) process.exit(0);
+  if (isAgySubagentTranscript(input.transcript_path)) return { block: false };
 
-  const missingLabel = section.empty || (!section.present && turnUsedToolsLines(transcriptLines));
-  if (!missingLabel && section.items.length === 0) process.exit(0);
+  const missingLabel = section.empty || (!section.present && turnUsedTools(input.transcript_path));
+  if (!missingLabel && section.items.length === 0) return { block: false };
 
-  if (!ask(board, ["status"], input.cwd)?.board) process.exit(0);
+  if (!ask(board, ["status"], input.cwd)?.board) return { block: false };
 
   if (missingLabel) {
     const why = section.empty
       ? "Your reply has an empty `Open items:` label (open-items hook)."
       : "Your tool-using reply has no `Open items:` label (open-items hook).";
-    process.stderr.write(
-      `${why}\n`
+    return {
+      block: true,
+      reason:
+        `${why}\n`
         + "End the reply with `Open items:` followed by each entry naming its task id or `ask #<n>`, "
         + "or `none`, or `no action: <reason>` (an agent's cut or verdict is no reason). "
-        + "If the thread is settled, unsettle it first. Then give the reply again.\n",
-    );
-    process.exit(2);
+        + "If the thread is settled, unsettle it first. Then give the reply again.",
+    };
   }
 
   const boards = ask(board, ["boards"], input.cwd);
@@ -349,13 +441,25 @@ if (import.meta.main) {
   if (unfiled.length > 0) {
     const shown = unfiled.slice(0, 5).map((item) => `- ${item.length > 90 ? `${item.slice(0, 90)}…` : item}`).join("\n");
     const more = unfiled.length > 5 ? `\n(and ${unfiled.length - 5} more)` : "";
-    process.stderr.write(
-      `Your reply lists open items that name no task or ask (open-items hook):\n${shown}${more}\n`
+    return {
+      block: true,
+      reason:
+        `Your reply lists open items that name no task or ask (open-items hook):\n${shown}${more}\n`
         + "Do the item now, or put it on the board (a sub-task, a proposal, or a task blocked on an ask; "
         + "a note where a task already covers it) and name the task id or `ask #<n>` beside the item. "
         + "Where an item needs no work, say so in it (\"no action: <reason>\"). "
-        + "If the thread is settled, unsettle it first. Then give the reply again.\n",
-    );
+        + "If the thread is settled, unsettle it first. Then give the reply again.",
+    };
+  }
+
+  return { block: false };
+}
+
+if (import.meta.main) {
+  const input = JSON.parse(readFileSync(0, "utf8"));
+  const result = checkOpenItems(input);
+  if (result.block) {
+    process.stderr.write(`${result.reason}\n`);
     process.exit(2);
   }
 }

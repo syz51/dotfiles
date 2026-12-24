@@ -35,6 +35,38 @@ export const CALL_TIMEOUT_MS = 10000;
 export const BUDGET_MS = 45000;
 // GitHub refuses auto-merge for a pull request in one of these states, which can merge now.
 const MERGEABLE_NOW = new Set(["CLEAN", "HAS_HOOKS", "UNSTABLE"]);
+const READ_AUTO_MERGE = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    allow_auto_merge: autoMergeAllowed
+    allow_merge_commit: mergeCommitAllowed
+    allow_squash_merge: squashMergeAllowed
+    allow_rebase_merge: rebaseMergeAllowed
+    pullRequest(number: $number) {
+      id
+      state
+      isDraft
+      baseRefName
+      mergeStateStatus
+      autoMergeRequest { enabledAt }
+      baseRef {
+        refUpdateRule {
+          requiredStatusCheckContexts
+          requiredApprovingReviewCount
+        }
+        rules(first: 100) {
+          nodes {
+            type
+            parameters {
+              ... on PullRequestParameters {
+                requiredApprovingReviewCount
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
 const ENABLE_AUTO_MERGE = `mutation($id: ID!, $method: PullRequestMergeMethod!) {
   enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method}) { pullRequest { autoMergeRequest { enabledAt } } } }`;
 const PR_URL = /^https:\/\/([^/\s]+)\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)$/;
@@ -95,40 +127,57 @@ function makeQuery(run, deadline) {
       if (missing !== undefined && /HTTP 404/.test(result.stderr ?? "")) return missing;
       throw new GhFailure(`gh could not ${what} (${firstLine(result.stderr)})`);
     }
+    let parsed;
     try {
-      return JSON.parse(result.stdout);
+      parsed = JSON.parse(result.stdout);
     } catch {
       throw new GhFailure(`gh returned output that is not JSON when asked to ${what}`);
     }
+    if (parsed && Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+      throw new GhFailure(`gh could not ${what} (${firstLine(parsed.errors[0]?.message ?? "GraphQL error")})`);
+    }
+    return parsed;
   };
 }
 
-/** Whether branch `base` of `repo` (`repos/OWNER/NAME`) requires status checks or approving reviews. */
-function requiresChecksOrReviews(query, repo, base) {
-  const branch = encodeURIComponent(base);
-  const protection = query(["api", "--hostname", HOST, `${repo}/branches/${branch}/protection`], "read the base branch's protection", {});
-  const checks = protection.required_status_checks;
-  if (checks && checks.enforcement_level !== "off" && ((checks.contexts ?? []).length > 0 || (checks.checks ?? []).length > 0)) return true;
-  if ((protection.required_pull_request_reviews?.required_approving_review_count ?? 0) > 0) return true;
-  const rules = query(["api", "--hostname", HOST, `${repo}/rules/branches/${branch}`], "read the base branch's rulesets", []);
-  return Array.isArray(rules) && rules.some((rule) => rule.type === "required_status_checks"
-    || (rule.type === "pull_request" && (rule.parameters?.required_approving_review_count ?? 0) > 0));
+/** Whether `baseRef` from the GraphQL pull-request read requires status checks or approving reviews. */
+function requiresChecksOrReviews(baseRef) {
+  const rule = baseRef?.refUpdateRule;
+  if ((rule?.requiredStatusCheckContexts ?? []).length > 0) return true;
+  if ((rule?.requiredApprovingReviewCount ?? 0) > 0) return true;
+  const nodes = baseRef?.rules?.nodes;
+  return Array.isArray(nodes) && nodes.some((entry) =>
+    entry?.type === "REQUIRED_STATUS_CHECKS"
+    || entry?.type === "REQUIRED_WORKFLOW_STATUS_CHECKS"
+    || (entry?.type === "PULL_REQUEST" && (entry?.parameters?.requiredApprovingReviewCount ?? 0) > 0));
 }
 
 /** What the hook did for pull request `url`, as one line. `query` runs gh; see makeQuery. */
 function autoMerge(url, query) {
-  const [, host, owner, name] = PR_URL.exec(url);
+  const [, host, owner, name, number] = PR_URL.exec(url);
   if (host !== HOST || !OWNERS.some((allowed) => allowed.toLowerCase() === owner.toLowerCase())) {
     return `${url}: skipped, the repository's owner ${owner} is not one auto-merge acts for.`;
   }
-  const view = query(["pr", "view", url, "--json", "id,state,isDraft,baseRefName,mergeStateStatus,autoMergeRequest"], "read the pull request");
+  const response = query(
+    [
+      "api", "--hostname", HOST, "graphql",
+      "-f", `query=${READ_AUTO_MERGE}`,
+      "-f", `owner=${owner}`,
+      "-f", `name=${name}`,
+      "-F", `number=${Number(number)}`,
+    ],
+    "read the pull request",
+  );
+  const settings = response?.data?.repository;
+  const view = settings?.pullRequest;
+  if (!settings || !view) {
+    throw new GhFailure("gh could not read the pull request (pull request not found)");
+  }
   if (view.state !== "OPEN") return `${url}: skipped, it is ${view.state.toLowerCase()}.`;
   if (view.isDraft) return `${url}: skipped, it is a draft. Turn on auto-merge after \`gh pr ready\` if its base requires checks.`;
   if (view.autoMergeRequest) return `${url}: auto-merge is already on.`;
-  const repo = `repos/${owner}/${name}`;
-  const settings = query(["api", "--hostname", HOST, repo], "read the repository's settings");
   if (!settings.allow_auto_merge) return `${url}: skipped, the repository does not allow auto-merge.`;
-  if (!requiresChecksOrReviews(query, repo, view.baseRefName)) {
+  if (!requiresChecksOrReviews(view.baseRef)) {
     return `${url}: skipped, ${view.baseRefName} requires no checks or reviews, so auto-merge has nothing to wait for.`;
   }
   const method = METHODS.find(([setting]) => settings[setting] === true);

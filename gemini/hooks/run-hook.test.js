@@ -305,29 +305,34 @@ describe("Antigravity hook adapter", () => {
         const resolved = urlByCall(dir, args);
         return resolved ? ok(`${resolved}\n`) : { code: 1, stdout: "", stderr: "no pull requests found" };
       }
-      if (args[0] === "pr" && args[1] === "view") {
-        const url = args[2];
-        const id = url === URL_B ? "PR_node42" : "PR_node7";
-        return ok({
-          id,
-          state: "OPEN",
-          isDraft: false,
-          baseRefName: "main",
-          mergeStateStatus: "BLOCKED",
-          autoMergeRequest: null,
-        });
-      }
       const path = args[3];
-      if (path === "graphql") return ok({ data: {} });
-      if (path.endsWith("/protection")) {
+      if (path === "graphql") {
+        const queryArg = args.find((a) => a.startsWith("query=")) ?? "";
+        if (queryArg.includes("enablePullRequestAutoMerge(")) return ok({ data: {} });
+        const repoName = (args.find((a) => a.startsWith("name=")) ?? "").slice(5);
+        const id = repoName === "repo-b" ? "PR_node42" : "PR_node7";
         return ok({
-          required_status_checks: { contexts: ["Portable tests"], checks: [{ context: "Portable tests" }] },
-          required_pull_request_reviews: { required_approving_review_count: 0 },
+          data: {
+            repository: {
+              allow_auto_merge: true,
+              allow_merge_commit: true,
+              allow_squash_merge: true,
+              allow_rebase_merge: true,
+              pullRequest: {
+                id,
+                state: "OPEN",
+                isDraft: false,
+                baseRefName: "main",
+                mergeStateStatus: "BLOCKED",
+                autoMergeRequest: null,
+                baseRef: {
+                  refUpdateRule: { requiredStatusCheckContexts: ["Portable tests"], requiredApprovingReviewCount: 0 },
+                  rules: { nodes: [] },
+                },
+              },
+            },
+          },
         });
-      }
-      if (path.includes("/rules/branches/")) return ok([]);
-      if (/^repos\/[^/]+\/[^/]+$/.test(path)) {
-        return ok({ allow_auto_merge: true, allow_merge_commit: true, allow_squash_merge: true, allow_rebase_merge: true });
       }
       throw new Error(`unexpected gh call: ${args.join(" ")}`);
     };
@@ -350,7 +355,7 @@ describe("Antigravity hook adapter", () => {
       ),
     ).toEqual({});
     expect(cdCalls[0]).toEqual({ dir: "/work/repo-b", args: ["pr", "view", "--json", "url", "-q", ".url"] });
-    const cdMutation = cdCalls.find((c) => c.args[3] === "graphql");
+    const cdMutation = cdCalls.find((c) => c.args[3] === "graphql" && c.args.some((a) => a.includes("enablePullRequestAutoMerge(")));
     expect(cdMutation?.args).toContain("id=PR_node42");
 
     // Multiple creates across dirs/repos/heads resolve each target and enable auto-merge on both
@@ -387,7 +392,7 @@ describe("Antigravity hook adapter", () => {
       args: ["pr", "view", "feat-c", "--repo", "syz51/repo-c", "--json", "url", "-q", ".url"],
     });
     const mutatedIds = multiCalls
-      .filter((c) => c.args[3] === "graphql")
+      .filter((c) => c.args[3] === "graphql" && c.args.some((a) => a.includes("enablePullRequestAutoMerge(")))
       .map((c) => c.args.find((a) => a.startsWith("id=")));
     expect(mutatedIds).toEqual(["id=PR_node42", "id=PR_node7"]);
 
@@ -873,6 +878,57 @@ describe("Antigravity hook adapter", () => {
           ]),
         ),
       ).toBe("");
+
+      // Progressive 64KB tail-read: handles >150KB transcripts (fast 64KB tail) and >80KB trailing
+      // SYSTEM_SDK records or >80KB single-line replies (progressive fallback past 64KB).
+      const bigFiller = Array.from({ length: 40 }, () => ({ type: "GENERIC", content: "z".repeat(4000) }));
+      expect(
+        extractLastAssistantMessage(
+          write("big-fast-tail.jsonl", [
+            { type: "USER_INPUT", content: "do work" },
+            ...bigFiller,
+            { type: "PLANNER_RESPONSE", content: "Tail reply after 160KB." },
+          ]),
+        ),
+      ).toBe("Tail reply after 160KB.");
+
+      const bigSdkNoise = Array.from({ length: 24 }, () => ({
+        type: "SYSTEM_MESSAGE",
+        source: "SYSTEM_SDK",
+        content: "s".repeat(4000),
+      }));
+      expect(
+        extractLastAssistantMessage(
+          write("big-fallback-sdk.jsonl", [
+            { type: "USER_INPUT", content: "do work" },
+            { type: "PLANNER_RESPONSE", content: "Reply before 96KB of SYSTEM_SDK." },
+            ...bigSdkNoise,
+          ]),
+        ),
+      ).toBe("Reply before 96KB of SYSTEM_SDK.");
+
+      const hugeReply = `Huge reply: ${"a".repeat(85_000)}`;
+      expect(
+        extractLastAssistantMessage(
+          write("huge-single-line.jsonl", [
+            { type: "USER_INPUT", content: "do work" },
+            { type: "PLANNER_RESPONSE", content: hugeReply },
+          ]),
+        ),
+      ).toBe(hugeReply);
+
+      // hasStopHookBlockInCurrentTurn progressive fallback past 64KB of mid-continuation tool outputs.
+      expect(
+        hasStopHookBlockInCurrentTurn(
+          write("big-stop-block.jsonl", [
+            { type: "USER_INPUT", content: "do work" },
+            { type: "PLANNER_RESPONSE", content: "First reply." },
+            { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "Stop hook blocked termination: open-items" },
+            ...bigFiller,
+            { type: "PLANNER_RESPONSE", content: "Continued reply." },
+          ]),
+        ),
+      ).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1397,28 +1453,33 @@ describe("Antigravity hook adapter", () => {
     const makeGh = ({ prUrl = URL, view = {}, calls = [] } = {}) => (_dir, args) => {
       calls.push(args);
       if (args[0] === "pr" && args[1] === "view" && args.includes("-q")) return ok(`${prUrl}\n`);
-      if (args[0] === "pr" && args[1] === "view") {
-        return ok({
-          id: "PR_node12",
-          state: "OPEN",
-          isDraft: false,
-          baseRefName: "main",
-          mergeStateStatus: "BLOCKED",
-          autoMergeRequest: null,
-          ...view,
-        });
-      }
       const path = args[3];
-      if (path === "graphql") return ok({ data: {} });
-      if (path.endsWith("/protection")) {
+      if (path === "graphql") {
+        const queryArg = args.find((a) => a.startsWith("query=")) ?? "";
+        if (queryArg.includes("enablePullRequestAutoMerge(")) return ok({ data: {} });
         return ok({
-          required_status_checks: { contexts: ["Portable tests"], checks: [{ context: "Portable tests" }] },
-          required_pull_request_reviews: { required_approving_review_count: 0 },
+          data: {
+            repository: {
+              allow_auto_merge: true,
+              allow_merge_commit: true,
+              allow_squash_merge: true,
+              allow_rebase_merge: true,
+              pullRequest: {
+                id: "PR_node12",
+                state: "OPEN",
+                isDraft: false,
+                baseRefName: "main",
+                mergeStateStatus: "BLOCKED",
+                autoMergeRequest: null,
+                ...view,
+                baseRef: {
+                  refUpdateRule: { requiredStatusCheckContexts: ["Portable tests"], requiredApprovingReviewCount: 0 },
+                  rules: { nodes: [] },
+                },
+              },
+            },
+          },
         });
-      }
-      if (path.includes("/rules/branches/")) return ok([]);
-      if (/^repos\/[^/]+\/[^/]+$/.test(path)) {
-        return ok({ allow_auto_merge: true, allow_merge_commit: true, allow_squash_merge: true, allow_rebase_merge: true });
       }
       throw new Error(`unexpected gh call: ${args.join(" ")}`);
     };
@@ -2505,6 +2566,119 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
       expect(JSON.parse(failClosed.stdout.trim()).decision).toBe("deny");
     } finally {
       rmSync(brokenHome, { recursive: true, force: true });
+    }
+  });
+
+  test("gemini/hooks.json consolidates Stop hooks into one in-process run-hook.js entry (guard-wakeup,open-items,deck-view) and keeps board-hook.sh (dotfiles-901)", () => {
+    const hooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "hooks.json"), "utf8"));
+    const allStopRunHooks = Object.values(hooksJson).flatMap((group) =>
+      (group.Stop ?? []).filter((h) => h.command.includes("run-hook.js")),
+    );
+    expect(allStopRunHooks).toHaveLength(1);
+    expect(allStopRunHooks[0].command).toContain("stop guard-wakeup,open-items,deck-view");
+    expect(allStopRunHooks[0].timeout).toBeGreaterThanOrEqual(15);
+
+    expect(
+      hooksJson["board-integration"].Stop.some((h) => h.command.includes("board-hook.sh") && h.command.includes("stop antigravity")),
+    ).toBe(true);
+    expect(
+      hooksJson["board-integration"].Stop.some((h) => h.command.includes("run-hook.js")),
+    ).toBe(false);
+
+    const dir = mkdtempSync(join(tmpdir(), "agy-stop-consolidated-"));
+    const script = join(import.meta.dir, "run-hook.js");
+    try {
+      const fakeBoard = join(dir, "board");
+      writeFileSync(
+        fakeBoard,
+        '#!/bin/sh\nif [ "$1" = boards ]; then printf \'[{"slug":"dotfiles"}]\n\'; else printf \'{"board":{"slug":"dotfiles"}}\n\'; fi\n',
+      );
+      chmodSync(fakeBoard, 0o755);
+
+      const emptyDeckState = join(dir, "deck-state");
+      mkdirSync(emptyDeckState, { recursive: true });
+      const runCombinedStop = (lines, extra = {}, extraEnv = {}) => {
+        const transcriptPath = join(dir, "transcript.jsonl");
+        writeFileSync(transcriptPath, `${lines.map((r) => JSON.stringify(r)).join("\n")}\n`);
+        const res = spawnSync(process.execPath, [script, "stop", "guard-wakeup,open-items,deck-view"], {
+          input: JSON.stringify({ cwd: dir, transcriptPath, ...extra }),
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            AGENT_BOARD_HOOKS: "",
+            BOARD_BIN: fakeBoard,
+            DECK_VIEW_STATE: emptyDeckState,
+            GUARD_WAKEUP: "",
+            ...extraEnv,
+          },
+        });
+        expect(res.status, res.stderr).toBe(0);
+        return JSON.parse(res.stdout);
+      };
+
+      // Clean reply passes all 3 Stop hooks in one process.
+      expect(
+        runCombinedStop([
+          { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix it" },
+          { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] },
+          { type: "GENERIC", content: "ok" },
+          { type: "PLANNER_RESPONSE", content: "Done.\n\nOpen items: none." },
+        ]),
+      ).toEqual({ decision: "allow" });
+
+      // guard-wakeup blocks dropped timer in combined invocation.
+      const wakeBlock = runCombinedStop([
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Check CI" },
+        { type: "PLANNER_RESPONSE", content: "Checking back in 4 minutes.\n\nOpen items: none." },
+      ]);
+      expect(wakeBlock.decision).toBe("continue");
+      expect(wakeBlock.reason).toContain("guard-wakeup hook");
+
+      // open-items blocks missing Open items label in combined invocation.
+      const openBlock = runCombinedStop([
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix it" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] },
+        { type: "GENERIC", content: "ok" },
+        { type: "PLANNER_RESPONSE", content: "Done." },
+      ]);
+      expect(openBlock.decision).toBe("continue");
+      expect(openBlock.reason).toContain("open-items hook");
+
+      // deck-view blocks stale shown deck in combined invocation.
+      const deck = join(dir, "slides.pptx");
+      writeFileSync(deck, "v2");
+      writeFileSync(join(emptyDeckState, "shown.json"), JSON.stringify({ [deck]: "old-hash" }));
+      const deckBlock = runCombinedStop([
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Edit slides" },
+        { type: "GENERIC", content: `edited ${deck}` },
+        { type: "PLANNER_RESPONSE", content: "Updated slides.\n\nOpen items: none." },
+      ]);
+      expect(deckBlock.decision).toBe("continue");
+      expect(deckBlock.reason).toContain("deck-view hook");
+      expect(deckBlock.reason).toContain(deck);
+
+      // stop_hook_active (continuation) fast-exits without loading any Stop hook modules.
+      const probe = spawnSync(
+        process.execPath,
+        [
+          "-e",
+          `
+            import { runAdaptedHook } from ${JSON.stringify(script)};
+            const res = runAdaptedHook("stop", "guard-wakeup,open-items,deck-view", {
+              cwd: ${JSON.stringify(dir)},
+              continuationActive: true,
+              transcriptPath: ${JSON.stringify(join(dir, "transcript.jsonl"))},
+            });
+            const loaded = Object.keys(require.cache).filter((k) => k.includes("/claude/hooks/"));
+            process.stdout.write(JSON.stringify({ res, loaded }));
+          `,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(probe.status, probe.stderr).toBe(0);
+      expect(JSON.parse(probe.stdout)).toEqual({ res: { decision: "allow" }, loaded: [] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
