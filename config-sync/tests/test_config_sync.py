@@ -57,8 +57,8 @@ class Sandbox(unittest.TestCase):
         self.state = root / "state"
         git(root, "init", "--bare", str(self.origin))
         git(root, "clone", str(self.origin), str(self.upstream))
-        (self.upstream / "claude").mkdir()
-        (self.upstream / "claude" / "CLAUDE.md").write_text("rules\n")
+        (self.upstream / "gemini").mkdir()
+        (self.upstream / "gemini" / "GEMINI.md").write_text("rules\n")
         (self.upstream / "codex").mkdir()
         (self.upstream / "codex" / "AGENTS.md").write_text("rules\n")
         git(self.upstream, "add", ".")
@@ -67,14 +67,12 @@ class Sandbox(unittest.TestCase):
         git(root, "clone", str(self.origin), str(self.repo))
         # The installed links, pointing at the checkout as on a set-up Mac.
         self.home = root / "home"
-        (self.home / ".claude").symlink_to(self.repo / "claude")
         (self.home / ".codex").mkdir()
         (self.home / ".codex" / "AGENTS.md").symlink_to(self.repo / "codex" / "AGENTS.md")
         home_patcher = mock.patch.object(sync, "HOME", self.home)
         home_patcher.start()
         self.addCleanup(home_patcher.stop)
         patcher = mock.patch.object(sync, "links", lambda repo: [
-            (self.home / ".claude", repo / "claude"),
             (self.home / ".codex" / "AGENTS.md", repo / "codex" / "AGENTS.md"),
         ])
         patcher.start()
@@ -173,12 +171,12 @@ class BlockedTests(Sandbox):
     def test_tracked_changes_are_reported_and_kept(self):
         before = self.head()
         self.advance()
-        (self.repo / "claude" / "CLAUDE.md").write_text("hand-copied\n")
+        (self.repo / "gemini" / "GEMINI.md").write_text("hand-copied\n")
         runner = Runner()
         self.check(runner)
         self.assert_reported_untouched(runner, before, "dirty")
-        self.assertEqual((self.repo / "claude" / "CLAUDE.md").read_text(), "hand-copied\n")
-        self.assertIn("claude/CLAUDE.md", runner.reports()[0][11])
+        self.assertEqual((self.repo / "gemini" / "GEMINI.md").read_text(), "hand-copied\n")
+        self.assertIn("gemini/GEMINI.md", runner.reports()[0][11])
 
     def test_another_branch_is_reported_and_kept(self):
         git(self.repo, "checkout", "-q", "-b", "work")
@@ -255,158 +253,9 @@ class BlockedTests(Sandbox):
         self.assertIn("AGENTS.md is a broken link, not a link to ", runner.reports()[0][11])
 
 
-class ReformatTests(Sandbox):
-    """A Claude Code plugin install rewrites claude/settings.json in its own layout (dotfiles-281)."""
-
-    COMMITTED = '{\n  "a": 1,\n  "f": 1e3,\n  "market": {"source": {"sparsePaths": [".x", "y"]}, "autoUpdate": true},\n  "enabledPlugins": {"p@dotfiles": true}\n}\n'
-
-    def setUp(self):
-        super().setUp()
-        (self.upstream / "claude" / "settings.json").write_text(self.COMMITTED)
-        (self.upstream / "other.json").write_text(self.COMMITTED)
-        git(self.upstream, "add", ".")
-        git(self.upstream, "commit", "-m", "settings")
-        git(self.upstream, "push", "origin", "HEAD:main")
-        git(self.repo, "pull", "-q", "--ff-only")
-        self.settings = self.repo / "claude" / "settings.json"
-
-    def rewrite(self, path=None, **changes):
-        # As the plugin installer writes it: keys moved, arrays expanded, two-space indent,
-        # and numbers as JavaScript prints them (1e3 as 1000).
-        data = dict(reversed(list(json.loads(self.COMMITTED).items())))
-        data.update(changes)
-        (path or self.settings).write_text(json.dumps(data, indent=2).replace("1000.0", "1000"))
-
-    def events(self):
-        return [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines()]
-
-    def test_a_reformatted_settings_file_gets_its_committed_text_and_pulls(self):
-        self.rewrite()
-        target = self.advance()
-        runner = Runner()
-        self.check(runner)
-        self.assertEqual(self.settings.read_text(), self.COMMITTED)
-        self.assertEqual(self.head(), target)
-        self.assertEqual(runner.reports(), [])
-        event = json.loads((self.state / "events.jsonl").read_text())
-        self.assertEqual(event["restored"], ["claude/settings.json"])
-
-    def test_a_reformat_is_restored_and_logged_with_nothing_to_pull(self):
-        self.rewrite()
-        runner = Runner()
-        self.check(runner)
-        self.assertEqual(self.settings.read_text(), self.COMMITTED)
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
-        self.assertEqual(runner.reports(), [])
-        self.assertEqual([event.get("restored") for event in self.events()], [["claude/settings.json"]])
-
-    def test_a_restore_with_another_problem_says_what_it_changed(self):
-        local = self.repo / "local.txt"
-        local.write_text("local")
-        git(self.repo, "add", "local.txt")
-        git(self.repo, "commit", "-q", "-m", "local")
-        self.rewrite()
-        self.advance()
-        runner = Runner()
-        self.check(runner)
-        self.assertEqual(self.settings.read_text(), self.COMMITTED)
-        text = runner.reports()[0][11]
-        self.assertIn("- diverged:", text)
-        self.assertIn("Only the committed text of claude/settings.json (same JSON) was restored;", text)
-        self.assertNotIn("Nothing was changed", text)
-
-    def assert_kept_and_reported(self, text, *paths):
-        before = self.head()
-        self.advance()
-        runner = Runner()
-        self.check(runner)
-        self.assertEqual(self.settings.read_text(), text)
-        self.assertEqual(self.head(), before)
-        for path in ("claude/settings.json", *paths):
-            self.assertIn(path, runner.reports()[0][11])
-        self.assertFalse(any("restored" in event for event in self.events()))
-        return runner.reports()[0][11]
-
-    def test_a_reformat_next_to_another_change_is_kept_and_reported(self):
-        self.rewrite()
-        (self.repo / "claude" / "CLAUDE.md").write_text("edit\n")
-        self.assert_kept_and_reported(self.settings.read_text(), "claude/CLAUDE.md")
-
-    def test_other_json_files_are_not_restored(self):
-        # Key order can matter elsewhere (package.json "exports"), so only the settings file is restored.
-        self.rewrite(self.repo / "other.json")
-        before = self.head()
-        self.advance()
-        runner = Runner()
-        self.check(runner)
-        self.assertNotEqual((self.repo / "other.json").read_text(), self.COMMITTED)
-        self.assertEqual(self.head(), before)
-        self.assertIn("other.json", runner.reports()[0][11])
-
-    def test_a_write_during_the_restore_is_kept(self):
-        # A session writes a real change after config-sync read the reformatted file.
-        self.rewrite()
-        changed = self.settings.read_text().replace('"p@dotfiles": true', '"p@dotfiles": false')
-        real_read = Path.read_text
-        reads = []
-
-        def read_text(path, *args, **kwargs):
-            if path == self.settings:
-                reads.append(path)
-                if len(reads) == 2:
-                    path.write_text(changed)
-            return real_read(path, *args, **kwargs)
-
-        with mock.patch.object(Path, "read_text", read_text):
-            self.assert_kept_and_reported(changed)
-        self.assertEqual(sorted(p.name for p in self.settings.parent.iterdir()), ["CLAUDE.md", "settings.json"])
-
-    def test_a_failed_restore_is_reported(self):
-        self.rewrite()
-        text = self.settings.read_text()
-        folder = self.settings.parent
-        folder.chmod(0o555)
-        self.addCleanup(folder.chmod, 0o755)
-        report = self.assert_kept_and_reported(text)
-        self.assertIn("- restore-failed: could not restore the committed text of claude/settings.json: ", report)
-
-    def test_numbers_compare_by_value(self):
-        self.rewrite()
-        self.assertIn('"f": 1000,', self.settings.read_text())
-        self.check(Runner())
-        self.assertEqual(self.settings.read_text(), self.COMMITTED)
-
-    def test_a_changed_value_is_kept_and_reported(self):
-        # An install that enables a plugin main does not enable is a real change.
-        self.rewrite(enabledPlugins={"p@dotfiles": True, "other@dotfiles": True})
-        self.assert_kept_and_reported(self.settings.read_text())
-
-    def test_a_value_of_another_json_type_counts_as_a_change(self):
-        self.rewrite(a=True)
-        self.assert_kept_and_reported(self.settings.read_text())
-
-    def test_unparsable_json_is_kept_and_reported(self):
-        self.settings.write_text(self.COMMITTED + "}")
-        self.assert_kept_and_reported(self.COMMITTED + "}")
-
-    def test_a_staged_reformat_is_kept_and_reported(self):
-        self.rewrite()
-        git(self.repo, "add", "claude/settings.json")
-        self.assert_kept_and_reported(self.settings.read_text())
-
-    def test_a_reformat_off_main_is_left_alone(self):
-        git(self.repo, "checkout", "-q", "-b", "work")
-        self.rewrite()
-        text = self.settings.read_text()
-        runner = Runner()
-        self.check(runner)
-        self.assertEqual(self.settings.read_text(), text)
-        self.assertIn("- off-main:", runner.reports()[0][11])
-
-
 class ReportTests(Sandbox):
     def make_dirty(self):
-        (self.repo / "claude" / "CLAUDE.md").write_text("edit\n")
+        (self.repo / "gemini" / "GEMINI.md").write_text("edit\n")
 
     def test_the_same_problems_are_reported_once(self):
         self.make_dirty()
@@ -522,28 +371,19 @@ class LockTests(Sandbox):
         self.assertIn("skipped: a live suite run holds", self.stdout.getvalue())
         self.assertIsNone(self.state_json()["head"])
 
-    def test_a_held_lock_leaves_a_reformat_and_reported_problems_alone(self):
-        settings = self.repo / "claude" / "settings.json"
-        (self.upstream / "claude" / "settings.json").write_text('{"a": 1, "b": 2}\n')
-        git(self.upstream, "add", ".")
-        git(self.upstream, "commit", "-m", "settings")
-        git(self.upstream, "push", "origin", "HEAD:main")
-        self.check(Runner())
+    def test_a_held_lock_leaves_reported_problems_alone(self):
         (self.home / ".codex" / "AGENTS.md").unlink()
         (self.home / ".codex" / "AGENTS.md").write_text("copy\n")
         self.check(Runner())
         reported = self.state_json()["reported"]
-        settings.write_text('{"b": 2,\n  "a": 1}\n')
         lock = self.lock(f"{os.getpid()}\n")
         runner = Runner()
         self.check(runner)
-        self.assertEqual(settings.read_text(), '{"b": 2,\n  "a": 1}\n')
         self.assertEqual(runner.calls, [])
         self.assertEqual(self.state_json()["reported"], reported)
-        # Released: the next check restores the reformat and does not file the same problems again.
+        # Released: the next check does not file the same problems again.
         lock.unlink()
         self.check(runner)
-        self.assertEqual(settings.read_text(), '{"a": 1, "b": 2}\n')
         self.assertEqual(runner.calls, [])
         self.assertEqual(self.state_json()["reported"], reported)
 
@@ -635,30 +475,22 @@ class InstallTests(unittest.TestCase):
                 mock.patch.object(sync.os.path, "lexists", side_effect=fake_lexists) as exists, \
                 mock.patch.object(sync.shutil, "which", side_effect=fake_which):
             pairs = sync.links(Path("/r"))
-        exists.assert_any_call(Path.home() / ".claude")
         exists.assert_any_call(Path(codex_home or (Path.home() / ".codex")))
         return pairs
 
-    def test_the_default_links_cover_claude_and_codex(self):
+    def test_codex_links_are_checked_without_legacy_claude_home(self):
         with mock.patch.dict(sync.os.environ, {"CODEX_HOME": "/codex"}), \
                 mock.patch.object(sync.os.path, "lexists", return_value=False), \
                 mock.patch.object(sync.shutil, "which", side_effect=lambda cmd, path=None: f"/bin/{cmd}") as which:
             pairs = sync.links(Path("/r"))
-        which.assert_any_call("claude", path=sync.SEARCH_PATH)
         which.assert_any_call("codex", path=sync.SEARCH_PATH)
-        self.assertEqual(pairs, [(Path.home() / ".claude", Path("/r/claude")), (Path("/codex/AGENTS.md"), Path("/r/codex/AGENTS.md"))])
+        self.assertEqual(pairs, [(Path("/codex/AGENTS.md"), Path("/r/codex/AGENTS.md"))])
 
-    def test_a_mac_without_claude_or_codex_needs_no_claude_or_codex_link(self):
-        # A Mac with neither Claude Code nor Codex installed needs neither link.
+    def test_a_mac_without_codex_needs_no_codex_link(self):
         self.assertEqual(self.links(lexists=False, which=None), [])
 
-    def test_claude_and_codex_link_checks_are_independent(self):
-        # Claude installed without Codex checks only ~/.claude.
-        self.assertEqual(
-            self.links(lexists=False, which="/bin/claude", codex_lexists=False, codex_which=None),
-            [(Path.home() / ".claude", Path("/r/claude"))],
-        )
-        # Codex installed without Claude checks only $CODEX_HOME/AGENTS.md.
+    def test_codex_link_checks_respect_codex_home_and_command(self):
+        # Codex installed checks $CODEX_HOME/AGENTS.md.
         self.assertEqual(
             self.links(lexists=False, which=None, codex_lexists=False, codex_which="/bin/codex"),
             [(Path("/codex/AGENTS.md"), Path("/r/codex/AGENTS.md"))],
@@ -669,26 +501,28 @@ class InstallTests(unittest.TestCase):
             [],
         )
 
-    def test_an_existing_claude_and_codex_home_are_checked_without_the_command(self):
-        # A moved or updating install must not hide a ~/.claude or ~/.codex that became a copy.
+    def test_an_existing_codex_home_is_checked_without_the_command(self):
+        # A moved or updating install must not hide a ~/.codex that became a copy.
         pairs = self.links(lexists=True, which=None)
-        self.assertEqual(pairs[0], (Path.home() / ".claude", Path("/r/claude")))
-        self.assertIn((Path("/codex/AGENTS.md"), Path("/r/codex/AGENTS.md")), pairs)
+        self.assertEqual(pairs, [(Path("/codex/AGENTS.md"), Path("/r/codex/AGENTS.md"))])
 
-    def test_an_existing_gemini_config_checks_gemini_links(self):
+    def test_an_existing_gemini_config_checks_gemini_and_agents_links(self):
         pairs = self.links(lexists=False, which=None, gemini=True)
         self.assertEqual(pairs, [
             (Path.home() / ".gemini/config/GEMINI.md", Path("/r/gemini/GEMINI.md")),
             (Path.home() / ".gemini/config/SKILLS_CATALOG.md", Path("/r/gemini/SKILLS_CATALOG.md")),
             (Path.home() / ".gemini/config/hooks.json", Path("/r/gemini/hooks.json")),
-            (Path.home() / ".gemini/config/skills/cheat-sheets", Path("/r/claude/skills/cheat-sheets")),
-            (Path.home() / ".gemini/config/skills/diff-review", Path("/r/claude/skills/diff-review")),
-            (Path.home() / ".gemini/config/skills/full-stop", Path("/r/claude/skills/full-stop")),
-            (Path.home() / ".gemini/config/skills/headless-browser", Path("/r/claude/skills/headless-browser")),
-            (Path.home() / ".gemini/config/skills/ui-climb", Path("/r/claude/skills/ui-climb")),
-            (Path.home() / ".gemini/config/skills/work-stages", Path("/r/claude/skills/work-stages")),
+            (Path.home() / ".gemini/config/skills/cheat-sheets", Path("/r/agents/skills/cheat-sheets")),
+            (Path.home() / ".gemini/config/skills/diff-review", Path("/r/agents/skills/diff-review")),
+            (Path.home() / ".gemini/config/skills/full-stop", Path("/r/agents/skills/full-stop")),
+            (Path.home() / ".gemini/config/skills/headless-browser", Path("/r/agents/skills/headless-browser")),
+            (Path.home() / ".gemini/config/skills/ui-climb", Path("/r/agents/skills/ui-climb")),
+            (Path.home() / ".gemini/config/skills/work-stages", Path("/r/agents/skills/work-stages")),
+            (Path.home() / ".local/bin/agy-run", Path("/r/gemini/bin/agy-run")),
             (Path.home() / ".local/bin/gnotebook", Path("/r/gemini/bin/gnotebook")),
             (Path.home() / ".local/bin/gnotebook-monitor", Path("/r/gemini/bin/gnotebook-monitor")),
+            (Path.home() / ".local/bin/deck-view", Path("/r/agents/bin/deck-view")),
+            (Path.home() / ".local/bin/no-session-env", Path("/r/agents/bin/no-session-env")),
         ])
 
     def test_tailscale_app_checks_local_bin_tailscale_launcher_link(self):
@@ -1001,17 +835,17 @@ class HeadlessBrowserSyncTests(Sandbox):
         self.install_local("1.65.2", "1255", with_browser=True)
 
     def commit_skill(self, version):
-        skill = self.upstream / "claude" / "skills" / "headless-browser"
+        skill = self.upstream / "agents" / "skills" / "headless-browser"
         (skill / "scripts").mkdir(parents=True, exist_ok=True)
         (skill / "package.json").write_text(json.dumps({"name": "headless-browser", "dependencies": {"playwright": version}}) + "\n")
         (skill / "scripts" / "setup.sh").write_text("#!/bin/sh\nexit 0\n")
-        git(self.upstream, "add", "claude/skills/headless-browser")
+        git(self.upstream, "add", "agents/skills/headless-browser")
         git(self.upstream, "commit", "-m", f"playwright {version}")
         git(self.upstream, "push", "origin", "HEAD:main")
         return git(self.upstream, "rev-parse", "HEAD")
 
     def install_local(self, version, revision, *, with_browser=True):
-        skill = self.repo / "claude" / "skills" / "headless-browser"
+        skill = self.repo / "agents" / "skills" / "headless-browser"
         pw = skill / "node_modules" / "playwright"
         pw_core = skill / "node_modules" / "playwright-core"
         pw.mkdir(parents=True, exist_ok=True)
@@ -1103,7 +937,7 @@ class HeadlessBrowserSyncTests(Sandbox):
         reports = failing.reports()
         self.assertEqual(len(reports), 1)
         self.assertEqual(reports[0][9], "config-sync:headless-browser-setup")
-        self.assertIn("claude/skills/headless-browser/scripts/setup.sh failed (playwright 1.65.2 != 1.66.1, exit 1)", reports[0][11])
+        self.assertIn("agents/skills/headless-browser/scripts/setup.sh failed (playwright 1.65.2 != 1.66.1, exit 1)", reports[0][11])
 
         recovering = self.syncing_runner(version="1.66.1", revision="1260")
         self.check(recovering, NOW + timedelta(hours=1))
@@ -1115,7 +949,7 @@ class HeadlessBrowserSyncTests(Sandbox):
         (self.cache / "chromium_headless_shell-1255" / "INSTALLATION_COMPLETE").unlink()
 
         # Dirty checkout leaves headless-browser alone.
-        (self.repo / "claude" / "CLAUDE.md").write_text("dirty\n")
+        (self.repo / "gemini" / "GEMINI.md").write_text("dirty\n")
         dirty_runner = Runner()
         self.check(dirty_runner)
         self.assertEqual(self.setup_calls(dirty_runner), [])
@@ -1148,7 +982,7 @@ class HeadlessBrowserSyncTests(Sandbox):
         root.mkdir()
         git(root, "init", "--bare", "-b", "main", str(origin))
         git(root, "clone", str(origin), str(upstream))
-        skill = upstream / "claude" / "skills" / "headless-browser"
+        skill = upstream / "agents" / "skills" / "headless-browser"
         (skill / "scripts").mkdir(parents=True)
         (skill / "package.json").write_text(json.dumps({"dependencies": {"playwright": "1.66.1"}}) + "\n")
         (skill / "scripts" / "setup.sh").write_text("#!/bin/sh\nexit 0\n")

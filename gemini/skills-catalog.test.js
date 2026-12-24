@@ -38,18 +38,20 @@ describe("gemini skills catalog and cross-machine skill hygiene", () => {
     expect(catalog).not.toContain("agent-skills");
   });
 
-  test("GEMINI.md points to SKILLS_CATALOG.md and uses portable ~/.config/claude/ paths", () => {
+  test("GEMINI.md points to SKILLS_CATALOG.md and uses portable ~/.config/agents/ paths", () => {
     expect(geminiMd).toContain("~/.gemini/config/SKILLS_CATALOG.md");
     expect(geminiMd).not.toContain("~/.claude/");
+    expect(geminiMd).not.toContain("~/.config/claude/");
   });
 
-  test.each(DOTFILES_SKILLS)("%s has valid frontmatter and no unportable ~/.claude/ paths", (name) => {
-    const text = read(`claude/skills/${name}/SKILL.md`);
+  test.each(DOTFILES_SKILLS)("%s has valid frontmatter and no unportable ~/.claude/ or legacy claude/ paths", (name) => {
+    const text = read(`agents/skills/${name}/SKILL.md`);
     const match = text.match(/^---\n([\s\S]*?)\n---\n/);
     expect(match).not.toBeNull();
     expect(match[1]).toMatch(new RegExp(`^name:\\s*${name}$`, "m"));
     expect(match[1]).toMatch(/^description:\s*\S/m);
     expect(text).not.toContain("~/.claude/");
+    expect(text).not.toContain("~/.config/claude/");
   });
 
   test("board-ops Gemini App skill passes upload validation and covers all 26 board mcp-http tools and guardrails", () => {

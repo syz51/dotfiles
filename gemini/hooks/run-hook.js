@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Antigravity lifecycle hook adapter for ~/.config/claude/hooks/*.js.
+ * Antigravity lifecycle hook adapter for ~/.config/agents/hooks/*.js.
  *
  * Usage: bun run-hook.js <event> <hook-name[,hook-name,...]>
  *   event:     pre-tool-use | post-tool-use | session-start | stop
@@ -12,7 +12,7 @@
  * guard-asks, guard-file-writes, auto-merge) and Stop hooks (guard-wakeup, open-items,
  * deck-view) execute in-process via lazily loaded exported functions so a single Bun invocation
  * handles combined PreToolUse or Stop guards instead of spawning nested Bun VMs.
- * Low-frequency hooks (stale-base) still delegate via spawnSync to share the exact same Claude Code
+ * Low-frequency hooks (stale-base) still delegate via spawnSync to share the exact same
  * hook scripts.
  */
 import { spawnSync } from "node:child_process";
@@ -21,14 +21,14 @@ import { createRequire } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
-const HOOKS_DIR = resolve(dirname(import.meta.path), "..", "..", "claude", "hooks");
+const HOOKS_DIR = resolve(dirname(import.meta.path), "..", "..", "agents", "hooks");
 const requireHook = createRequire(import.meta.url);
 const loadedHookModules = new Map();
 
 function loadHookModule(name) {
   let mod = loadedHookModules.get(name);
   if (!mod) {
-    mod = requireHook(`../../claude/hooks/${name}.js`);
+    mod = requireHook(`../../agents/hooks/${name}.js`);
     loadedHookModules.set(name, mod);
   }
   return mod;
@@ -1055,7 +1055,7 @@ function isShellTool(agyInput) {
 }
 
 function runInProcessGuardPrMerge(agyInput, command, cwd, runners = {}) {
-  // Fail closed if the merge guard throws, matching claude/hooks/guard-pr-merge.js.
+  // Fail closed if the merge guard throws, matching agents/hooks/guard-pr-merge.js.
   let violation;
   try {
     const mcpMergeInput = extractMcpPrMergeInput(agyInput);

@@ -1,7 +1,7 @@
 # Setups on both Macs and who owns each one. Agents file friction with
 # `board feedback --about <id>` (or the `feedback` MCP tool), using an id below; the
 # feedback board's triage routes each report to the owner named here. Check it with
-# `bun ~/.claude/factory/cli.js setups --check`.
+# `bun ~/.config/agents/factory/cli.js setups --check`.
 #
 # Fields: id (the `about` slug, [a-z0-9:_-], at most 40 characters), title, covers
 # (repository paths, which --check requires to exist, or a phrase with spaces naming
@@ -16,7 +16,7 @@
 [[setup]]
 id = "board"
 title = "Work board (agent-board)"
-covers = ["the board server, CLI, MCP tools, hooks and coordinator prompts", "claude/hooks/board-hook.sh", "agent-board"]
+covers = ["the board server, CLI, MCP tools, hooks and coordinator prompts", "agents/hooks/board-hook.sh", "agent-board"]
 owner = { repo = "github.com/syz51/agent-board", board = "agent-board" }
 channel = "board"
 change = "A PR on agent-board; deploy the server and reinstall `board` on both Macs (both Air and Pro run `board watch` with Antigravity / Gemini 4 Neon)"
@@ -25,20 +25,11 @@ verify = ["cargo test --workspace --locked", "board status"]
 [[setup]]
 id = "instructions"
 title = "Agent instructions"
-covers = ["claude/CLAUDE.md", "claude/reference", "codex/AGENTS.md", "claude/frontend-avoid.md", "CLAUDE.md", "claude/skills/diff-review", "the diff-review skill: the Review rule's reviewer agent and its recipe"]
+covers = ["gemini/GEMINI.md", "gemini/docs", "codex/AGENTS.md", "AGENTS.md", "agents/skills/diff-review", "the diff-review skill: the Review rule's reviewer recipe"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
-change = "A PR on dotfiles keeping claude/CLAUDE.md, with the rules it points at in claude/reference, and codex/AGENTS.md identical; the live suites when behavior changes"
-verify = ["bun test claude/tests/config.test.js"]
-
-[[setup]]
-id = "agents"
-title = "Claude Code subagents"
-covers = ["claude/agents"]
-owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
-channel = "board"
-change = "A PR on dotfiles; bench the model and effort with `factory bench` before changing them"
-verify = ["bun test claude/tests/config.test.js"]
+change = "A PR on dotfiles keeping gemini/GEMINI.md, gemini/docs, and codex/AGENTS.md aligned with offline tests"
+verify = ["bun test agents/tests/config.test.js gemini/gemini-md.test.js"]
 
 [[setup]]
 id = "gemini"
@@ -47,25 +38,25 @@ covers = ["gemini"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
 change = "A PR on dotfiles with tests"
-verify = ["bun test gemini/hooks"]
+verify = ["bun test gemini"]
 
 [[setup]]
 id = "hooks"
-title = "Claude Code and Codex hooks"
-covers = ["claude/hooks", "codex/hooks.json", "codex/trust-hooks.js"]
+title = "Shared agent hooks (Antigravity and Codex)"
+covers = ["agents/hooks", "gemini/hooks", "gemini/hooks.json", "codex/hooks.json", "codex/trust-hooks.js"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
-change = "A PR on dotfiles with tests for the hook; the live suites when a guard changes"
-verify = ["bun test claude/hooks claude/tests/codex-trust-hooks.test.js"]
+change = "A PR on dotfiles with tests for the hook"
+verify = ["bun test agents/hooks agents/tests/codex-trust-hooks.test.js gemini/hooks"]
 
 [[setup]]
 id = "settings"
-title = "Claude Code and Codex settings"
-covers = ["claude/settings.json", "codex/config.example.toml", "codex/keybindings.json"]
+title = "Antigravity and Codex settings"
+covers = ["gemini/hooks.json", "gemini/mcp_config.json", "codex/config.example.toml", "codex/keybindings.json"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
-change = "A PR on dotfiles; `factory audit` for permission and sandbox changes"
-verify = ["bun test claude/tests/config.test.js", "bun ~/.claude/factory/cli.js audit"]
+change = "A PR on dotfiles with offline config tests"
+verify = ["bun test agents/tests/config.test.js gemini/gemini-md.test.js"]
 
 [[setup]]
 id = "agent-desktop"
@@ -79,85 +70,67 @@ change = "A PR on syz51/agent-desktop, tracked on the agent-desktop board; rebui
 verify = ["cargo fmt --all -- --check", "cargo clippy --workspace --all-targets -- -D warnings", "cargo test --workspace", "shellcheck packaging/macos/*.sh packaging/linux/*.sh"]
 
 [[setup]]
-id = "computer-use"
-title = "Computer-use plugin wrapper & legacy JS fallback (dotfiles)"
-covers = [".claude-plugin", "claude/marketplace/computer-use"]
-owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
-channel = "board"
-change = "A PR on dotfiles with tests for the plugin wrapper or legacy desktop.js fallback (Rust desktop/desktopd issues belong on agent-desktop)"
-verify = ["bun test claude/marketplace"]
-
-[[setup]]
 id = "headless-browser"
 title = "Headless browser skill"
-covers = ["claude/skills/headless-browser"]
+covers = ["agents/skills/headless-browser"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
 change = "A PR on dotfiles; screenshot a page with it after the change"
-verify = ["bun claude/skills/headless-browser/scripts/browse.ts --help"]
+verify = ["bun agents/skills/headless-browser/scripts/browse.ts --help"]
 
 [[setup]]
 id = "cheat-sheets"
 title = "Cheat sheets skill (cheat-sheets.org)"
-covers = ["claude/skills/cheat-sheets", "the cheat-sheets skill: finding and fetching sheets from cheat-sheets.org into ~/.cache/cheat-sheets"]
+covers = ["agents/skills/cheat-sheets", "the cheat-sheets skill: finding and fetching sheets from cheat-sheets.org into ~/.cache/cheat-sheets"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
 change = "A PR on dotfiles; its test uses a synthetic page, never a copy of cheat-sheets.org"
-verify = ["bun test claude/tests/cheatsheets.test.js"]
+verify = ["bun test agents/tests/cheatsheets.test.js"]
 
 [[setup]]
 id = "ui-climb"
 title = "UI design climbs: the ui-climb skill and the factory's ui command"
-covers = ["claude/skills/ui-climb", "claude/factory/ui"]
+covers = ["agents/skills/ui-climb", "agents/factory/ui"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
-change = "A PR on dotfiles with tests; record the change in claude/factory/PLAN.md's log"
-verify = ["bun test claude/factory/ui"]
+change = "A PR on dotfiles with tests; record the change in agents/factory/PLAN.md's log"
+verify = ["bun test agents/factory/ui"]
 
 [[setup]]
 id = "full-stop"
 title = "Full stop skill: finish a change, hold its PR for the owner's merge"
-covers = ["claude/skills/full-stop", "the full-stop skill: a draft PR as the merge hold, the ready check, the hand-over ask and the release"]
+covers = ["agents/skills/full-stop", "the full-stop skill: a draft PR as the merge hold, the ready check, the hand-over ask and the release"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
 change = "A PR on dotfiles; keep the auto-merge and guard-pr-merge hooks' draft rules in step"
-verify = ["bun test claude/tests/config.test.js"]
+verify = ["bun test agents/tests/config.test.js"]
 
 [[setup]]
 id = "work-stages"
 title = "Shared work stages"
-covers = ["claude/skills/work-stages", "the work-stages skill: explore, research, design, plan, build, verify"]
+covers = ["agents/skills/work-stages", "the work-stages skill: explore, research, design, plan, build, verify"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
 change = "A PR on dotfiles; keep the instruction files' pointers in step"
-verify = ["bun test claude/tests/config.test.js"]
+verify = ["bun test agents/tests/config.test.js"]
 
 [[setup]]
 id = "factory"
 title = "Factory: metrics, scoring, proposals, bench, audit and friction capture"
-covers = ["claude/factory", "setups.toml"]
+covers = ["agents/factory", "setups.toml"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
-change = "A PR on dotfiles with tests; record the change in claude/factory/PLAN.md's log"
-verify = ["bun test claude/factory", "bun ~/.claude/factory/cli.js setups --check"]
+change = "A PR on dotfiles with tests; record the change in agents/factory/PLAN.md's log"
+verify = ["bun test agents/factory", "bun ~/.config/agents/factory/cli.js setups --check"]
 
 [[setup]]
-id = "billing"
-title = "API-first billing for unattended runs"
-covers = ["claude/bin"]
+id = "tests"
+title = "Offline test suites, shared agent binaries, and state-machine docs"
+covers = ["agents/tests", "agents/bin", "agents/docs"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
 change = "A PR on dotfiles with tests"
-verify = ["bun test claude/tests/claude-api.test.js claude/tests/claude-experiment.test.js"]
-
-[[setup]]
-id = "live-tests"
-title = "Live and offline suites for the Claude Code configuration"
-covers = ["claude/tests"]
-owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
-channel = "board"
-change = "A PR on dotfiles; state the live suites' cost when they change"
-verify = ["bun test claude/tests"]
+verify = ["bun test agents/tests"]
 
 [[setup]]
 id = "storage"
@@ -326,4 +299,4 @@ covers = ["friction no other setup covers"]
 owner = { repo = "github.com/syz51/dotfiles", board = "board-feedback" }
 channel = "board"
 change = "Triage decides the owner, or adds a setup here"
-verify = ["bun ~/.claude/factory/cli.js setups --check"]
+verify = ["bun ~/.config/agents/factory/cli.js setups --check"]

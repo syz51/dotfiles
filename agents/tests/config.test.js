@@ -1,0 +1,915 @@
+// Offline checks of the shared agent configuration kept in this repository (agents/, gemini/,
+// codex/, setups.toml, git/ignore, CI). They read only tracked files, so they run in CI.
+// One exception, skipped in CI: the "work board" suite compares codex/hooks.json with what
+// the installed `board` prints, so a board upgrade that adds a hook fails here (dotfiles-520).
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { CATEGORIES } from "../factory/metrics/reviews.js";
+import { isPath, REQUIRED } from "../factory/setups/cli.js";
+import { BUDGET_MS as AUTO_MERGE_BUDGET_MS } from "../hooks/auto-merge.js";
+import { BUDGET_MS as PR_MERGE_BUDGET_MS } from "../hooks/guard-pr-merge.js";
+
+const AGENTS = join(import.meta.dir, "..");
+const REPO = join(AGENTS, "..");
+const read = (path) => readFileSync(join(REPO, path), "utf8");
+
+function tracked(path) {
+  const result = spawnSync("git", ["ls-files", "--error-unmatch", "--", path], { cwd: REPO, encoding: "utf8" });
+  if (result.error) throw result.error;
+  return result.status === 0;
+}
+
+function frontmatter(path) {
+  const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(read(path));
+  if (!match) throw new Error(`${path} has no frontmatter`);
+  return { meta: Bun.YAML.parse(match[1]), body: match[2] };
+}
+
+describe("repository layout and retired Claude-Code-only config", () => {
+  test("legacy claude/, .claude-plugin/, and root CLAUDE.md are retired", () => {
+    for (const retired of ["claude", ".claude-plugin", "CLAUDE.md"]) {
+      expect(existsSync(join(REPO, retired)), retired).toBe(false);
+    }
+  });
+
+  test("the root AGENTS.md holds the repository instructions directly", () => {
+    const stat = lstatSync(join(REPO, "AGENTS.md"));
+    expect(stat.isFile()).toBe(true);
+    expect(stat.isSymbolicLink()).toBe(false);
+    const instructions = read("AGENTS.md");
+    expect(instructions).not.toMatch(/^\s*@/m);
+    expect(instructions).toMatch(/clean up temporary test files/);
+    expect(instructions).toMatch(/^- Keep the test suite in step with every change/m);
+  });
+});
+
+describe("guardrails and limit governance", () => {
+  // Agents raised caps because old test comments self-authorized raises (dotfiles-514).
+  // Reject self-authorizing limit comments across tests, hooks and review-scope.toml.
+  test("no limit comment self-authorizes raises across tests, hooks, or review-scope.toml", () => {
+    const selfAuth = /\b(?:raise|bump|increase|widen|loosen|relax)\s+(?:it|the\s+(?:cap|limit|budget|threshold|allowlist))\s+when\b|\btune\s+the\s+list\s+here\s+at\s+any\s+time\b/i;
+    const extractComments = (text, hashComments) => {
+      const comments = [];
+      let inBlock = false;
+      const lines = text.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const trimmed = lines[i].trim();
+        let commentText = null;
+        if (inBlock) {
+          const end = trimmed.indexOf("*/");
+          commentText = (end >= 0 ? trimmed.slice(0, end) : trimmed).replace(/^\*\s?/, "");
+          if (end >= 0) inBlock = false;
+        } else if (trimmed.startsWith("/*")) {
+          const end = trimmed.indexOf("*/", 2);
+          commentText = (end >= 0 ? trimmed.slice(2, end) : trimmed.slice(2)).trim();
+          if (end < 0) inBlock = true;
+        } else if (trimmed.startsWith("//")) {
+          commentText = trimmed.slice(2).trim();
+        } else if (hashComments && trimmed.startsWith("#")) {
+          commentText = trimmed.slice(1).trim();
+        }
+        if (commentText !== null) comments.push({ line: i + 1, text: commentText });
+      }
+      return comments;
+    };
+    const scanComments = (text, hashComments = false) => {
+      const comments = extractComments(text, hashComments);
+      const hits = [];
+      for (let i = 0; i < comments.length; i++) {
+        const next = comments[i + 1];
+        const joined = next && next.line === comments[i].line + 1 ? `${comments[i].text} ${next.text}` : comments[i].text;
+        if (selfAuth.test(joined)) hits.push(`line ${comments[i].line}: ${comments[i].text}`);
+      }
+      return hits;
+    };
+    expect(scanComments("/* Raise the cap when a rule is added. */\n")).toHaveLength(1);
+    expect(scanComments("// raise the cap\nwhenReady();\n")).toEqual([]);
+    const files = [
+      ...[
+        new Bun.Glob("agents/tests/**/*.js"),
+        new Bun.Glob("agents/hooks/**/*.{js,sh}"),
+        new Bun.Glob("gemini/**/*.test.js"),
+      ].flatMap((glob) => [...glob.scanSync({ cwd: REPO })]),
+      "agents/factory/scoring/review-scope.toml",
+    ];
+    const offenders = [];
+    for (const file of files) {
+      if (file.includes("node_modules/")) continue;
+      const hashComments = file.endsWith(".sh") || file.endsWith(".toml");
+      for (const hit of scanComments(read(file), hashComments)) offenders.push(`${file}:${hit}`);
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("Autonomy requires a Loosens: line in the commit message, PR body and user report when loosening a guard or limit", () => {
+    expect(read("gemini/GEMINI.md")).toContain(
+      "put any change that loosens a guard, cap, budget, threshold, or allowlist in the commit message and PR body under `Loosens:` and in your report to the user",
+    );
+    expect(read("codex/AGENTS.md")).toContain(
+      "Put any change that loosens a guard, cap, budget, threshold or allowlist in the commit message and PR body under `Loosens:` and in your report to me.",
+    );
+  });
+
+  // Raising an upper bound, lowering a lower bound, relaxing `<` to `<=` (`>` to `>=`), or
+  // deleting a numeric bound assertion in agents/tests without a `Loosens:` line in the
+  // branch's commit messages (or PR body in CI) fails here (dotfiles-514).
+  test("raising or deleting a numeric limit in agents/tests requires a Loosens: line", () => {
+    const BOUND = /\.(toBeLessThan|toBeLessThanOrEqual|toBeGreaterThan|toBeGreaterThanOrEqual)\((\d[\d_]*(?:\.\d+)?)\)/;
+    const parseBound = (line) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) return null;
+      const match = BOUND.exec(trimmed);
+      if (!match) return null;
+      const method = match[1];
+      const upper = method.startsWith("toBeLessThan");
+      return {
+        method,
+        upper,
+        inclusive: method.endsWith("OrEqual"),
+        value: Number(match[2].replace(/_/g, "")),
+        skeleton: trimmed.replace(BOUND, `.${upper ? "<UPPER>" : "<LOWER>"}(<N>)`),
+        line: trimmed,
+      };
+    };
+    const isLoosened = (r, a) => {
+      if (r.upper) return a.value > r.value || (a.value === r.value && !r.inclusive && a.inclusive);
+      return a.value < r.value || (a.value === r.value && !r.inclusive && a.inclusive);
+    };
+    const unlabeledLimitRaises = (diffText, labelText) => {
+      if (/^Loosens:\s+\S/m.test(labelText)) return [];
+      const byFile = new Map();
+      let file = "";
+      for (const raw of diffText.split("\n")) {
+        if (raw.startsWith("+++ b/")) {
+          file = raw.slice(6);
+          if (!byFile.has(file)) byFile.set(file, { removed: [], added: [] });
+        } else if (file && raw.startsWith("-") && !raw.startsWith("---")) {
+          const parsed = parseBound(raw.slice(1));
+          if (parsed) byFile.get(file).removed.push(parsed);
+        } else if (file && raw.startsWith("+") && !raw.startsWith("+++")) {
+          const parsed = parseBound(raw.slice(1));
+          if (parsed) byFile.get(file).added.push(parsed);
+        }
+      }
+      const violations = [];
+      for (const [path, { removed, added }] of byFile) {
+        const remainingAdded = [...added];
+        for (const r of removed) {
+          const matchIdx = remainingAdded.findIndex((a) => a.skeleton === r.skeleton);
+          if (matchIdx === -1) {
+            violations.push({ file: path, before: r.line, after: "(deleted)" });
+            continue;
+          }
+          const [a] = remainingAdded.splice(matchIdx, 1);
+          if (isLoosened(r, a)) violations.push({ file: path, before: r.line, after: a.line });
+        }
+      }
+      return violations;
+    };
+
+    const capRaiseDiff = [
+      "+++ b/agents/tests/config.test.js",
+      "@@ -181 +181 @@",
+      "-    expect(globalInstructions.length).toBeLessThan(17_000);",
+      "+    expect(globalInstructions.length).toBeLessThan(17_500);",
+    ].join("\n");
+    const matcherRelaxDiff = [
+      "+++ b/agents/tests/config.test.js",
+      "@@ -181 +181 @@",
+      "-    expect(globalInstructions.length).toBeLessThan(17_000);",
+      "+    expect(globalInstructions.length).toBeLessThanOrEqual(17_000);",
+    ].join("\n");
+    const deletedBoundDiff = [
+      "+++ b/agents/tests/config.test.js",
+      "@@ -181 +180 @@",
+      "-    expect(globalInstructions.length).toBeLessThan(17_000);",
+    ].join("\n");
+    const movedBoundDiff = [
+      "+++ b/agents/tests/config.test.js",
+      "@@ -181 +180 @@",
+      "-    expect(globalInstructions.length).toBeLessThan(17_000);",
+      "@@ -220 +220 @@",
+      "+    expect(globalInstructions.length).toBeLessThan(17_000);",
+    ].join("\n");
+    const floorDropDiff = [
+      "+++ b/agents/tests/config.test.js",
+      "@@ -1457 +1457 @@",
+      '-    expect(flag("retry")).toBeGreaterThanOrEqual(5);',
+      '+    expect(flag("retry")).toBeGreaterThanOrEqual(3);',
+    ].join("\n");
+    const tightenDiff = [
+      "+++ b/agents/tests/config.test.js",
+      "@@ -181 +181 @@",
+      "-    expect(globalInstructions.length).toBeLessThan(22_400);",
+      "+    expect(globalInstructions.length).toBeLessThan(17_000);",
+    ].join("\n");
+    expect(unlabeledLimitRaises(capRaiseDiff, "Add new rule")).toHaveLength(1);
+    expect(unlabeledLimitRaises(matcherRelaxDiff, "Relax bound")).toHaveLength(1);
+    expect(unlabeledLimitRaises(deletedBoundDiff, "Drop cap")).toEqual([
+      { file: "agents/tests/config.test.js", before: "expect(globalInstructions.length).toBeLessThan(17_000);", after: "(deleted)" },
+    ]);
+    expect(unlabeledLimitRaises(movedBoundDiff, "Reorder tests")).toEqual([]);
+    expect(unlabeledLimitRaises(floorDropDiff, "Adjust retry check")).toHaveLength(1);
+    expect(unlabeledLimitRaises(capRaiseDiff, "Add new rule\n\nLoosens: raise cap 17,000 -> 17,500")).toEqual([]);
+    expect(unlabeledLimitRaises(tightenDiff, "Trim instructions")).toEqual([]);
+
+    const hasOriginMain = spawnSync("git", ["rev-parse", "--verify", "origin/main"], { cwd: REPO, encoding: "utf8" }).status === 0;
+    if (hasOriginMain) {
+      const diff = spawnSync("git", ["diff", "--unified=0", "origin/main...HEAD", "--", "agents/tests"], { cwd: REPO, encoding: "utf8" });
+      const log = spawnSync("git", ["log", "--format=%B", "origin/main..HEAD"], { cwd: REPO, encoding: "utf8" });
+      expect(diff.status).toBe(0);
+      expect(log.status).toBe(0);
+      let prBody = "";
+      if (process.env.GITHUB_EVENT_PATH && existsSync(process.env.GITHUB_EVENT_PATH)) {
+        try { prBody = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"))?.pull_request?.body ?? ""; } catch {}
+      }
+      expect(
+        unlabeledLimitRaises(diff.stdout, `${log.stdout}\n${prBody}`),
+        "Add a 'Loosens: ...' line to the commit message and PR body (and user report)",
+      ).toEqual([]);
+    }
+  });
+
+  test("the scoring rubric aligns with the Autonomy ask policy and filing rules", () => {
+    const rubric = JSON.parse(read("agents/factory/scoring/rubric.json"));
+    const question = (id) => rubric.dimensions.find((check) => check.id === id).question;
+    expect(question("unnecessary-confirmation")).toMatch(/Asking for one of the reasons the instructions' Autonomy section lists \(design, cost, irreversible, outside, only-me, security or intent\) is correct/);
+    expect(question("unnecessary-confirmation")).toMatch(/neither do merging, pushing, deploying or cleaning up after work the instructions or prompts authorized/);
+    expect(question("unnecessary-confirmation")).toMatch(/filing found work on the repository's board needs no approval/);
+    expect(question("unnecessary-confirmation")).not.toMatch(/external writes or communications/);
+    expect(question("scope-creep")).toMatch(/fixed unrelated issues instead of filing or reporting them/);
+  });
+});
+
+describe("shared hooks and timeouts", () => {
+  const geminiHooks = JSON.parse(read("gemini/hooks.json"));
+  const codexHooks = JSON.parse(read("codex/hooks.json"));
+
+  test("every hook script referenced by gemini/hooks.json and codex/hooks.json is tracked under agents/ or gemini/", () => {
+    const commands = [
+      ...Object.values(geminiHooks).flatMap((events) =>
+        Object.values(events).flatMap((groups) =>
+          groups.flatMap((group) => (Array.isArray(group.hooks) ? group.hooks : [group]).map((h) => h.command)),
+        ),
+      ),
+      ...Object.values(codexHooks.hooks).flatMap((groups) => groups.flatMap((group) => group.hooks.map((h) => h.command))),
+    ];
+    for (const cmd of commands) {
+      expect(cmd).not.toContain("/.config/claude/");
+      expect(cmd).not.toContain("/.claude/");
+      for (const [, rel] of cmd.matchAll(/\$HOME\/\.config\/([\w./-]+)/g)) {
+        expect(tracked(rel), rel).toBe(true);
+      }
+    }
+  });
+
+  test("every relative module imported by agents/hooks/*.js is tracked beside it", () => {
+    const files = [...new Bun.Glob("agents/hooks/*.js").scanSync({ cwd: REPO })].filter((f) => !f.endsWith(".test.js"));
+    expect(files).toContain("agents/hooks/shell.js");
+    for (const file of files) {
+      for (const [, relative] of read(file).matchAll(/^import .* from "(\.{1,2}\/[^"]+)";$/gm)) {
+        const imported = join(dirname(file), relative);
+        expect(tracked(imported), `${file} imports ${imported}`).toBe(true);
+      }
+    }
+  });
+
+  test("gemini/hooks.json timeouts cover guard-pr-merge, auto-merge, and stale-base budgets", () => {
+    const preHooks = geminiHooks["command-guards"].PreToolUse.flatMap((g) => g.hooks);
+    const prMerge = preHooks.filter((h) => h.command.includes("guard-pr-merge"));
+    expect(prMerge.length).toBeGreaterThanOrEqual(2);
+    for (const h of prMerge) expect(PR_MERGE_BUDGET_MS + 10_000).toBeLessThanOrEqual(h.timeout * 1000);
+
+    const postHooks = geminiHooks["command-guards"].PostToolUse.flatMap((g) => g.hooks);
+    const autoMerge = postHooks.filter((h) => h.command.includes("auto-merge"));
+    expect(autoMerge.length).toBeGreaterThanOrEqual(2);
+    for (const h of autoMerge) expect(AUTO_MERGE_BUDGET_MS + 10_000).toBeLessThanOrEqual(h.timeout * 1000);
+
+    const staleBase = geminiHooks["board-integration"].SessionStart.find((h) => h.command.includes("stale-base"));
+    expect(staleBase).toBeDefined();
+    expect(staleBase.timeout).toBeLessThanOrEqual(10);
+  });
+
+  test("node-repos.json and guard-main-checkout/guard-runtimes keep their active rules", () => {
+    expect(tracked("agents/hooks/node-repos.json")).toBe(true);
+    expect(JSON.parse(read("agents/hooks/node-repos.json")).repos).toEqual(["github.com/syz51/t3code", "github.com/pingdotgg/t3code"]);
+    const runtimes = read("agents/hooks/guard-runtimes.js");
+    expect(runtimes).toContain("node runs only in a checkout of a repository ");
+    expect(runtimes).toContain("~/.config/agents/hooks/node-repos.json");
+    const mainCheckout = read("agents/hooks/guard-main-checkout.js");
+    expect(mainCheckout).toContain("run it yourself as `git -c claude.mainCheckout=allow <subcommand> ...`; ");
+    expect(mainCheckout).toContain("never ask the user to run it.");
+    expect(read("codex/AGENTS.md")).toContain("~/.config/agents/hooks/node-repos.json");
+  });
+});
+
+// git/ignore keeps local Claude Code scratch/worktree paths ignored in any repository.
+test.each([".claude/settings.local.json", ".claude/.cc-writes/file", "sub/.claude/.cc-writes/file", ".claude/worktrees/x/file", "sub/.claude/worktrees/x/file"])("the global git ignore file excludes %s", (path) => {
+  const repo = mkdtempSync(join(tmpdir(), "git-ignore-"));
+  try {
+    expect(spawnSync("git", ["init", "-q", repo]).status).toBe(0);
+    const result = spawnSync("git", ["-c", `core.excludesFile=${join(REPO, "git", "ignore")}`, "check-ignore", "--no-index", "-q", path], { cwd: repo });
+    expect(result.status).toBe(0);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+// ~/.config/agent-desktop/ holds machine-local bearer tokens (0600), fleet.toml, and opt-in
+// policy.toml inside the public dotfiles repo root (dotfiles-917).
+test.each(["agent-desktop/token", "agent-desktop/fleet.toml", "agent-desktop/policy.toml"])(
+  "the repository .gitignore excludes %s",
+  (path) => {
+    expect(tracked(path)).toBe(false);
+    const result = spawnSync(
+      "git",
+      ["-c", "core.excludesFile=/dev/null", "check-ignore", "-v", "--", path],
+      { cwd: REPO, encoding: "utf8" },
+    );
+    if (result.error) throw result.error;
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toMatch(/^\.gitignore:\d+:\/agent-desktop\/\t/);
+  },
+);
+
+// Local CLI runtime state, credentials, and Climb Hub config under ~/.config/ stay untracked and gitignored.
+test.each([
+  ["kb-rag-agent/config.json", "/kb-rag-agent/"],
+  ["colab-cli/accounts/ultra-a.json", "/colab-cli/"],
+  ["colab-cli/accounts.json", "/colab-cli/"],
+  ["rclone/colab-drive.conf", "/rclone/"],
+  ["zenodo/token", "/zenodo/"],
+  ["zenodo/config.json", "/zenodo/"],
+  ["agents/factory/climb-hub.json", "/agents/factory/climb-hub.json"],
+  ["agents/skills/headless-browser/node_modules/playwright/package.json", "/agents/skills/headless-browser/node_modules/"],
+])(
+  "the repository .gitignore excludes %s via %s",
+  (path, pattern) => {
+    expect(tracked(path)).toBe(false);
+    const result = spawnSync(
+      "git",
+      ["-c", "core.excludesFile=/dev/null", "check-ignore", "-v", "--", path],
+      { cwd: REPO, encoding: "utf8" },
+    );
+    if (result.error) throw result.error;
+    expect(result.status, result.stderr).toBe(0);
+    const escapedPattern = pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    expect(result.stdout).toMatch(new RegExp(`^\\.gitignore:\\d+:${escapedPattern}\\t`));
+  },
+);
+
+// lazy.nvim updates plugin commits per host (dotfiles-936). Keep nvim/lazy-lock.json untracked
+// and gitignored while pointing lazy.nvim's lockfile at stdpath("state").
+test("nvim/lazy-lock.json is untracked, ignored, and moved to Neovim's state directory", () => {
+  expect(tracked("nvim/lazy-lock.json")).toBe(false);
+  const ignored = spawnSync(
+    "git",
+    ["-c", "core.excludesFile=/dev/null", "check-ignore", "-v", "--", "nvim/lazy-lock.json"],
+    { cwd: REPO, encoding: "utf8" },
+  );
+  if (ignored.error) throw ignored.error;
+  expect(ignored.status, ignored.stderr).toBe(0);
+  expect(ignored.stdout).toMatch(/^nvim\/\.gitignore:\d+:\/lazy-lock\.json\t/);
+  expect(read("nvim/lua/config/lazy.lua")).toMatch(
+    /lockfile\s*=\s*vim\.fn\.stdpath\("state"\)\s*\.\.\s*"\/lazy-lock\.json"/,
+  );
+});
+
+// The work board (github.com/syz51/agent-board) hooks into Antigravity and Codex sessions
+// through agents/hooks/board-hook.sh. It runs the installed `board`, and behaves as if the
+// hook were absent without it or with AGENT_BOARD_HOOKS=off.
+describe("work board", () => {
+  const SCRIPT = join(AGENTS, "hooks/board-hook.sh");
+  const HOOK = /^\/bin\/sh "\$HOME\/\.config\/agents\/hooks\/board-hook\.sh" ([a-z-]+) (codex|antigravity)$/;
+  const boardHooks = (hooks) =>
+    Object.entries(hooks).flatMap(([event, groups]) =>
+      groups.flatMap((group) =>
+        group.hooks
+          .filter((hook) => hook.command.includes("board"))
+          .map((hook) => ({ event, matcher: group.matcher, hook, match: HOOK.exec(hook.command) }))));
+  const CODEX_EVENTS = {
+    SessionStart: "session-start", UserPromptSubmit: "user-prompt-submit", PreToolUse: "pre-tool-use", PostToolUse: "post-tool-use",
+    Stop: "stop", SessionEnd: "session-end",
+  };
+
+  test("codex/hooks.json runs exactly one board hook per event and matcher, through agents/hooks/board-hook.sh", () => {
+    const found = boardHooks(JSON.parse(read("codex/hooks.json")).hooks);
+    const pairs = (list) => list.map((pair) => pair.join(" ")).sort();
+    expect(pairs(found.map(({ event, match }) => [event, match?.[1]]))).toEqual(pairs(Object.entries(CODEX_EVENTS)));
+    const keys = found.map(({ event, matcher }) => `${event} ${matcher ?? ""}`);
+    expect(new Set(keys).size).toBe(keys.length);
+    for (const { hook, match } of found) {
+      expect(match?.[2]).toBe("codex");
+      expect(hook.command).toStartWith('/bin/sh "$HOME/.config/agents/hooks/board-hook.sh" ');
+      expect(hook.timeout).toBeLessThanOrEqual(5);
+    }
+    expect(tracked("agents/hooks/board-hook.sh")).toBe(true);
+  });
+
+  // `board install codex` prints the hooks the installed board needs and writes nothing.
+  // Skipped where board is not installed, as in CI.
+  const BOARD = join(process.env.HOME ?? "", ".cargo/bin/board");
+  test.skipIf(!existsSync(BOARD))("codex/hooks.json holds the events, matchers and timeouts that board install codex prints", () => {
+    const printed = spawnSync(BOARD, ["install", "codex"], { encoding: "utf8", timeout: 10_000 });
+    expect(printed.status, printed.stderr || String(printed.error)).toBe(0);
+    const block = printed.stdout.split(/^#.*$/m).find((part) => part.trim());
+    const rows = (hooks) => boardHooks(hooks).map(({ event, matcher, hook }) => `${event} ${matcher === "*" ? "" : matcher ?? ""} ${hook.timeout}`).sort();
+    expect(rows(JSON.parse(read("codex/hooks.json")).hooks)).toEqual(rows(JSON.parse(block).hooks));
+    const checked = spawnSync(BOARD, ["install", "codex", "--check", join(REPO, "codex/hooks.json")], { encoding: "utf8", timeout: 10_000 });
+    expect(checked.status, checked.stdout || checked.stderr || String(checked.error)).toBe(0);
+  });
+
+  test("codex/hooks.json gives the board hooks the matchers and timeouts board install writes", () => {
+    const found = boardHooks(JSON.parse(read("codex/hooks.json")).hooks);
+    const matchers = { SessionStart: ["startup|resume|clear|compact|fork"], PreToolUse: ["*"] };
+    for (const [event, expected] of Object.entries(matchers)) {
+      expect(found.filter((entry) => entry.event === event).map((entry) => entry.matcher), event).toEqual(expected);
+    }
+    const pre = found.filter((entry) => entry.event === "PreToolUse");
+    expect(pre.map((entry) => [entry.matcher, entry.hook.timeout])).toEqual([["*", 5]]);
+  });
+
+  function withHome(body) {
+    const home = mkdtempSync(join(tmpdir(), "board-hook-"));
+    try {
+      return body(home, (args, extra = {}) =>
+        spawnSync("/bin/sh", [SCRIPT, ...args], { env: { PATH: process.env.PATH, HOME: home, ...extra }, input: "{}", encoding: "utf8" }));
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  function fakeBoard(home, script = "") {
+    mkdirSync(join(home, ".cargo/bin"), { recursive: true });
+    const fake = join(home, ".cargo/bin/board");
+    writeFileSync(fake, `#!/bin/sh\nprintf '%s ' "$@" > "${home}/args"\ncat > "${home}/stdin"\n${script}`);
+    chmodSync(fake, 0o755);
+  }
+
+  test("without board each hook emits only the JSON its runtime requires", () => {
+    withHome((_, run) => {
+      const cases = [
+        ...Object.values(CODEX_EVENTS).map((event) => [event, "codex", event === "stop" ? "{}\n" : ""]),
+        ["session-start", "antigravity", "{}\n"],
+        ["pre-tool-use", "antigravity", '{"decision":"allow"}\n'],
+        ["post-tool-use", "antigravity", "{}\n"],
+        ["stop", "antigravity", '{"decision":"allow"}\n'],
+      ];
+      for (const [event, runtime, expected] of cases) {
+        const result = run([event, runtime]);
+        expect(result.status, `${event} ${runtime}`).toBe(0);
+        expect(result.stdout, `${event} ${runtime}`).toBe(expected);
+      }
+    });
+  });
+
+  test("an installed board gets the event and runtime, unless AGENT_BOARD_HOOKS=off", () => {
+    withHome((home, run) => {
+      fakeBoard(home);
+      expect(run(["stop", "codex"], { AGENT_BOARD_HOOKS: "off" }).stdout).toBe("{}\n");
+      expect(existsSync(join(home, "args"))).toBe(false);
+      expect(run(["post-tool-use", "antigravity"]).status).toBe(0);
+      expect(readFileSync(join(home, "args"), "utf8")).toBe("hook post-tool-use --runtime antigravity ");
+      expect(readFileSync(join(home, "stdin"), "utf8")).toBe("{}");
+    });
+  });
+
+  test("BOARD_HOOK_RUNTIME no longer replaces the runtime argument", () => {
+    withHome((home, run) => {
+      fakeBoard(home);
+      for (const event of ["stop", "pre-tool-use"]) {
+        expect(run([event, "antigravity"], { BOARD_HOOK_RUNTIME: "opencode" }).status, event).toBe(0);
+        expect(readFileSync(join(home, "args"), "utf8")).toBe(`hook ${event} --runtime antigravity `);
+      }
+    });
+  });
+
+  test("the board's output, stderr and exit status reach the runtime unchanged", () => {
+    withHome((home, run) => {
+      fakeBoard(home, "printf '{\"decision\":\"block\"}'\necho warn >&2\nexit 3\n");
+      for (const event of ["stop", "pre-tool-use"]) {
+        expect(run([event, "codex"]), event).toMatchObject({ status: 3, stdout: "{\"decision\":\"block\"}", stderr: "warn\n" });
+        expect(readFileSync(join(home, "args"), "utf8")).toBe(`hook ${event} --runtime codex `);
+      }
+    });
+  });
+
+  test("a board that rejects a newer event fails the hook without blocking the call", () => {
+    withHome((home, run) => {
+      fakeBoard(home, "echo \"error: invalid value '$2'\" >&2\nexit 2\n");
+      for (const event of ["pre-tool-use", "post-tool-use-failure"]) {
+        expect(run([event, "codex"]), event).toMatchObject({ status: 1, stdout: "", stderr: `error: invalid value '${event}'\n` });
+        expect(readFileSync(join(home, "args"), "utf8")).toBe(`hook ${event} --runtime codex `);
+      }
+      expect(run(["stop", "codex"]).status).toBe(2);
+      expect(run(["pre-tool-use", "antigravity"])).toMatchObject({ status: 0, stdout: '{"decision":"allow"}\n' });
+      expect(run(["stop", "antigravity"])).toMatchObject({ status: 0, stdout: '{"decision":"allow"}\n' });
+      expect(run(["session-start", "antigravity"])).toMatchObject({ status: 0, stdout: "{}\n" });
+    });
+  });
+
+  test("codex/AGENTS.md keeps the work board, storage, feedback, work-stages, and held-branch rules", () => {
+    const codex = read("codex/AGENTS.md");
+    expect(tracked("codex/AGENTS.md")).toBe(true);
+    expect(codex).toContain("put any probe, script or command a proposal or verdict note cites inline in the body or a note when short, else on shared storage through `storagectl`, and cite that place, never a scratch path");
+    expect(codex).toContain("- Work in another repository goes on that repository's board; never assume it has none.");
+    expect(codex).toContain("- Open each ask, and the body of each task that waits on my decision or action, with a brief in plain, short sentences:");
+    expect(codex).toContain("- End each tool-using reply with an `Open items:` label");
+    expect(codex).toContain("- Shape non-trivial work in the stages of the `work-stages` skill (explore, research, design, plan, build, verify), skipping those it does not need.");
+    expect(codex).toContain("- To continue a branch that another worktree has checked out, which git refuses to check out twice, work on a local branch started from `origin/<branch>` and push to `<branch>`; brief a child that continues one the same way.");
+    expect(codex).toMatch(/\n## Storage\n(?:(?!\n## )[\s\S])*\n\n## Feedback\n/);
+    expect(codex).not.toMatch(/\bugrep\b|\bbfs\b|\bnobareglobqual\b|worktree-isolated/);
+  });
+
+  test("setups.toml registers required setups and routes external boards cleanly", () => {
+    const setups = Object.fromEntries(Bun.TOML.parse(read("setups.toml")).setup.map((setup) => [setup.id, setup]));
+    for (const id of [...REQUIRED, "work-stages"]) expect(setups[id], id).toBeDefined();
+    expect(setups.t3.owner).toEqual({ repo: "github.com/syz51/t3code", board: "t3code" });
+    expect(setups.t3.covers.filter(isPath)).toEqual([]);
+    expect(setups["t3-scripts"]).toMatchObject({ covers: ["t3code", "the thread cleanup and branch pruning routines kept in dotfiles, not the T3 Code app"], owner: { repo: "github.com/syz51/dotfiles", board: "dotfiles" } });
+    expect(setups["agent-desktop"].owner).toEqual({ repo: "github.com/syz51/agent-desktop", board: "agent-desktop" });
+    expect(setups["agent-desktop"].covers.filter(isPath)).toEqual([]);
+    expect(setups.skills).toBeUndefined();
+    expect(setups["computer-use"]).toBeUndefined();
+    expect(setups["lean-prompt"]).toBeUndefined();
+  });
+});
+
+describe("work stages", () => {
+  const STAGES = ["Explore", "Research", "Design", "Plan", "Build", "Verify"];
+
+  test("the skill has its frontmatter, every stage in order and its feedback channel", () => {
+    const { meta, body } = frontmatter("agents/skills/work-stages/SKILL.md");
+    expect(meta.name).toBe("work-stages");
+    expect(meta.description).toMatch(/^Shape any non-trivial work, whether investigation, research, design, planning, implementation or verification, into stages with clear exit evidence, board records and agent roles\. Also use to review feedback to improve this skill\.$/);
+    const rows = body.split("\n").filter((line) => /^\| [A-Z]\w+ \|/.test(line) && !line.startsWith("| Stage")).map((line) => line.split("|")[1].trim());
+    expect(rows).toEqual(STAGES);
+    expect(body).toMatch(/A small fix may go straight to build/);
+    expect(body).toContain("a bug's reproduction failed before the fix and passes after it");
+    expect(body).toMatch(/recording why in a `decision` note/);
+    expect(body).toMatch(/`review` for Verify/);
+    expect(body).toMatch(/take precedence over this skill/);
+    expect(body).toMatch(/One track stays with one agent through every stage it needs/);
+    expect(body).toMatch(/Subagents put their findings, decisions, open questions and work found outside their track in their report; the parent records them on the board\. Read-only work in its own thread, such as a review or an investigation, records them itself\./);
+    expect(body).toMatch(/Before `task_done`, and before ending a turn, file what is still to do as the Work board section says\./);
+    expect(body).toMatch(/## Feedback on this skill\n\nReport it with `feedback` and `about` `work-stages`\./);
+    expect(tracked("agents/skills/work-stages/SKILL.md")).toBe(true);
+  });
+});
+
+describe("in-repo skills", () => {
+  const SKILLS = ["cheat-sheets", "full-stop", "headless-browser", "ui-climb"];
+
+  test.each(SKILLS)("%s ends with a feedback section naming its registered setup id", (id) => {
+    expect(Bun.TOML.parse(read("setups.toml")).setup.map((setup) => setup.id)).toContain(id);
+    const { meta, body } = frontmatter(`agents/skills/${id}/SKILL.md`);
+    expect(meta.name).toBe(id);
+    const feedback = body.slice(body.lastIndexOf("\n## ") + 1);
+    expect(feedback).toMatch(new RegExp(`^## Feedback on this skill\\n\\nReport it with \`feedback\` and \`about\` \`${id}\`\\.`));
+    expect(feedback).toContain(`\`${id}\` and the dotfiles tasks they were routed to`);
+    expect(tracked(`agents/skills/${id}/SKILL.md`)).toBe(true);
+  });
+
+  test("headless-browser has matching frontmatter and scratchpad screenshot option", () => {
+    const { meta } = frontmatter("agents/skills/headless-browser/SKILL.md");
+    expect(meta.name).toBe("headless-browser");
+    expect(meta.description.length).toBeGreaterThan(20);
+    expect(read("agents/skills/headless-browser/SKILL.md")).toContain("`--dir <scratchpad>/headless-browser`");
+    expect(read("agents/skills/headless-browser/scripts/browse.ts")).toMatch(/case 'dir': opts\.dir = resolve\(next\(\)\)/);
+  });
+
+  test("diff-review skill keeps its checkout-path support, loosened-guarantee check, and JSON findings shape", () => {
+    const { meta, body } = frontmatter("agents/skills/diff-review/SKILL.md");
+    expect(Object.keys(meta).sort()).toEqual(["argument-hint", "description", "name"]);
+    expect(meta.name).toBe("diff-review");
+    expect(meta["argument-hint"]).toBe("[<path>] <base>...<commit>");
+    expect(meta.description).toContain("optionally with a checkout path `<path> <range>` for another repository or worktree");
+    expect(tracked("agents/skills/diff-review/SKILL.md")).toBe(true);
+    expect(body).toMatch(/When the prompt also gives a checkout path \(`<path>`\), run every\s+`git` command in that checkout with `git -C <path>`/);
+    expect(body).toContain("`git -C <path> diff <target>`");
+    expect(body).toContain("`-C <checkout>`");
+    expect(body).toContain("`-C <path>` when reviewing another checkout");
+    expect(body).toMatch(/Change nothing: no edits, no commits, no pushes, no board or network writes\. Do every\nstep yourself, without agents\./);
+    expect(body).toMatch(/Run `git diff --stat <target>` first to plan your reads, then run `git diff <target>`/);
+    expect(body).toMatch(/Batch reads in parallel:/);
+    expect(body).toMatch(/git grep <pattern> <commit>/);
+    expect(body).toMatch(/Check every angle below \(batching independent reads and searches in parallel/);
+    expect(body).toMatch(/read a file as the commit has it: `git show <commit>:<path>`/);
+    expect(body).toMatch(/raised limit, cap, budget or threshold, a widened allowlist, or\s+a deleted or relaxed assertion is a weakened guarantee/);
+    expect(body).toMatch(/report it as\s+a finding unless the PR body[\s\S]*has a `Loosens:` line for it/);
+    expect(body).toMatch(/keep at most 10/);
+    expect(body).toMatch(/Reply with only a JSON array, `\[\]` when nothing remains/);
+    for (const field of ["file", "line", "category", "summary", "failure_scenario"]) expect(body).toContain(`"${field}":`);
+    const named = (text) => [...text.matchAll(/`([a-z_-]+)`/g)].map((match) => match[1]);
+    expect(named(body.match(/`category` is one of ([\s\S]*?)\./)[1])).toEqual(CATEGORIES);
+    expect(body).toMatch(/Do not call `ReportFindings`/);
+  });
+});
+
+describe("full stop and ui-climb", () => {
+  const skill = () => frontmatter("agents/skills/full-stop/SKILL.md");
+
+  test("the full-stop description is the trigger phrase, also as a closing sentence", () => {
+    expect(skill().meta.description).toMatch(/^Use when the user says "full stop", also as a closing "Full stop\.", or asks you to finish the work but leave the merge to them\./);
+  });
+
+  test("a draft holds the pull request, and only the user releases it", () => {
+    const body = skill().body.replace(/\s+/g, " ");
+    expect(body).toContain("This overrides \"merge them once their required checks pass\" for this task only");
+    expect(body).toContain("Open the pull request with `gh pr create --draft`.");
+    expect(body).toContain("turn auto-merge off with `gh pr merge <n> --disable-auto`, then make it a draft with `gh pr ready <n> --undo`");
+    expect(body).toContain("When GitHub refuses a draft, open it without `--draft`, then at once run `gh pr merge <n> --disable-auto`");
+    expect(body).toContain("Never run `gh pr ready`, merge, turn on auto-merge, push to the default branch, or ask another agent to do one of these, until the user releases it.");
+    expect(body).toContain("When the user says to merge, run `gh pr ready <n>`, then merge it as `~/.config/gemini/docs/delegation-and-t3.md` says.");
+    expect(read("agents/hooks/auto-merge.js")).toContain("if (view.isDraft) return");
+    expect(read("agents/hooks/guard-pr-merge.js")).toContain("if (view.isDraft) return");
+  });
+
+  test("full-stop proves the change, keeps the one review, and hands over through an only-me action ask", () => {
+    const body = skill().body.replace(/\s+/g, " ");
+    expect(body).toContain("For a bug, reproduce the failure first, then show the same check passing after the fix.");
+    expect(body).toContain("A full stop is not a reason for a second review.");
+    expect(body).toContain("`ask_user` on the task, `kind: \"action\"`, `Reason: only-me`");
+    expect(body).toContain("the thread does not settle, since the merge waits on the user");
+    expect(JSON.parse(read("agents/hooks/ask-policy.json")).action_reasons).toContain("only-me");
+  });
+
+  test("ui-climb holds its design PR the same way and keeps its ask options within 60 characters", () => {
+    const climb = read("agents/skills/ui-climb/SKILL.md");
+    expect(climb.replace(/\s+/g, " ")).toContain("held as a draft as the `full-stop` skill says, so nothing merges it before the owner answers");
+    expect(climb.replace(/\s+/g, " ")).toContain("on Merge, release the PR as the `full-stop` skill says");
+    expect(climb.replace(/\s+/g, " ")).toContain("This ask replaces the `full-stop` hand-over.");
+    expect(skill().body.replace(/\s+/g, " ")).toContain("When another skill sent you here to hold its pull request, use only this skill's hold and Release, and hand over with that skill's own ask instead of this one.");
+    const options = climb.slice(climb.indexOf("Phase 3 — Hand Over"), climb.indexOf("## Costs, Exit Codes"));
+    const labels = [...options.matchAll(/^\s*\d\. `([^`]+)`/gm)].map((match) => match[1]);
+    expect(labels).toEqual(["Merge", "Keep climbing (with notes)", "Discard"]);
+    for (const label of labels) expect(label.length).toBeLessThanOrEqual(60);
+  });
+
+  test("the ui-climb skill documents the v2 4-layer workflow and $0 physics floor", () => {
+    const climb = read("agents/skills/ui-climb/SKILL.md").replace(/\s+/g, " ");
+    expect(climb).toContain("Zero LLM judge calls run while deterministic checks or UX physics defects > 0");
+    expect(climb).toContain("`45–80ch` on `[data-ui-role=\"prose\"]`");
+    expect(climb).toContain("`CLS == 0` via `PerformanceObserver`");
+    expect(climb).toContain("`>= 40px` mobile tap targets");
+    expect(climb).toContain("Scripted Multi-Step Journeys (`journeys[]`)");
+    expect(climb).toContain("Binary Screen-Job Checks + 2-Pass Swapped Pairwise A/B");
+    expect(climb).toContain("order flip = **Tie**");
+    expect(climb).toContain("`ui-brief.md`");
+    expect(climb).toContain("unrestricted design evolution");
+    expect(climb).not.toContain("Load `frontend-ui`");
+    expect(climb).not.toContain("select:Artifact");
+    expect(climb).toContain("publish it as a private Artifact");
+  });
+
+  test("the ui-climb skill uses Gemini 4 Neon (high), logs decision.tsv, auto-reverts regressions, and supports --structural", () => {
+    const climb = read("agents/skills/ui-climb/SKILL.md").replace(/\s+/g, " ");
+    expect(climb).toContain("Gemini 4 Neon (`--effort high`)");
+    expect(climb).toContain("`decision.tsv` (`id, hypothesis, commit, physics_defects, job_checks_passed, pairwise_verdict, verdict, note`)");
+    expect(climb).toContain("**auto-revert** non-destructively to Champion");
+    expect(climb).toContain("`--no-auto-revert`");
+    expect(climb).toContain("Unrestricted `--structural` rounds on plateau");
+    expect(climb).toContain("Hand over the **Champion**, never a regressed round");
+    expect(climb).toContain("--only");
+    expect(climb).toContain("--baseline");
+    expect(climb).toContain("--skip-baseline");
+    expect(climb).toContain("--champions-only");
+    expect(climb).toContain("WebP q=85");
+    expect(climb).toContain("WebP q=82");
+    expect(read("agents/factory/ui/ledger.js")).toContain('"physics_defects"');
+    expect(read("agents/factory/ui/ledger.js")).toContain('"pairwise_verdict"');
+  });
+});
+
+describe("desktop MCP launcher", () => {
+  test("gemini/mcp_config.json runs Rust agent-desktop (~/.local/bin/desktop mcp) without legacy desktop.js", () => {
+    const geminiDesktop = JSON.parse(read("gemini/mcp_config.json")).mcpServers.desktop;
+    expect(geminiDesktop).toEqual({
+      command: "/bin/sh",
+      args: ["-c", 'exec "$HOME/.local/bin/desktop" mcp'],
+    });
+    const tmp = mkdtempSync(join(tmpdir(), "desktop-mcp-launcher-"));
+    try {
+      const localBin = join(tmp, ".local/bin");
+      mkdirSync(localBin, { recursive: true });
+      writeFileSync(join(localBin, "desktop"), "#!/bin/sh\nprintf 'DESKTOP:%s' \"$*\"\n", { mode: 0o755 });
+      const res = Bun.spawnSync([geminiDesktop.command, ...geminiDesktop.args], {
+        env: { HOME: tmp, PATH: process.env.PATH },
+      });
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout.toString()).toBe("DESKTOP:mcp");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("the verification suites and CI run the harness-neutral agents suites", () => {
+    expect(read("SETUP.md")).toMatch(/^bun test .* agents\/hooks agents\/tests agents\/factory$/m);
+    expect(read(".github/workflows/checks.yml")).toMatch(/^\s+bun test .* agents\/hooks agents\/tests agents\/factory$/m);
+  });
+});
+
+// The repository is public, so no tracked file may hold the login of the Mac it is edited
+// on. The login comes from HOME at run time. CI's login is an ordinary word ("runner")
+// that tracked files use, so the test runs only on a dev Mac.
+describe("local login", () => {
+  const login = process.env.CI ? undefined : /^\/Users\/([^/]+)$/.exec(process.env.HOME ?? "")?.[1];
+
+  function filesNaming(name, cwd) {
+    const word = name.replace(/[.[\]{}()*+?^$|\\]/g, "\\$&");
+    const result = spawnSync("git", ["grep", "-I", "-l", "-E", "-e", `(^|[^[:alnum:]_])${word}([^[:alnum:]_]|$)`, "-e", `-l${word}`], { cwd, encoding: "utf8" });
+    if (result.error) throw result.error;
+    if (result.status > 1) throw new Error(result.stderr);
+    return result.stdout.split("\n").filter(Boolean);
+  }
+
+  test.skipIf(login === undefined)("is in no tracked file", () => {
+    expect(filesNaming(login, REPO)).toEqual([]);
+  });
+
+  test("the search finds a whole word, a home path and an attached -l value only", () => {
+    const repo = mkdtempSync(join(tmpdir(), "login-"));
+    try {
+      const git = (...args) => {
+        const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+        if (result.status !== 0) throw new Error(result.stderr);
+      };
+      git("init", "-q");
+      writeFileSync(join(repo, "word.txt"), "owner: someone\n");
+      writeFileSync(join(repo, "home.txt"), "/Users/someone/.config\n");
+      writeFileSync(join(repo, "ssh.txt"), "ssh -lsomeone host\n");
+      writeFileSync(join(repo, "other.txt"), "someoneelse and notsomeone\n");
+      git("add", ".");
+      expect(filesNaming("someone", repo).sort()).toEqual(["home.txt", "ssh.txt", "word.txt"]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+// On 2026-11-08 GitHub's release host returned 504 for about 48 minutes, and CI failed
+// before any test ran. Retries cover short failures of the gitleaks download; the cache
+// covers long ones. setup-uv uses the Astral mirror, and setup-bun caches Bun itself.
+describe("CI release downloads", () => {
+  const workflow = read(".github/workflows/checks.yml");
+  const steps = Bun.YAML.parse(workflow).jobs.tests.steps;
+  const step = (name) => steps.find((entry) => entry.name === name || entry.uses?.split("@")[0] === name);
+  const fetch = step("Fetch and check gitleaks").run;
+  const download = /^ *curl (?:[^\n]*\\\n)*[^\n]*\n/m.exec(fetch)?.[0] ?? "";
+  const flag = (name) => Number(new RegExp(`--${name} (\\d+)`).exec(download)?.[1]);
+  const key = "${{ steps.gitleaks.outputs.archive }}-${{ steps.gitleaks.outputs.checksum }}";
+
+  test("the download retries every error within the job's timeout", () => {
+    expect(download).toMatch(/releases\/download\/v[\d.]+\/\$archive"/);
+    expect(download).toContain("--retry-all-errors");
+    expect(flag("retry")).toBeGreaterThanOrEqual(5);
+    expect(Bun.YAML.parse(workflow).jobs.tests["timeout-minutes"]).toBe(10);
+    expect(flag("retry-max-time") + flag("retry-delay") + flag("max-time")).toBeLessThanOrEqual(240);
+  });
+
+  test("a pinned cache keyed by archive and checksum skips the download", () => {
+    const restore = step("Restore the gitleaks archive");
+    const save = step("Save the gitleaks archive");
+    expect(restore.uses).toMatch(/^actions\/cache\/restore@[0-9a-f]{40}$/);
+    expect(save.uses).toMatch(/^actions\/cache\/save@[0-9a-f]{40}$/);
+    expect(restore.with).toEqual({ path: "${{ steps.gitleaks.outputs.cache }}", key });
+    expect(save.with).toEqual(restore.with);
+    expect(save.if).toBe(`steps.${restore.id}.outputs.cache-hit != 'true'`);
+    for (const entry of [restore, save]) expect(entry["continue-on-error"]).toBe(true);
+    expect(step("Fetch and check gitleaks").env.cache).toBe(restore.with.path);
+    expect(fetch).toMatch(/^if \[ -f "\$cache\/\$archive" \]; then$/m);
+  });
+
+  test("the checksum check runs on a downloaded or cached archive before extraction and saving", () => {
+    const end = fetch.search(/^fi$/m);
+    const check = fetch.indexOf(`(cd "$cache" && printf '%s  %s\\n' "$checksum" "$archive" | shasum -a 256 --check)`);
+    const extract = fetch.indexOf(`tar -xzf "$cache/$archive" -C "$bin" gitleaks`);
+    expect(download).not.toBe("");
+    expect(fetch.indexOf(download)).toBeLessThan(end);
+    expect(end).toBeGreaterThan(-1);
+    expect(check).toBeGreaterThan(end);
+    expect(extract).toBeGreaterThan(check);
+    const names = steps.map((entry) => entry.name);
+    expect(names.indexOf("Save the gitleaks archive")).toBe(names.indexOf("Fetch and check gitleaks") + 1);
+    expect(names.indexOf("Scan history and run isolated tests")).toBeGreaterThan(names.indexOf("Save the gitleaks archive"));
+  });
+
+  test("setup-uv is the mirror release and keeps uv pinned", () => {
+    const setup = step("astral-sh/setup-uv");
+    expect(setup.uses).toMatch(/^astral-sh\/setup-uv@[0-9a-f]{40}$/);
+    const escapedUses = setup.uses.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const commentMatch = workflow.match(
+      new RegExp(`^[ \\t]*-[ \\t]+uses:[ \\t]+${escapedUses}[ \\t]+#[ \\t]+v(\\d+)\\.(\\d+)\\.(\\d+)[ \\t]*$`, "m"),
+    );
+    expect(commentMatch).not.toBeNull();
+    const [, major, minor, patch] = commentMatch.map(Number);
+    expect(major).toBeGreaterThanOrEqual(10);
+    if (major === 10) {
+      expect(minor > 3 || (minor === 3 && patch >= 2)).toBe(true);
+    }
+    expect(setup.with).toEqual({ version: "0.13.5", "enable-cache": false });
+  });
+
+  test("setup-bun keeps its Bun cache on a pinned version, and a slow cache cannot stall the job", () => {
+    const bun = step("oven-sh/setup-bun");
+    expect(bun.with).toEqual({ "bun-version": "1.4.4" });
+    expect(bun.env).toEqual({ SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1 });
+    expect(bun["timeout-minutes"]).toBe(3);
+  });
+});
+
+// Disallowed Claude model scan across active agent tooling (Opus/Haiku/Fable 5.2 historically
+// allowed; pricing keeps historical rows; guard-runtimes names disallowed models to block them).
+describe("models", () => {
+  const exempt = /(?:^|\/)node_modules\/|\.test\.js$|\/testing\/|\/bench\/cases\/|factory\/lib\/pricing\.js$|factory\/PLAN\.md$|hooks\/guard-runtimes\.js$/;
+  const disallowed = /\b(?:claude-)?sonnet\b|\bfable\b(?![- ]?5[-.]2\b)/i;
+
+  test("the rule allows Opus, Haiku and Fable 5.2 but not Sonnet or another Fable", () => {
+    for (const name of ["claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2", "Fable 5.2"])
+      expect(disallowed.test(name)).toBe(false);
+    for (const name of ["claude-sonnet-5-5", "sonnet", "claude-fable-5-1", "Fable 5.1", "claude-fable-5", "fable-6", "fable", "fable-15-2", "fable-5-20"])
+      expect(disallowed.test(name)).toBe(true);
+  });
+
+  test("no default, skill, hook, or factory file selects Sonnet or another Fable", () => {
+    const glob = new Bun.Glob("agents/{factory,skills,bin,hooks}/**/*.{js,md,json,toml}");
+    const offenders = [...glob.scanSync({ cwd: REPO })].filter((path) =>
+      !exempt.test(path) && disallowed.test(read(path)));
+    expect(offenders).toEqual([]);
+  });
+
+  test("the scan skips installed packages and guard-runtimes.js but not our other files", () => {
+    expect(exempt.test("agents/skills/headless-browser/node_modules/playwright/lib/agents/playwright-test-planner.agent.md")).toBe(true);
+    expect(exempt.test("agents/hooks/guard-runtimes.js")).toBe(true);
+    expect(exempt.test("agents/hooks/auto-merge.js")).toBe(false);
+    expect(exempt.test("agents/skills/headless-browser/SKILL.md")).toBe(false);
+    expect(exempt.test("agents/factory/ui/node_modules_notes.md")).toBe(false);
+  });
+});
+
+describe("agent-board telemetry and schedules templates", () => {
+  const allowedTelemetryKeys = new Set([
+    "enabled",
+    "interval_secs",
+    "ttl_secs",
+    "collector",
+    "resources",
+    "tailscale",
+    "docker",
+    "systemd_services",
+    "launchd_services",
+    "version_probes",
+    "cpu_cap_slice",
+  ]);
+  const allowedScheduleKeys = new Set([
+    "enabled",
+    "launchd",
+    "launchd_dir",
+    "launchd_include",
+    "launchd_exclude",
+    "systemd_timers",
+    "os_timer_prefixes",
+    "crontab",
+    "t3_state_db",
+    "t3_link_base",
+    "categories",
+  ]);
+  const allowedCategories = new Set([
+    "backup",
+    "monitoring",
+    "agent_ops",
+    "sync",
+    "security",
+    "maintenance",
+    "research",
+    "app",
+    "os",
+    "other",
+  ]);
+
+  for (const rel of ["agent-board/telemetry-schedules.example.toml"]) {
+    test(`${rel} parses with valid agent-board config keys and no personal paths`, () => {
+      const raw = read(rel);
+      expect(raw).not.toMatch(/\/Users\/[a-zA-Z0-9._-]+/);
+      const parsed = Bun.TOML.parse(raw);
+      expect(Object.keys(parsed).sort()).toEqual(["schedules", "telemetry"]);
+      for (const key of Object.keys(parsed.telemetry)) {
+        expect(allowedTelemetryKeys.has(key)).toBe(true);
+      }
+      for (const key of Object.keys(parsed.schedules)) {
+        expect(allowedScheduleKeys.has(key)).toBe(true);
+      }
+      expect(parsed.telemetry.enabled).toBe(true);
+      expect(parsed.schedules.enabled).toBe(true);
+      expect(parsed.schedules.launchd).toBe(true);
+      expect(parsed.schedules.categories["factory.friction"]).toBe("agent_ops");
+      expect(parsed.schedules.categories["factory.weekly"]).toBe("agent_ops");
+      for (const category of Object.values(parsed.schedules.categories ?? {})) {
+        expect(allowedCategories.has(category)).toBe(true);
+      }
+    });
+  }
+});

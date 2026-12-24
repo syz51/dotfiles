@@ -2019,7 +2019,7 @@ describe("Antigravity hook adapter", () => {
     expect(JSON.parse(cliDesktop.stdout)).toEqual({ decision: "allow" });
 
     // 7. Lazy-load proof: unrelated call_mcp_tool (Pre + Post), non-ask board call_mcp_tool, and non-gh PostToolUse
-    // load zero claude/hooks/*.js modules in a fresh Bun VM.
+    // load zero agents/hooks/*.js modules in a fresh Bun VM.
     const probe = spawnSync(
       process.execPath,
       [
@@ -2035,7 +2035,7 @@ describe("Antigravity hook adapter", () => {
             ["post-tool-use", "auto-merge", { cwd: "/tmp", toolCall: { name: "run_command", args: { CommandLine: "ls -la" } } }],
           ];
           const results = calls.map(([ev, spec, input]) => runAdaptedHook(ev, spec, input));
-          const loaded = Object.keys(require.cache).filter((k) => k.includes("/claude/hooks/"));
+          const loaded = Object.keys(require.cache).filter((k) => k.includes("/agents/hooks/"));
           process.stdout.write(JSON.stringify({ results, loaded }));
         `,
       ],
@@ -2864,7 +2864,7 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
               continuationActive: true,
               transcriptPath: ${JSON.stringify(join(dir, "transcript.jsonl"))},
             });
-            const loaded = Object.keys(require.cache).filter((k) => k.includes("/claude/hooks/"));
+            const loaded = Object.keys(require.cache).filter((k) => k.includes("/agents/hooks/"));
             process.stdout.write(JSON.stringify({ res, loaded }));
           `,
         ],

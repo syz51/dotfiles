@@ -152,8 +152,8 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     }
   });
 
-  test("documents every ask-policy reason from claude/hooks/ask-policy.json in GEMINI.md core", () => {
-    const policy = JSON.parse(read("claude/hooks/ask-policy.json"));
+  test("documents every ask-policy reason from agents/hooks/ask-policy.json in GEMINI.md core", () => {
+    const policy = JSON.parse(read("agents/hooks/ask-policy.json"));
     const reasons = Object.keys(policy.reasons);
     expect(reasons.length).toBeGreaterThan(0);
     for (const reason of reasons) {
@@ -205,14 +205,14 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(JSON.stringify(mcpConfig.mcpServers.desktop)).toContain(
       "$HOME/.local/bin/desktop",
     );
-    expect(JSON.stringify(mcpConfig.mcpServers.desktop)).toContain(
-      "claude/marketplace/computer-use/server/desktop.js",
+    expect(JSON.stringify(mcpConfig.mcpServers.desktop)).not.toContain(
+      "desktop.js",
     );
     expect(geminiMd).toContain("`board` MCP server");
     expect(geminiMd).toContain("`desktop` MCP");
     expect(storageDoc).toContain("`desktop` MCP server");
     expect(storageDoc).toContain("~/.local/bin/desktop mcp");
-    expect(storageDoc).toContain("~/.config/claude/marketplace/computer-use/server/desktop.js");
+    expect(storageDoc).not.toContain("desktop.js");
     expect(storageDoc).toContain("address-bar `@eN` refs");
     expect(storageDoc).toContain("without `webarea`");
     expect(storageDoc).toContain("2 turns/shot");
@@ -318,8 +318,8 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
 
   test("documents read-only research sandbox limits (git/uv), routes shell/review/referee subagents to self, and retires shared.gitconfig include", () => {
     const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
-    const diffReviewSkill = read("claude/skills/diff-review/SKILL.md");
-    const workStagesSkill = read("claude/skills/work-stages/SKILL.md");
+    const diffReviewSkill = read("agents/skills/diff-review/SKILL.md");
+    const workStagesSkill = read("agents/skills/work-stages/SKILL.md");
     const setupMd = read("SETUP.md");
 
     // GEMINI.md core steers read-only shell/review/referee subagents off research sandbox
@@ -364,7 +364,7 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
   });
 
   test("diff-review skips global GEMINI.md/CLAUDE.md already in user rules and docs guide --quiet test output", () => {
-    const diffReviewSkill = read("claude/skills/diff-review/SKILL.md");
+    const diffReviewSkill = read("agents/skills/diff-review/SKILL.md");
     expect(diffReviewSkill).toContain("<user_rules>");
     expect(diffReviewSkill).toContain("do **not** re-read global `~/.gemini/config/GEMINI.md` or global");
     expect(diffReviewSkill).toContain("Read only repo-local instruction");

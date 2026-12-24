@@ -8,12 +8,12 @@ Antigravity discovers global skills from `~/.gemini/config/skills/<name>/SKILL.m
 
 | Skill | Canonical Path | Source / Owner | Use When | Helper Script / Command |
 | --- | --- | --- | --- | --- |
-| `cheat-sheets` | `~/.gemini/config/skills/cheat-sheets` | `syz51/dotfiles` (`~/.config/claude/skills/cheat-sheets`) | Quick overview of an unfamiliar/legacy tool or notation table (ASCII, LaTeX, regex, math). | `bun ~/.config/claude/skills/cheat-sheets/scripts/cheatsheets.ts` |
-| `diff-review` | `~/.gemini/config/skills/diff-review` | `syz51/dotfiles` (`~/.config/claude/skills/diff-review`) | Structured read-only git diff review returning typed JSON findings (`origin/main...<SHA>`). | — |
-| `full-stop` | `~/.gemini/config/skills/full-stop` | `syz51/dotfiles` (`~/.config/claude/skills/full-stop`) | Finishing work and holding its PR as a draft for the owner's merge ("full stop"). | `gh pr create --draft` |
-| `headless-browser` | `~/.gemini/config/skills/headless-browser` | `syz51/dotfiles` (`~/.config/claude/skills/headless-browser`) | Headless Chromium screenshots, scripted clicks/typing, and console/network error checks. | `bun ~/.config/claude/skills/headless-browser/scripts/browse.ts` |
-| `ui-climb` | `~/.gemini/config/skills/ui-climb` | `syz51/dotfiles` (`~/.config/claude/skills/ui-climb`) | UI Hill-Climb v2: Playwright UX physics floor, multi-step journey filmstrips, binary screen-job checks, and 2-pass swapped pairwise A/B (`ui-climb.json`, `ui-brief.md`). | `bun ~/.config/claude/factory/cli.js ui` |
-| `work-stages` | `~/.gemini/config/skills/work-stages` | `syz51/dotfiles` (`~/.config/claude/skills/work-stages`) | Structuring non-trivial work into stages (`explore`, `research`, `design`, `plan`, `build`, `verify`) with clear exit evidence and board records. | — |
+| `cheat-sheets` | `~/.gemini/config/skills/cheat-sheets` | `syz51/dotfiles` (`~/.config/agents/skills/cheat-sheets`) | Quick overview of an unfamiliar/legacy tool or notation table (ASCII, LaTeX, regex, math). | `bun ~/.config/agents/skills/cheat-sheets/scripts/cheatsheets.ts` |
+| `diff-review` | `~/.gemini/config/skills/diff-review` | `syz51/dotfiles` (`~/.config/agents/skills/diff-review`) | Structured read-only git diff review returning typed JSON findings (`origin/main...<SHA>`). | — |
+| `full-stop` | `~/.gemini/config/skills/full-stop` | `syz51/dotfiles` (`~/.config/agents/skills/full-stop`) | Finishing work and holding its PR as a draft for the owner's merge ("full stop"). | `gh pr create --draft` |
+| `headless-browser` | `~/.gemini/config/skills/headless-browser` | `syz51/dotfiles` (`~/.config/agents/skills/headless-browser`) | Headless Chromium screenshots, scripted clicks/typing, and console/network error checks. | `bun ~/.config/agents/skills/headless-browser/scripts/browse.ts` |
+| `ui-climb` | `~/.gemini/config/skills/ui-climb` | `syz51/dotfiles` (`~/.config/agents/skills/ui-climb`) | UI Hill-Climb v2: Playwright UX physics floor, multi-step journey filmstrips, binary screen-job checks, and 2-pass swapped pairwise A/B (`ui-climb.json`, `ui-brief.md`). | `bun ~/.config/agents/factory/cli.js ui` |
+| `work-stages` | `~/.gemini/config/skills/work-stages` | `syz51/dotfiles` (`~/.config/agents/skills/work-stages`) | Structuring non-trivial work into stages (`explore`, `research`, `design`, `plan`, `build`, `verify`) with clear exit evidence and board records. | — |
 
 ## Project-Scoped Skills (auto-discovered inside their workspaces)
 
@@ -56,6 +56,6 @@ done
 [ -f ~/.gemini/config/mcp_config.json ] && [ ! -L ~/.gemini/config/mcp_config.json ] || \
   ln -sfn ~/.config/gemini/mcp_config.json ~/.gemini/config/mcp_config.json
 for s in cheat-sheets diff-review full-stop headless-browser ui-climb work-stages; do
-  ln -sfn ~/.config/claude/skills/$s ~/.gemini/config/skills/$s
+  ln -sfn ~/.config/agents/skills/$s ~/.gemini/config/skills/$s
 done
 ```
