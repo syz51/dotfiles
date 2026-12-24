@@ -645,13 +645,23 @@ describe("settings", () => {
     const events = Object.entries(settings.hooks).filter(([, groups]) => groups.some((group) => group.hooks.some((hook) => hook.command === command)));
     expect(events.map(([event]) => event)).toEqual(["PostToolUse"]);
     const groups = settings.hooks.PostToolUse.filter((group) => group.hooks.some((hook) => hook.command === command));
-    expect(groups.map((group) => group.matcher)).toEqual(["^Bash$", "^mcp__t3-code__pull_request_create$"]);
+    expect(groups.map((group) => group.matcher)).toEqual(["^Bash$", "^mcp__t3-code__(pull_request_create|tool_call)$"]);
     for (const group of groups) {
       expect(AUTO_MERGE_BUDGET_MS + 10000).toBeLessThanOrEqual(group.hooks.find((hook) => hook.command === command).timeout * 1000);
     }
+    const mcpCreateRe = new RegExp(groups[1].matcher);
+    expect(mcpCreateRe.test("mcp__t3-code__pull_request_create")).toBe(true);
+    expect(mcpCreateRe.test("mcp__t3-code__tool_call")).toBe(true);
+    expect(mcpCreateRe.test("mcp__t3-code__pull_request_read")).toBe(false);
+    expect(mcpCreateRe.test("mcp__board__tool_call")).toBe(false);
     expect(tracked("claude/hooks/auto-merge.js")).toBe(true);
     const guard = Object.entries(settings.hooks).flatMap(([event, list]) => list.filter((group) => group.hooks.some((hook) => hook.command.includes("hooks/guard-pr-merge.js"))).map((group) => [event, group.matcher]));
-    expect(guard).toEqual([["PreToolUse", "^Bash$"], ["PreToolUse", "^mcp__t3-code__pull_request_merge$"]]);
+    expect(guard).toEqual([["PreToolUse", "^Bash$"], ["PreToolUse", "^mcp__t3-code__(pull_request_merge|tool_call)$"]]);
+    const mcpMergeRe = new RegExp(guard[1][1]);
+    expect(mcpMergeRe.test("mcp__t3-code__pull_request_merge")).toBe(true);
+    expect(mcpMergeRe.test("mcp__t3-code__tool_call")).toBe(true);
+    expect(mcpMergeRe.test("mcp__t3-code__pull_request_read")).toBe(false);
+    expect(mcpMergeRe.test("mcp__board__tool_call")).toBe(false);
     // The hook's own output says what it did, so the instructions no longer repeat it (dotfiles-513).
     expect(section("Autonomy")).not.toContain("auto-merge hook");
     expect(referenceRules("merge")).toContain("- After a Bash call runs `gh pr create`, the auto-merge hook turns on auto-merge for each pull request it printed, with a merge commit, else squash, else rebase, as the repository allows.");

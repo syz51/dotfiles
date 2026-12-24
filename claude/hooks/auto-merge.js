@@ -20,7 +20,7 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { ghSubcommands, visitCommands } from "./shell.js";
-import { runGh } from "./guard-pr-merge.js";
+import { resolveMcpToolInput, runGh } from "./guard-pr-merge.js";
 
 // The policy, kept here so it stays easy to change.
 /** Repository owners whose pull requests get auto-merge, compared without case. */
@@ -40,8 +40,23 @@ const ENABLE_AUTO_MERGE = `mutation($id: ID!, $method: PullRequestMergeMethod!) 
 const PR_URL = /^https:\/\/([^/\s]+)\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)$/;
 const INLINE_PR_URL = /https:\/\/[^/\s"'<>]+\/[^/\s"'<>]+\/[^/\s"'<>]+\/pull\/\d+(?![/\w-])/g;
 const MCP_CREATE_TOOLS = new Set(["mcp__t3-code__pull_request_create", "mcp_t3-code_pull_request_create"]);
+const T3_PROXY_TOOLS = new Set(["mcp_t3-code_tool_call", "mcp__t3-code__tool_call"]);
 const STRUCTURED_URL_KEYS = ["url", "html_url", "prUrl", "pullRequestUrl", "pull_request_url"];
 const STRUCTURED_CONTAINER_KEYS = ["structuredContent", "pullRequest", "pull_request", "pr", "data", "result"];
+
+/**
+ * Extracts the T3 `pull_request_create` argument object from a direct, deferred `tool_call`, or
+ * `call_mcp_tool` invocation, or `null` when unrelated or malformed.
+ */
+export function extractMcpPrCreateInput(toolName, toolInput) {
+  return resolveMcpToolInput(toolName, toolInput, "t3-code", "pull_request_create", MCP_CREATE_TOOLS, {
+    onMalformed: "skip",
+  });
+}
+
+function isMcpCreateOrProxyTool(toolName) {
+  return MCP_CREATE_TOOLS.has(toolName) || T3_PROXY_TOOLS.has(toolName) || toolName === "call_mcp_tool";
+}
 
 /** Whether `command` runs `gh pr create` (or its alias `gh pr new`) anywhere shell.js can see. */
 export function createsPullRequest(command, cwd) {
@@ -248,13 +263,17 @@ if (import.meta.main) {
   try {
     const input = JSON.parse(readFileSync(0, "utf8"));
     const cwd = typeof input.cwd === "string" ? input.cwd : process.cwd();
-    if (MCP_CREATE_TOOLS.has(input?.tool_name)) {
-      text = reportMcpCreate(
-        input?.tool_input ?? {},
-        input?.tool_response,
-        cwd,
-        (args, timeout) => runGh(cwd, args, timeout),
-      );
+    const toolName = input?.tool_name;
+    if (isMcpCreateOrProxyTool(toolName)) {
+      const mcpInput = extractMcpPrCreateInput(toolName, input?.tool_input);
+      if (mcpInput !== null) {
+        text = reportMcpCreate(
+          mcpInput,
+          input?.tool_response,
+          cwd,
+          (args, timeout) => runGh(cwd, args, timeout),
+        );
+      }
     } else {
       const command = input?.tool_input?.command;
       const stdout = input?.tool_response?.stdout;
