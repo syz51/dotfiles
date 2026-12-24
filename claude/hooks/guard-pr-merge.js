@@ -513,7 +513,7 @@ function missingCi(query, dir, api, repo, owner, name, oid, base, rollup) {
  * Core GitHub verification shared by `gh pr merge` (Bash) and T3's `pull_request_merge` (MCP).
  * Returns why the merge must not run, or undefined.
  */
-function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead, formatStalePin, formatMissingPin, formatBehind }, where, query) {
+function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead, formatShortPin, formatStalePin, formatMissingPin, formatBehind }, where, query) {
   const view = query(where, ["pr", "view", ...(selector === undefined ? [] : [selector]),
     ...(repoFlag === undefined ? [] : ["--repo", repoFlag]), "--json", VIEW_FIELDS], "read the pull request");
   if (view.state !== "OPEN") return undefined; // gh refuses to merge a closed or merged pull request itself
@@ -525,6 +525,9 @@ function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead
   // The rollup is the checks of this commit, read in the same query.
   const head = view.headRefOid;
   if (matchHead !== undefined && matchHead !== head) {
+    if (typeof head === "string" && matchHead.length >= 4 && head.startsWith(matchHead)) {
+      return formatShortPin(pr, head, view.url);
+    }
     return formatStalePin(pr, head, view.url);
   }
   if (view.isDraft) return `${pr} is a draft. Mark it ready with \`gh pr ready\` only when the work is done and its checks pass.`;
@@ -646,6 +649,8 @@ function judgeMerge(merge, words, next, dir, query, { setsHost, setsRepo, setsGi
       auto: merge.auto,
       autoLabel: "`--auto`",
       matchHead: merge.matchHead,
+      formatShortPin: (pr, head, url) =>
+        `--match-head-commit ${merge.matchHead} is a short SHA of ${pr}'s head commit; use the full 40-character SHA: rerun with ${rerun(words, next, merge, url, head)}.`,
       formatStalePin: (pr, head, url) =>
         `--match-head-commit ${merge.matchHead} is not ${pr}'s head commit ${head}. Wait for that commit's checks to pass, then rerun with it: ${rerun(words, next, merge, url, head)}.`,
       formatMissingPin: (pr, head, url, autoWhy) =>
@@ -1117,6 +1122,8 @@ export function findMcpMergeViolation(toolInput, cwd, run, { budgetMs = BUDGET_M
         auto,
         autoLabel: "`auto: true`",
         matchHead,
+        formatShortPin: (pr, head) =>
+          `expectedHeadSha ${matchHead} is a short SHA of ${pr}'s head commit; use the full 40-character SHA: rerun with expectedHeadSha "${head}".`,
         formatStalePin: (pr, head) =>
           `expectedHeadSha ${matchHead} is not ${pr}'s head commit ${head}. Wait for that commit's checks to pass, then rerun with expectedHeadSha "${head}".`,
         formatMissingPin: (pr, head, _url, autoWhy) =>
