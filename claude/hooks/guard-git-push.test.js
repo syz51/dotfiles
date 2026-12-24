@@ -537,6 +537,13 @@ describe("heredocs inside $(...) substitutions (dotfiles-958)", () => {
     `echo "$(echo "<<EOF"\n)"; git push --force origin main`,
     `echo "$(cat <<< 'EOF'\n)"; git push --force origin main`,
     `echo "$(a=$((1 << 2))\ngit push --force origin main)"`,
+    `echo "$(\n  ((1 << 2))\n  git push --force origin main\n)"`,
+    `echo "$(\n  for ((i=0; i < (1<<4); i++)); do\n    git push --force origin main\n  done\n)"`,
+    `echo "$(typeset -A a; (( a["k"] = 1 << 2 ))\n)"; git push --force origin main`,
+    `echo "$( {((1 << 2))\necho hi} )"; git push --force origin main`,
+    `bash -c 'echo "$(a=(); a[1<<2]=3\n)"; git push --force origin main'`,
+    `echo "$(cat <<'EOF'\r\nhello\r\nEOF\r\n)"; git push --force origin main`,
+    `bash -c 'echo "$(cat <<'\''EOF'\''\nhi\nEOF)"; git push --force origin main'`,
     `echo "$(cat <<EOF\nfork's note )\n$(git push --force origin main)\nEOF\n)"`,
     `echo "$(cat <<EOF\n\`git push --force origin main\`\nEOF\n)"`,
   ])("blocks %s", (command) => {

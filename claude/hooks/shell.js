@@ -138,6 +138,17 @@ function doubleQuote(source, start, substitutions) {
       const { end } = parameterExpansion(source, j, true, substitutions);
       text += source.slice(j, end);
       j = end;
+    } else if (source[j] === "$" && source[j + 1] === "(" && source[j + 2] === "(") {
+      const arithEnd = arithmetic(source, j + 1, substitutions);
+      if (arithEnd !== undefined) {
+        text += source.slice(j, arithEnd);
+        j = arithEnd;
+      } else {
+        const { body, end } = substitution(source, j);
+        substitutions?.push(body);
+        text += source.slice(j, end);
+        j = end;
+      }
     } else if ((source[j] === "$" && source[j + 1] === "(") || source[j] === "`") {
       const { body, end } = substitution(source, j);
       substitutions?.push(body);
@@ -165,7 +176,15 @@ function parameterExpansion(source, start, doubleQuoted, substitutions) {
     if (c === "}") return { end: j + 1 };
     if (c === "\\") j += 2;
     else if (c === "$" && source[j + 1] === "{") j = parameterExpansion(source, j, doubleQuoted, substitutions).end;
-    else if ((c === "$" && source[j + 1] === "(") || c === "`") {
+    else if (c === "$" && source[j + 1] === "(" && source[j + 2] === "(") {
+      const arithEnd = arithmetic(source, j + 1, substitutions);
+      if (arithEnd !== undefined) j = arithEnd;
+      else {
+        const { body, end } = substitution(source, j);
+        substitutions?.push(body);
+        j = end;
+      }
+    } else if ((c === "$" && source[j + 1] === "(") || c === "`") {
       const { body, end } = substitution(source, j);
       substitutions?.push(body);
       j = end;
@@ -196,7 +215,7 @@ function heredocDelimiter(source, start) {
   let delimiter = "";
   let quoted = false;
   let hasToken = false;
-  while (i < source.length && !/[\s;&|()<>]/.test(source[i])) {
+  while (i < source.length && !/[ \t\n;&|()<>]/.test(source[i])) {
     const c = source[i];
     if (!hasToken && c === "#") break;
     if (c === "'") {
@@ -247,44 +266,125 @@ function heredocDelimiter(source, start) {
 /**
  * Reads a heredoc body starting at `start` (just after the opening line's `\n`) until a line
  * matching `delimiter` (after stripping leading tabs when `stripTabs` is true) or the end of
- * `source`. Returns the body `text` and the index `end` just past the delimiter line's `\n`.
+ * `source`. When `allowParenClose` is true (the last heredoc inside `$(…)`), also recognizes
+ * Bash's same-line `<delimiter>)` terminator, leaving `end` at `)` so the caller closes `$(…)`.
  */
-function readHeredoc(source, start, delimiter, stripTabs) {
+function readHeredoc(source, start, delimiter, stripTabs, allowParenClose = false) {
   const lines = [];
   let i = start;
   while (i < source.length) {
+    const lineStart = i;
     const newline = source.indexOf("\n", i);
     const stop = newline === -1 ? source.length : newline;
-    const line = source.slice(i, stop);
+    const line = source.slice(lineStart, stop);
+    const stripped = stripTabs ? line.replace(/^\t+/, "") : line;
+    if (stripped === delimiter) return { text: lines.join("\n"), end: newline === -1 ? source.length : newline + 1 };
+    if (allowParenClose && stripped.startsWith(`${delimiter})`)) {
+      const leadingTabs = line.length - stripped.length;
+      return { text: lines.join("\n"), end: lineStart + leadingTabs + delimiter.length };
+    }
     i = newline === -1 ? source.length : newline + 1;
-    if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
     lines.push(line);
   }
   return { text: lines.join("\n"), end: i };
 }
 
 /**
+ * Scans an array assignment subscript `[…]` starting at `open` (after an identifier), returning
+ * the index just past `]` when followed by `=` or `+=`, or `undefined` otherwise. Tracks nested
+ * brackets, quotes, parameter expansions, and command substitutions so `<<` inside `a[1<<2]=3`
+ * is not mistaken for a heredoc while still collecting any substitutions inside the subscript.
+ */
+function arraySubscript(source, open, substitutions) {
+  let depth = 1;
+  const found = substitutions ? [] : undefined;
+  let i = open + 1;
+  while (i < source.length) {
+    const c = source[i];
+    if (c === "\\") i += 2;
+    else if (c === "\n") return undefined;
+    else if (c === "$" && source[i + 1] === "'") i = closeQuote(source, i + 1, "'", true) + 1;
+    else if (c === "$" && source[i + 1] === "{") i = parameterExpansion(source, i, false, found).end;
+    else if (c === "$" && source[i + 1] === "(") {
+      const arithEnd = source[i + 2] === "(" ? arithmetic(source, i + 1, found) : undefined;
+      if (arithEnd !== undefined) i = arithEnd;
+      else {
+        const { body, end } = substitution(source, i);
+        found?.push(body);
+        i = end;
+      }
+    } else if (c === "`") {
+      const { body, end } = substitution(source, i);
+      found?.push(body);
+      i = end;
+    } else if (c === "'") i = closeQuote(source, i, "'", false) + 1;
+    else if (c === '"') i = doubleQuote(source, i, found).end;
+    else if (c === "[") {
+      depth += 1;
+      i += 1;
+    } else if (c === "]") {
+      if ((depth -= 1) === 0) {
+        const after = i + 1;
+        if (source[after] !== "=" && !(source[after] === "+" && source[after + 1] === "=")) return undefined;
+        if (found) substitutions.push(...found);
+        return after;
+      }
+      i += 1;
+    } else i += 1;
+  }
+  return undefined;
+}
+
+/**
  * Scans an arithmetic expansion `$((…))` or arithmetic command `((…))` whose `((` starts at
  * `open`. Returns the index just past its matching `))`, or `undefined` when the `((` is not
- * closed by `))` (such as `$((cmd); other)`, a subshell inside `$(…)`) or contains a top-level
- * quote. Inside arithmetic, `<<` and `<<=` are bitwise shifts, not heredocs.
+ * closed by `))` (such as `$((cmd); other)`, a subshell inside `$(…)`) or contains a quote
+ * outside `[…]` subscripts. Inside arithmetic, `<<` and `<<=` are bitwise shifts, not heredocs;
+ * any nested command substitutions are appended to `substitutions` when matched.
  */
-function arithmetic(source, open) {
+function arithmetic(source, open, substitutions) {
   let depth = 1;
+  let brackets = 0;
+  const found = substitutions ? [] : undefined;
   let i = open + 2;
   while (i < source.length) {
     const c = source[i];
     if (c === "\\") i += 2;
     else if (c === "$" && source[i + 1] === "'") i = closeQuote(source, i + 1, "'", true) + 1;
-    else if (c === "$" && source[i + 1] === "{") i = parameterExpansion(source, i, false).end;
-    else if (c === "$" && source[i + 1] === "(") i = substitution(source, i).end;
-    else if (c === "`") i = closeQuote(source, i, "`", true) + 1;
-    else if (c === "'" || c === '"') return undefined;
-    else if (c === "(") {
+    else if (c === "$" && source[i + 1] === "{") i = parameterExpansion(source, i, false, found).end;
+    else if (c === "$" && source[i + 1] === "(") {
+      const arithEnd = source[i + 2] === "(" ? arithmetic(source, i + 1, found) : undefined;
+      if (arithEnd !== undefined) i = arithEnd;
+      else {
+        const { body, end } = substitution(source, i);
+        found?.push(body);
+        i = end;
+      }
+    } else if (c === "`") {
+      const { body, end } = substitution(source, i);
+      found?.push(body);
+      i = end;
+    } else if (c === "[") {
+      brackets += 1;
+      i += 1;
+    } else if (c === "]") {
+      brackets = Math.max(0, brackets - 1);
+      i += 1;
+    } else if (c === "'") {
+      if (brackets === 0) return undefined;
+      i = closeQuote(source, i, "'", false) + 1;
+    } else if (c === '"') {
+      if (brackets === 0) return undefined;
+      i = doubleQuote(source, i, found).end;
+    } else if (c === "(") {
       depth += 1;
       i += 1;
     } else if (c === ")") {
-      if (depth === 1) return source[i + 1] === ")" ? i + 2 : undefined;
+      if (depth === 1) {
+        if (source[i + 1] !== ")") return undefined;
+        if (found) substitutions.push(...found);
+        return i + 2;
+      }
       depth -= 1;
       i += 1;
     } else i += 1;
@@ -317,8 +417,9 @@ function substitution(source, start) {
     const c = source[i];
     if (c === "\n") {
       i += 1;
-      for (const { delimiter, stripTabs } of heredocs) {
-        i = readHeredoc(source, i, delimiter, stripTabs).end;
+      for (let idx = 0; idx < heredocs.length; idx += 1) {
+        const { delimiter, stripTabs } = heredocs[idx];
+        i = readHeredoc(source, i, delimiter, stripTabs, idx === heredocs.length - 1).end;
       }
       heredocs = [];
       atWordStart = true;
@@ -376,7 +477,10 @@ function substitution(source, start) {
       cases = Math.max(0, cases - 1);
       atWordStart = false;
       i += 4;
-    } else if (c === "(" && source[i + 1] === "(" && atWordStart) {
+    } else if (c === "[" && !atWordStart && /[A-Za-z0-9_]/.test(source[i - 1] ?? "")) {
+      const subEnd = arraySubscript(source, i);
+      i = subEnd ?? i + 1;
+    } else if (c === "(" && source[i + 1] === "(" && (atWordStart || source[i - 1] === "{" || source[i - 1] === "!")) {
       const arithEnd = arithmetic(source, i);
       if (arithEnd !== undefined) {
         i = arithEnd;
@@ -417,7 +521,18 @@ function substitutionsIn(text) {
   let i = 0;
   while (i < text.length) {
     if (text[i] === "\\") i += 2;
-    else if ((text[i] === "$" && text[i + 1] === "(") || text[i] === "`") {
+    else if (text[i] === "$" && text[i + 1] === "(" && text[i + 2] === "(") {
+      const inner = [];
+      const arithEnd = arithmetic(text, i + 1, inner);
+      if (arithEnd !== undefined) {
+        if (inner.length > 0) found.push({ start: i, end: arithEnd, body: inner.join("\n") });
+        i = arithEnd;
+      } else {
+        const { body, end } = substitution(text, i);
+        found.push({ start: i, end, body });
+        i = end;
+      }
+    } else if ((text[i] === "$" && text[i + 1] === "(") || text[i] === "`") {
       const { body, end } = substitution(text, i);
       found.push({ start: i, end, body });
       i = end;
@@ -549,6 +664,17 @@ export function parseScript(source) {
       const { end } = parameterExpansion(source, i, false, current.substitutions);
       word = (word ?? "") + source.slice(i, end);
       i = end;
+    } else if (c === "$" && source[i + 1] === "(" && source[i + 2] === "(") {
+      const arithEnd = arithmetic(source, i + 1, current.substitutions);
+      if (arithEnd !== undefined) {
+        word = (word ?? "") + source.slice(i, arithEnd);
+        i = arithEnd;
+      } else {
+        const { body, end } = substitution(source, i);
+        current.substitutions.push(body);
+        word = (word ?? "") + source.slice(i, end);
+        i = end;
+      }
     } else if (((c === "$" || c === "<" || c === ">" || (word === undefined && c === "=")) && source[i + 1] === "(") || c === "`") {
       const { body, end } = substitution(source, i);
       if (c === "<" || c === ">") current.processSubs.push(body);
@@ -571,6 +697,18 @@ export function parseScript(source) {
       i += operator.length;
     } else if (c === "(" && nesting.at(-1) === "case" && word === undefined && current.argv.length === pattern) {
       i += 1; // the optional `(` before a case pattern
+    } else if (c === "(" && source[i + 1] === "(" && nesting.at(-1) !== "case"
+      && (word === undefined || (!wordQuoted && (word === "{" || word === "!")))) {
+      const arithEnd = arithmetic(source, i, current.substitutions);
+      if (arithEnd !== undefined) {
+        endWord();
+        i = arithEnd;
+      } else {
+        endCommand(c);
+        current.opens += 1;
+        nesting.push(c);
+        i += 1;
+      }
     } else if (c === "(") {
       endCommand(c);
       current.opens += 1;
@@ -635,6 +773,15 @@ export function parseScript(source) {
         }
       } else {
         destination = operator === "<<<" ? "input" : operator === "<" ? "stdin" : "drop";
+      }
+    } else if (c === "[" && word !== undefined && !wordQuoted && /^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) {
+      const subEnd = arraySubscript(source, i, current.substitutions);
+      if (subEnd !== undefined) {
+        word += source.slice(i, subEnd);
+        i = subEnd;
+      } else {
+        word += c;
+        i += 1;
       }
     } else {
       word = (word ?? "") + c;

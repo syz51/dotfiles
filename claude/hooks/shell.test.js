@@ -799,7 +799,7 @@ test("heredocs inside $(...) skip body text without misreading quotes, parens, o
     expect(commands(source).map(([cmd]) => cmd), source).toContain("make");
   }
 
-  // Quoted <<, # comments, <<< here-strings, zsh <<(cmd), and arithmetic << do not start fake heredocs.
+  // Quoted <<, # comments, <<< here-strings, zsh <<(cmd), arithmetic <<, and array subscripts do not start fake heredocs.
   for (const source of [
     `echo "$(# <<EOF\necho hi)"; make`,
     `echo "$(echo hi # <<EOF\n)"; make`,
@@ -813,6 +813,19 @@ test("heredocs inside $(...) skip body text without misreading quotes, parens, o
     `echo "$(cat <<(echo hi)\nmake)"`,
     `echo "$(a=$((1 << 2))\nmake)"`,
     `echo "$(a=$((\n  1 << 2\n))\nmake)"`,
+    `echo "$(typeset -A a; (( a["k"] = 1 << 2 ))\n)"; make`,
+    `typeset -A a; a[k]=1\necho $((\n  1 << 2\n  + a["k"]\n))\nmake`,
+    `echo "$(\n  ((1 << 2))\n  make\n)"`,
+    `echo "$(\n  for ((i=0; i < (1<<4); i++)); do\n    make\n  done\n)"`,
+    `echo "$( {((1 << 2))\necho hi} )"; make`,
+    `echo "$( !((1 << 2))\necho hi )"; make`,
+    `echo "$(a=(); a[1<<2]=3\n)"; make`,
+    `echo "$(a=(); a[$(make)]=3\n)"`,
+    `echo "$((\n  1 << 2\n  + $(make)\n))"`,
+    `echo "$(cat <<'EOF'\r\nhello\r\nEOF\r\n)"; make`,
+    `bash -c 'echo "$(cat <<'\''EOF'\''\nhi\nEOF)"; make'`,
+    `bash -c 'echo "$(cat <<-'\''EOF'\''\n\thi\n\tEOF)"; make'`,
+    `bash -c 'echo "$(cat <<""\nhi\n)"; make'`,
   ]) {
     expect(commands(source).map(([cmd]) => cmd), source).toContain("make");
   }
