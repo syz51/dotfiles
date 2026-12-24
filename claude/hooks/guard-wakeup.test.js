@@ -807,3 +807,407 @@ test("guard-wakeup handles diff-review edge cases: empty/skipped shell branches,
     expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
   });
 });
+
+test("NotificationTimeoutSeconds still-running notices keep activeBgTasks active, while completion/exit/cancel notices clear them", () => {
+  const waitReply = "Waiting on cargo test --workspace to finish before opening the PR.";
+  const timerReply = "Checking back in 4 minutes once the build settles.";
+  const bgStart = [
+    { type: "USER_INPUT", content: "Run the workspace tests" },
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "run_command", args: { CommandLine: '"cargo test --workspace"', NotificationTimeoutSeconds: "300", WaitMsBeforeAsync: "5000" } }],
+    },
+    {
+      type: "GENERIC",
+      status: "RUNNING",
+      content: "Created At: 2026-12-23T20:00:00+09:00\nTool is running as a background task with task id: conv/task-211\nTask Description: cargo test --workspace",
+    },
+  ];
+
+  // 1. Still-running progress notification keeps task-211 active even without calling manage_task.
+  const afterStillRunning = [
+    ...bgStart,
+    {
+      type: "SYSTEM_MESSAGE",
+      content:
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n"
+        + "[Message] timestamp=2026-12-23T20:05:00Z sender=conv/task-211 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 300s: cargo test --workspace\n"
+        + "</SYSTEM_MESSAGE>",
+    },
+    { type: "PLANNER_RESPONSE", content: waitReply },
+  ];
+  withTranscript(afterStillRunning, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(false);
+    expect(checkStopWakeup({ last_assistant_message: timerReply, transcript_path: tp }).block).toBe(false);
+    expect(runHook({ last_assistant_message: waitReply, transcript_path: tp }).code).toBe(0);
+  });
+
+  // 2. Subsequent completion (exit 0, non-zero exit, canceled, or stdout quoting "still running") clears task-211.
+  for (const completionBody of [
+    '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-23T20:08:00Z sender=conv/task-211 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv/task-211" finished with result:\nDuration: 8m\nCommand exited with code 0.\n\nCommand output:\nok\n</SYSTEM_MESSAGE>',
+    '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-23T20:08:00Z sender=conv/task-211 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv/task-211" finished with result:\nDuration: 8m\nCommand exited with code 101.\n\nCommand output:\nBackground command is still running after 300s: fixture line\n</SYSTEM_MESSAGE>',
+    '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-23T20:08:00Z sender=conv/task-211 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv/task-211" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>',
+    '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-23T20:08:00Z sender=conv/task-211 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv/task-211" failed with result:\nProcess terminated\n</SYSTEM_MESSAGE>',
+  ]) {
+    const afterDone = [
+      ...afterStillRunning,
+      { type: "SYSTEM_MESSAGE", content: completionBody },
+      { type: "PLANNER_RESPONSE", content: waitReply },
+    ];
+    withTranscript(afterDone, (tp) => {
+      expect(activeWakeups(tp), completionBody).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block, completionBody).toBe(true);
+      expect(runHook({ last_assistant_message: waitReply, transcript_path: tp }).code, completionBody).toBe(2);
+    });
+  }
+
+  // 3. Mixed multi-sender SYSTEM_MESSAGE keeps still-running task-1 while clearing finished task-2.
+  const mixedSenders = [
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "run_command", args: { CommandLine: '"cargo test"', NotificationTimeoutSeconds: "120" } },
+        { name: "run_command", args: { CommandLine: '"cargo clippy"', NotificationTimeoutSeconds: "120" } },
+      ],
+    },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-1" },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-2" },
+    {
+      type: "SYSTEM_MESSAGE",
+      content:
+        "[Message] timestamp=t1 sender=conv/task-1 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 120s: cargo test\n"
+        + '[Message] timestamp=t2 sender=conv/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv/task-2" finished with result:\nCommand exited with code 0.',
+    },
+  ];
+  withTranscript(mixedSenders, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+  });
+  withTranscript(
+    [
+      ...mixedSenders,
+      { type: "SYSTEM_MESSAGE", content: '[Message] timestamp=t3 sender=conv/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv/task-1" finished with result:\nCommand exited with code 0.' },
+    ],
+    (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+    },
+  );
+
+  // 4. One-shot timers and subagents whose message text starts with "Background command is still running" still clear on delivery.
+  const timerWithMisleadingPrompt = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "schedule", args: { DurationSeconds: "60", Prompt: '"Background command is still running after 60s: check"' } }] },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-t1\nTask Description: Timer: 1m" },
+    { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=t1 sender=conv/task-t1 priority=HIGH content=Background command is still running after 60s: check" },
+  ];
+  withTranscript(timerWithMisleadingPrompt, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  const subagentWithMisleadingReply = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { Role: '"Worker"' } }] },
+    { type: "GENERIC", status: "DONE", content: '{"conversationId":"sub-42"}' },
+    { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=t1 sender=sub-42 priority=HIGH content=Background command is still running after 60s: nope" },
+  ];
+  withTranscript(subagentWithMisleadingReply, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  // 5. Command lines containing `sender=fake` do not shadow the real header sender.
+  const senderInCommandLine = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"echo sender=fake && sleep 60"' } }] },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-77" },
+    { type: "SYSTEM_MESSAGE", content: '[Message] timestamp=t1 sender=conv/task-77 priority=HIGH content=Task id "conv/task-77" finished with result: sender=fake' },
+  ];
+  withTranscript(senderInCommandLine, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+});
+
+test("manage_task status and list reconcile activeBgTasks, handle compaction/truncation, and exclude daemon commands", () => {
+  const waitReply = "Waiting for the background build to finish before deploying.";
+
+  // 1. manage_task status confirming RUNNING restores/keeps a task (even without prior start record, e.g. post-compaction),
+  //    and ignores misleading "Status: DONE" inside Log output.
+  const statusRunningAfterCompaction = [
+    { type: "CHECKPOINT", status: "DONE", content: "# Resuming from a compaction" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"status"', TaskId: '"conv/task-319"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content:
+        "Created At: 2026-12-23T05:23:37+09:00\nCompleted At: 2026-12-23T05:23:38+09:00\n"
+        + "Task: conv/task-319\nStatus: RUNNING\nLog: file:///tmp/task-319.log\nLog output:\nStatus: DONE\n65.8%",
+    },
+  ];
+  withTranscript(statusRunningAfterCompaction, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(false);
+  });
+
+  // 2. Truncated manage_task status preview still parses Status: RUNNING.
+  const truncatedStatusRunning = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"status"', TaskId: '"conv/task-320"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content:
+        "Created At: 2026-12-23T05:23:37+09:00\nCompleted At: 2026-12-23T05:23:38+09:00\n"
+        + "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/out.txt.\n\n"
+        + "Here is a preview with the middle of the output truncated:\n"
+        + "Task: conv/task-320\nStatus: RUNNING\nLog: file:///tmp/task-320.log\nLog output:\n...",
+    },
+  ];
+  withTranscript(truncatedStatusRunning, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+  });
+
+  // 3. manage_task status returning DONE/FAILED/CANCELLED clears the task even if Log output contains "Status: RUNNING".
+  for (const terminalStatus of ["DONE", "FAILED", "CANCELLED"]) {
+    const statusDone = [
+      ...statusRunningAfterCompaction,
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"status"', TaskId: '"conv/task-319"' } }] },
+      {
+        type: "GENERIC",
+        status: "DONE",
+        content:
+          "Created At: 2026-12-23T05:25:00+09:00\nCompleted At: 2026-12-23T05:25:01+09:00\n"
+          + `Task: conv/task-319\nStatus: ${terminalStatus}\nLog: file:///tmp/task-319.log\nLog output:\nStatus: RUNNING`,
+      },
+    ];
+    withTranscript(statusDone, (tp) => {
+      expect(activeWakeups(tp), terminalStatus).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block, terminalStatus).toBe(true);
+    });
+  }
+
+  // 4. manage_task list restores non-daemon run_command and schedule tasks, ignores isDaemon:true commands,
+  //    and "No background tasks are currently running." clears bg tasks while preserving PR watches.
+  const listWithDaemonAndBuild = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_watch_pull_request", args: { url: '"https://github.com/o/r/pull/42"' } }] },
+    { type: "GENERIC", status: "DONE", content: '{"watching":true,"url":"https://github.com/o/r/pull/42"}' },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"list"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content:
+        "Created At: 2026-12-23T04:18:08+09:00\nCompleted At: 2026-12-23T04:18:09+09:00\n"
+        + "You have 2 background task(s) currently running:\n"
+        + JSON.stringify([
+          { taskId: "conv/task-77", toolName: "run_command", description: "swift build -c release" },
+          { taskId: "conv/task-538", toolName: "run_command", description: "cargo run", isDaemon: true },
+        ]),
+    },
+  ];
+  withTranscript(listWithDaemonAndBuild, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+  });
+
+  // After manage_task list reports empty, bg tasks clear while PR watch remains active.
+  const listNowEmpty = [
+    ...listWithDaemonAndBuild,
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"list"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: "Created At: 2026-12-23T04:51:58+09:00\nCompleted At: 2026-12-23T04:51:59+09:00\nNo background tasks are currently running.",
+    },
+  ];
+  withTranscript(listNowEmpty, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+
+  // 5. Daemon run_command (IsDaemon: true) stays excluded even after manage_task status/list or a still-running notice.
+  const daemonNeverCounts = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"bun run dev"', IsDaemon: "true", WaitMsBeforeAsync: "500" } }] },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-dev" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"status"', TaskId: '"conv/task-dev"' } }] },
+    { type: "GENERIC", status: "DONE", content: "Task: conv/task-dev\nStatus: RUNNING\nLog: file:///tmp/dev.log" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"list"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: "You have 1 background task(s) currently running:\n" + JSON.stringify([
+        { taskId: "conv/task-dev", toolName: "run_command", description: "bun run dev", isDaemon: true },
+      ]),
+    },
+    { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=t1 sender=conv/task-dev priority=HIGH content=Background command is still running after 300s: bun run dev" },
+  ];
+  withTranscript(daemonNeverCounts, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(true);
+  });
+
+  // 6. Standing schedule cron with isDaemon:true in manage_task list still counts as an active cron wakeup.
+  const standingCronInList = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"list"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: "You have 1 background task(s) currently running:\n" + JSON.stringify([
+        { taskId: "conv/task-cron", toolName: "schedule", description: "Cron: */5 * * * *, Prompt: Check", isDaemon: true },
+      ]),
+    },
+    { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=t1 sender=conv/task-cron priority=HIGH content=Check" },
+  ];
+  withTranscript(standingCronInList, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+  });
+
+  // 7. Background task started before CHECKPOINT compaction survives compaction + NotificationTimeoutSeconds,
+  //    and a post-compaction transcript with only the still-running notice also recovers it.
+  const acrossCheckpoint = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"uv run pytest"', NotificationTimeoutSeconds: "120" } }] },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-90" },
+    { type: "CHECKPOINT", status: "DONE", content: "# Resuming from a compaction\nSummary..." },
+    { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=t1 sender=conv/task-90 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 120s: uv run pytest" },
+  ];
+  withTranscript(acrossCheckpoint, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+  });
+
+  const postCompactionNoticeOnly = [
+    { type: "CHECKPOINT", status: "DONE", content: "# Resuming from a compaction\nSummary..." },
+    { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=t1 sender=conv/task-90 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 120s: uv run pytest" },
+  ];
+  withTranscript(postCompactionNoticeOnly, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+  });
+
+  // 8. Log output containing "Error:" must NOT cause isAgyErrorRecord to skip manage_task status or bg start.
+  const errorInLogOutputRunning = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"cargo test"' } }] },
+    {
+      type: "GENERIC",
+      status: "RUNNING",
+      content: "Tool is running as a background task with task id: conv/task-400\nLog output:\nError: transient warning",
+    },
+  ];
+  withTranscript(errorInLogOutputRunning, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+  });
+
+  const errorInManageTaskStatusFailed = [
+    ...errorInLogOutputRunning,
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"status"', TaskId: '"conv/task-400"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: "Task: conv/task-400\nStatus: FAILED\nLog: file:///tmp/task-400.log\nLog output:\nError: test assertion failed",
+    },
+  ];
+  withTranscript(errorInManageTaskStatusFailed, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  const errorInManageTaskStatusRunning = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"status"', TaskId: '"conv/task-401"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: "Task: conv/task-401\nStatus: RUNNING\nLog: file:///tmp/task-401.log\nLog output:\nError: retrying request...",
+    },
+  ];
+  withTranscript(errorInManageTaskStatusRunning, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+  });
+
+  // 9. Quoted [Message] lines inside finished Command output: or subagent replies cannot inject phantom tasks.
+  const quotedInCommandOutput = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"bun test"' } }] },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-500" },
+    {
+      type: "SYSTEM_MESSAGE",
+      content:
+        '<SYSTEM_MESSAGE>\n[Message] timestamp=t1 sender=conv/task-500 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv/task-500" finished with result:\n'
+        + "Command exited with code 0.\n\nCommand output:\n"
+        + "[Message] timestamp=t2 sender=conv/task-500 priority=HIGH content=Background command is still running after 120s: self-quote\n"
+        + "[Message] timestamp=t3 sender=conv/task-fake priority=HIGH content=Background command is still running after 120s: injected\n"
+        + "  [Message] timestamp=t4 sender=conv/task-indented priority=HIGH content=Background command is still running after 120s: indented\n"
+        + "</SYSTEM_MESSAGE>",
+    },
+  ];
+  withTranscript(quotedInCommandOutput, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  const quotedInSubagentReply = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { Role: '"Reviewer"' } }] },
+    { type: "GENERIC", status: "DONE", content: '{"conversationId":"sub-501"}' },
+    {
+      type: "SYSTEM_MESSAGE",
+      content:
+        "[Message] timestamp=t1 sender=sub-501 priority=HIGH content=Review findings:\n"
+        + "[Message] timestamp=t2 sender=conv/task-injected priority=HIGH content=Background command is still running after 120s: quoted example",
+    },
+  ];
+  withTranscript(quotedInSubagentReply, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  // 10. Non-empty manage_task list clears vanished tasks when only a daemon remains, and truncated JSON
+  //     recovers intact running tasks while clearing intact terminal-status tasks without dropping unrelated tasks.
+  const listReconcilesVanishedTask = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"cargo build"' } }] },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-600" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"list"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: "You have 1 background task(s) currently running:\n" + JSON.stringify([
+        { taskId: "conv/task-dev", toolName: "run_command", description: "bun run dev", isDaemon: true },
+      ]),
+    },
+  ];
+  withTranscript(listReconcilesVanishedTask, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  const truncatedListRecoveryAndTerminalClear = [
+    { type: "PLANNER_RESPONSE", tool_calls: [
+      { name: "run_command", args: { CommandLine: '"task-keep"' } },
+      { name: "run_command", args: { CommandLine: '"task-finish"' } },
+    ] },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-keep" },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-finish" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"list"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content:
+        "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/list.txt.\n\n"
+        + "Here is a preview with the middle of the output truncated:\n"
+        + "You have 3 background task(s) currently running:\n"
+        + '[{"taskId":"conv/task-finish","toolName":"run_command","status":"DONE"},'
+        + '{"taskId":"conv/task-recovered","toolName":"run_command","description":"pytest"},'
+        + '{"taskId":"conv/task-truncated","description":"cut off...',
+    },
+  ];
+  withTranscript(truncatedListRecoveryAndTerminalClear, (tp) => {
+    // Both conv/task-keep (preserved) and conv/task-recovered (added) are active; conv/task-finish was cleared.
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+  });
+  withTranscript(
+    [
+      ...truncatedListRecoveryAndTerminalClear,
+      { type: "SYSTEM_MESSAGE", content: '[Message] timestamp=t1 sender=conv/task-keep priority=HIGH content=Task id "conv/task-keep" finished with result:\nCommand exited with code 0.' },
+      { type: "SYSTEM_MESSAGE", content: '[Message] timestamp=t2 sender=conv/task-recovered priority=HIGH content=Task id "conv/task-recovered" finished with result:\nCommand exited with code 0.' },
+    ],
+    (tp) => {
+      // Proves conv/task-finish was truly removed by the truncated list's DONE entry.
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+    },
+  );
+
+  // 11. Plain-text manage_task list fallback still works when non-JSON lines contain `[`.
+  const plainTextListWithBrackets = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"list"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: "You have 1 background task(s) currently running:\n- [RUNNING] conv/task-700: [ -f Cargo.toml ] && cargo test",
+    },
+  ];
+  withTranscript(plainTextListWithBrackets, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+  });
+});

@@ -635,15 +635,194 @@ function applyAcpMcpCalls(command, rawBody, state) {
 
 const PR_STOPPED_WATCH_RE = /\bso T3 Code stopped watching it\b/i;
 const PR_URL_RE = /https?:\/\/[^\s)]+\/pull\/\d+/i;
-const AGY_MSG_SENDER_RE = /\[Message\][^\n]*\bsender=([^\s\]]+)/g;
+const AGY_MSG_LINE_RE = /^\[Message\][^\n]*?\bsender=([^\s\]]+)(?:[^\n]*?\bcontent=([^\n]*))?/;
+const AGY_STILL_RUNNING_CONTENT_RE = /^(?:Background\s+(?:command|task)\s+(?:is\s+)?still\s+running|Task\s+id\s+"[^"]+"\s+is\s+still\s+running)\b/i;
+const AGY_TRUNCATED_PREVIEW_RE = /^The tool's output was truncated due to being too long\.[^\n]*\r?\n\r?\nHere is a preview[^\n]*:\r?\n/i;
+const TERMINAL_BG_TASK_STATUSES = new Set([
+  "DONE",
+  "COMPLETED",
+  "FAILED",
+  "ERROR",
+  "CANCELLED",
+  "CANCELED",
+  "EXITED",
+  "STOPPED",
+  "KILLED",
+]);
 const AGY_BG_TASK_ID_RE = /Tool is running as a background task with task id:\s*(\S+)/i;
 const AGY_BG_CRON_RE = /Task Description:\s*Cron:/i;
 const AGY_SUBAGENT_ID_RE = /"conversationId"\s*:\s*"([^"]+)"/;
 const AGY_ERROR_BODY_RE = /(?:^|\n)(?:Error:|Tool error|Encountered error|Blocked by\b|MCP error\b)/i;
 
-function isAgyErrorRecord(rec, body) {
+function parseAgySystemMessages(body, activeSubagents) {
+  if (typeof body !== "string" || !body) return [];
+  const messages = [];
+  for (const line of body.split(/\r?\n/)) {
+    // Stop scanning once untrusted command/task log output begins so quoted `[Message]` lines
+    // in stdout cannot inject fake still-running notices.
+    if (/^(?:Command|Log) output:/i.test(line)) break;
+    const match = AGY_MSG_LINE_RE.exec(line);
+    if (!match) continue;
+    const sender = match[1];
+    messages.push({
+      sender,
+      contentFirstLine: (match[2] ?? "").trim(),
+    });
+    // Subagent replies can contain arbitrary multi-line prose/quotes after their header line.
+    if (activeSubagents.has(sender)) break;
+  }
+  return messages;
+}
+
+function stripAgyToolOutputPrefix(body) {
+  if (typeof body !== "string" || !body) return { text: "", truncated: false };
+  const withoutMeta = body.replace(AGY_METADATA_HEADER_RE, "").trimStart();
+  const truncated = AGY_TRUNCATED_PREVIEW_RE.test(withoutMeta);
+  const text = truncated ? withoutMeta.replace(AGY_TRUNCATED_PREVIEW_RE, "").trimStart() : withoutMeta;
+  return { text, truncated };
+}
+
+function parseManageTaskStatus(body, fallbackTaskId) {
+  const { text } = stripAgyToolOutputPrefix(body);
+  if (!text) return null;
+  let parsedTaskId = "";
+  let status = "";
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length && i < 10; i += 1) {
+    const line = lines[i].trim();
+    if (!line || /^Log output:/i.test(line)) break;
+    const taskMatch = /^Task:\s*(\S+)\s*$/i.exec(line);
+    if (taskMatch && !parsedTaskId) {
+      parsedTaskId = taskMatch[1];
+      continue;
+    }
+    const statusMatch = /^Status:\s*([A-Z_]+)\s*$/i.exec(line);
+    if (statusMatch && !status) {
+      status = statusMatch[1].toUpperCase();
+    }
+  }
+  const taskId = parsedTaskId || fallbackTaskId;
+  return taskId && status ? { taskId, status } : null;
+}
+
+function classifyManageTaskListItem(item, { activeCrons, daemonTasks }) {
+  if (!isPlainObject(item)) return null;
+  const id = typeof item.taskId === "string" ? item.taskId.trim() : "";
+  if (!id) return null;
+  const status = typeof item.status === "string" ? item.status.trim().toUpperCase() : "";
+  const isTerminal = Boolean(status && TERMINAL_BG_TASK_STATUSES.has(status));
+  const desc = typeof item.description === "string" ? item.description : "";
+  const toolName = typeof item.toolName === "string" ? item.toolName : "";
+  const isSchedule = toolName === "schedule" || /^\s*(?:Timer|Cron):/i.test(desc);
+  const isCron = /^\s*Cron:/i.test(desc) || activeCrons.has(id);
+  const isDaemon = (item.isDaemon === true && !isSchedule) || daemonTasks.has(id);
+  return { id, isSchedule, isCron, isDaemon, isTerminal };
+}
+
+function applyManageTaskList(body, sets) {
+  const { activeBgTasks, activeTimers, activeCrons, daemonTasks, endedTasks } = sets;
+  const { text, truncated } = stripAgyToolOutputPrefix(body);
+  if (!text) return;
+
+  if (/^No background tasks are currently running\b/i.test(text)) {
+    activeBgTasks.clear();
+    activeTimers.clear();
+    activeCrons.clear();
+    return;
+  }
+
+  const jsonArrayMatch = /^\s*\[/m.exec(text);
+  if (jsonArrayMatch) {
+    const jsonStart = jsonArrayMatch.index + jsonArrayMatch[0].indexOf("[");
+    let parsed = null;
+    const tail = text.slice(jsonStart).trim();
+    try {
+      const candidate = JSON.parse(tail);
+      if (Array.isArray(candidate)) parsed = candidate;
+    } catch {
+      const lastBracket = tail.lastIndexOf("]");
+      if (lastBracket > 0) {
+        try {
+          const candidate = JSON.parse(tail.slice(0, lastBracket + 1));
+          if (Array.isArray(candidate)) parsed = candidate;
+        } catch {
+          // Fall through to partial object extraction below.
+        }
+      }
+    }
+
+    if (parsed && !truncated) {
+      const nextBg = new Set();
+      const nextTimers = new Set();
+      const nextCrons = new Set();
+      for (const item of parsed) {
+        const info = classifyManageTaskListItem(item, sets);
+        if (!info) continue;
+        if (info.isTerminal) {
+          endedTasks.add(info.id);
+          continue;
+        }
+        if (info.isDaemon) {
+          daemonTasks.add(info.id);
+          continue;
+        }
+        nextBg.add(info.id);
+        if (info.isSchedule || activeTimers.has(info.id)) nextTimers.add(info.id);
+        if (info.isCron) nextCrons.add(info.id);
+      }
+      activeBgTasks.clear();
+      for (const id of nextBg) activeBgTasks.add(id);
+      activeTimers.clear();
+      for (const id of nextTimers) activeTimers.add(id);
+      activeCrons.clear();
+      for (const id of nextCrons) activeCrons.add(id);
+      return;
+    }
+
+    // Truncated or partial JSON array: recover any intact task entries without clearing unrelated state.
+    let matchedAny = false;
+    for (const obj of extractJsonObjects(tail)) {
+      const info = classifyManageTaskListItem(obj, sets);
+      if (!info) continue;
+      matchedAny = true;
+      if (info.isTerminal) {
+        endedTasks.add(info.id);
+        activeTimers.delete(info.id);
+        activeCrons.delete(info.id);
+        activeBgTasks.delete(info.id);
+        continue;
+      }
+      if (info.isDaemon) {
+        daemonTasks.add(info.id);
+        activeBgTasks.delete(info.id);
+        continue;
+      }
+      if (!endedTasks.has(info.id)) {
+        activeBgTasks.add(info.id);
+        if (info.isSchedule) activeTimers.add(info.id);
+        if (info.isCron) activeCrons.add(info.id);
+      }
+    }
+    if (matchedAny) return;
+  }
+
+  // Plain-text fallback if manage_task list ever renders non-JSON status lines.
+  for (const line of text.split(/\r?\n/)) {
+    if (!/\bRUNNING\b/i.test(line)) continue;
+    const idMatch = /\b(\S+\/task-\d+)\b/.exec(line);
+    if (idMatch && !daemonTasks.has(idMatch[1]) && !endedTasks.has(idMatch[1])) {
+      activeBgTasks.add(idMatch[1]);
+    }
+  }
+}
+
+function isAgyErrorRecord(rec, body, name = "") {
   if (rec.status === "ERROR" || rec.status === "FAILED" || rec.status === "CANCELLED") return true;
-  if (AGY_ERROR_BODY_RE.test(body)) return true;
+  const checkBody =
+    name === "manage_task" || (rec.status === "RUNNING" && AGY_BG_TASK_ID_RE.test(body))
+      ? body.split(/\r?\nLog output:/i, 1)[0]
+      : body;
+  if (AGY_ERROR_BODY_RE.test(checkBody)) return true;
   return false;
 }
 
@@ -681,6 +860,8 @@ export function activeWakeups(transcriptPath) {
   const activeTimers = new Set(); // Antigravity task IDs for schedule/timer tasks
   const activeCrons = new Set(); // Recurring cron task IDs (stay active across fires)
   const activeBgTasks = new Set(); // Antigravity non-daemon background task IDs (RUNNING)
+  const daemonTasks = new Set(); // Antigravity daemon run_command task IDs (never wakeups)
+  const endedTasks = new Set(); // Antigravity task IDs confirmed finished/killed (never re-activated)
   const activeSubagents = new Set(); // Antigravity subagent conversationIds
   const activePrWatches = new Set(); // Canonical PR watch keys across turns
 
@@ -718,19 +899,33 @@ export function activeWakeups(transcriptPath) {
 
     if (rec.type === "SYSTEM_MESSAGE") {
       const body = typeof rec.content === "string" ? rec.content : "";
-      const senders = [...body.matchAll(AGY_MSG_SENDER_RE)].map((m) => m[1]);
-      if (senders.length > 0) {
+      const messages = parseAgySystemMessages(body, activeSubagents);
+      if (messages.length > 0) {
         // Only treat as a new turn boundary when no tool calls from an in-flight turn are awaiting GENERIC outputs.
         if (pendingAgyCalls.length === 0) {
           wakeState.currentTurnHasTimer = false;
           wakeState.currentTurnHasAsync = false;
         }
-        for (const sender of senders) {
-          if (!activeCrons.has(sender)) {
-            activeTimers.delete(sender);
-            activeBgTasks.delete(sender);
+        for (const { sender, contentFirstLine } of messages) {
+          const isStillRunningNotice =
+            !activeTimers.has(sender) &&
+            !activeCrons.has(sender) &&
+            !activeSubagents.has(sender) &&
+            AGY_STILL_RUNNING_CONTENT_RE.test(contentFirstLine);
+          if (isStillRunningNotice) {
+            if (!daemonTasks.has(sender) && !endedTasks.has(sender)) {
+              activeBgTasks.add(sender);
+            }
+          } else {
+            if (!activeCrons.has(sender)) {
+              if (activeBgTasks.has(sender) || activeTimers.has(sender)) {
+                endedTasks.add(sender);
+              }
+              activeTimers.delete(sender);
+              activeBgTasks.delete(sender);
+            }
+            activeSubagents.delete(sender);
           }
-          activeSubagents.delete(sender);
         }
       }
       continue;
@@ -749,7 +944,7 @@ export function activeWakeups(transcriptPath) {
       const call = pendingAgyCalls.shift();
       const name = call?.name ?? "";
       const args = call?.args ?? {};
-      const errored = isAgyErrorRecord(rec, body);
+      const errored = isAgyErrorRecord(rec, body, name);
 
       if (errored) continue;
 
@@ -758,7 +953,9 @@ export function activeWakeups(transcriptPath) {
       if (bgMatch && rec.status === "RUNNING") {
         const id = bgMatch[1];
         const isDaemonCmd = name === "run_command" && isTruthyArg(args?.IsDaemon);
-        if (!isDaemonCmd) {
+        if (isDaemonCmd) {
+          daemonTasks.add(id);
+        } else {
           activeBgTasks.add(id);
           if (name === "schedule" || AGY_BG_CRON_RE.test(body) || /Task Description:\s*Timer:/i.test(body)) {
             activeTimers.add(id);
@@ -780,12 +977,29 @@ export function activeWakeups(transcriptPath) {
         const subMatch = AGY_SUBAGENT_ID_RE.exec(body);
         activeSubagents.add(subMatch ? subMatch[1] : `subagent-${++subagentFallbackSeq}`);
       } else if (name === "manage_task") {
-        const action = unquoteArg(args?.Action ?? "");
-        const taskId = unquoteArg(args?.TaskId ?? "");
+        const action = String(unquoteArg(args?.Action ?? "")).trim().toLowerCase();
+        const taskId = String(unquoteArg(args?.TaskId ?? "")).trim();
         if (action === "kill" && taskId) {
+          endedTasks.add(taskId);
           activeTimers.delete(taskId);
           activeCrons.delete(taskId);
           activeBgTasks.delete(taskId);
+        } else if (action === "status") {
+          const statusInfo = parseManageTaskStatus(body, taskId);
+          if (statusInfo) {
+            if (statusInfo.status === "RUNNING") {
+              if (!daemonTasks.has(statusInfo.taskId) && !endedTasks.has(statusInfo.taskId)) {
+                activeBgTasks.add(statusInfo.taskId);
+              }
+            } else if (TERMINAL_BG_TASK_STATUSES.has(statusInfo.status)) {
+              endedTasks.add(statusInfo.taskId);
+              activeTimers.delete(statusInfo.taskId);
+              activeCrons.delete(statusInfo.taskId);
+              activeBgTasks.delete(statusInfo.taskId);
+            }
+          }
+        } else if (action === "list") {
+          applyManageTaskList(body, { activeBgTasks, activeTimers, activeCrons, daemonTasks, endedTasks });
         }
       } else if (name === "manage_subagents") {
         const action = unquoteArg(args?.Action ?? "");
