@@ -793,3 +793,10 @@ coordination). This file keeps the goal, evidence, decisions and log.
   `skipped.triage`) the same way it skips `filedFeedback` turns, preventing triage sessions
   from re-filing quoted feedback reports they read. Documented the whole-turn skip in
   `SETUP.md` and added Claude Code, Codex, and Antigravity triage-turn regression tests.
+- 2026-12-24: Allow `ui capture --only` when full `ui-climb.json` exceeds `MAX_IMAGES`
+  (`dotfiles-1009`). `ui/config.js` `validateConfig` and `loadConfig` now accept `{ only }`
+  and check the 90-image cap (`MAX_IMAGES`) against the selected `--only` target subset while
+  preserving all other config validation checks and keeping the full-config cap for unfiltered
+  `ui capture`, `ui round`, and `ui verify-judge`; `ui/cli.js` passes `{ only: values.only }`
+  only for `ui capture --only`. Added unit and end-to-end regression tests in
+  `claude/factory/ui/ui.test.js`.

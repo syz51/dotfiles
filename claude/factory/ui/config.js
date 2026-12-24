@@ -122,7 +122,7 @@ export function canonicalJson(value) {
   return JSON.stringify(value);
 }
 
-export function validateConfig(raw, file, { briefText: providedBrief } = {}) {
+export function validateConfig(raw, file, { briefText: providedBrief, only } = {}) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) fail(file, "must hold a JSON object");
   if (raw.version !== 2)
     fail(file, `version must be 2 (got ${JSON.stringify(raw.version)}); UI Hill-Climb v2 uses version: 2 with brief, screens/journeys, and jobChecks`);
@@ -294,14 +294,23 @@ export function validateConfig(raw, file, { briefText: providedBrief } = {}) {
     fail(file, "budgetUsd.call must not exceed budgetUsd.round");
 
   // Pairwise calls show 2 versions (Champion and Candidate); each screen view = 1 PNG, each journey view = 1 filmstrip PNG.
-  const images = 2 * captureTargets(config).length;
-  if (images > MAX_IMAGES)
-    fail(file, `a pairwise judge call would carry ${images} images (two versions of every screen/journey view); keep it at most ${MAX_IMAGES}`);
+  // When --only is set (for `ui capture --only`), check the image cap against the selected subset rather than the full config.
+  const hasOnly = only !== undefined && only !== null;
+  const targets = hasOnly ? selectCaptureTargets(config, only) : captureTargets(config);
+  const images = 2 * targets.length;
+  if (images > MAX_IMAGES) {
+    fail(
+      file,
+      hasOnly
+        ? `--only selection would carry ${images} images (two versions of ${targets.length} selected screen/journey views); keep it at most ${MAX_IMAGES}`
+        : `a pairwise judge call would carry ${images} images (two versions of every screen/journey view); keep it at most ${MAX_IMAGES}`,
+    );
+  }
 
   return config;
 }
 
-export function loadConfig(path) {
+export function loadConfig(path, options = {}) {
   const file = resolve(path);
   if (!existsSync(file))
     throw new ConfigError(`${file} does not exist: write one (the ui-climb skill has a v2 template) or pass --config`);
@@ -312,7 +321,7 @@ export function loadConfig(path) {
   } catch (error) {
     throw new ConfigError(`${file} is not valid JSON: ${error.message}`);
   }
-  const validated = validateConfig(raw, file);
+  const validated = validateConfig(raw, file, options);
   const hash = createHash("sha256").update(canonicalJson(raw)).digest("hex").slice(0, 16);
   return { ...validated, file, hash };
 }
