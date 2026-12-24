@@ -5,8 +5,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadAntigravitySessions } from "../lib/antigravity.js";
 import { loadCodexSessions } from "../lib/codex.js";
+import { hostId } from "../lib/host.js";
 import { litellmFetchedAt, refreshLitellm } from "../lib/litellm.js";
 import { priceSource } from "../lib/pricing.js";
+import { loadRemoteSnapshots, mergeSessionEntries, remoteSnapshotsDir } from "../lib/snapshots.js";
 import { appendJsonl, readJsonl, stateDir, statePath, writeJsonAtomic } from "../lib/state.js";
 import { loadSessionsParallel, mostCommon } from "../lib/transcripts.js";
 import { countCorrections } from "./corrections.js";
@@ -15,7 +17,7 @@ import { renderHistory, renderMarkdown } from "./markdown.js";
 import { sessionPrs, sessionPushes } from "./prs.js";
 import { reviewStats, sessionReviews } from "./reviews.js";
 import { agentPreloads, dotfilesSkills, sessionSkillLoads, skillStats } from "./skills.js";
-import { attributePrs, windowStats } from "./stats.js";
+import { attributePrs, promptCountOf, windowStats } from "./stats.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Claude Code deletes transcripts older than this.
@@ -34,6 +36,8 @@ window. Codex sessions come from \$CODEX_HOME/sessions (default ~/.codex/session
   --include-automation  Include automation sessions (excluded by default)
   --no-gh               Skip GitHub lookups (PR state, reverts, and refreshing LiteLLM's
                         price list for models missing from the price table)
+  --snapshots-dir DIR   Include remote host snapshots from DIR (default: state/snapshots/remote)
+  --no-snapshots        Ignore synced remote host snapshots (local host only)
   --json                Print the JSON report instead of the Markdown path
   --out DIR             Report folder (default: the state folder's reports/)
   --history             Print the trend of earlier runs and exit
@@ -42,7 +46,7 @@ window. Codex sessions come from \$CODEX_HOME/sessions (default ~/.codex/session
 class UsageError extends Error {}
 
 function parseArgs(argv) {
-  const options = { gh: true, includeAutomation: false, json: false, history: false };
+  const options = { gh: true, includeAutomation: false, json: false, history: false, snapshots: true };
   const value = (name, index) => {
     if (index + 1 >= argv.length) throw new UsageError(`${name} needs a value`);
     return argv[index + 1];
@@ -82,6 +86,12 @@ function parseArgs(argv) {
         break;
       case "--no-gh":
         options.gh = false;
+        break;
+      case "--snapshots-dir":
+        options.snapshotsDir = value(arg, index++);
+        break;
+      case "--no-snapshots":
+        options.snapshots = false;
         break;
       case "--json":
         options.json = true;
@@ -127,8 +137,30 @@ export async function buildReport(options) {
   const needle = options.project?.toLowerCase();
   const skills = dotfilesSkills();
   const preloads = agentPreloads();
-  const entries = { current: [], previous: [] };
+  const localHost = options.host ?? hostId();
+  const localEntries = [];
   for (const session of [...await loadSessionsParallel({ since: previousSince, until }), ...loadCodexSessions({ since: previousSince, until }), ...loadAntigravitySessions({ since: previousSince, until })]) {
+    const prompts = session.prompts;
+    localEntries.push({
+      session: { ...session, host: session.host ?? localHost },
+      prompts,
+      prs: sessionPrs(session),
+      pushes: sessionPushes(session),
+      corrections: countCorrections(prompts),
+      reviews: sessionReviews(session),
+      skillLoads: sessionSkillLoads(session, { skills, preloads }),
+    });
+  }
+  const remoteSnapshots = options.snapshots === false
+    ? []
+    : loadRemoteSnapshots(options.snapshotsDir ?? remoteSnapshotsDir(), { localHost, notes });
+  if (remoteSnapshots.length) {
+    const desc = remoteSnapshots.map((s) => `${s.host} (${s.sessions.length} sessions, snapshot ${String(s.generatedAt ?? "").slice(0, 16)}Z)`);
+    notes.push(`Included remote host snapshots: ${desc.join("; ")}.`);
+  }
+  const entries = { current: [], previous: [] };
+  for (const entry of mergeSessionEntries(localEntries, remoteSnapshots)) {
+    const { session } = entry;
     const ended = Date.parse(session.endedAt);
     if (!Number.isFinite(ended) || ended <= previousSince || ended > until) continue;
     if (session.automation && !options.includeAutomation) {
@@ -139,12 +171,8 @@ export async function buildReport(options) {
       excluded.project++;
       continue;
     }
-    const prompts = session.prompts;
-    excluded.hostPrompts += session.hostPrompts;
-    entries[ended > since ? "current" : "previous"].push({
-      session, prompts, prs: sessionPrs(session), pushes: sessionPushes(session), corrections: countCorrections(prompts),
-      reviews: sessionReviews(session), skillLoads: sessionSkillLoads(session, { skills, preloads }),
-    });
+    excluded.hostPrompts += session.hostPrompts ?? 0;
+    entries[ended > since ? "current" : "previous"].push(entry);
   }
   const all = [...entries.current, ...entries.previous];
 
@@ -179,9 +207,9 @@ export async function buildReport(options) {
     };
   }).sort((a, b) => b.costUSD - a.costUSD);
 
-  const topSessions = entries.current.map(({ session, prompts }) => ({
-    id: session.id, title: session.title, project: tilde(session.cwd) ?? session.project, costUSD: session.costUSD,
-    costSource: session.costSource, prompts: prompts.length, startedAt: session.startedAt, endedAt: session.endedAt,
+  const topSessions = entries.current.map((entry) => ({
+    id: entry.session.id, title: entry.session.title, project: tilde(entry.session.cwd) ?? entry.session.project, costUSD: entry.session.costUSD,
+    costSource: entry.session.costSource, prompts: promptCountOf(entry), startedAt: entry.session.startedAt, endedAt: entry.session.endedAt,
   })).sort((a, b) => b.costUSD - a.costUSD).slice(0, 5);
 
   if (excluded.hostPrompts) notes.push(`${excluded.hostPrompts} prompts were host notices (PR updates, delegated-task results, resume nudges, slash commands) and are not counted as the person's prompts.`);

@@ -169,6 +169,32 @@ export function sessionSkillLoads(session, { skills = dotfilesSkills(), preloads
 }
 
 /**
+ * Per-skill post-load correction booleans for one person-run session, so compact
+ * host snapshots can preserve skill correction rates without exporting prompt text.
+ */
+export function sessionSkillCorrections(prompts, skillLoads, { origin } = {}) {
+  if (origin !== "person") return {};
+  const followUps = (prompts ?? []).slice(1);
+  const bySkill = new Map();
+  for (const load of skillLoads ?? []) {
+    if (!bySkill.has(load.skill)) bySkill.set(load.skill, []);
+    bySkill.get(load.skill).push(load);
+  }
+  const result = {};
+  for (const [name, events] of bySkill) {
+    const times = events.map((event) => Date.parse(event.at ?? "")).filter(Number.isFinite);
+    const earliest = times.length ? Math.min(...times) : null;
+    result[name] = followUps.some((prompt) => {
+      if (!isCorrection(prompt.text)) return false;
+      if (earliest === null) return true;
+      const promptMs = Date.parse(prompt.at ?? "");
+      return !Number.isFinite(promptMs) || promptMs > earliest;
+    });
+  }
+  return result;
+}
+
+/**
  * Per-skill load and post-load correction statistics across session entries.
  * Always returns one row per dotfiles skill, sorted by name.
  */
@@ -192,7 +218,11 @@ export function skillStats(entries, { skills = dotfilesSkills() } = {}) {
       if (!bySkill.has(load.skill)) bySkill.set(load.skill, []);
       bySkill.get(load.skill).push(load);
     }
-    const followUps = entry.session.origin === "person" ? (entry.prompts ?? []).slice(1) : null;
+    const isPerson = entry.session.origin === "person";
+    const precomputed = entry.skillCorrections;
+    const computed = isPerson && !precomputed
+      ? sessionSkillCorrections(entry.prompts, entry.skillLoads, { origin: "person" })
+      : null;
     for (const [name, events] of bySkill) {
       const row = rows.get(name);
       row.loads += events.length;
@@ -202,16 +232,9 @@ export function skillStats(entries, { skills = dotfilesSkills() } = {}) {
         else if (event.kind === "read") row.reads += 1;
       }
       row.sessions += 1;
-      if (followUps !== null) {
+      if (isPerson) {
         row.corrections.sessions += 1;
-        const times = events.map((event) => Date.parse(event.at ?? "")).filter(Number.isFinite);
-        const earliest = times.length ? Math.min(...times) : null;
-        const corrected = followUps.some((prompt) => {
-          if (!isCorrection(prompt.text)) return false;
-          if (earliest === null) return true;
-          const promptMs = Date.parse(prompt.at ?? "");
-          return !Number.isFinite(promptMs) || promptMs > earliest;
-        });
+        const corrected = precomputed ? Boolean(precomputed[name]) : Boolean(computed?.[name]);
         if (corrected) row.corrections.withCorrection += 1;
       }
     }

@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { billingSummary, failed, internal, LABEL, needsAttention, plist, run, runWeekly, stepEnv, steps } from "./cli.js";
+import { readJsonl, writeJsonAtomic } from "../lib/state.js";
+import { mergeRemoteScores, parseStoragectlList, remoteSnapshotsDir, SNAPSHOT_VERSION } from "../lib/snapshots.js";
+import { billingSummary, DEFAULT_CLI, failed, internal, LABEL, needsAttention, plist, run, runWeekly, stepEnv, steps } from "./cli.js";
 
 let scratch;
 const saved = {};
@@ -61,7 +63,14 @@ process.exit(Number(process.env["FAKE_EXIT_" + command] ?? 0));
 
 beforeEach(() => {
   scratch = mkdtempSync(join(tmpdir(), "claude-factory-weekly-"));
-  setEnv({ CLAUDE_FACTORY_STATE: join(scratch, "state"), CLAUDE_FACTORY_WEEKLY_CLI: fakeCli(), FAKE_LOG: join(scratch, "log.jsonl"), API_FIRST_STATE: join(scratch, "api-state") });
+  setEnv({
+    CLAUDE_FACTORY_STATE: join(scratch, "state"),
+    CLAUDE_FACTORY_WEEKLY_CLI: fakeCli(),
+    CLAUDE_FACTORY_SNAPSHOT_SYNC: "off",
+    CLAUDE_FACTORY_HOST: "host-air",
+    FAKE_LOG: join(scratch, "log.jsonl"),
+    API_FIRST_STATE: join(scratch, "api-state"),
+  });
 });
 afterEach(() => {
   for (const [name, value] of Object.entries(saved)) {
@@ -285,12 +294,90 @@ describe("billing", () => {
 });
 
 describe("LaunchAgent", () => {
-  test("the plist runs weekly run --notify on Mondays at 13:30 with escaped values", () => {
+  test("the plist runs weekly run --notify on Mondays at 13:30 with escaped values and defaults cli without ~/.claude", () => {
+    const defaultText = plist({ bun: "/b/bun", path: "/x:/y", home: "/h", logs: "/logs" });
+    expect(DEFAULT_CLI).toEndWith("/agents/factory/cli.js");
+    expect(DEFAULT_CLI).not.toContain("/.claude/");
+    expect(defaultText).toContain(`<string>${DEFAULT_CLI}</string>`);
+    expect(defaultText).not.toContain("/.claude/");
+
     const text = plist({ bun: "/b/bun", cli: "/c/cli.js", path: "/x:/y", home: "/h&o", logs: "/logs" });
     expect(text).toContain(`<string>${LABEL}</string>`);
     for (const value of ["/b/bun", "/c/cli.js", "weekly", "run", "--notify", "/x:/y", "/h&amp;o", "/logs/weekly-launchd.log"]) expect(text).toContain(`<string>${value}</string>`);
     expect(text).toMatch(/<key>Weekday<\/key>\s*<integer>1<\/integer>\s*<key>Hour<\/key>\s*<integer>13<\/integer>\s*<key>Minute<\/key>\s*<integer>30<\/integer>/);
   });
+
+  test("multi-host snapshot sync pulls remote host snapshots via storagectl, deduplicates scores, and renders weekly sync summary", async () => {
+    const pool = join(scratch, "sai-pool");
+    mkdirSync(pool, { recursive: true });
+    const proSnap = {
+      version: SNAPSHOT_VERSION,
+      host: "host-pro",
+      generatedAt: "2026-11-09T12:00:00.000Z",
+      window: { since: "2026-10-26T12:00:00.000Z", until: "2026-11-09T12:00:00.000Z", days: 14 },
+      sessions: [],
+      scores: [
+        { sessionId: "pro-s1", transcriptSha: "sha1", rubricVersion: 14, scoredAt: "2026-11-08T10:00:00.000Z", endedAt: "2026-11-08T09:00:00.000Z", detectors: { "package-runner": { verdict: "pass", hits: [] } }, model: null, dimensions: null, error: null },
+        { sessionId: "pro-s2", transcriptSha: "sha2", rubricVersion: 14, scoredAt: "2026-11-08T11:00:00.000Z", endedAt: "2026-11-08T10:00:00.000Z", detectors: {}, model: "gemini-4-neon", dimensions: { "scope-creep": { verdict: "pass", evidence: "ok" } }, error: null },
+      ],
+    };
+    writeJsonAtomic(join(pool, "host-pro.json"), proSnap);
+    writeJsonAtomic(join(pool, "host-air.json"), { ...proSnap, host: "host-air", scores: [{ sessionId: "air-dup", transcriptSha: "sha0", rubricVersion: 14, scoredAt: "2026-11-08T10:00:00.000Z", detectors: {} }] });
+
+    const storagectlLog = join(scratch, "storagectl.log");
+    const fakeStoragectl = join(scratch, "fake-storagectl");
+    writeFileSync(fakeStoragectl, `#!/usr/bin/env bun
+import { appendFileSync, copyFileSync, readdirSync } from "node:fs";
+import { basename, join } from "node:path";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(storagectlLog)}, JSON.stringify(args) + "\\n");
+const pool = ${JSON.stringify(pool)};
+if (args[0] === "ls") {
+  for (const name of readdirSync(pool).sort()) console.log("2026-11-09 12:00:00  1234  " + name);
+  process.exit(0);
+}
+if (args[0] === "get") {
+  copyFileSync(join(pool, basename(args[1])), args[2]);
+  process.exit(0);
+}
+if (args[0] === "put") {
+  copyFileSync(args[1], join(pool, basename(args[2])));
+  process.exit(0);
+}
+process.exit(1);
+`);
+    chmodSync(fakeStoragectl, 0o755);
+
+    expect(parseStoragectlList("2026-11-09 12:00:00  -1  sub/\n2026-11-09 12:00:00  512  host-pro.json\n2026-11-09 12:00:00  10  ../evil.json\n")).toEqual(["host-pro.json"]);
+
+    setEnv({ CLAUDE_FACTORY_SNAPSHOT_SYNC: "1", CLAUDE_FACTORY_STORAGECTL: fakeStoragectl });
+    expect(await runWeekly({ pr: false })).toBe(0);
+
+    // Local host's own snapshot was skipped; Pro snapshot downloaded and its 2 scores merged.
+    const ops = readJsonl(storagectlLog);
+    expect(ops).toEqual([
+      ["ls", "sai:factory/snapshots"],
+      ["get", "sai:factory/snapshots/host-pro.json", expect.stringContaining("host-pro.json.")],
+    ]);
+    expect(existsSync(join(remoteSnapshotsDir(join(scratch, "state")), "host-pro.json"))).toBe(true);
+    const mergedScores = readJsonl(join(scratch, "state", "scores.jsonl"));
+    expect(mergedScores.map((r) => [r.sessionId, r.host])).toEqual([["pro-s1", "host-pro"], ["pro-s2", "host-pro"]]);
+
+    const summary = readFileSync(JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8")).summary, "utf8");
+    expect(summary).toContain("## Multi-host sync");
+    expect(summary).toContain("Remote snapshots (sai:factory/snapshots): host-pro (1 downloaded this run); merged 2 new score records (0 already present).");
+
+    // Re-running merges 0 duplicates, while upgrading pro-s1 from detector-only to judged appends 1 record.
+    const scoresPath = join(scratch, "state", "scores.jsonl");
+    expect(mergeRemoteScores([proSnap], { localHost: "host-air", scoresPath })).toEqual({ added: 0, skipped: 2, hosts: [] });
+    const upgraded = { ...proSnap, scores: [{ ...proSnap.scores[0], model: "gemini-4-neon", dimensions: { "scope-creep": { verdict: "pass", evidence: "ok" } } }] };
+    expect(mergeRemoteScores([upgraded], { localHost: "host-air", scoresPath })).toEqual({ added: 1, skipped: 0, hosts: ["host-pro"] });
+
+    // `weekly snapshot --no-score` writes and uploads to sai:factory/snapshots/<host>.json.
+    setEnv({ CLAUDE_CONFIG_DIR: join(scratch, "empty-c"), CODEX_HOME: join(scratch, "empty-x"), AGY_BRAIN_ROOT: join(scratch, "empty-a") });
+    expect(await run(["snapshot", "--no-score"])).toBe(0);
+    expect(readJsonl(storagectlLog).at(-1)).toEqual(["put", join(scratch, "state", "snapshots", "host-air.json"), "sai:factory/snapshots/host-air.json"]);
+  }, 30_000);
 
   test("install writes and loads the plist; uninstall unloads and removes it", async () => {
     const agents = join(scratch, "agents");

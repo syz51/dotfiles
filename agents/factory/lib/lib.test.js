@@ -1,15 +1,16 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { projectName } from "../../tests/lib/cleanup.js";
 import { main } from "../cli.js";
 import { AGY_RUN, ClaudeCallError, judge, runTask } from "./claude.js";
+import { hostId, sanitizeHost } from "./host.js";
 import { fromLitellm, litellmFetchedAt, LITELLM_FILE, LITELLM_URL, MAX_AGE_MS, refreshLitellm } from "./litellm.js";
 import { normalizeUsage, priceSource, requestCost } from "./pricing.js";
 import { appendJsonl, readJsonl, readJson, stateDir, statePath, writeJsonAtomic } from "./state.js";
-import { loadAntigravitySessions } from "./antigravity.js";
+import { antigravityBrainRoots, antigravityTranscriptFiles, loadAntigravitySessions } from "./antigravity.js";
 import { Transcript, usage, writeProjects } from "./testing/transcripts.js";
 import * as transcripts from "./transcripts.js";
 import { isAgentBrief, isAutomation, isHostPrompt, loadSessions, loadSessionsParallel, parseSession, readRecords, sessionFiles } from "./transcripts.js";
@@ -825,6 +826,74 @@ describe("default binary", () => {
   test("is agy-run, which exists and is executable", () => {
     expect(AGY_RUN.endsWith("gemini/bin/agy-run")).toBe(true);
     expect(statSync(AGY_RUN).mode & 0o111).toBeGreaterThan(0);
+  });
+});
+
+describe("antigravity brain roots and deduplication", () => {
+  test("includes ~/.gemini/antigravity-cli/brain alongside T3 brain roots without duplicates and respects AGY_BRAIN_ROOT", () => {
+    const fakeHome = join(scratch, "home");
+    const t3BrainA = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "hash-a", "antigravity-acp", "brain");
+    const t3BrainB = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "hash-b", "antigravity-acp", "brain");
+    const acpBrain = join(fakeHome, ".gemini", "antigravity-cli", "brain");
+    mkdirSync(t3BrainA, { recursive: true });
+    mkdirSync(acpBrain, { recursive: true });
+    mkdirSync(join(fakeHome, ".t3", "userdata", "providers", "antigravity", "hash-b", "antigravity-acp"), { recursive: true });
+    // Symlinked duplicate pointing to the same physical brain dir as hash-a.
+    symlinkSync(t3BrainA, t3BrainB);
+
+    const roots = antigravityBrainRoots({ HOME: fakeHome });
+    expect(roots).toEqual([t3BrainA, acpBrain]);
+
+    // When AGY_BRAIN_ROOT is set, only that root is returned.
+    expect(antigravityBrainRoots({ HOME: fakeHome, AGY_BRAIN_ROOT: "/custom/brain" })).toEqual(["/custom/brain"]);
+
+    // When ~/.gemini/antigravity-cli/brain is absent, only existing T3 roots are returned.
+    rmSync(acpBrain, { recursive: true });
+    expect(antigravityBrainRoots({ HOME: fakeHome })).toEqual([t3BrainA]);
+  });
+
+  test("antigravityTranscriptFiles deduplicates across roots by conversation id (keeping newest mtime) and canonical path", () => {
+    const root1 = join(scratch, "root1");
+    const root2 = join(scratch, "root2");
+    const root1Link = join(scratch, "root1-link");
+    const writeTx = (root, id, text, mtimeSec) => {
+      const dir = join(root, id, ".system_generated", "logs");
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, "transcript.jsonl");
+      writeFileSync(file, JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:00:00Z", content: `<user_request>${text}</user_request>` }) + "\n");
+      utimesSync(file, mtimeSec, mtimeSec);
+      return file;
+    };
+    const oldShared = writeTx(root1, "conv-shared", "old copy", 1_700_000_000);
+    const newShared = writeTx(root2, "conv-shared", "new copy", 1_700_001_000);
+    const uniqueA = writeTx(root1, "conv-a", "only in root1", 1_700_000_500);
+    const uniqueB = writeTx(root2, "conv-b", "only in root2", 1_700_002_000);
+    // Symlinked directory pointing to conv-a under a different id name -> same canonical file path.
+    symlinkSync(join(root1, "conv-a"), join(root2, "conv-a-alias"));
+    symlinkSync(root1, root1Link);
+
+    const files = antigravityTranscriptFiles([root1, root2, root1Link, root1]);
+    expect(files.map((entry) => entry.id)).toEqual(["conv-b", "conv-shared", "conv-a"]);
+    expect(files.find((entry) => entry.id === "conv-shared").file).toBe(newShared);
+    expect(files.find((entry) => entry.id === "conv-shared").file).not.toBe(oldShared);
+    expect(files.find((entry) => entry.id === "conv-a").file).toBe(uniqueA);
+    expect(files.find((entry) => entry.id === "conv-b").file).toBe(uniqueB);
+
+    const sessions = loadAntigravitySessions({ roots: [root1, root2, root1Link] });
+    expect(sessions.map((s) => s.id).sort()).toEqual(["conv-a", "conv-b", "conv-shared"]);
+    expect(sessions.find((s) => s.id === "conv-shared").prompts[0].text).toBe("new copy");
+  });
+});
+
+describe("hostId", () => {
+  test("prefers explicit env, then board config device, then sanitized hostname", () => {
+    const boardHome = join(scratch, "board-home");
+    mkdirSync(boardHome, { recursive: true });
+    writeFileSync(join(boardHome, "config.toml"), 'server = "https://board"\ndevice = "Workstation-Pro"\n');
+    expect(hostId({ CLAUDE_FACTORY_HOST: "Custom_Host.local", BOARD_HOME: boardHome })).toBe("custom-host");
+    expect(hostId({ BOARD_HOME: boardHome })).toBe("workstation-pro");
+    expect(sanitizeHost("Dev-Laptop.local")).toBe("dev-laptop");
+    expect(sanitizeHost("   ")).toBe("local");
   });
 });
 

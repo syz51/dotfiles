@@ -39,20 +39,54 @@ export function boardCheckouts(env = process.env) {
 
 const CLAUDE_WORKTREE = /^\.claude\/worktrees\/[^/]+\/(.+)$/;
 const T3_WORKTREE = /\/\.t3\/worktrees\/([^/]+)\/[^/]+\/(.+)$/;
+const BOARD_WORKTREE = /\/agent-board\/worktrees\/([^/]+)\/[^/]+\/(.+)$/;
+const WORKTREE_PARTS = /^([^/]+)\/[^/]+\/(.+)$/;
 const inRepo = (rest) => CLAUDE_WORKTREE.exec(rest)?.[1] ?? rest;
+
+// The slug agent-board uses under $BOARD_HOME/worktrees/<repo-slug>/<run-id>/...
+// e.g. "github.com/syz51/dotfiles" -> "github.com-syz51-dotfiles".
+export const repoSlug = (repo) =>
+  String(repo ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+function boardWorktreeRoots(env = process.env) {
+  const base = env.BOARD_HOME ?? join(env.HOME || homedir(), ".local", "share", "agent-board");
+  const raw = join(base, "worktrees").replace(/\/+$/, "");
+  const resolved = realFile(join(base, "worktrees", "_")).slice(0, -2);
+  return raw === resolved ? [resolved] : [resolved, raw];
+}
 
 // The repository, its checkout root and the repository-relative path of an absolute
 // file path: in a checkout, in a Claude Code worktree inside one
-// (<root>/.claude/worktrees/<name>/), or in a T3 Code worktree
-// (~/.t3/worktrees/<checkout folder name>/<name>/), which may hold a Claude Code
+// (<root>/.claude/worktrees/<name>/), in a T3 Code worktree
+// (~/.t3/worktrees/<checkout folder name>/<name>/), or in an agent-board worktree
+// ($BOARD_HOME/worktrees/<repo-slug>/<run-id>/), any of which may hold a Claude Code
 // worktree. null for other files.
-export function locate(file, checkouts) {
+export function locate(file, checkouts, env = process.env) {
   for (const { repo, root } of checkouts) {
     if (file.startsWith(`${root}/`)) return { repo, root, path: inRepo(file.slice(root.length + 1)) };
   }
   const t3 = T3_WORKTREE.exec(file);
-  const checkout = t3 && checkouts.find(({ root }) => basename(root) === t3[1]);
-  return checkout ? { repo: checkout.repo, root: checkout.root, path: inRepo(t3[2]) } : null;
+  if (t3) {
+    const checkout = checkouts.find(({ root }) => basename(root) === t3[1]);
+    if (checkout) return { repo: checkout.repo, root: checkout.root, path: inRepo(t3[2]) };
+  }
+  let boardMatch = null;
+  for (const root of boardWorktreeRoots(env)) {
+    if (file.startsWith(`${root}/`)) {
+      boardMatch = WORKTREE_PARTS.exec(file.slice(root.length + 1));
+      if (boardMatch) break;
+    }
+  }
+  if (!boardMatch) boardMatch = BOARD_WORKTREE.exec(file);
+  if (boardMatch) {
+    const slug = boardMatch[1].toLowerCase();
+    const checkout = checkouts.find(({ repo }) => repoSlug(repo) === slug || repo.toLowerCase() === slug);
+    if (checkout) return { repo: checkout.repo, root: checkout.root, path: inRepo(boardMatch[2]) };
+  }
+  return null;
 }
 
 // A repository's name from its remote URL, as the board writes it: host/owner/name,

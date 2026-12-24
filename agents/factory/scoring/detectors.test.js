@@ -705,7 +705,7 @@ describe("review-skipped", () => {
     expect(repoName("/srv/git/app")).toBe("/srv/git/app");
   });
 
-  test("locate maps checkouts and both kinds of worktree, and nothing else", () => {
+  test("locate maps checkouts, T3 worktrees, and $BOARD_HOME/worktrees, and nothing else", () => {
     const app = { repo: "github.com/o/app", root: "/w/app" };
     const docs = { repo: "github.com/o/app-docs", root: "/w/app/docs" };
     expect(locate("/w/app/src/main.rs", checkouts)).toEqual({ ...app, path: "src/main.rs" });
@@ -713,8 +713,16 @@ describe("review-skipped", () => {
     expect(locate("/w/app/.claude/worktrees/x/src/main.rs", checkouts)).toEqual({ ...app, path: "src/main.rs" });
     expect(locate("/u/.t3/worktrees/docs/t3-1/index.md", checkouts)).toEqual({ ...docs, path: "index.md" });
     expect(locate("/u/.t3/worktrees/app/t3-1/.claude/worktrees/a/src/main.rs", checkouts)).toEqual({ ...app, path: "src/main.rs" });
+    // $BOARD_HOME/worktrees/<repo-slug>/<run-id>/... (default agent-board path and custom BOARD_HOME).
+    expect(locate("/u/.local/share/agent-board/worktrees/github.com-o-app/run-123/src/main.rs", checkouts)).toEqual({ ...app, path: "src/main.rs" });
+    expect(locate("/u/.local/share/agent-board/worktrees/github.com-o-app-docs/run-456/.claude/worktrees/sub/index.md", checkouts)).toEqual({ ...docs, path: "index.md" });
+    expect(locate("/custom/board-home/worktrees/github.com-o-app/run-789/src/lib.rs", checkouts, { BOARD_HOME: "/custom/board-home" })).toEqual({ ...app, path: "src/lib.rs" });
+    expect(locate("/u/.local/share/agent-board/worktrees/.build-cache/run-1/x", checkouts)).toBeNull();
+    expect(locate("/u/.local/share/agent-board/worktrees/github.com-o-unknown/run-1/x", checkouts)).toBeNull();
     expect(locate("/w/application/x", checkouts)).toBeNull();
     expect(locate("/u/.t3/worktrees/other/t3-1/x", checkouts)).toBeNull();
+    // review-skipped detector catches unreviewed pushes from $BOARD_HOME/worktrees/.
+    expect(detect([edit("/u/.local/share/agent-board/worktrees/github.com-o-app/run-123/hooks/pre.sh"), bash("git push")]).hits[0].files).toEqual(["o/app:hooks/pre.sh"]);
   });
 
   test("resolves symbolic links, and asks git which files it ignores", () => {

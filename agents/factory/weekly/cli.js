@@ -2,10 +2,12 @@
 // loop, the review of main, proposals) with a summary report, and the LaunchAgent that runs it every week on this Mac.
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
+import { hostId } from "../lib/host.js";
 import { agentStatus, installAgent, plistPath, plistText, toolPath, uninstallAgent } from "../lib/launchd.js";
+import { publishHostSnapshot, snapshotDest, syncRemoteSnapshots } from "../lib/snapshots.js";
 import { acquireLock, readJsonl, stateDir, statePath, writeJsonAtomic } from "../lib/state.js";
 const apiStateDir = (env = process.env) =>
   env.API_FIRST_STATE || join(env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "claude-api");
@@ -14,9 +16,11 @@ import { summaryLines as evolveLines } from "../evolve/cli.js";
 import { dotfilesSkills, skillCommits, weeklySkillLines, weeklySkillReport } from "../metrics/skills.js";
 import { summaryLines as reviewLines } from "../review/cli.js";
 import { detectorDimensions } from "../scoring/rubric.js";
+import { run as runScore } from "../scoring/score.js";
 
 // CLAUDE_FACTORY_WEEKLY_CLI replaces the factory CLI the steps run (tests use a fake).
-const cli = () => process.env.CLAUDE_FACTORY_WEEKLY_CLI || join(import.meta.dir, "..", "cli.js");
+export const DEFAULT_CLI = resolve(import.meta.dir, "..", "cli.js");
+const cli = () => process.env.CLAUDE_FACTORY_WEEKLY_CLI || DEFAULT_CLI;
 export const LABEL = "com.syz51.factory.weekly";
 const STEP_TIMEOUT = 45 * 60 * 1000;
 // Proposals run up to three sessions of 15 minutes, each followed by its tests (a cold
@@ -27,14 +31,24 @@ const PROPOSE_TIMEOUT = 150 * 60 * 1000;
 const REVIEW_TIMEOUT = 150 * 60 * 1000;
 const TIMEOUTS = { propose: PROPOSE_TIMEOUT, review: REVIEW_TIMEOUT };
 
-const USAGE = `Usage: bun ~/.config/agents/factory/cli.js weekly <run|install|uninstall|status> [options]
+const USAGE = `Usage: bun ~/.config/agents/factory/cli.js weekly <run|snapshot|install|uninstall|status> [options]
 
-  run        Run metrics, audit, scoring, the board review, the feedback loop report,
-             the review of main and proposals once and write a summary
+  run        Sync remote host snapshots, run metrics, audit, scoring, the board review,
+             the feedback loop report, the review of main and proposals once and write a summary
     --no-pr            Dry-run proposals (no push, no PR) and file no review findings
     --score-usd N      Total judge budget for scoring (default 4)
     --sample N         Sessions to judge (default 8)
+    --dest DEST        storagectl destination for host snapshots (default sai:factory/snapshots)
+    --no-sync          Skip pulling remote host snapshots before running
     --notify           Post a macOS notification when done
+  snapshot   Export a compact summary snapshot of this host's recent metrics and scores
+             (no raw transcripts) and upload it via storagectl
+    --days N           Window of session summaries in days (default 14)
+    --score-sample N   Local sessions to judge before exporting (default 0: detectors only)
+    --no-score         Skip running local scoring before exporting
+    --dest DEST        storagectl destination (default sai:factory/snapshots)
+    --no-upload        Write the local snapshot file only; do not run storagectl
+    --out PATH         Write snapshot to PATH instead of state/snapshots/<host>.json
   install    Write and load the LaunchAgent (Mondays 13:30 local time)
     --print            Print the plist instead of installing it
   uninstall  Unload and remove the LaunchAgent
@@ -66,8 +80,10 @@ const pct = (value) => (typeof value === "number" ? `${(value * 100).toFixed(1)}
 function highlights(name, output) {
   if (name === "metrics") {
     const c = output.current;
+    const hostEntries = Object.entries(c.hosts ?? {});
     return [
       `Sessions: ${c.sessions} (${c.origin?.agent?.sessions ?? 0} launched by an agent); cost ${usd(c.cost.totalUSD)}`,
+      ...(hostEntries.length ? [`Hosts: ${hostEntries.map(([host, row]) => `${host} (${row.sessions} sessions, ${usd(row.costUSD)})`).join(", ")}`] : []),
       `Merged PRs: ${c.prs.merged ?? "n/a"}; cost per merged PR ${usd(c.prs.costPerMergedUSD)} (its sessions), ${usd(c.prs.spendPerMergedUSD)} (all spend)`,
       `Correction rate (heuristic): ${pct(c.corrections.rate)}; tool error rate ${pct(c.toolErrors.main.rate)}; 429s ${c.apiErrors["429"] ?? 0}`,
     ];
@@ -124,6 +140,12 @@ export function billingSummary(path, since) {
 
 function renderSummary(run) {
   const lines = [`# Factory weekly run, ${run.startedAt.slice(0, 10)}`, "", `Started ${run.startedAt}, finished ${run.finishedAt}.`, ""];
+  if (run.sync && (run.sync.hosts.length || run.sync.scoresAdded || run.sync.errors.length)) {
+    lines.push("## Multi-host sync", "");
+    lines.push(`- Remote snapshots (${run.sync.dest}): ${run.sync.hosts.length ? run.sync.hosts.join(", ") : "none"} (${run.sync.downloaded.length} downloaded this run); merged ${run.sync.scoresAdded} new score records (${run.sync.scoresSkipped} already present).`);
+    for (const error of run.sync.errors) lines.push(`- Sync warning: ${error}`);
+    lines.push("");
+  }
   if (run.billingError) lines.push("## Billing (last 7 days)", "", `- Unavailable: ${run.billingError}`, "");
   else if (run.billing) {
     const { api, subscription, refused, lastFallback, lastRefusal } = run.billing;
@@ -169,7 +191,7 @@ async function notify(title, message) {
   }
 }
 
-export async function runWeekly({ pr = true, scoreUsd, sample, notifyDone = false, env = stepEnv() } = {}) {
+export async function runWeekly({ pr = true, scoreUsd, sample, dest, sync = true, notifyDone = false, env = stepEnv() } = {}) {
   const lock = statePath("weekly.lock");
   if (!acquireLock(lock)) {
     console.error("Another weekly run is in progress.");
@@ -177,6 +199,13 @@ export async function runWeekly({ pr = true, scoreUsd, sample, notifyDone = fals
   }
   try {
     const run = { startedAt: new Date().toISOString(), steps: [] };
+    if (sync && env.CLAUDE_FACTORY_SNAPSHOT_SYNC !== "off") {
+      try {
+        run.sync = await syncRemoteSnapshots({ dest: dest ?? snapshotDest(env), env: { ...process.env, ...env } });
+      } catch (error) {
+        run.sync = { ok: false, dest: dest ?? snapshotDest(env), downloaded: [], hosts: [], scoresAdded: 0, scoresSkipped: 0, errors: [error.message] };
+      }
+    }
     const parsedByStep = {};
     for (const spec of steps({ pr, scoreUsd, sample })) {
       const { step, parsed } = await runStep(spec, { ...env, CLAUDE_FACTORY_STATE: stateDir() });
@@ -217,13 +246,13 @@ export async function runWeekly({ pr = true, scoreUsd, sample, notifyDone = fals
 
 // The LaunchAgent: Mondays at 13:30.
 // launchd runs a missed calendar job once when the Mac wakes.
-export function plist({ bun = process.execPath, cli = join(homedir(), ".config", "agents", "factory", "cli.js"), path = process.env.PATH, home = homedir(), logs = stateDir() } = {}) {
+export function plist({ bun = process.execPath, cli = DEFAULT_CLI, path = process.env.PATH, home = homedir(), logs = stateDir() } = {}) {
   return plistText({ label: LABEL, args: [bun, cli, "weekly", "run", "--notify"], schedule: { weekday: 1, hour: 13, minute: 30 }, path, home, logs, logName: "weekly" });
 }
 
 async function install({ print }) {
-  // cargo only tests agent-board proposals; without it they fail their tests, the rest runs.
-  const text = plist({ path: await toolPath({ required: ["agy-run", "git", "gh", "uv"], optional: ["cargo"], purpose: "the weekly run" }) });
+  // cargo only tests agent-board proposals; storagectl syncs remote host snapshots.
+  const text = plist({ path: await toolPath({ required: ["agy-run", "git", "gh", "uv"], optional: ["cargo", "storagectl"], purpose: "the weekly run" }) });
   if (print) {
     console.log(text);
     return 0;
@@ -231,6 +260,16 @@ async function install({ print }) {
   const code = await installAgent(LABEL, text, { logs: stateDir() });
   if (!code) console.log(`Installed ${plistPath(LABEL)}; runs Mondays at 13:30. Remove with: weekly uninstall`);
   return code;
+}
+
+export async function runSnapshot({ days = 14, scoreSample = 0, runScoring = true, dest = snapshotDest(), upload = true, out } = {}) {
+  if (runScoring) {
+    const scoreCode = await runScore(["--days", String(days), "--sample", String(scoreSample)]);
+    if (scoreCode !== 0) console.error(`Local scoring exited ${scoreCode}; exporting available score records anyway.`);
+  }
+  const { file, target, snapshot } = await publishHostSnapshot({ host: hostId(), days, dest, upload, out });
+  console.log(`Snapshot for ${snapshot.host}: ${snapshot.sessions.length} sessions, ${snapshot.scores.length} scores -> ${file}${target ? ` (uploaded to ${target})` : ""}`);
+  return 0;
 }
 
 async function uninstall() {
@@ -260,6 +299,13 @@ export async function run(argv) {
         "no-pr": { type: "boolean", default: false },
         "score-usd": { type: "string", default: "4" },
         sample: { type: "string", default: "8" },
+        days: { type: "string", default: "14" },
+        "score-sample": { type: "string", default: "0" },
+        "no-score": { type: "boolean", default: false },
+        dest: { type: "string" },
+        "no-sync": { type: "boolean", default: false },
+        "no-upload": { type: "boolean", default: false },
+        out: { type: "string" },
         notify: { type: "boolean", default: false },
         print: { type: "boolean", default: false },
         help: { type: "boolean", default: false },
@@ -273,14 +319,21 @@ export async function run(argv) {
     console.log(USAGE);
     return values.help ? 0 : 2;
   }
-  for (const name of ["score-usd", "sample"])
+  for (const name of ["score-usd", "sample", "days"])
     if (!(Number(values[name]) > 0)) {
       console.error(`--${name} must be a positive number`);
       return 2;
     }
+  const scoreSample = Number(values["score-sample"]);
+  if (!Number.isInteger(scoreSample) || scoreSample < 0) {
+    console.error("--score-sample must be a non-negative integer");
+    return 2;
+  }
   switch (command) {
     case "run":
-      return runWeekly({ pr: !values["no-pr"], scoreUsd: values["score-usd"], sample: values.sample, notifyDone: values.notify });
+      return runWeekly({ pr: !values["no-pr"], scoreUsd: values["score-usd"], sample: values.sample, dest: values.dest, sync: !values["no-sync"], notifyDone: values.notify });
+    case "snapshot":
+      return runSnapshot({ days: Number(values.days), scoreSample, runScoring: !values["no-score"], dest: values.dest ?? snapshotDest(), upload: !values["no-upload"], out: values.out });
     case "install":
       return install({ print: values.print });
     case "uninstall":
