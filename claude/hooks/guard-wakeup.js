@@ -141,10 +141,19 @@ function unwrapMcpTool(name, args) {
     resolvedArgs = parseObjectArg(rawArgs);
   }
 
-  if (resolvedName === "mcp_t3-code_tool_call" || resolvedName === "mcp__t3-code__tool_call") {
+  if (
+    resolvedName === "mcp_t3-code_tool_call"
+    || resolvedName === "mcp__t3-code__tool_call"
+    || resolvedName === "tool_call"
+  ) {
     const rawProxied = unquoteArg(resolvedArgs?.name);
     const proxied = typeof rawProxied === "string" ? rawProxied.trim() : "";
-    if (proxied) {
+    const isKnownDirectProxy =
+      resolvedName !== "tool_call"
+      || T3_DIRECT_TOOL_BASE_NAMES.has(proxied)
+      || proxied.startsWith("mcp_t3-code_")
+      || proxied.startsWith("mcp__t3-code__");
+    if (proxied && isKnownDirectProxy) {
       const prefix = resolvedName.startsWith("mcp__") ? "mcp__t3-code__" : "mcp_t3-code_";
       resolvedName =
         proxied.startsWith("mcp_t3-code_") || proxied.startsWith("mcp__t3-code__")
@@ -208,18 +217,26 @@ const SHELL_ZERO_EXIT_PREFIX_RE = /^(?:Command exited with code 0\.?|Exit code 0
 const TASK_ID_JSON_RE = /"taskId"\s*:\s*"((?:[^"\\]|\\.)*)"/;
 const JSON_ERROR_FIELD_RE = /(?:"isError"\s*:\s*true\b|"error"\s*:\s*(?!null\b|false\b|""\s*(?:[,}\r\n]|$)))/;
 const ACP_MCP_RUNNERS = new Set(["acp-mcp-call", "node", "bun", "electron"]);
-const T3_WAKEUP_TOOLS = new Set([
-  "mcp_t3-code_schedule_task",
-  "mcp__t3-code__schedule_task",
-  "mcp_t3-code_watch_pull_request",
-  "mcp__t3-code__watch_pull_request",
-  "mcp_t3-code_unwatch_pull_request",
-  "mcp__t3-code__unwatch_pull_request",
-  "mcp_t3-code_delegate_task",
-  "mcp__t3-code__delegate_task",
-  "mcp_t3-code_t3_thread_send",
-  "mcp__t3-code__t3_thread_send",
+const T3_DIRECT_TOOL_BASE_NAMES = new Set([
+  "schedule_task",
+  "watch_pull_request",
+  "unwatch_pull_request",
+  "delegate_task",
+  "task_status",
+  "task_cancel",
+  "t3_thread_send",
 ]);
+
+function t3ToolBaseName(name) {
+  if (typeof name !== "string" || !name) return "";
+  if (name.startsWith("mcp_t3-code_")) return name.slice("mcp_t3-code_".length);
+  if (name.startsWith("mcp__t3-code__")) return name.slice("mcp__t3-code__".length);
+  return T3_DIRECT_TOOL_BASE_NAMES.has(name) ? name : "";
+}
+
+function isT3WakeupTool(name) {
+  return T3_DIRECT_TOOL_BASE_NAMES.has(t3ToolBaseName(name));
+}
 
 function isPlainObject(val) {
   return Boolean(val) && typeof val === "object" && !Array.isArray(val);
@@ -246,7 +263,20 @@ function tryParseJsonObject(text) {
   }
 }
 
-const TERMINAL_DELEGATE_STATUSES = new Set(["completed", "done", "failed", "cancelled", "canceled", "error"]);
+const ACTIVE_DELEGATE_STATUSES = new Set(["running", "queued", "starting", "waiting"]);
+const TERMINAL_DELEGATE_STATUSES = new Set([
+  "completed",
+  "done",
+  "failed",
+  "cancelled",
+  "canceled",
+  "interrupted",
+  "error",
+]);
+const ACTIVE_DELEGATE_WORK_STATES = new Set(["working", "waiting_for_children"]);
+const TERMINAL_DELEGATE_WORK_STATES = new Set(["result_available"]);
+const T3_THREAD_LINK_RE = /\bt3(?:-thread)?:\/\/[^\s<>()]+/i;
+const FALLBACK_DELEGATE_KEY_RE = /^delegate-\d+$/;
 
 function scanLineJsonObjects(line, objects) {
   let i = 0;
@@ -487,14 +517,47 @@ export function extractAcpMcpCalls(command) {
   return calls;
 }
 
-function hasNonEmptyTaskId(body, payload = null) {
-  if (isPlainObject(payload)) {
-    if (payload.isError === true || payload.error) return false;
-    return typeof payload.taskId === "string" && payload.taskId.trim().length > 0;
+function normalizeNonEmptyString(val) {
+  if (typeof val !== "string") return "";
+  return val.trim();
+}
+
+function safeDecodeUriComponent(val) {
+  if (typeof val !== "string" || !val) return "";
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
   }
-  if (typeof body !== "string" || !body) return false;
+}
+
+function threadIdFromLink(link) {
+  if (typeof link !== "string" || !link) return "";
+  const match = T3_THREAD_LINK_RE.exec(link);
+  if (!match) return "";
+  const uri = match[0].replace(/[?#].*$/, "").replace(/\/+$/, "");
+  const lastSlash = uri.lastIndexOf("/");
+  if (lastSlash === -1) return "";
+  return uri.slice(lastSlash + 1).trim();
+}
+
+function unescapeJsonStringCapture(raw) {
+  try {
+    const value = JSON.parse(`"${raw}"`);
+    return typeof value === "string" ? value.trim() : "";
+  } catch {
+    return raw.trim();
+  }
+}
+
+function extractTaskId(body, payload = null) {
+  if (isPlainObject(payload)) {
+    if (payload.isError === true || payload.error) return "";
+    return typeof payload.taskId === "string" ? payload.taskId.trim() : "";
+  }
+  if (typeof body !== "string" || !body) return "";
   const stripped = body.replace(AGY_METADATA_HEADER_RE, "").trim();
-  if (!stripped) return false;
+  if (!stripped) return "";
 
   let parsed = tryParseJsonObject(stripped);
   if (!parsed) {
@@ -506,75 +569,168 @@ function hasNonEmptyTaskId(body, payload = null) {
   }
   if (parsed) {
     const unwrapped = unwrapMcpResultObject(parsed);
-    if (unwrapped.isError) return false;
+    if (unwrapped.isError) return "";
     if (unwrapped.payload) {
-      return typeof unwrapped.payload.taskId === "string" && unwrapped.payload.taskId.trim().length > 0;
+      return typeof unwrapped.payload.taskId === "string" ? unwrapped.payload.taskId.trim() : "";
     }
     if (unwrapped.text) {
-      if (JSON_ERROR_FIELD_RE.test(unwrapped.text)) return false;
+      if (JSON_ERROR_FIELD_RE.test(unwrapped.text)) return "";
       const m = TASK_ID_JSON_RE.exec(unwrapped.text);
-      if (!m) return false;
-      try {
-        const value = JSON.parse(`"${m[1]}"`);
-        return typeof value === "string" && value.trim().length > 0;
-      } catch {
-        return m[1].trim().length > 0;
-      }
+      return m ? unescapeJsonStringCapture(m[1]) : "";
     }
-    return false;
+    return "";
   }
 
   const objs = extractJsonObjects(stripped);
   if (objs.length > 0) {
-    return objs.some((obj) => {
-      const unwrapped = unwrapMcpResultObject(obj);
-      return !unwrapped.isError && unwrapped.payload && typeof unwrapped.payload.taskId === "string" && unwrapped.payload.taskId.trim().length > 0;
-    });
+    for (let i = objs.length - 1; i >= 0; i -= 1) {
+      const unwrapped = unwrapMcpResultObject(objs[i]);
+      if (!unwrapped.isError && unwrapped.payload && typeof unwrapped.payload.taskId === "string") {
+        const id = unwrapped.payload.taskId.trim();
+        if (id) return id;
+      }
+    }
+    return "";
   }
 
-  if (JSON_ERROR_FIELD_RE.test(stripped)) return false;
+  if (JSON_ERROR_FIELD_RE.test(stripped)) return "";
   const match = TASK_ID_JSON_RE.exec(stripped);
-  if (!match) return false;
-  try {
-    const value = JSON.parse(`"${match[1]}"`);
-    return typeof value === "string" && value.trim().length > 0;
-  } catch {
-    return match[1].trim().length > 0;
+  return match ? unescapeJsonStringCapture(match[1]) : "";
+}
+
+function extractJsonStringField(payload, text, fieldName) {
+  if (isPlainObject(payload)) {
+    return typeof payload[fieldName] === "string" ? payload[fieldName].trim() : "";
+  }
+  if (typeof text !== "string" || !text || JSON_ERROR_FIELD_RE.test(text)) return "";
+  const objs = extractJsonObjects(text);
+  for (let i = objs.length - 1; i >= 0; i -= 1) {
+    const unwrapped = unwrapMcpResultObject(objs[i]);
+    if (!unwrapped.isError && unwrapped.payload && typeof unwrapped.payload[fieldName] === "string") {
+      const value = unwrapped.payload[fieldName].trim();
+      if (value) return value;
+    }
+  }
+  const re = new RegExp(`"${fieldName}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`);
+  const match = re.exec(text);
+  return match ? unescapeJsonStringCapture(match[1]) : "";
+}
+
+function extractChildThreadId(text, payload = null, args = null) {
+  if (isPlainObject(payload)) {
+    const direct = normalizeNonEmptyString(payload.childThreadId)
+      || normalizeNonEmptyString(payload.remoteChild?.threadId)
+      || normalizeNonEmptyString(payload.threadId);
+    if (direct) return threadIdFromLink(direct) || direct;
+    const fromLink = threadIdFromLink(payload.link);
+    if (fromLink) return fromLink;
+  } else if (typeof text === "string" && text && !JSON_ERROR_FIELD_RE.test(text)) {
+    const direct = extractJsonStringField(null, text, "childThreadId")
+      || extractJsonStringField(null, text, "threadId");
+    if (direct) return threadIdFromLink(direct) || direct;
+    const fromLink = threadIdFromLink(text);
+    if (fromLink) return fromLink;
+  }
+  const argThread = normalizeNonEmptyString(unquoteArg(args?.threadId));
+  if (argThread) return threadIdFromLink(argThread) || argThread;
+  return "";
+}
+
+function isTerminalDelegateState(status, workState) {
+  if (TERMINAL_DELEGATE_WORK_STATES.has(workState)) return true;
+  if (TERMINAL_DELEGATE_STATUSES.has(status)) {
+    return !(status === "completed" && workState === "waiting_for_children");
+  }
+  return false;
+}
+
+function addActiveDelegate(state, taskId, childThreadId = "") {
+  if (!taskId) return;
+  state.activeDelegates.add(taskId);
+  if (childThreadId) {
+    state.delegateThreads.set(taskId, childThreadId);
   }
 }
 
+function removeActiveDelegate(state, taskId, childThreadId = "") {
+  if (taskId) {
+    const removed = state.activeDelegates.delete(taskId);
+    state.delegateThreads.delete(taskId);
+    if (removed) return true;
+  }
+  if (childThreadId) {
+    const targetDecoded = safeDecodeUriComponent(childThreadId);
+    let removedAny = false;
+    for (const id of [...state.activeDelegates]) {
+      const mapped = state.delegateThreads.get(id);
+      if (mapped && (mapped === childThreadId || safeDecodeUriComponent(mapped) === targetDecoded)) {
+        state.activeDelegates.delete(id);
+        state.delegateThreads.delete(id);
+        removedAny = true;
+      }
+    }
+    if (removedAny) return true;
+  }
+  return false;
+}
+
 function applyT3WakeupTool(name, args, body, state, parsedResult = null, { stdinOpaque = false } = {}) {
-  if (!T3_WAKEUP_TOOLS.has(name)) return false;
+  const baseName = t3ToolBaseName(name);
+  if (!baseName) return false;
   const resolved = parsedResult ?? parseToolResultBody(body);
   if (resolved?.isError) return true;
   const payload = resolved?.payload ?? null;
   const text = resolved ? resolved.text : body;
   if (!resolved && JSON_ERROR_FIELD_RE.test(text)) return true;
 
-  if (name === "mcp_t3-code_schedule_task" || name === "mcp__t3-code__schedule_task") {
+  if (baseName === "schedule_task") {
     const enabled = unquoteArg(args?.enabled);
     if (enabled !== false && enabled !== "false" && payload?.enabled !== false) {
       state.currentTurnHasTimer = true;
     }
-  } else if (name === "mcp_t3-code_watch_pull_request" || name === "mcp__t3-code__watch_pull_request") {
+  } else if (baseName === "watch_pull_request") {
     if (payload?.watching !== false && !/"watching"\s*:\s*false/.test(text)) {
       addPrWatchKey(state.activePrWatches, prKeyFromWatchOutput(text, args, payload));
     }
-  } else if (name === "mcp_t3-code_unwatch_pull_request" || name === "mcp__t3-code__unwatch_pull_request") {
+  } else if (baseName === "unwatch_pull_request") {
     const key = prKeyFromWatchOutput(text, args, payload);
     if (key === "*") {
       if (!stdinOpaque || state.activePrWatches.size === 1) state.activePrWatches.clear();
     } else {
       removePrWatchKey(state.activePrWatches, key);
     }
-  } else if (name === "mcp_t3-code_delegate_task" || name === "mcp__t3-code__delegate_task") {
+  } else if (baseName === "delegate_task") {
     const mode = unquoteArg(args?.mode ?? payload?.mode ?? "async");
-    const status = typeof payload?.status === "string" ? payload.status.toLowerCase() : "";
-    if (mode !== "wait" && !TERMINAL_DELEGATE_STATUSES.has(status)) {
-      state.currentTurnHasAsync = true;
+    const status = extractJsonStringField(payload, text, "status").toLowerCase();
+    const workState = extractJsonStringField(payload, text, "workState").toLowerCase();
+    if (mode !== "wait" && !isTerminalDelegateState(status, workState)) {
+      const taskId = extractTaskId(text, payload) || `delegate-${++state.delegateFallbackSeq}`;
+      addActiveDelegate(state, taskId, extractChildThreadId(text, payload, args));
     }
-  } else if (name === "mcp_t3-code_t3_thread_send" || name === "mcp__t3-code__t3_thread_send") {
-    if (hasNonEmptyTaskId(text, payload)) state.currentTurnHasAsync = true;
+  } else if (baseName === "task_status") {
+    const taskId = extractTaskId(text, payload) || normalizeNonEmptyString(unquoteArg(args?.taskId));
+    const childThreadId = extractChildThreadId(text, payload, args);
+    const status = extractJsonStringField(payload, text, "status").toLowerCase();
+    const workState = extractJsonStringField(payload, text, "workState").toLowerCase();
+    if (taskId) {
+      if (isTerminalDelegateState(status, workState)) {
+        removeActiveDelegate(state, taskId, childThreadId);
+      } else if (ACTIVE_DELEGATE_STATUSES.has(status) || ACTIVE_DELEGATE_WORK_STATES.has(workState)) {
+        addActiveDelegate(state, taskId, childThreadId);
+      }
+    }
+  } else if (baseName === "task_cancel") {
+    const taskId = extractTaskId(text, payload) || normalizeNonEmptyString(unquoteArg(args?.taskId));
+    if (taskId) {
+      removeActiveDelegate(state, taskId);
+    }
+  } else if (baseName === "t3_thread_send") {
+    const taskId = extractTaskId(text, payload);
+    const status = extractJsonStringField(payload, text, "status").toLowerCase();
+    const workState = extractJsonStringField(payload, text, "workState").toLowerCase();
+    if (taskId && !isTerminalDelegateState(status, workState)) {
+      addActiveDelegate(state, taskId, extractChildThreadId(text, payload, args));
+    }
   }
   return true;
 }
@@ -583,22 +739,20 @@ function selectSingleCallObject(callName, rawObjects, envelopes) {
   if (envelopes.length === 1) return envelopes[0];
   if (envelopes.length > 1) return envelopes.at(-1);
   if (rawObjects.length === 1) return rawObjects[0];
-  if (
-    callName === "mcp_t3-code_watch_pull_request"
-    || callName === "mcp__t3-code__watch_pull_request"
-    || callName === "mcp_t3-code_unwatch_pull_request"
-    || callName === "mcp__t3-code__unwatch_pull_request"
-  ) {
+  const baseName = t3ToolBaseName(callName);
+  if (baseName === "watch_pull_request" || baseName === "unwatch_pull_request") {
     return rawObjects.findLast((obj) => Object.hasOwn(obj, "watching")) ?? null;
   }
-  if (callName === "mcp_t3-code_t3_thread_send" || callName === "mcp__t3-code__t3_thread_send") {
+  if (baseName === "t3_thread_send") {
     return rawObjects.findLast((obj) => Object.hasOwn(obj, "taskId") || Object.hasOwn(obj, "threadId")) ?? null;
   }
-  if (callName === "mcp_t3-code_schedule_task" || callName === "mcp__t3-code__schedule_task") {
+  if (baseName === "schedule_task") {
     return rawObjects.findLast((obj) => Object.hasOwn(obj, "enabled") || Object.hasOwn(obj, "schedule")) ?? null;
   }
-  if (callName === "mcp_t3-code_delegate_task" || callName === "mcp__t3-code__delegate_task") {
-    return rawObjects.findLast((obj) => Object.hasOwn(obj, "taskId") || Object.hasOwn(obj, "threadId") || Object.hasOwn(obj, "status")) ?? null;
+  if (baseName === "delegate_task" || baseName === "task_status" || baseName === "task_cancel") {
+    return rawObjects.findLast(
+      (obj) => Object.hasOwn(obj, "taskId") || Object.hasOwn(obj, "threadId") || Object.hasOwn(obj, "status") || Object.hasOwn(obj, "workState"),
+    ) ?? null;
   }
   return null;
 }
@@ -606,7 +760,7 @@ function selectSingleCallObject(callName, rawObjects, envelopes) {
 function applyAcpMcpCalls(command, rawBody, state) {
   const calls = extractAcpMcpCalls(command);
   if (calls.length === 0) return;
-  if (!calls.some((c) => T3_WAKEUP_TOOLS.has(c.name))) return;
+  if (!calls.some((c) => isT3WakeupTool(c.name))) return;
 
   const { ok, output } = extractShellCommandOutput(rawBody);
   if (!ok) return;
@@ -632,7 +786,7 @@ function applyAcpMcpCalls(command, rawBody, state) {
 
   for (let i = 0; i < calls.length; i += 1) {
     const call = calls[i];
-    if (!T3_WAKEUP_TOOLS.has(call.name)) continue;
+    if (!isT3WakeupTool(call.name)) continue;
     const result = paired[i];
     applyT3WakeupTool(call.name, call.args, result.text, state, result, { stdinOpaque: Boolean(call.stdinOpaque) });
   }
@@ -1105,6 +1259,199 @@ function reconcilePrWatchPrompt(activePrWatches, rawText) {
   }
 }
 
+const DELEGATE_MAILBOX_SINGLE_RE =
+  /^Delegated task\s+turn ended\.\s*Read the result with task_status\s+(\{[^\n]+\})\s*$/i;
+const DELEGATE_MAILBOX_MULTI_RE =
+  /^Delegated tasks\s+turns ended\.\s*Call task_status once per taskId in\s+(\[[^\n]+\])\s*$/i;
+const DELEGATE_TASKS_LIST_ENDED_RE =
+  /^Delegated tasks\s+(.+?)\s+turns ended\.?(?:\s*$|\s+Call task_status\b)/i;
+const DELEGATE_ID_TURN_ENDED_RE =
+  /^Delegated task\s+([^\s"[\]]+)\s+turn ended(?:\.\s*Use task_status with taskId\s+([^\s,;]+?)\s+to read the result\.?|\.?)\s*$/i;
+const DELEGATE_BRACKET_OUTCOME_RE =
+  /\s\[(turn ended|completed|failed|cancelled|canceled|interrupted)\](?=\s|:|\.|$)/gi;
+const DELEGATE_BRACKET_AFTER_RE =
+  /^(?:in child thread\s+([^\s()]+?)(?=\s|\(|[:.]\s*$|\.\s*Use\b|$)\s*)?(?:\((?!\u2026|\.\.\.)[^)\n]*\)\s*)*(?:\((?:\u2026|\.\.\.)([^)\s]+)\)\s*)?(?::\s*$|\.\s*Use task_status with taskId\s+([^\s,;]+?)\s+to read the result\.?\s*$|\.?$)/i;
+const DELEGATE_STOPPED_NOTE_HEADER_RE =
+  /^Note:\s+Stop on this thread also stopped these delegated tasks before they finished\b/i;
+const DELEGATE_STOPPED_NOTE_ITEM_RE = /^-\s+.*\(task\s+([^\s)]+)\)\s*$/i;
+const DELEGATE_STOPPED_NOTE_MORE_RE = /^-\s+and\s+\d+\s+more\s*$/i;
+
+function removeDelegateByMatch(state, { taskId = "", childThreadId = "", suffix = "" }) {
+  const { activeDelegates, delegateThreads } = state;
+  if (activeDelegates.size === 0) return;
+
+  if (taskId) {
+    if (activeDelegates.delete(taskId)) {
+      delegateThreads.delete(taskId);
+      return;
+    }
+  }
+
+  if (childThreadId) {
+    const targetDecoded = safeDecodeUriComponent(childThreadId);
+    const matchingByThread = [];
+    for (const id of activeDelegates) {
+      const mapped = delegateThreads.get(id);
+      if (mapped && (mapped === childThreadId || safeDecodeUriComponent(mapped) === targetDecoded)) {
+        matchingByThread.push(id);
+      }
+    }
+    if (matchingByThread.length > 0) {
+      const narrowed = suffix
+        ? matchingByThread.filter((id) => id.endsWith(suffix))
+        : [];
+      const toRemove = narrowed.length > 0 ? narrowed : matchingByThread;
+      for (const id of toRemove) {
+        activeDelegates.delete(id);
+        delegateThreads.delete(id);
+      }
+      return;
+    }
+  }
+
+  if (suffix) {
+    const matchingBySuffix = [...activeDelegates].filter((id) => id.endsWith(suffix));
+    if (matchingBySuffix.length === 1) {
+      activeDelegates.delete(matchingBySuffix[0]);
+      delegateThreads.delete(matchingBySuffix[0]);
+      return;
+    }
+  }
+
+  // If the only active delegate was recorded with a fallback key (because delegate_task omitted taskId),
+  // a concrete terminal notice clears it.
+  if (activeDelegates.size === 1) {
+    const [only] = activeDelegates;
+    if (FALLBACK_DELEGATE_KEY_RE.test(only)) {
+      activeDelegates.delete(only);
+      delegateThreads.delete(only);
+    }
+  }
+}
+
+function reconcileDelegatePrompt(state, rawText) {
+  if (state.activeDelegates.size === 0) return;
+  const body = extractUserPromptBody(rawText);
+  if (!body || T3_DELEGATED_PREFIX_RE.test(body)) return;
+
+  let fenced = false;
+  let inStoppedTasksNote = false;
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    const trimmed = line.trimStart();
+    if (/^(```|~~~)/.test(trimmed)) {
+      fenced = !fenced;
+      inStoppedTasksNote = false;
+      continue;
+    }
+    if (fenced || !trimmed || trimmed.startsWith(">")) {
+      if (!trimmed) inStoppedTasksNote = false;
+      continue;
+    }
+
+    if (inStoppedTasksNote) {
+      if (DELEGATE_STOPPED_NOTE_MORE_RE.test(line)) {
+        state.activeDelegates.clear();
+        state.delegateThreads.clear();
+        inStoppedTasksNote = false;
+        continue;
+      }
+      const itemMatch = DELEGATE_STOPPED_NOTE_ITEM_RE.exec(line);
+      if (itemMatch) {
+        removeDelegateByMatch(state, { taskId: itemMatch[1].trim() });
+        continue;
+      }
+      if (line.startsWith("- ")) continue;
+      inStoppedTasksNote = false;
+    }
+
+    if (DELEGATE_STOPPED_NOTE_HEADER_RE.test(line)) {
+      inStoppedTasksNote = true;
+      continue;
+    }
+
+    const singleMailbox = DELEGATE_MAILBOX_SINGLE_RE.exec(line);
+    if (singleMailbox) {
+      const parsed = tryParseJsonObject(singleMailbox[1]);
+      const taskId = normalizeNonEmptyString(parsed?.taskId);
+      if (taskId) removeDelegateByMatch(state, { taskId });
+      continue;
+    }
+
+    const multiMailbox = DELEGATE_MAILBOX_MULTI_RE.exec(line);
+    if (multiMailbox) {
+      try {
+        const ids = JSON.parse(multiMailbox[1]);
+        if (Array.isArray(ids)) {
+          for (const rawId of ids) {
+            const taskId = normalizeNonEmptyString(rawId);
+            if (taskId) removeDelegateByMatch(state, { taskId });
+          }
+        }
+      } catch {
+        // Ignore malformed array
+      }
+      continue;
+    }
+
+    const listEnded = DELEGATE_TASKS_LIST_ENDED_RE.exec(line);
+    if (listEnded) {
+      const rawIds = listEnded[1].trim();
+      let ids = [];
+      if (rawIds.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(rawIds);
+          if (Array.isArray(parsed)) ids = parsed;
+        } catch {
+          ids = [];
+        }
+      } else {
+        ids = rawIds
+          .split(/[\s,]+/)
+          .map((token) => token.trim())
+          .filter((token) => token && token.toLowerCase() !== "and");
+      }
+      for (const rawId of ids) {
+        const taskId = normalizeNonEmptyString(rawId);
+        if (taskId) removeDelegateByMatch(state, { taskId });
+      }
+      continue;
+    }
+
+    const idEnded = DELEGATE_ID_TURN_ENDED_RE.exec(line);
+    if (idEnded) {
+      const taskId = (idEnded[2] || idEnded[1] || "").trim();
+      if (taskId) removeDelegateByMatch(state, { taskId });
+      continue;
+    }
+
+    if (/^Delegated task\s+/i.test(line)) {
+      const matches = [...line.matchAll(DELEGATE_BRACKET_OUTCOME_RE)];
+      for (let i = matches.length - 1; i >= 0; i -= 1) {
+        const outcomeMatch = matches[i];
+        const after = line.slice(outcomeMatch.index + outcomeMatch[0].length).trim();
+        const afterMatch = DELEGATE_BRACKET_AFTER_RE.exec(after);
+        if (!afterMatch) continue;
+        const before = line.slice("Delegated task".length, outcomeMatch.index).trim();
+        let leadingTaskId = "";
+        if (before && !before.startsWith('"')) {
+          const tokenMatch = /^([^\s"]+)/.exec(before);
+          if (tokenMatch) leadingTaskId = tokenMatch[1].trim();
+        }
+        const childThreadId = (afterMatch[1] ?? "").trim();
+        const suffix = (afterMatch[2] ?? "").trim();
+        const pointerTaskId = (afterMatch[3] ?? "").trim();
+        removeDelegateByMatch(state, {
+          taskId: pointerTaskId || leadingTaskId,
+          childThreadId,
+          suffix,
+        });
+        break;
+      }
+    }
+  }
+}
+
 /**
  * Scans a Claude Code or Antigravity JSONL transcript and summarizes currently active
  * wakeup mechanisms at the end of the transcript.
@@ -1129,12 +1476,17 @@ export function activeWakeups(transcriptPath) {
   const activeSubagents = new Set(); // Antigravity subagent conversationIds currently running
   const knownSubagents = new Set(); // Antigravity live direct subagent conversationIds (survive replies until killed)
   const activePrWatches = new Set(); // Canonical PR watch keys across turns
+  const activeDelegates = new Set(); // Active T3 delegate_task / follow-up taskIds across turns
+  const delegateThreads = new Map(); // taskId -> childThreadId for thread-based completion matching
 
   // Per-turn flags are reserved strictly for mechanisms without persistent IDs/sets:
   // - currentTurnHasTimer: ScheduleWakeup, Monitor, schedule_task, Claude background Bash
-  // - currentTurnHasAsync: delegate_task, t3_thread_send (with taskId), run_workflow, Claude background Agent
+  // - currentTurnHasAsync: run_workflow, Claude background Agent
   const wakeState = {
     activePrWatches,
+    activeDelegates,
+    delegateThreads,
+    delegateFallbackSeq: 0,
     currentTurnHasTimer: false,
     currentTurnHasAsync: false,
   };
@@ -1158,7 +1510,9 @@ export function activeWakeups(transcriptPath) {
       wakeState.currentTurnHasTimer = false;
       wakeState.currentTurnHasAsync = false;
       pendingAgyCalls = [];
-      reconcilePrWatchPrompt(activePrWatches, typeof rec.content === "string" ? rec.content : "");
+      const userBody = typeof rec.content === "string" ? rec.content : "";
+      reconcilePrWatchPrompt(activePrWatches, userBody);
+      reconcileDelegatePrompt(wakeState, userBody);
       continue;
     }
 
@@ -1354,6 +1708,7 @@ export function activeWakeups(transcriptPath) {
       wakeState.currentTurnHasAsync = false;
       pendingClaudeCalls.clear();
       reconcilePrWatchPrompt(activePrWatches, textBody);
+      reconcileDelegatePrompt(wakeState, textBody);
       continue;
     }
 
@@ -1372,7 +1727,12 @@ export function activeWakeups(transcriptPath) {
   }
 
   const hasTimer = activeTimers.size > 0 || activeBgTasks.size > 0 || wakeState.currentTurnHasTimer;
-  const hasAsync = hasTimer || activePrWatches.size > 0 || activeSubagents.size > 0 || wakeState.currentTurnHasAsync;
+  const hasAsync =
+    hasTimer
+    || activePrWatches.size > 0
+    || activeSubagents.size > 0
+    || activeDelegates.size > 0
+    || wakeState.currentTurnHasAsync;
   return { hasTimer, hasAsync, readable: true };
 }
 
