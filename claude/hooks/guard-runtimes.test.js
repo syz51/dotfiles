@@ -705,3 +705,53 @@ test("benign xargs forms stay allowed (dotfiles-338)", () => {
     expect(verdict(command)).toBeUndefined();
   }
 });
+
+describe("heredocs inside $(...) substitutions (dotfiles-958)", () => {
+  test.each([
+    [
+      "apostrophes, parens, and backticked pnpm in <<'EOF'",
+      `gh pr create --body "$(cat <<'EOF'\nKept fork's bun.lock (dropped upstream's lockfile)\nRemoved \`pnpm\` and \`pnpm-lock.yaml\`\nEOF\n)"`,
+    ],
+    [
+      "numbered list 1) and backticked pnpm in <<'EOF'",
+      `gh pr create --body "$(cat <<'EOF'\n1) Conflict in pnpm-lock.yaml\n2) Removed \`pnpm\`\nEOF\n)"`,
+    ],
+    [
+      "backticked python/pytest prose in board add --body heredoc",
+      `board add --body "$(cat <<'EOF'\n1) Guard's note (checks \`python -m\` and \`pytest\`)\nEOF\n)"`,
+    ],
+    [
+      'double-quoted <<"EOF" delimiter',
+      `gh pr create --body "$(cat <<"EOF"\nKept fork's "note" (1) \`pnpm\`\nEOF\n)"`,
+    ],
+    [
+      "backslash-escaped <<\\EOF delimiter",
+      `gh pr create --body "$(cat <<\\EOF\n1) fork's \`pnpm\` and \`pytest\`\nEOF\n)"`,
+    ],
+    [
+      "tab-stripping <<-'EOF' delimiter",
+      `gh pr create --body "$(cat <<-'EOF'\n\t1) fork's \`pnpm\`\n\tEOF\n)"`,
+    ],
+    [
+      "multiple heredocs on one line",
+      `echo "$(cmd <<'A' <<-'B'\n1) fork's \`pnpm\`\nA\n\t2) other's \`pytest\`\n\tB\n)"`,
+    ],
+  ])("allows %s", (_label, command) => {
+    expect(verdict(command)).toBeUndefined();
+  });
+
+  test.each([
+    ["odd apostrophe in <<'EOF' before trailing pnpm", `echo "$(cat <<'EOF'\nfork's note\nEOF\n)"; pnpm install`],
+    ["odd quote in <<-'EOF' before trailing pnpm", `echo "$(cat <<-'EOF'\n\tfork's note\n\tEOF\n)"; pnpm install`],
+    ["# <<EOF comment cannot swallow trailing pnpm", `echo "$(# <<EOF\necho hi)"; pnpm install`],
+    ["inline # <<EOF comment cannot swallow trailing pnpm", `echo "$(echo hi # <<EOF\n)"; pnpm install`],
+    ["single-quoted '<<EOF' cannot swallow trailing pnpm", `echo "$(echo '<<EOF'\n)"; pnpm install`],
+    ['double-quoted "<<EOF" cannot swallow trailing pnpm', `echo "$(echo "<<EOF"\n)"; pnpm install`],
+    ["<<< here-string cannot swallow trailing pnpm", `echo "$(cat <<< 'EOF'\n)"; pnpm install`],
+    ["arithmetic << cannot swallow trailing pnpm", `echo "$(a=$((1 << 2))\npnpm install)"`],
+    ["unquoted <<EOF inside $(...) still expands $(pnpm)", `echo "$(cat <<EOF\nfork's note )\n$(pnpm install)\nEOF\n)"`],
+    ["unquoted <<EOF inside $(...) still expands backticks", `echo "$(cat <<EOF\n\`python3 x.py\`\nEOF\n)"`],
+  ])("blocks %s", (_label, command) => {
+    expect(verdict(command)).toBeDefined();
+  });
+});

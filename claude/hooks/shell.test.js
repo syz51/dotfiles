@@ -766,3 +766,63 @@ test("visit collects leading assignments, unwraps no-session-env, and calls onAs
   expect(seen).toEqual([["claude -p hi", []]]);
   expect(standalone).toEqual([["", ["ANTHROPIC_MODEL=sonnet"]]]);
 });
+
+test("heredocs inside $(...) skip body text without misreading quotes, parens, or backticks (dotfiles-958)", () => {
+  // Single-quoted, double-quoted, backslash-escaped, unquoted, and tab-stripping delimiters.
+  for (const [label, source] of [
+    ["<<'EOF'", `gh pr create --body "$(cat <<'EOF'\nKept fork's bun.lock (dropped upstream's lockfile)\n1) Conflict in pnpm-lock.yaml\n2) Removed \`pnpm\`\nEOF\n)"`],
+    ['<<"EOF"', `gh pr create --body "$(cat <<"EOF"\nKept fork's "quoted" text )\nRemoved \`pnpm\`\nEOF\n)"`],
+    ["<<\\EOF", `gh pr create --body "$(cat <<\\EOF\n1) fork's note (\nRemoved \`pnpm\`\nEOF\n)"`],
+    ["<<-'EOF'", `gh pr create --body "$(cat <<-'EOF'\n\t  EOF\n\tfork's note )\n\tRemoved \`pnpm\`\n\t\tEOF\n)"`],
+    ["<<'END FILE'", `gh pr create --body "$(cat <<'END FILE'\n1) fork's \`pnpm\`\nEND FILE\n)"`],
+    ["multiple heredocs on one line", `echo "$(cmd <<'A' <<-'B'\n1) fork's \`pnpm\`\nA\n\t2) other's " \`npm\`\n\tB\n)"`],
+    ["# comment on heredoc line", `echo "$(cat <<'EOF' # <<FAKE\n1) fork's \`pnpm\`\nEOF\n)"`],
+    ["nested $(...) heredoc", `echo "$(x=$(cat <<'EOF'\n1) fork's \`pnpm\`\nEOF\n); echo ok)"`],
+  ]) {
+    const parsed = parseScript(source);
+    expect(parsed.commands, label).toHaveLength(1);
+    expect(commands(source).map(([cmd]) => cmd), label).not.toContain("pnpm");
+    expect(commands(source).map(([cmd]) => cmd), label).not.toContain("npm");
+  }
+
+  // Fail-open regressions: odd quotes inside a heredoc in $(...) cannot swallow trailing commands.
+  for (const source of [
+    `echo "$(cat <<'EOF'\nfork's note\nEOF\n)"; make`,
+    `echo "$(cat <<"EOF"\nfork's "note\nEOF\n)"; make`,
+    `echo "$(cat <<\\EOF\nfork's note\nEOF\n)"; make`,
+    `echo "$(cat <<EOF\nfork's note\nEOF\n)"; make`,
+    `echo "$(cat <<-'EOF'\n\tfork's note\n\tEOF\n)"; make`,
+    `echo "$(cmd <<'A' <<'B'\nfork's note\nA\nother's "note\nB\n)"; make`,
+    `echo "$(cat <<""\nfork's note\n\n)"; make`,
+    `echo "$((cat <<'EOF'\nfork's note )\nEOF\n); make)"`,
+  ]) {
+    expect(commands(source).map(([cmd]) => cmd), source).toContain("make");
+  }
+
+  // Quoted <<, # comments, <<< here-strings, zsh <<(cmd), and arithmetic << do not start fake heredocs.
+  for (const source of [
+    `echo "$(# <<EOF\necho hi)"; make`,
+    `echo "$(echo hi # <<EOF\n)"; make`,
+    `echo "$(true;# <<EOF\n)"; make`,
+    `echo "$(# don't swallow\necho hi)"; make`,
+    `echo "$(echo '<<EOF'\n)"; make`,
+    `echo "$(echo "<<EOF"\n)"; make`,
+    `echo "$(echo \\<\\<EOF\n)"; make`,
+    `echo "$(cat <<< 'EOF'\n)"; make`,
+    `echo "$(bash <<< 'make'\n)"`,
+    `echo "$(cat <<(echo hi)\nmake)"`,
+    `echo "$(a=$((1 << 2))\nmake)"`,
+    `echo "$(a=$((\n  1 << 2\n))\nmake)"`,
+  ]) {
+    expect(commands(source).map(([cmd]) => cmd), source).toContain("make");
+  }
+
+  // Unquoted heredoc inside $(...) still expands inner substitutions when parseScript inspects the body,
+  // while a quoted heredoc does not (unless piped into a shell).
+  expect(commands(`echo "$(cat <<EOF\nfork's note )\n$(make a)\n\`make b\`\nEOF\n)"`).map(([cmd]) => cmd))
+    .toEqual(expect.arrayContaining(["make a", "make b"]));
+  expect(commands(`echo "$(cat <<'EOF'\n$(make a)\n\`make b\`\nEOF\n)"`).map(([cmd]) => cmd))
+    .not.toContain("make a");
+  expect(commands(`echo "$(cat <<'EOF' | sh\nmake c\nEOF\n)"`).map(([cmd]) => cmd))
+    .toContain("make c");
+});

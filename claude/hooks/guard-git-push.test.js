@@ -420,6 +420,17 @@ describe("hook process", () => {
     expect(result.stderr).toStartWith("Blocked by the guard-git-push hook:");
   });
 
+  test("blocks a force push after a heredoc with an apostrophe or # <<EOF comment inside $(...) (dotfiles-958)", () => {
+    for (const command of [
+      `echo "$(cat <<'EOF'\nfork's note\nEOF\n)"; git push --force origin main`,
+      `echo "$(# <<EOF\necho hi)"; git push --force origin main`,
+    ]) {
+      const result = bash(command, join(root, "work"));
+      expect(result.code, command).toBe(2);
+      expect(result.stderr, command).toStartWith("Blocked by the guard-git-push hook:");
+    }
+  });
+
   test("ignores other commands and tools", () => {
     expect(bash("ls -la", root)).toEqual({ code: 0, stderr: "" });
     expect(run(JSON.stringify({ tool_name: "Read", tool_input: { file_path: "/x" } }))).toEqual({ code: 0, stderr: "" });
@@ -509,6 +520,31 @@ describe("git in any case, as macOS volumes ignore case (dotfiles-168)", () => {
     ["GIT push origin feature"],
     ["Git status"],
   ])("allows %s", (command) => {
+    expect(verdict(command)).toBeUndefined();
+  });
+});
+
+describe("heredocs inside $(...) substitutions (dotfiles-958)", () => {
+  test.each([
+    `echo "$(cat <<'EOF'\nfork's note\nEOF\n)"; git push --force origin main`,
+    `echo "$(cat <<"EOF"\nfork's "note\nEOF\n)"; git push --force origin main`,
+    `echo "$(cat <<\\EOF\nfork's note\nEOF\n)"; git push --force origin main`,
+    `echo "$(cat <<-'EOF'\n\tfork's note\n\tEOF\n)"; git push --force origin main`,
+    `echo "$(cmd <<'A' <<'B'\nfork's note\nA\nother's "note\nB\n)"; git push --force origin main`,
+    `echo "$(# <<EOF\necho hi)"; git push --force origin main`,
+    `echo "$(echo hi # <<EOF\n)"; git push --force origin main`,
+    `echo "$(echo '<<EOF'\n)"; git push --force origin main`,
+    `echo "$(echo "<<EOF"\n)"; git push --force origin main`,
+    `echo "$(cat <<< 'EOF'\n)"; git push --force origin main`,
+    `echo "$(a=$((1 << 2))\ngit push --force origin main)"`,
+    `echo "$(cat <<EOF\nfork's note )\n$(git push --force origin main)\nEOF\n)"`,
+    `echo "$(cat <<EOF\n\`git push --force origin main\`\nEOF\n)"`,
+  ])("blocks %s", (command) => {
+    expect(verdict(command)).toBeDefined();
+  });
+
+  test("allows PR body heredoc prose mentioning git push --force inside backticks", () => {
+    const command = `gh pr create --body "$(cat <<'EOF'\n1) Guard's note (never run \`git push --force origin main\`)\nEOF\n)"`;
     expect(verdict(command)).toBeUndefined();
   });
 });
