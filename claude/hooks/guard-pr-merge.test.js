@@ -1023,6 +1023,207 @@ describe("pins the merge to the head commit it checked", () => {
     expect(verdict("gh pr merge 12 -t \"it's done\" -b 'a body'")).toContain("`gh pr merge https://github.com/o/r/pull/12 --match-head-commit abc123 -t 'it'\\''s done' -b 'a body'`");
   });
 
+  // Explains why --auto / auto: true fell through to direct-merge checks (dotfiles-395).
+  describe("explains why --auto fell through to direct-merge checks (dotfiles-395)", () => {
+    const mcpVerdict = (toolInput, options = {}, cwd = "/repo") => findMcpMergeViolation(toolInput, cwd, fakeGh(options));
+    const RULESET = [{ type: "required_status_checks" }];
+
+    test.each(["BLOCKED", "CLEAN", "HAS_HOOKS", "UNSTABLE"])(
+      "Bash --auto on unprotected base (%s) names the base branch, explains GitHub will not wait, and points to watch_pull_request",
+      (mergeStateStatus) => {
+        const pending = verdict("gh pr merge 12 --auto --merge", {
+          view: { baseRefName: "fork", mergeStateStatus, statusCheckRollup: [run("Portable tests", "IN_PROGRESS", "")] },
+        });
+        expect(pending).toBe(
+          "`gh pr merge 12 --auto --merge`: checks are still running on pull request #12's head commit: Checks / Portable tests. "
+          + "fork requires no status checks, so GitHub would not wait and `--auto` is checked like a direct merge. "
+          + "Watch the pull request (`watch_pull_request` in T3) instead of polling, and merge once checks pass.",
+        );
+
+        const failed = verdict("gh pr merge 12 --auto --merge", {
+          view: { baseRefName: "fork", mergeStateStatus, statusCheckRollup: [run("Lint", "COMPLETED", "FAILURE")] },
+        });
+        expect(failed).toContain("fork requires no status checks, so GitHub would not wait and `--auto` is checked like a direct merge.");
+        expect(failed).toContain("watch the pull request (`watch_pull_request` in T3) instead of polling, and merge once every check passes.");
+
+        const missing = verdict("gh pr merge 12 --auto --merge", {
+          view: { baseRefName: "fork", mergeStateStatus, statusCheckRollup: [] },
+          ci: { files: { "checks.yml": PR_WORKFLOW } },
+        });
+        expect(missing).toContain("fork requires no status checks, so GitHub would not wait and `--auto` is checked like a direct merge.");
+        expect(missing).toContain("Watch the pull request (`watch_pull_request` in T3) instead of polling, and merge once checks appear and pass.");
+
+        const missingPin = verdict("gh pr merge 12 --auto --merge", {
+          view: { baseRefName: "fork", mergeStateStatus },
+        });
+        expect(missingPin).toBe(
+          "`gh pr merge 12 --auto --merge`: the checks passed on pull request #12's head commit abc123. "
+          + "fork requires no status checks, so GitHub would not wait and `--auto` is checked like a direct merge and requires a head-commit pin. "
+          + "Pin the merge to that commit, so GitHub refuses it if the head moves: `gh pr merge https://github.com/o/r/pull/12 --match-head-commit abc123 --auto --merge`.",
+        );
+      },
+    );
+
+    test("Bash --auto on unprotected base BEHIND and DIRTY explains why --auto fell through", () => {
+      const behind = verdict("gh pr merge 12 --auto --squash", { view: { baseRefName: "fork", mergeStateStatus: "BEHIND" } });
+      expect(behind).toContain("pull request #12 is behind fork. fork requires no status checks, so GitHub would not wait and `--auto` is checked like a direct merge.");
+      expect(behind).toContain("then wait for its checks to pass. Watch the pull request (`watch_pull_request` in T3) instead of polling, and merge once checks pass.");
+
+      const dirty = verdict("gh pr merge 12 --auto --squash", { view: { baseRefName: "fork", mergeStateStatus: "DIRTY" } });
+      expect(dirty).toContain("pull request #12 conflicts with fork. fork requires no status checks, so GitHub would not wait and `--auto` is checked like a direct merge.");
+      expect(dirty).toContain("watch the pull request (`watch_pull_request` in T3) instead of polling, and merge once checks pass.");
+    });
+
+    test.each([
+      ["CLEAN", { branch: PROTECTED }],
+      ["HAS_HOOKS", { branch: PROTECTED }],
+      ["UNSTABLE", { rules: RULESET }],
+    ])(
+      "Bash --auto on check-requiring base in %s explains GitHub already considers the PR mergeable and --auto would merge immediately",
+      (mergeStateStatus, protection) => {
+        const pending = verdict("gh pr merge 12 --auto --merge", {
+          ...protection,
+          view: { mergeStateStatus, statusCheckRollup: [...PASSING, run("CodeQL / Analyze (rust)", "IN_PROGRESS", "", { workflowName: "" })] },
+        });
+        expect(pending).toBe(
+          "`gh pr merge 12 --auto --merge`: checks are still running on pull request #12's head commit: CodeQL / Analyze (rust). "
+          + `GitHub already considers pull request #12 mergeable (${mergeStateStatus}) because main's required checks passed, so \`--auto\` would merge immediately instead of waiting for the remaining checks. `
+          + "Wait or watch (`watch_pull_request` in T3) until they finish and pass, then merge (or leave a ready PR for the dispatcher).",
+        );
+
+        const failed = verdict("gh pr merge 12 --auto --merge", {
+          ...protection,
+          view: { mergeStateStatus, statusCheckRollup: [...PASSING, run("Lint", "COMPLETED", "FAILURE")] },
+        });
+        expect(failed).toContain(`GitHub already considers pull request #12 mergeable (${mergeStateStatus}) because main's required checks passed, so \`--auto\` would merge immediately instead of waiting for the remaining checks.`);
+        expect(failed).toContain("wait or watch (`watch_pull_request` in T3) until every check passes, then merge (or leave a ready PR for the dispatcher).");
+
+        const missing = verdict("gh pr merge 12 --auto --merge", {
+          ...protection,
+          view: { mergeStateStatus, statusCheckRollup: [] },
+          ci: { files: { "checks.yml": PR_WORKFLOW } },
+        });
+        expect(missing).toContain(`GitHub already considers pull request #12 mergeable (${mergeStateStatus}) because main's required checks passed, so \`--auto\` would merge immediately instead of waiting for the remaining checks.`);
+        expect(missing).toContain("Wait or watch (`watch_pull_request` in T3) for their checks to appear and pass, then merge (or leave a ready PR for the dispatcher).");
+
+        const missingPin = verdict("gh pr merge 12 --auto --merge", {
+          ...protection,
+          view: { mergeStateStatus },
+        });
+        expect(missingPin).toBe(
+          "`gh pr merge 12 --auto --merge`: the checks passed on pull request #12's head commit abc123. "
+          + `GitHub already considers pull request #12 mergeable (${mergeStateStatus}) because main's required checks passed, so \`--auto\` would merge immediately instead of waiting and requires a head-commit pin. `
+          + "Pin the merge to that commit, so GitHub refuses it if the head moves: `gh pr merge https://github.com/o/r/pull/12 --match-head-commit abc123 --auto --merge`.",
+        );
+      },
+    );
+
+    test.each(["BLOCKED", "CLEAN", "UNSTABLE"])(
+      "MCP pull_request_merge auto=true on unprotected base (%s) explains why auto: true fell through",
+      (mergeStateStatus) => {
+        const pending = mcpVerdict(
+          { number: 12, auto: true, expectedHeadSha: HEAD },
+          { view: { baseRefName: "fork", mergeStateStatus, statusCheckRollup: [run("Portable tests", "IN_PROGRESS", "")] } },
+        );
+        expect(pending).toBe(
+          "pull_request_merge: checks are still running on pull request #12's head commit: Checks / Portable tests. "
+          + "fork requires no status checks, so GitHub would not wait and `auto: true` is checked like a direct merge. "
+          + "Watch the pull request (`watch_pull_request` in T3) instead of polling, and merge once checks pass.",
+        );
+
+        const missingPin = mcpVerdict(
+          { number: 12, auto: true },
+          { view: { baseRefName: "fork", mergeStateStatus } },
+        );
+        expect(missingPin).toBe(
+          "pull_request_merge: the checks passed on pull request #12's head commit abc123. "
+          + "fork requires no status checks, so GitHub would not wait and `auto: true` is checked like a direct merge and requires a head-commit pin. "
+          + 'Pin the merge to that commit by passing expectedHeadSha "abc123", so GitHub refuses it if the head moves.',
+        );
+      },
+    );
+
+    test("MCP pull_request_merge auto=true on unprotected base BEHIND and DIRTY explains fall-through", () => {
+      const behind = mcpVerdict({ number: 12, auto: true }, { view: { baseRefName: "fork", mergeStateStatus: "BEHIND" } });
+      expect(behind).toContain("fork requires no status checks, so GitHub would not wait and `auto: true` is checked like a direct merge.");
+      expect(behind).toContain("then wait for its checks to pass. Watch the pull request (`watch_pull_request` in T3) instead of polling, and merge once checks pass.");
+
+      const dirty = mcpVerdict({ number: 12, auto: true }, { view: { baseRefName: "fork", mergeStateStatus: "DIRTY" } });
+      expect(dirty).toContain("fork requires no status checks, so GitHub would not wait and `auto: true` is checked like a direct merge.");
+      expect(dirty).toContain("watch the pull request (`watch_pull_request` in T3) instead of polling, and merge once checks pass.");
+    });
+
+    test.each([
+      ["CLEAN", { branch: PROTECTED }],
+      ["HAS_HOOKS", { branch: PROTECTED }],
+      ["UNSTABLE", { rules: RULESET }],
+    ])(
+      "MCP pull_request_merge auto=true on check-requiring base in %s explains immediate merge",
+      (mergeStateStatus, protection) => {
+        const pending = mcpVerdict(
+          { number: 12, auto: true, expectedHeadSha: HEAD },
+          { ...protection, view: { mergeStateStatus, statusCheckRollup: [...PASSING, run("CodeQL", "IN_PROGRESS", "", { workflowName: "" })] } },
+        );
+        expect(pending).toBe(
+          "pull_request_merge: checks are still running on pull request #12's head commit: CodeQL. "
+          + `GitHub already considers pull request #12 mergeable (${mergeStateStatus}) because main's required checks passed, so \`auto: true\` would merge immediately instead of waiting for the remaining checks. `
+          + "Wait or watch (`watch_pull_request` in T3) until they finish and pass, then merge (or leave a ready PR for the dispatcher).",
+        );
+
+        const failed = mcpVerdict(
+          { number: 12, auto: true, expectedHeadSha: HEAD },
+          { ...protection, view: { mergeStateStatus, statusCheckRollup: [...PASSING, run("Lint", "COMPLETED", "FAILURE")] } },
+        );
+        expect(failed).toContain(`GitHub already considers pull request #12 mergeable (${mergeStateStatus}) because main's required checks passed, so \`auto: true\` would merge immediately instead of waiting for the remaining checks.`);
+
+        const missing = mcpVerdict(
+          { number: 12, auto: true, expectedHeadSha: HEAD },
+          { ...protection, view: { mergeStateStatus, statusCheckRollup: [] }, ci: { files: { "checks.yml": PR_WORKFLOW } } },
+        );
+        expect(missing).toContain(`GitHub already considers pull request #12 mergeable (${mergeStateStatus}) because main's required checks passed, so \`auto: true\` would merge immediately instead of waiting for the remaining checks.`);
+
+        const missingPin = mcpVerdict(
+          { number: 12, auto: true },
+          { ...protection, view: { mergeStateStatus } },
+        );
+        expect(missingPin).toBe(
+          "pull_request_merge: the checks passed on pull request #12's head commit abc123. "
+          + `GitHub already considers pull request #12 mergeable (${mergeStateStatus}) because main's required checks passed, so \`auto: true\` would merge immediately instead of waiting and requires a head-commit pin. `
+          + 'Pin the merge to that commit by passing expectedHeadSha "abc123", so GitHub refuses it if the head moves.',
+        );
+      },
+    );
+
+    test("keeps non-auto Bash and MCP refusals at their exact current text", () => {
+      expect(verdict("gh pr merge 12 --squash", { view: { statusCheckRollup: [run("Portable tests", "IN_PROGRESS", "")] } }))
+        .toBe("`gh pr merge 12 --squash`: checks are still running on pull request #12's head commit: Checks / Portable tests. Wait until they finish and pass, then merge.");
+      expect(verdict("gh pr merge 12 --squash", { view: { statusCheckRollup: [run("Lint", "COMPLETED", "FAILURE")] } }))
+        .toBe("`gh pr merge 12 --squash`: checks failed on pull request #12's head commit: Checks / Lint (FAILURE). Fix them; merge only once every check passes.");
+      expect(verdict("gh pr merge 12 --squash", { view: { statusCheckRollup: [] }, ci: { files: { "checks.yml": PR_WORKFLOW } } }))
+        .toBe('`gh pr merge 12 --squash`: pull request #12\'s head commit has no check yet from workflow "Checks", which run on every pull request, so CI may not have started. Wait for their checks to appear and pass, then merge.');
+      expect(verdict("gh pr merge 12 --squash", { view: { mergeStateStatus: "DIRTY" } }))
+        .toBe("`gh pr merge 12 --squash`: pull request #12 conflicts with main. Resolve the conflicts first, then wait for its checks to pass.");
+
+      expect(mcpVerdict({ number: 12, expectedHeadSha: HEAD }, { view: { statusCheckRollup: [run("Portable tests", "IN_PROGRESS", "")] } }))
+        .toBe("pull_request_merge: checks are still running on pull request #12's head commit: Checks / Portable tests. Wait until they finish and pass, then merge.");
+      expect(mcpVerdict({ number: 12 }))
+        .toBe('pull_request_merge: the checks passed on pull request #12\'s head commit abc123. Pin the merge to that commit by passing expectedHeadSha "abc123", so GitHub refuses it if the head moves.');
+    });
+
+    test("makes no branch-protection calls on allowed pinned --auto merges and preserves refusal if protection lookup errors on MERGEABLE_NOW", () => {
+      const calls = [];
+      expect(verdict(`gh pr merge 12 --auto --match-head-commit ${HEAD}`, { calls })).toBeUndefined();
+      expect(calls.map((c) => (c.args[0] === "pr" ? "pr" : c.args[3]))).toEqual(["pr", "graphql"]);
+
+      const failingProtectionGh = (dir, args) => {
+        if (args[0] === "pr") return ok({ ...VIEW, mergeStateStatus: "CLEAN", statusCheckRollup: [run("CodeQL", "IN_PROGRESS", "")] });
+        return { code: 1, stdout: "", stderr: "HTTP 500" };
+      };
+      expect(findMergeViolation("gh pr merge 12 --auto", "/repo", failingProtectionGh))
+        .toBe("`gh pr merge 12 --auto`: checks are still running on pull request #12's head commit: Checks / CodeQL. Wait until they finish and pass, then merge.");
+    });
+  });
+
   // A `cd`, `ssh` or the current branch chose the pull request; the URL names it from any directory.
   test.each([
     ["cd /other && gh pr merge 12 --squash", "`gh pr merge https://github.com/o/r/pull/12 --match-head-commit abc123 --squash`"],
