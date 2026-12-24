@@ -170,7 +170,7 @@ describe("proposal rules", () => {
 
   test("the proposer may not read private sources: a folder gets its absolute rule, and its ~/ rule under home", () => {
     const denies = readDenies(["/home/me/.local/share/claude-factory", "/srv/state", "/home/me/.claude/projects"], "/home/me");
-    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.config/colab-cli/accounts/**)", "Read(~/.config/rclone/colab-drive.conf)", "Read(~/.local/share/vps-infra/secrets/**)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
+    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.config/agent-desktop/**)", "Read(~/.config/colab-cli/accounts/**)", "Read(~/.config/kb-rag-agent/**)", "Read(~/.config/rclone/colab-drive.conf)", "Read(~/.config/zenodo/**)", "Read(~/.local/share/vps-infra/recovery/**)", "Read(~/.local/share/vps-infra/secrets/**)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
       "Read(//home/me/.local/share/claude-factory/**)", "Read(~/.local/share/claude-factory/**)", "Read(//srv/state/**)", "Read(//home/me/.claude/projects/**)"]));
     expect(denies.filter((rule) => rule === "Read(~/.claude/projects/**)")).toHaveLength(1);
     expect(denies.some((rule) => rule.startsWith("Read(~/") && rule.includes("srv"))).toBe(false);
@@ -192,8 +192,12 @@ describe("proposal rules", () => {
     expect(withBrainOverride.permissions.deny).toEqual(
       expect.arrayContaining([
         "Read(~/.t3/userdata/providers/antigravity/**)",
+        "Read(~/.config/agent-desktop/**)",
         "Read(~/.config/colab-cli/accounts/**)",
+        "Read(~/.config/kb-rag-agent/**)",
         "Read(~/.config/rclone/colab-drive.conf)",
+        "Read(~/.config/zenodo/**)",
+        "Read(~/.local/share/vps-infra/recovery/**)",
         "Read(~/.local/share/vps-infra/secrets/**)",
         `Read(/${customBrain}/**)`,
       ]),
@@ -205,8 +209,12 @@ describe("proposal rules", () => {
     expect(withT3Home.permissions.deny).toEqual(
       expect.arrayContaining([
         "Read(~/.t3/userdata/providers/antigravity/**)",
+        "Read(~/.config/agent-desktop/**)",
         "Read(~/.config/colab-cli/accounts/**)",
+        "Read(~/.config/kb-rag-agent/**)",
         "Read(~/.config/rclone/colab-drive.conf)",
+        "Read(~/.config/zenodo/**)",
+        "Read(~/.local/share/vps-infra/recovery/**)",
         "Read(~/.local/share/vps-infra/secrets/**)",
         `Read(/${t3Brain}/**)`,
         `Read(/${t3Providers}/**)`,
@@ -222,11 +230,18 @@ describe("proposal rules", () => {
     });
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: join(work, "CLAUDE.md") } } }).decision).toBe("allow");
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: "~/.config/colab-cli/accounts.json" } } }).decision).toBe("allow");
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: "~/.local/share/vps-infra/bootstrap/note.txt" } } }).decision).toBe("allow");
     for (const deniedPath of [
       "~/.t3/userdata/providers/antigravity/hash/antigravity-acp/antigravity-oauth-token",
+      "~/.config/agent-desktop/token",
+      "~/.config/agent-desktop/fleet.toml",
       "~/.config/colab-cli/accounts/ultra-a.json",
       "~/.config/colab-cli/accounts/ultra-b.json",
+      "~/.config/kb-rag-agent/config.json",
       "~/.config/rclone/colab-drive.conf",
+      "~/.config/zenodo/token",
+      "~/.local/share/vps-infra/recovery/email-agent-candidate.key",
+      "~/.local/share/vps-infra/recovery/primary-cold/cipher.key",
       "~/.local/share/vps-infra/secrets/client/client.key",
       "~/.local/share/vps-infra/secrets/storage/token.json",
       join(t3Brain, "conv-1", ".system_generated", "logs", "transcript.jsonl"),
