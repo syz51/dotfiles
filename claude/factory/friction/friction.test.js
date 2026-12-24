@@ -410,8 +410,14 @@ describe("turns", () => {
     expect(filedFeedback({ calls: [{ name: "mcp__board__feedback", input: {} }] })).toBe(true);
     expect(filedFeedback({ calls: [{ name: "board.feedback", input: {} }] })).toBe(true);
     expect(filedFeedback({ calls: [{ name: "Bash", input: { command: "~/.cargo/bin/board feedback --about hooks 'x'" } }] })).toBe(true);
+    expect(filedFeedback({ calls: [{ name: "Bash", input: { command: "board --agent t3:abc --json feedback --about hooks 'x'" } }] })).toBe(true);
+    expect(filedFeedback({ calls: [{ name: "Bash", input: { command: "board --agent=t3:abc --register feedback --about hooks -- '--help'" } }] })).toBe(true);
+    expect(filedFeedback({ calls: [{ name: "Bash", input: { command: "board feedback --about hooks 'cli rejected --help flag'" } }] })).toBe(true);
     expect(filedFeedback({ calls: [{ name: "Bash", input: { command: "board ls" } }, { name: "mcp__board__task_note", input: { text: "feedback" } }] })).toBe(false);
     expect(filedFeedback({ calls: [{ name: "exec", input: { input: "await exec('board feedback --about hooks x')" } }] })).toBe(true);
+    // Help invocations and commands that only mention `board feedback` in arguments do not count.
+    expect(filedFeedback({ calls: [{ name: "Bash", input: { command: "board feedback --help" } }, { name: "Bash", input: { command: "board feedback --json --help" } }, { name: "Bash", input: { command: "board feedback -h" } }] })).toBe(false);
+    expect(filedFeedback({ calls: [{ name: "Bash", input: { command: 'rg -n "board feedback" claude/' } }, { name: "Bash", input: { command: 'board note dotfiles-97 "check board feedback behavior"' } }] })).toBe(false);
     // Text that only mentions the command: an edit of the instructions, a commit message's
     // description.
     expect(filedFeedback({ calls: [{ name: "Edit", input: { file_path: "SETUP.md", new_string: "agents name with `board feedback --about <id>`" } }] })).toBe(false);
@@ -430,11 +436,15 @@ describe("turns", () => {
     expect(resolvedFeedback({ calls: [{ name: "call_mcp_tool", input: { ServerName: "board", ToolName: "feedback_resolve", Arguments: { id: "board-feedback-1" } } }] })).toBe(true);
     expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "~/.cargo/bin/board resolve --routed dotfiles-97 board-feedback-100" } }] })).toBe(true);
     expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "board --agent t3:abc --json resolve --duplicate board-feedback-56 board-feedback-100" } }] })).toBe(true);
+    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "board --agent=t3:abc --register resolve --routed dotfiles-97 board-feedback-100" } }] })).toBe(true);
+    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "board show board-feedback-100 && ~/.cargo/bin/board resolve --routed dotfiles-97 board-feedback-100" } }] })).toBe(true);
     expect(resolvedFeedback({ calls: [{ name: "exec", input: { input: "await exec('board resolve --declined dup board-feedback-100')" } }] })).toBe(true);
-    // Calls that do not resolve feedback: other board subcommands, --help, text mentions, search patterns.
+    // Calls that do not resolve feedback: other board subcommands, --help, text mentions,
+    // and non-triage commands mentioning `board resolve <word>` in arguments.
     expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "board ls --board board-feedback" } }, { name: "mcp__board__task_show", input: { id: "board-feedback-100" } }] })).toBe(false);
-    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "board resolve --help" } }, { name: "Bash", input: { command: "board resolve -h" } }] })).toBe(false);
-    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: 'rg -n "board resolve" claude/' } }] })).toBe(false);
+    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "board resolve --help" } }, { name: "Bash", input: { command: "board resolve --json --help" } }, { name: "Bash", input: { command: "board resolve -h" } }, { name: "Bash", input: { command: "board --help resolve --routed x-1 board-feedback-1" } }] })).toBe(false);
+    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: 'rg -n "board resolve" claude/' } }, { name: "Bash", input: { command: 'rg -n "board resolve --routed" claude/' } }] })).toBe(false);
+    expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: 'git commit -m "Skip board resolve turns"' } }, { name: "Bash", input: { command: 'bun test -t "ran board resolve has resolved"' } }, { name: "Bash", input: { command: 'board note dotfiles-97 "check board resolve behavior"' } }] })).toBe(false);
     expect(resolvedFeedback({ calls: [{ name: "Edit", input: { file_path: "SETUP.md", new_string: "skip turns that ran `board resolve`" } }] })).toBe(false);
     expect(resolvedFeedback({ calls: [{ name: "Bash", input: { command: "git status", description: "Check before board resolve" } }] })).toBe(false);
     // A resolve call that failed resolved nothing; a retry that worked did.
