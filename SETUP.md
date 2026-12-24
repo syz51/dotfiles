@@ -390,9 +390,13 @@ read-only, as in `xargs gh pr view`, any opaque command, options other than `-R`
 `GH_REPO` set without `-R`, `GIT_DIR` and `GIT_WORK_TREE`, and a glob that can name gh or
 fill in its subcommand or selector. It runs once before the whole command, so it refuses a
 merge in a command that also runs another merge, or a piped or backgrounded form with a
-non-read-only git or gh command. A non-read-only git or gh command strictly after a single
-top-level merge in a sequential list (`&&`, `;`, `||`, or newline) passes — such as deleting
-the remote branch after the merge — while a merge inside a loop, function body, group,
+non-read-only git or gh command (bare `git tag` with no arguments and read-only `git tag`
+`-l`/`--list`/`-v`/`--verify`/`-h`/`--help` without mutating flags count as read-only, while
+`git tag <name>` and mutating tag flags stay movers). A non-read-only git or gh command
+(including a non-background pipeline) strictly after a single top-level non-piped,
+non-backgrounded merge in a sequential list (`&&`, `;`, `||`, or newline) passes — such as
+deleting the remote branch or piping post-merge output — while a backgrounded post-merge
+mover, a piped or backgrounded merge, or a merge inside a loop, function body, group,
 subshell, or nested script still refuses movers. Before a merge that names its pull request
 by number or URL and pins `--match-head-commit`, only an allowlist of commands whose effect
 the head pin catches passes (`git add`, `git commit`, `git push`, `gh pr update-branch`, and

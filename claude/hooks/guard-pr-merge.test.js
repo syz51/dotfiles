@@ -1747,6 +1747,8 @@ describe("chained commands with a pinned or top-level merge (dotfiles-756)", () 
     [`gh pr update-branch 12 && gh pr merge 12 --squash --match-head-commit ${HEAD} && git push origin --delete feat`, {}],
     // a closed loop or function before a top-level merge does not prevent post-merge pass
     [`for i in 1; do echo ok; done && gh pr merge 12 --squash --match-head-commit ${HEAD} && git push origin --delete feat`, {}],
+    // a non-background pipeline strictly after a top-level merge cannot run before the merge completes (dotfiles-959)
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD} && git push | cat`, {}],
     // a benign process substitution with no mover still passes
     [`gh pr merge 12 --squash --match-head-commit ${HEAD} > >(cat)`, {}],
   ])("allows %s", (command, options) => {
@@ -1823,7 +1825,7 @@ describe("chained commands with a pinned or top-level merge (dotfiles-756)", () 
     [`git push | gh pr merge 12 --squash --match-head-commit ${HEAD}`, "in a pipeline or background job"],
     [`gh pr merge 12 --squash --match-head-commit ${HEAD} | git push`, "in a pipeline or background job"],
     [`gh pr merge 12 --squash --match-head-commit ${HEAD} | cat && git push`, "in a pipeline or background job"],
-    [`gh pr merge 12 --squash --match-head-commit ${HEAD} && git push | cat`, "in a pipeline or background job"],
+    [`git push | cat && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "in a pipeline or background job"],
     [`git push & gh pr merge 12 --squash --match-head-commit ${HEAD}`, "in a pipeline or background job"],
     [`gh pr merge 12 --squash --match-head-commit ${HEAD} & git push`, "in a pipeline or background job"],
     [`gh pr merge 12 --squash --match-head-commit ${HEAD} && git push &`, "in a pipeline or background job"],
@@ -1874,6 +1876,123 @@ describe("chained commands with a pinned or top-level merge (dotfiles-756)", () 
     [`f() { echo ok; "}"; gh pr merge 12 --squash --match-head-commit ${HEAD}; git push; }; f`, "inside a loop, function or group"],
     [`if true; then echo ok; "fi"; gh pr merge 12 --squash --match-head-commit ${HEAD}; git push; fi`, "inside a loop, function or group"],
     [`{ git push; "}"; echo ok; } & gh pr merge 12 --squash --match-head-commit ${HEAD}`, "in a pipeline or background job"],
+  ])("refuses %s", (command, reason) => {
+    const calls = [];
+    const violation = verdict(command, { calls });
+    expect(violation).toBeString();
+    expect(violation).toContain(reason);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("read-only git tag and post-merge pipelines (dotfiles-959)", () => {
+  test.each([
+    // exact reported pattern (board-feedback-1417) and pre-merge read-only git tag pipelines
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD} && git tag -l v*-nightly* --sort=-creatordate | head -5`, {}],
+    [`git tag -l v*-nightly* --sort=-creatordate | head -5 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    // strictly read-only git tag forms before a merge (both pinned and unpinned-with-auto)
+    [`git tag && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -l && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag --list 'v*' && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag --list --sort=-creatordate --ignore-case --omit-empty --column=never --color=never 'v*' && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag --sort -creatordate -l 'v*' && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -l --sort -creatordate 'v*' && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -l --format '%(refname:short)' --points-at HEAD --contains HEAD --no-contains main --merged HEAD --no-merged main && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -li 'v*' && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -il 'v*' && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -ln5 'v*' && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -ln 'v*' && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -l -- -d && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -l "$PATTERN" && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -v v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag --verify --format='%(refname:short)' v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -v "$TAG" && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -h && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag --help && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git -C /repo --no-pager tag -l 'v*' && gh pr merge 12 --squash --match-head-commit ${HEAD}`, {}],
+    [`git tag -l 'v*' && gh pr merge 12 --auto --squash`, { branch: PROTECTED, view: { mergeStateStatus: "BLOCKED" } }],
+    // non-background pipelines strictly after a top-level non-piped/non-backgrounded merge
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD} && git push origin --delete feat | cat`, {}],
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD}; git push | tee /tmp/out`, {}],
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD} && git push |& cat`, {}],
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD}\ngit tag v1.0 | cat`, {}],
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD} && gh run rerun 99 | head -5`, {}],
+    [`gh pr merge 12 --auto --squash && git push origin --delete feat | cat`, { branch: PROTECTED, view: { mergeStateStatus: "BLOCKED" } }],
+  ])("allows %s", (command, options) => {
+    expect(verdict(command, options)).toBeUndefined();
+  });
+
+  test("still runs GitHub checks on merges chained with read-only git tag or post-merge pipelines", () => {
+    expect(verdict(`git tag -l 'v*' && gh pr merge 12 --squash --match-head-commit ${HEAD}`, { view: { isDraft: true } }))
+      .toContain("is a draft");
+    expect(verdict(`gh pr merge 12 --squash --match-head-commit ${HEAD} && git push | cat`, { view: { mergeStateStatus: "BEHIND" } }))
+      .toContain("is behind main");
+    expect(verdict("gh pr merge 12 --squash && git tag -l v* | head -5"))
+      .toContain("Pin the merge to that commit");
+  });
+
+  test.each([
+    // bare `git tag <name>` creates a tag and must stay a mover
+    [`git tag v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag v1.0`"],
+    [`git tag v1.0 HEAD && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag v1.0 HEAD`"],
+    [`git tag -- -l && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -- -l`"],
+    [`git tag -- -h && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -- -h`"],
+    [`git tag - && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -`"],
+    [`git tag --sort=-creatordate v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --sort=-creatordate v1.0`"],
+    // value options consuming `-l` must not fool the read-only check
+    [`git tag --format -l v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --format -l v1.0`"],
+    [`git tag --contains -l v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --contains -l v1.0`"],
+    [`git tag -m -l v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -m -l v1.0`"],
+    // mutating git tag flags (standalone or combined with -l/-v/-h)
+    [`git tag -a v1.0 -m release && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -a v1.0 -m release`"],
+    [`git tag --annotate v1.0 -m release && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --annotate v1.0 -m release`"],
+    [`git tag -s v1.0 -m release && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -s v1.0 -m release`"],
+    [`git tag --sign v1.0 -m release && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --sign v1.0 -m release`"],
+    [`git tag -u KEY v1.0 -m release && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -u KEY v1.0 -m release`"],
+    [`git tag --local-user=KEY v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --local-user=KEY v1.0`"],
+    [`git tag -d v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -d v1.0`"],
+    [`git tag --delete v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --delete v1.0`"],
+    [`git tag -f v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -f v1.0`"],
+    [`git tag --force v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --force v1.0`"],
+    [`git tag -F msg.txt v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -F msg.txt v1.0`"],
+    [`git tag -e v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -e v1.0`"],
+    [`git tag --trailer a=b v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --trailer a=b v1.0`"],
+    [`git tag -l -d v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -l -d v1.0`"],
+    [`git tag -l --delete v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -l --delete v1.0`"],
+    [`git tag -l -a v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -l -a v1.0`"],
+    [`git tag -l -f v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -l -f v1.0`"],
+    [`git tag -l -s v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -l -s v1.0`"],
+    [`git tag -l -u KEY v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -l -u KEY v1.0`"],
+    [`git tag -l -m msg v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -l -m msg v1.0`"],
+    [`git tag -l -F msg.txt v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -l -F msg.txt v1.0`"],
+    [`git tag -la v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -la v1.0`"],
+    [`git tag -ld v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -ld v1.0`"],
+    [`git tag -a --help && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -a --help`"],
+    [`git tag -d -h && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -d -h`"],
+    [`git tag --help -a && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --help -a`"],
+    // unknown, abbreviated, or shell-filled options stay refused (fail closed)
+    [`git tag --del v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --del v1.0`"],
+    [`git tag --unknown -l && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --unknown -l`"],
+    [`git tag --list=true && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --list=true`"],
+    [`git tag -na v1.0 && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -na v1.0`"],
+    [`git tag $OPT -l && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag $OPT -l`"],
+    [`git tag --sort=$SORT -l && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --sort=$SORT -l`"],
+    [`git tag --sort $SORT -l && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag --sort $SORT -l`"],
+    [`git tag -l --$OPT && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -l --$OPT`"],
+    [`git tag -l -$OPT && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `git tag -l -$OPT`"],
+    // xargs-appended git tag stays a mover
+    [`echo v1.0 | xargs git tag && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "in a pipeline or background job"],
+    [`echo v1.0 | xargs git tag -l && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "in a pipeline or background job"],
+    // piped/background/nested/second-merge regressions remain blocked
+    [`git tag v1.0 | cat && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "in a pipeline or background job"],
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD} | cat && git push | cat`, "in a pipeline or background job"],
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD} && git push | cat &`, "in a pipeline or background job"],
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD}; git push | cat &`, "in a pipeline or background job"],
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD} && (git push | cat &)`, "in a pipeline or background job"],
+    [`for i in 1 2; do gh pr merge 12 --squash --match-head-commit ${HEAD} && git push | cat; done`, "in a pipeline or background job"],
+    [`(gh pr merge 12 --squash --match-head-commit ${HEAD} && git push | cat)`, "in a pipeline or background job"],
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD} && echo ok | gh pr merge 13 --squash --match-head-commit ${HEAD}`, "runs another `gh pr merge`"],
+    [`gh pr merge 12 --squash --match-head-commit ${HEAD} && gh pr merge 13 --squash --match-head-commit ${HEAD} | cat`, "runs another `gh pr merge`"],
   ])("refuses %s", (command, reason) => {
     const calls = [];
     const violation = verdict(command, { calls });

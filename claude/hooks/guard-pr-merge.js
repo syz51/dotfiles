@@ -18,10 +18,14 @@
 // `merge` other than -R, a command that sets GH_HOST, and one that sets GH_REPO without a literal
 // -R are refused, as are GIT_DIR, GIT_WORK_TREE and a glob in the command name, selector or
 // subcommand. The hook runs once before the whole command, so it refuses a second merge in the
-// same command and piped or backgrounded forms with a non-read-only git or gh command. A
-// non-read-only git or gh command strictly after a single top-level merge in a sequential list
-// (`&&`, `;`, `||`, or newline) passes, because it cannot change what was checked; a merge inside
-// a loop, function body, group, subshell, or nested script still refuses movers. Before a merge
+// same command and piped or backgrounded forms with a non-read-only git or gh command (bare
+// `git tag` with no arguments and read-only `git tag` `-l`/`--list`/`-v`/`--verify`/`-h`/`--help`
+// without mutating flags count as read-only; `git tag <name>` and mutating flags stay movers). A
+// non-read-only git or gh command (including a non-background pipeline) strictly after a single
+// top-level non-piped, non-backgrounded merge in a sequential list (`&&`, `;`, `||`, or newline)
+// passes, because it cannot run before the merge completes or change what was checked; a
+// backgrounded post-merge mover, a piped or backgrounded merge, or a merge inside a loop,
+// function body, group, subshell, or nested script still refuses movers. Before a merge
 // that names its pull request by number or URL and pins --match-head-commit, only an allowlist of
 // commands whose effect the head pin catches passes (`git add`, `git commit`, `git push`,
 // `gh pr update-branch`, and `gh pr edit` without `--base`/`-B`); any other non-read-only git or
@@ -869,6 +873,14 @@ const runs = (word, program) => {
 // request from. Aliases cannot take these names, so any other subcommand may push.
 const GIT_READ_ONLY = new Set(["blame", "cat-file", "describe", "diff", "fetch", "for-each-ref", "grep", "help", "log", "ls-files",
   "ls-remote", "merge-base", "pull", "rev-list", "rev-parse", "shortlog", "show", "show-ref", "status", "version"]);
+// Read-only `git tag` options (`git tag -h`). Any option outside these allowlists (such as
+// `-a`/`-s`/`-u`/`-d`/`-f`/`-m`/`-F`/`-e`/`--delete`/`--force`/`--annotate`/`--sign`/`--trailer`)
+// keeps `git tag` treated as a mover.
+const GIT_TAG_READ_ONLY_MODE_FLAGS = new Set(["--list", "--verify", "--help"]);
+const GIT_TAG_READ_ONLY_FLAGS = new Set(["--ignore-case", "--no-ignore-case", "--omit-empty", "--no-omit-empty",
+  "--no-column", "--no-color", "--no-sort", "--no-format", "--no-points-at"]);
+const GIT_TAG_READ_ONLY_VALUE_FLAGS = new Set(["--sort", "--format", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged"]);
+const GIT_TAG_READ_ONLY_INLINE_VALUE_FLAGS = new Set(["--column", "--color"]);
 // gh subcommands that change nothing a merge depends on; `gh api` is checked by its method.
 const GH_READ_ONLY = { pr: ["checks", "diff", "list", "status", "view"], run: ["list", "view", "watch"], repo: ["list", "view"],
   issue: ["list", "view"], auth: ["status"] };
@@ -891,6 +903,61 @@ const GH_PR_EDIT_VALUE_FLAGS = new Set(["--add-assignee", "--add-label", "--add-
 const GH_PR_EDIT_SHORT_VALUE_FLAGS = new Set(["b", "F", "m", "t", "R"]);
 
 /**
+ * Whether `git tag <args>` is strictly read-only: bare `git tag` with no arguments, or an explicit
+ * read-only mode (`-l`/`--list`, `-v`/`--verify`, or `-h`/`--help`) using only read-only listing/
+ * verify flags (no mutating or unknown flags, and no xargs-appended arguments). Bare `git tag <name>`
+ * creates a tag and stays a mover.
+ */
+function isReadOnlyGitTag(args, appended) {
+  if (appended) return false;
+  if (args.length === 0) return true;
+  let hasReadOnlyMode = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") break;
+    // Before a read-only mode flag is seen, any shell expansion could expand to `-m`, `--format`,
+    // or `--` and swallow a later `-l`/`-v`/`-h` flag.
+    if (!hasReadOnlyMode && expands(arg)) return false;
+    if (arg.startsWith("--")) {
+      const equals = arg.indexOf("=");
+      const name = equals === -1 ? arg : arg.slice(0, equals);
+      if (GIT_TAG_READ_ONLY_MODE_FLAGS.has(name)) {
+        if (equals !== -1) return false;
+        hasReadOnlyMode = true;
+      } else if (GIT_TAG_READ_ONLY_VALUE_FLAGS.has(name)) {
+        if (equals === -1) {
+          i += 1;
+          if (!hasReadOnlyMode && i < args.length && expands(args[i])) return false;
+        }
+      } else if (GIT_TAG_READ_ONLY_INLINE_VALUE_FLAGS.has(name)) {
+        // `--column[=<style>]` and `--color[=<when>]` accept an optional `=` value and never consume the next word.
+      } else if (GIT_TAG_READ_ONLY_FLAGS.has(name)) {
+        if (equals !== -1) return false;
+      } else {
+        return false;
+      }
+    } else if (arg.startsWith("-") && arg.length > 1) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k];
+        if (ch === "l" || ch === "v" || ch === "h") {
+          hasReadOnlyMode = true;
+        } else if (ch === "i") {
+          continue;
+        } else if (ch === "n") {
+          // `-n[<num>]` consumes the rest of the word as an integer line count (if present).
+          const rest = arg.slice(k + 1);
+          if (rest !== "" && !/^\d+$/.test(rest)) return false;
+          break;
+        } else {
+          return false;
+        }
+      }
+    }
+  }
+  return hasReadOnlyMode;
+}
+
+/**
  * Whether `words`, a command other than `gh pr merge`, may push a new head or change which pull
  * request or repository a merge without a selector picks: anything but a read-only git or gh
  * command, and any command whose name the shell fills in.
@@ -901,7 +968,9 @@ function mayMoveHead(words, appended) {
     let i = 1;
     while (i < words.length && words[i].startsWith("-")) i += GIT_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
     // xargs may add the subcommand itself.
-    return words[i] === undefined ? appended : !GIT_READ_ONLY.has(words[i]);
+    if (words[i] === undefined) return appended;
+    if (words[i] === "tag") return !isReadOnlyGitTag(words.slice(i + 1), appended);
+    return !GIT_READ_ONLY.has(words[i]);
   }
   if (!runs(words[0], "gh")) return false;
   const { path: [group, subcommand], other } = ghSubcommands(words, 2);
@@ -1071,12 +1140,14 @@ export function findMergeViolation(command, cwd, run, { budgetMs = BUDGET_MS } =
   const [entry] = merges;
   const pinnedExplicit = isPinnedExplicitMerge(entry.merge);
   for (const mover of movers) {
+    if (mover.afterMerge && entry.topLevel && !entry.piped && !entry.background && !mover.background) {
+      continue;
+    }
     if (entry.piped || entry.background || mover.piped || mover.background) {
       return `${quoted(entry.words)}: the same command also runs ${quoted(mover.words)} in a pipeline or background job, which may push a new head or change which pull request gh merges. `
         + "Run that command in its own Bash call, or chain it sequentially in an `&&` or `;` list.";
     }
     if (mover.afterMerge) {
-      if (entry.topLevel) continue;
       return `${quoted(entry.words)}: the same command also runs ${quoted(mover.words)} while the merge is inside a loop, function or group whose run order the guard cannot verify, so it may push a new head or change which pull request gh merges. `
         + "Run that command in its own Bash call, or chain it after a top-level merge in an `&&` or `;` list.";
     }
