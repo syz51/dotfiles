@@ -243,6 +243,14 @@ class BlockedTests(Sandbox):
         self.check(runner2)
         self.assertIn("AGENTS.md is a broken link, not a link to ", runner2.reports()[0][11])
 
+    def test_a_circular_symlink_is_reported_as_a_broken_link_without_crashing(self):
+        link = self.home / ".codex" / "AGENTS.md"
+        link.unlink()
+        link.symlink_to(link)
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertIn("AGENTS.md is a broken link, not a link to ", runner.reports()[0][11])
+
 
 class ReformatTests(Sandbox):
     """A Claude Code plugin install rewrites claude/settings.json in its own layout (dotfiles-281)."""

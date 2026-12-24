@@ -1,7 +1,7 @@
 """The tailscale launcher runs Tailscale.app's bundled CLI or falls back to another PATH binary."""
-import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -39,7 +39,7 @@ class TailscaleLauncherTest(unittest.TestCase):
         self.link = self.local_bin / 'tailscale'
         self.link.symlink_to(LAUNCHER)
 
-    def run_launcher(self, *args: str, executable: Path | None = None,
+    def run_launcher(self, *args: str,
                      extra_path: list[Path] | None = None,
                      apps_dir: Path | str | None = None,
                      include_system_path: bool = True,
@@ -57,7 +57,7 @@ class TailscaleLauncherTest(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            [str(executable or self.link), *args],
+            [str(self.link), *args],
             cwd=self.root,
             env=env,
             capture_output=True,
@@ -100,17 +100,25 @@ class TailscaleLauncherTest(unittest.TestCase):
         extra_self.mkdir()
         (extra_self / 'tailscale').symlink_to(self.link)
         homebrew = self.root / 'brew bin'
-        make_script(
-            homebrew / 'tailscale',
-            'printf "brew:%s|IFS=%s\\n" "$*" "${IFS+set}"\nexit 5\n',
+        homebrew.mkdir()
+        # Use Python (not /bin/sh, which resets IFS on startup) so we verify the
+        # launcher does not leak its temporary IFS=: into an exported IFS env var.
+        fallback = homebrew / 'tailscale'
+        fallback.write_text(
+            f'#!{sys.executable}\n'
+            'import os, sys\n'
+            'print(f"brew:{\' \'.join(sys.argv[1:])}|IFS={os.environ.get(\'IFS\')!r}")\n'
+            'sys.exit(5)\n'
         )
+        fallback.chmod(0o755)
         result = self.run_launcher(
             'ip', '-4',
             extra_path=[extra_self, homebrew],
             include_system_path=False,
+            extra_env={'IFS': ' \t\n'},
         )
         self.assertEqual(result.returncode, 5, result.stderr)
-        self.assertEqual(result.stdout, 'brew:ip -4|IFS=set\n')
+        self.assertEqual(result.stdout, "brew:ip -4|IFS=' \\t\\n'\n")
         self.assertEqual(result.stderr, '')
 
     def test_skips_non_executable_and_directory_candidates_on_path(self) -> None:

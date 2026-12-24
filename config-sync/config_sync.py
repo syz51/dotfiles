@@ -348,9 +348,13 @@ def sync(
             if not target_path.exists():
                 continue
             # The link may be the path itself or a folder above it (~/.codex linked whole).
-            if link.resolve() != target_path.resolve():
+            try:
+                resolved = link.resolve()
+            except (OSError, RuntimeError):
+                resolved = None
+            if resolved != target_path.resolve():
                 if link.is_symlink():
-                    kind = "a wrong link" if link.exists() else "a broken link"
+                    kind = "a wrong link" if resolved is not None and link.exists() else "a broken link"
                 else:
                     kind = "a copy" if link.exists() else "missing"
                 problems.append(("link", f"{short(link)} is {kind}, not a link to {short(target_path)}"))
