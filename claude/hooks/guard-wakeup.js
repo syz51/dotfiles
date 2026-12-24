@@ -553,14 +553,14 @@ function applyT3WakeupTool(name, args, body, state, parsedResult = null, { stdin
     }
   } else if (name === "mcp_t3-code_watch_pull_request" || name === "mcp__t3-code__watch_pull_request") {
     if (payload?.watching !== false && !/"watching"\s*:\s*false/.test(text)) {
-      state.activePrWatches.add(prKeyFromWatchOutput(text, args, payload));
+      addPrWatchKey(state.activePrWatches, prKeyFromWatchOutput(text, args, payload));
     }
   } else if (name === "mcp_t3-code_unwatch_pull_request" || name === "mcp__t3-code__unwatch_pull_request") {
     const key = prKeyFromWatchOutput(text, args, payload);
     if (key === "*") {
       if (!stdinOpaque || state.activePrWatches.size === 1) state.activePrWatches.clear();
-    } else if (!state.activePrWatches.delete(key)) {
-      state.activePrWatches.delete("*");
+    } else {
+      removePrWatchKey(state.activePrWatches, key);
     }
   } else if (name === "mcp_t3-code_delegate_task" || name === "mcp__t3-code__delegate_task") {
     const mode = unquoteArg(args?.mode ?? payload?.mode ?? "async");
@@ -635,11 +635,14 @@ function applyAcpMcpCalls(command, rawBody, state) {
 
 const PR_STOPPED_WATCH_RE = /\bso T3 Code stopped watching it\b/i;
 const PR_STOPPED_EXHAUSTED_LINE_RE = /^T3 Code stopped watching\b/i;
+const PR_SINGULAR_ACTIVE_FOOTER_RE = /^(?:Look into each item[^\n]*\s+)?This PR\s+stays linked and watched\b/i;
 const PR_ACTIVE_FOOTER_RE = /^(?:Look into each item[^\n]*\s+)?(?:This PR|Each PR T3 Code still watches)\s+stays linked and watched\b/i;
-const PR_STAYS_WATCHED_SENTENCE_RE = /(?:^|[\n.!?:]\s+)(?:This PR|Each PR T3 Code still watches)\s+stays linked and watched\b/i;
-const PR_UPDATE_HEADER_RE = /^Update on pull request #\d+(?:\s*\((https?:\/\/[^\s)]+\/pull\/\d+[^)\s]*)\))?(?:,?\s*which T3 Code is watching for you)?:?\s*$/i;
-const PR_END_LINE_RE = /^Pull request #\d+(?:\s*\((https?:\/\/[^\s)]+\/pull\/\d+[^)\s]*)\))?[^\n]*\bso T3 Code stopped watching it\b/i;
+const PR_STAYS_WATCHED_SENTENCE_RE = /(?:^|\r?\n\s*|[.!?:]\s+)(?:This PR|Each PR T3 Code still watches)\s+stays linked and watched\b/i;
+const PR_UPDATE_HEADER_RE = /^Update on pull request #(\d+)(?:\s*\((https?:\/\/[^\s)]+\/pull\/\d+[^)\s]*)\))?(?:,?\s*which T3 Code is watching for you)?:?\s*$/i;
+const PR_END_LINE_RE = /^Pull request #(\d+)(?:\s*\((https?:\/\/[^\s)]+\/pull\/\d+[^)\s]*)\))?[^\n]*\bso T3 Code stopped watching it\b/i;
 const PR_URL_RE = /https?:\/\/[^\s)]+\/pull\/\d+[^)\s]*/i;
+const PR_NUMBER_RE = /\b(?:pull request|PR)\s*#(\d+)\b/i;
+const TRAILING_INJECTED_BLOCK_RE = /\s*<(system-reminder|local-command-stdout|local-command-stderr|bash-stdout|bash-stderr)>[\s\S]*?<\/\1>\s*$/i;
 const T3_DELEGATED_PREFIX_RE = /^\[T3 Code: the agent in T3 thread\b/;
 const AGY_MSG_LINE_RE = /^\[Message\][^\n]*?\bsender=([^\s\]]+)(?:[^\n]*?\bcontent=([^\n]*))?/;
 const AGY_STILL_RUNNING_CONTENT_RE = /^(?:Background\s+(?:command|task)\s+(?:is\s+)?still\s+running|Task\s+id\s+"[^"]+"\s+is\s+still\s+running)\b/i;
@@ -840,11 +843,14 @@ function isTruthyArg(val) {
 function extractUserPromptBody(text) {
   if (typeof text !== "string" || !text) return "";
   let body = text.trim();
-  const outer = /^<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/.exec(body);
+  const outer = /^<USER_REQUEST>\r?\n?([\s\S]*)\r?\n?<\/USER_REQUEST>/.exec(body);
   if (outer) body = outer[1].trim();
   body = body.replace(/^<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*/, "");
-  const inner = /^<user_request>\r?\n?([\s\S]*?)\r?\n?<\/user_request>/.exec(body);
+  const inner = /^<user_request>\r?\n?([\s\S]*)\r?\n?<\/user_request>/.exec(body);
   if (inner) body = inner[1].trim();
+  while (TRAILING_INJECTED_BLOCK_RE.test(body)) {
+    body = body.replace(TRAILING_INJECTED_BLOCK_RE, "").trim();
+  }
   return body;
 }
 
@@ -869,18 +875,57 @@ function stripQuotedPromptText(text) {
   return kept.join("\n");
 }
 
-function removePrWatch(activePrWatches, url) {
-  if (url) {
-    const key = canonicalPrKey(url);
-    if (activePrWatches.delete(key)) return;
-    activePrWatches.delete("*");
+function prNumberSuffix(keyOrNumber) {
+  if (typeof keyOrNumber !== "string" || !keyOrNumber) return null;
+  const m = /(?:^|#)(\d+)$/.exec(keyOrNumber.trim());
+  return m ? `#${m[1]}` : null;
+}
+
+function addPrWatchKey(activePrWatches, key) {
+  if (!key || key === "*") {
+    if (activePrWatches.size === 0) activePrWatches.add("*");
     return;
   }
-  if (activePrWatches.size === 1) {
-    activePrWatches.clear();
-  } else {
-    activePrWatches.delete("*");
+  const suffix = prNumberSuffix(key);
+  if (key.startsWith("#")) {
+    for (const existing of activePrWatches) {
+      if (existing.endsWith(key)) return;
+    }
+    if (activePrWatches.size === 1 && activePrWatches.has("*")) activePrWatches.delete("*");
+    activePrWatches.add(key);
+    return;
   }
+  if (suffix) activePrWatches.delete(suffix);
+  if (activePrWatches.size === 1 && activePrWatches.has("*")) activePrWatches.delete("*");
+  activePrWatches.add(key);
+}
+
+function removePrWatchKey(activePrWatches, key) {
+  if (!key || key === "*") {
+    if (activePrWatches.size === 1) activePrWatches.clear();
+    else activePrWatches.delete("*");
+    return;
+  }
+  const suffix = prNumberSuffix(key);
+  if (key.startsWith("#")) {
+    let removed = activePrWatches.delete(key);
+    const matching = [...activePrWatches].filter((k) => k.endsWith(key));
+    if (matching.length === 1) {
+      activePrWatches.delete(matching[0]);
+      removed = true;
+    }
+    if (!removed) activePrWatches.delete("*");
+    return;
+  }
+  let removed = activePrWatches.delete(key);
+  if (suffix && activePrWatches.delete(suffix)) removed = true;
+  if (!removed) activePrWatches.delete("*");
+}
+
+function resolvePrWatchKey(url, prNumber = null) {
+  if (url) return canonicalPrKey(url);
+  if (prNumber) return `#${prNumber}`;
+  return "*";
 }
 
 function reconcilePrWatchPrompt(activePrWatches, rawText) {
@@ -893,7 +938,17 @@ function reconcilePrWatchPrompt(activePrWatches, rawText) {
     .filter((line) => line.trim().length > 0);
   if (nonEmptyLines.length === 0) return;
 
-  if (PR_UPDATE_HEADER_RE.test(nonEmptyLines[0]) || PR_END_LINE_RE.test(nonEmptyLines[0])) {
+  const firstUpdate = PR_UPDATE_HEADER_RE.exec(nonEmptyLines[0]);
+  const firstEnd = firstUpdate ? null : PR_END_LINE_RE.exec(nonEmptyLines[0]);
+  if (firstUpdate || firstEnd) {
+    // Singular T3 active-watch footer always applies to the single top-level PR update
+    // (combinePullRequestWatchWakes uses the plural "Each PR T3 Code still watches..." footer),
+    // so comment lines inside the update body cannot spoof additional sections or stop notices.
+    if (firstUpdate && nonEmptyLines.length > 1 && PR_SINGULAR_ACTIVE_FOOTER_RE.test(nonEmptyLines.at(-1))) {
+      addPrWatchKey(activePrWatches, resolvePrWatchKey(firstUpdate[2] ?? null, firstUpdate[1] ?? null));
+      return;
+    }
+
     let hasActiveFooter = false;
     if (nonEmptyLines.length > 1 && PR_ACTIVE_FOOTER_RE.test(nonEmptyLines.at(-1))) {
       hasActiveFooter = true;
@@ -901,15 +956,21 @@ function reconcilePrWatchPrompt(activePrWatches, rawText) {
     }
 
     const sections = [];
+    let fenced = false;
     for (const line of nonEmptyLines) {
+      if (/^\s*(```|~~~)/.test(line)) {
+        fenced = !fenced;
+        continue;
+      }
+      if (fenced || /^\s*>/.test(line)) continue;
       const endMatch = PR_END_LINE_RE.exec(line);
       if (endMatch) {
-        sections.push({ kind: "end", url: endMatch[1] ?? null });
+        sections.push({ kind: "end", prNumber: endMatch[1] ?? null, url: endMatch[2] ?? null });
         continue;
       }
       const updateMatch = PR_UPDATE_HEADER_RE.exec(line);
       if (updateMatch) {
-        sections.push({ kind: "update", url: updateMatch[1] ?? null, lastLine: "" });
+        sections.push({ kind: "update", prNumber: updateMatch[1] ?? null, url: updateMatch[2] ?? null, lastLine: "" });
         continue;
       }
       if (sections.length > 0 && sections.at(-1).kind === "update") {
@@ -918,12 +979,13 @@ function reconcilePrWatchPrompt(activePrWatches, rawText) {
     }
 
     for (const sec of sections) {
+      const key = resolvePrWatchKey(sec.url, sec.prNumber);
       if (sec.kind === "end") {
-        removePrWatch(activePrWatches, sec.url);
+        removePrWatchKey(activePrWatches, key);
       } else if (PR_STOPPED_EXHAUSTED_LINE_RE.test(sec.lastLine)) {
-        removePrWatch(activePrWatches, sec.url);
+        removePrWatchKey(activePrWatches, key);
       } else if (hasActiveFooter || PR_ACTIVE_FOOTER_RE.test(sec.lastLine)) {
-        activePrWatches.add(sec.url ? canonicalPrKey(sec.url) : "*");
+        addPrWatchKey(activePrWatches, key);
       }
     }
     return;
@@ -932,13 +994,15 @@ function reconcilePrWatchPrompt(activePrWatches, rawText) {
   // Fallback for shorter / non-standard PR-watch prompt formats (ignoring quoted/code snippets).
   const unquoted = stripQuotedPromptText(body);
   if (PR_STOPPED_WATCH_RE.test(unquoted)) {
-    const m = PR_URL_RE.exec(unquoted);
-    removePrWatch(activePrWatches, m ? m[0] : null);
+    const url = PR_URL_RE.exec(unquoted)?.[0] ?? null;
+    const prNumber = PR_NUMBER_RE.exec(unquoted)?.[1] ?? null;
+    removePrWatchKey(activePrWatches, resolvePrWatchKey(url, prNumber));
     return;
   }
   if (PR_STAYS_WATCHED_SENTENCE_RE.test(unquoted)) {
-    const m = PR_URL_RE.exec(unquoted);
-    activePrWatches.add(m ? canonicalPrKey(m[0]) : "*");
+    const url = PR_URL_RE.exec(unquoted)?.[0] ?? null;
+    const prNumber = PR_NUMBER_RE.exec(unquoted)?.[1] ?? null;
+    addPrWatchKey(activePrWatches, resolvePrWatchKey(url, prNumber));
   }
 }
 
