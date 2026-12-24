@@ -339,7 +339,15 @@ re-waiting each time the branch falls behind. A check run is finished once it ha
 conclusion or its status is `COMPLETED` (otherwise it is pending); once finished, it
 fails with any conclusion but `SUCCESS`, `NEUTRAL` or `SKIPPED`. Runs of different workflow runs all count,
 also one with the name of a later run; within one Actions workflow run, which a re-run
-reuses, only the latest attempt of each job counts. GitHub records each Actions job it never
+reuses, only the latest attempt of each job counts. Across different Actions workflow runs on
+the same head commit, a `CANCELLED` job counts as passed when a later passing job (`SUCCESS`,
+`NEUTRAL`, or `SKIPPED`) from another run started by the same event (such as `pull_request` or
+`pull_request_target`) has the same workflow and job name, and a `FAILURE` `pull_request` job
+counts as passed when superseded by a later `SUCCESS` `pull_request` run of the same workflow
+and job name; one REST call (`repos/<owner>/<repo>/actions/runs?head_sha=<sha>&per_page=100`)
+reads the head commit's Actions runs when a qualifying twin exists and can decide the merge,
+while cross-event failures/cancellations, earlier-only passes (including untouched jobs from
+partially re-run workflows), and non-Actions checks stay refused. GitHub records each Actions job it never
 started for billing as a failed check run with no steps and one failure-level annotation on
 `.github`. GitHub may add notice-level annotations on `.github`, such as the `ubuntu-latest`
 migration notice. Such a job passes when its annotations number at most 10 and are all
