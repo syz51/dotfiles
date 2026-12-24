@@ -860,7 +860,7 @@ export async function run(argv) {
     return 2;
   }
   try {
-    const config = loadConfig(values.config);
+    const config = loadConfig(values.config, command === "capture" && values.only !== undefined ? { only: values.only } : {});
     warnIfRawShaBaseline(config);
     return await handler(config, values);
   } catch (error) {
