@@ -5,11 +5,11 @@
  * Usage: bun run-hook.js <event> <hook-name[,hook-name,...]>
  *   event:     pre-tool-use | post-tool-use | session-start | stop
  *   hook-name: guard-git-push | guard-runtimes | guard-main-checkout | guard-pr-merge |
- *              guard-asks | board-launch | auto-merge | stale-base | open-items | deck-view |
- *              guard-wakeup
+ *              guard-asks | guard-file-writes | board-launch | auto-merge | stale-base |
+ *              open-items | deck-view | guard-wakeup
  *
  * Hot-path command guards (guard-git-push, guard-runtimes, guard-main-checkout,
- * guard-pr-merge, guard-asks, auto-merge) execute in-process via their exported functions so a
+ * guard-pr-merge, guard-asks, guard-file-writes, auto-merge) execute in-process via their exported functions so a
  * single Bun invocation handles all PreToolUse guards instead of spawning nested Bun VMs.
  * Low-frequency hooks (stale-base, open-items, deck-view, guard-wakeup) still delegate via spawnSync to share
  * the exact same Claude Code hook scripts.
@@ -28,6 +28,11 @@ import {
   findBoardAskViolation,
   loadAskPolicy,
 } from "../../claude/hooks/guard-asks.js";
+import {
+  classifyFileTool,
+  extractFilePathArg,
+  findFileWriteViolation,
+} from "../../claude/hooks/guard-file-writes.js";
 import { findViolation as findGitPushViolation } from "../../claude/hooks/guard-git-push.js";
 import { findMainCheckoutViolation } from "../../claude/hooks/guard-main-checkout.js";
 import {
@@ -757,6 +762,17 @@ export function translateInput(event, hookName, agyInput, { runners = {} } = {})
       }
       if (!isShellTool(agyInput)) return null;
     }
+    if (hookName === "guard-file-writes") {
+      const toolName = agyInput?.toolCall?.name ?? "";
+      const op = classifyFileTool(toolName);
+      if (!op) return null;
+      const filePath = extractFilePathArg(agyInput?.toolCall?.args);
+      return {
+        cwd,
+        tool_name: op === "write" ? "Write" : "Edit",
+        tool_input: { file_path: filePath ?? "" },
+      };
+    }
     return { cwd, tool_name: "Bash", tool_input: { command: extractCommand(agyInput) } };
   }
   if (event === "post-tool-use") {
@@ -905,6 +921,26 @@ function runInProcessGuardAsks(agyInput, command, cwd, runners = {}) {
   return { decision: "allow" };
 }
 
+function runInProcessGuardFileWrites(agyInput, cwd, runners = {}) {
+  const toolName = agyInput?.toolCall?.name ?? "";
+  const operation = classifyFileTool(toolName);
+  if (!operation) return { decision: "allow" };
+  const filePath = extractFilePathArg(agyInput?.toolCall?.args);
+  if (!filePath) return { decision: "allow" };
+  const options = {};
+  if (runners.home !== undefined) options.home = runners.home;
+  if (runners.t3WorktreesRoot !== undefined) options.t3WorktreesRoot = runners.t3WorktreesRoot;
+  if (runners.tempRoots !== undefined) options.tempRoots = runners.tempRoots;
+  if (runners.git !== undefined) options.git = runners.git;
+  if (runners.hasGitEntry !== undefined) options.hasGitEntry = runners.hasGitEntry;
+  if (runners.nearestExistingDir !== undefined) options.nearestExistingDir = runners.nearestExistingDir;
+  if (runners.grantFile !== undefined) options.grantFile = runners.grantFile;
+  if (runners.now !== undefined) options.now = runners.now;
+  const violation = findFileWriteViolation({ toolName, operation, filePath, cwd }, options);
+  if (violation) return { decision: "deny", reason: `Blocked by the guard-file-writes hook: ${violation}` };
+  return { decision: "allow" };
+}
+
 function runBoardLaunchHook(agyInput, hooksDir, runners = {}) {
   const normalized = normalizeBoardLaunchInput(agyInput);
   if (normalized === null) return { decision: "allow" };
@@ -943,6 +979,7 @@ const IN_PROCESS_PRE = new Set([
   "guard-main-checkout",
   "guard-pr-merge",
   "guard-asks",
+  "guard-file-writes",
 ]);
 
 function runSubprocessHook(event, hookName, agyInput, hooksDir, bunBin, runners = {}) {
@@ -1022,6 +1059,11 @@ export function runAdaptedHook(
           }
           if (hookName === "guard-pr-merge") {
             const res = runInProcessGuardPrMerge(agyInput, command, cwd, runners);
+            if (res && res.decision === "deny") return res;
+            continue;
+          }
+          if (hookName === "guard-file-writes") {
+            const res = runInProcessGuardFileWrites(agyInput, cwd, runners);
             if (res && res.decision === "deny") return res;
             continue;
           }

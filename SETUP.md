@@ -47,10 +47,20 @@ its parsed JSON still equals `HEAD`'s, config-sync writes the committed text bac
 other change stays. Otherwise it leaves the checkout as it is and files one Feedback
 report about `config-sync` per distinct set of problems: off `main`, tracked changes,
 diverged, a fast-forward that failed (an untracked file in the way, say), a failed
-restore, a failed `headless-browser` setup, a fetch failing for over 24 hours, or an
+restore, a failed `headless-browser` setup, a `gemini-mcp` config error, a fetch failing
+for over 24 hours, or an
 instruction/launcher link (`~/.claude`, `~/.gemini/config`, Codex's `AGENTS.md`, or
 `~/.local/bin/tailscale` when `Tailscale.app` is installed) that is a copy, wrong link,
-broken link, or missing. When `~/.config` is clean on `main` and the fetch succeeded, it
+broken link, or missing. Under `~/.gemini/config`, `GEMINI.md`, `SKILLS_CATALOG.md`,
+`hooks.json`, the dotfiles skill links, and `~/.local/bin/gnotebook*` stay verified as
+symlinks, while `~/.gemini/config/mcp_config.json` accepts either a symlink to
+`~/.config/gemini/mcp_config.json` or a `0600` regular JSON file (for example when T3 Code /
+Antigravity replaces the symlink to add a host-local `t3-code` relay entry). When it is a
+regular file and `~/.config` is clean on `main`, `config-sync` merges tracked `mcpServers`
+additions, updates, and removals (tracking synced server names in `state.json` and
+bootstrapping from `gemini/mcp_config.json`'s Git history on first run) while preserving
+host-local entries without committing them or reporting link drift. When `~/.config` is
+clean on `main` and the fetch succeeded, it
 also checks whether `claude/skills/headless-browser`'s installed Playwright package and
 `chromium-headless-shell` binary match `package.json` and runs
 `claude/skills/headless-browser/scripts/setup.sh` if they drifted or are missing. A Mac
@@ -288,7 +298,7 @@ Link the whole `claude/hooks` directory, not single scripts: the Bash guards imp
 `codex/hooks.json` runs the same guards on Codex shell calls, which Codex names `Bash` in
 hook input. It runs them from the checkout, `~/.config/claude/hooks`, so Codex needs no
 `~/.claude` link, as on the Pro. Approve changed hooks as [Work board](#work-board) says.
-The guards see only Bash tool calls, so `claude/settings.json` sets `disableSkillShellExecution`: a
+The shell guards see only Bash tool calls, so `claude/settings.json` sets `disableSkillShellExecution`: a
 `` !`command` `` line in a user, project or plugin skill or custom slash command is
 replaced with a placeholder instead of running unchecked before the model reads it.
 guard-git-push blocks a push whose subcommand, refspec, remote or option name comes from
@@ -329,7 +339,15 @@ re-waiting each time the branch falls behind. A check run is finished once it ha
 conclusion or its status is `COMPLETED` (otherwise it is pending); once finished, it
 fails with any conclusion but `SUCCESS`, `NEUTRAL` or `SKIPPED`. Runs of different workflow runs all count,
 also one with the name of a later run; within one Actions workflow run, which a re-run
-reuses, only the latest attempt of each job counts. GitHub records each Actions job it never
+reuses, only the latest attempt of each job counts. Across different Actions workflow runs on
+the same head commit, a `CANCELLED` job counts as passed when a later passing job (`SUCCESS`,
+`NEUTRAL`, or `SKIPPED`) from another run started by the same event (such as `pull_request` or
+`pull_request_target`) has the same workflow and job name, and a `FAILURE` `pull_request` job
+counts as passed when superseded by a later `SUCCESS` `pull_request` run of the same workflow
+and job name; one REST call (`repos/<owner>/<repo>/actions/runs?head_sha=<sha>&per_page=100`)
+reads the head commit's Actions runs when a qualifying twin exists and can decide the merge,
+while cross-event failures/cancellations, earlier-only passes (including untouched jobs from
+partially re-run workflows), and non-Actions checks stay refused. GitHub records each Actions job it never
 started for billing as a failed check run with no steps and one failure-level annotation on
 `.github`. GitHub may add notice-level annotations on `.github`, such as the `ubuntu-latest`
 migration notice. Such a job passes when its annotations number at most 10 and are all
@@ -449,6 +467,22 @@ change the branch, as `echo feature | xargs git checkout` can, but not file rest
 opaque command, in a main checkout. It fails
 open when it cannot tell the repository, such as with `--git-dir` or a directory held
 in a variable, and for scripts nested too deeply to parse.
+guard-file-writes (Claude Code `Write|Edit` in `claude/settings.json` and Antigravity
+`write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|sed_file`
+via `gemini/hooks.json` and `gemini/hooks/run-hook.js`) enforces three offline PreToolUse
+checks using `realpathSync`-backed target resolution (following symlinks and falling back to
+the nearest existing ancestor for new files): (A) denies writes/edits to non-git phantom
+directories under `~/.t3/worktrees/<repo>/<dir>` or `<repo>/.claude/worktrees/<dir>` or to a
+different sibling worktree than the session's `cwd` worktree, naming the corrected path in
+the active worktree; (B) denies edits/writes whose resolved target (including through symlinks
+such as `~/.config/local/...`) lies inside a shared main checkout (not gitignored, not in a
+linked worktree or submodule of one, not temp/scratch, and not `claude.mainCheckout=allow`),
+with a narrow single-use 120s override (`bun "$HOME/.config/claude/hooks/guard-file-writes.js" allow-once <path>`)
+for explicit user-requested edits without loosening `git config claude.mainCheckout`; and (C)
+on write/create tools (`Write`, `write_file`, `write_to_file`), denies creating unignored
+secret-like filenames (`token`, `*.pem`, `*.key`, `.env*` excluding `.env.example`) inside
+any git checkout (including linked worktrees), pointing to `.gitignore` while exempting
+gitignored paths, temp/scratch roots, and explicit test fixture directories.
 guard-asks checks each board `ask_user` call against
 `claude/hooks/ask-policy.json`, the reasons the Autonomy section of `claude/CLAUDE.md` and
 `gemini/GEMINI.md` let agents notify the user for: `design`, `cost`, `irreversible`, `outside`,

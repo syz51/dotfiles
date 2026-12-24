@@ -50,16 +50,18 @@ Packaged in `gemini/skills/` for upload to the Gemini App `技能` tab (not syml
 
 ## Exposure & Sync Health
 
-- **Dotfiles skills (6)** and `~/.gemini/config/{GEMINI.md,SKILLS_CATALOG.md,hooks.json,mcp_config.json}` are verified every 30 minutes by `config-sync` (`~/.config/config-sync/config_sync.py check`).
+- **Dotfiles skills (6)** and `~/.gemini/config/{GEMINI.md,SKILLS_CATALOG.md,hooks.json}` are verified as symlinks every 30 minutes by `config-sync` (`~/.config/config-sync/config_sync.py check`); `~/.gemini/config/mcp_config.json` is reconciled as either a symlink or a `0600` regular JSON file so tracked `mcpServers` additions, updates, and removals propagate while host-local entries such as `t3-code` stay intact.
 - **Managed skills (5)** are deployed atomically to `~/.local/share/agent-skills/current/skills/` by the hourly `com.syz51.agent-skills.sync` LaunchAgent on each Mac (the outdated `frontend-ui` skill is disabled and not symlinked).
-- To repair or bootstrap all 11 global symlinks on a Mac:
+- To repair or bootstrap all 11 global symlinks on a Mac (preserving an existing regular `mcp_config.json` with host-local entries):
 
 ```sh
 mkdir -p ~/.gemini/config/skills
 rm -f ~/.gemini/config/skills/frontend-ui
-for s in GEMINI.md SKILLS_CATALOG.md hooks.json mcp_config.json; do
+for s in GEMINI.md SKILLS_CATALOG.md hooks.json; do
   ln -sfn ~/.config/gemini/$s ~/.gemini/config/$s
 done
+[ -f ~/.gemini/config/mcp_config.json ] && [ ! -L ~/.gemini/config/mcp_config.json ] || \
+  ln -sfn ~/.config/gemini/mcp_config.json ~/.gemini/config/mcp_config.json
 for s in cheat-sheets diff-review full-stop headless-browser ui-climb work-stages; do
   ln -sfn ~/.config/claude/skills/$s ~/.gemini/config/skills/$s
 done

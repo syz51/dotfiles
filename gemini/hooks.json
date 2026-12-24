@@ -34,6 +34,16 @@
             "timeout": 45
           }
         ]
+      },
+      {
+        "matcher": "write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|sed_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" pre-tool-use guard-file-writes",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PostToolUse": [
