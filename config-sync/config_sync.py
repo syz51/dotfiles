@@ -15,10 +15,16 @@ After every check of ~/.config it also verifies the links that install the instr
 CLI launchers from this checkout (`~/.claude`, on a Mac with Claude Code, `~/.gemini/config`
 when present, Codex's AGENTS.md, on a Mac with Codex, and `~/.local/bin/tailscale`, on a Mac
 with Tailscale.app); a copy or wrong target instead of a link stops pulls from reaching the
-agents. When ~/.config is clean on main and the fetch succeeded, it also checks whether
-`claude/skills/headless-browser`'s installed Playwright package and `chromium-headless-shell`
-binary match `package.json` and runs `claude/skills/headless-browser/scripts/setup.sh` when they
-drifted or are missing.
+agents. One exception under `~/.gemini/config`: `~/.gemini/config/mcp_config.json` may be
+either a symlink to `~/.config/gemini/mcp_config.json` or a `0600` regular JSON file (such as
+when T3 Code / Antigravity replaces the symlink to add a host-local `t3-code` relay entry).
+When it is a regular file and `~/.config` is clean on main, `config-sync` reconciles tracked
+`mcpServers` additions, updates, and removals (tracking synced server names in `state.json`
+and bootstrapping from `gemini/mcp_config.json`'s Git history on first run) while preserving
+host-local entries without committing them or reporting link drift. When ~/.config is clean on
+main and the fetch succeeded, it also checks whether `claude/skills/headless-browser`'s
+installed Playwright package and `chromium-headless-shell` binary match `package.json` and
+runs `claude/skills/headless-browser/scripts/setup.sh` when they drifted or are missing.
 
 A host-local list at `~/.local/state/config-sync/repos.txt` (outside this public repository;
 one path per line, `#` comments and blank lines ignored; missing means none) names additional
@@ -57,6 +63,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -74,6 +81,7 @@ LAUNCH_AGENTS = HOME / "Library" / "LaunchAgents"
 REMOTE = "origin"
 BRANCH = "main"
 SETTINGS = "claude/settings.json"
+GEMINI_MCP_CONFIG = "gemini/mcp_config.json"
 HEADLESS_BROWSER_DIR = "claude/skills/headless-browser"
 HEADLESS_BROWSER_SETUP = f"{HEADLESS_BROWSER_DIR}/scripts/setup.sh"
 EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
@@ -108,16 +116,17 @@ def links(repo: Path) -> list:
     model runs, needs no ~/.claude link; likewise a Mac with neither $CODEX_HOME (~/.codex) nor
     the `codex` command needs no AGENTS.md link. An existing ~/.claude or $CODEX_HOME is checked
     even when the command is missing, so a moved or updating install does not hide a copy. When
-    ~/.gemini/config exists, its GEMINI.md, SKILLS_CATALOG.md, hooks.json, mcp_config.json,
-    dotfiles skill links, and ~/.local/bin/gnotebook* launchers are checked as well. When
-    Tailscale.app is installed, ~/.local/bin/tailscale is checked against shell/bin/tailscale."""
+    ~/.gemini/config exists, its GEMINI.md, SKILLS_CATALOG.md, hooks.json, dotfiles skill links,
+    and ~/.local/bin/gnotebook* launchers are checked as symlinks (mcp_config.json is reconciled
+    separately so host-local entries like t3-code are preserved). When Tailscale.app is installed,
+    ~/.local/bin/tailscale is checked against shell/bin/tailscale."""
     claude_home = HOME / ".claude"
     has_claude = os.path.lexists(claude_home) or shutil.which("claude", path=SEARCH_PATH)
     claude = [(claude_home, repo / "claude")] if has_claude else []
     gemini_config = HOME / ".gemini" / "config"
     dotfiles_skills = ("cheat-sheets", "diff-review", "full-stop", "headless-browser", "ui-climb", "work-stages")
     gemini = (
-        [(gemini_config / name, repo / "gemini" / name) for name in ("GEMINI.md", "SKILLS_CATALOG.md", "hooks.json", "mcp_config.json")]
+        [(gemini_config / name, repo / "gemini" / name) for name in ("GEMINI.md", "SKILLS_CATALOG.md", "hooks.json")]
         + [(gemini_config / "skills" / name, repo / "claude" / "skills" / name) for name in dotfiles_skills]
         + [(HOME / ".local" / "bin" / name, repo / "gemini" / "bin" / name) for name in ("gnotebook", "gnotebook-monitor")]
         if os.path.lexists(gemini_config)
@@ -142,6 +151,7 @@ class State:
     last_check: Optional[str] = None
     head: Optional[str] = None
     repos: dict = field(default_factory=dict)
+    gemini_mcp_servers: Optional[list] = None
 
 
 def load_state(path: Path) -> State:
@@ -211,6 +221,15 @@ class Outcome:
     held: list = field(default_factory=list)  # live locks found after the fetch; nothing else ran
     branch: str = BRANCH
     headless_browser_synced: Optional[str] = None  # reason setup.sh ran and succeeded
+    gemini_mcp_synced: Optional[str] = None  # summary when ~/.gemini/config/mcp_config.json was updated
+    gemini_mcp_servers: Optional[list] = None  # tracked mcpServers keys synced (None keeps prior state)
+
+
+@dataclass
+class GeminiMcpResult:
+    problems: list = field(default_factory=list)
+    synced: Optional[str] = None
+    managed_servers: Optional[list] = None
 
 
 def _read_json(path: Path) -> Optional[dict]:
@@ -348,6 +367,186 @@ def restore_reformat(path: Path, committed: str) -> bool:
         temp.unlink(missing_ok=True)
 
 
+def _parse_mcp_config(text: str, path: Path, *, require_servers: bool) -> tuple[Optional[dict], Optional[str]]:
+    try:
+        data = json.loads(text)
+    except ValueError as error:
+        return None, f"{short(path)} is not valid JSON: {error}"
+    if not isinstance(data, dict):
+        return None, f"{short(path)} must be a JSON object"
+    if "mcpServers" in data:
+        if not isinstance(data["mcpServers"], dict):
+            return None, f"{short(path)} has a non-object mcpServers field"
+    elif require_servers:
+        return None, f"{short(path)} is missing an mcpServers object"
+    return data, None
+
+
+def _load_mcp_config(path: Path, *, require_servers: bool) -> tuple[Optional[dict], Optional[str]]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        return None, f"could not read {short(path)}: {error}"
+    return _parse_mcp_config(text, path, require_servers=require_servers)
+
+
+def historical_gemini_mcp_servers(repo: Path, run: Runner) -> set[str]:
+    """Return mcpServers keys previously committed in gemini/mcp_config.json at HEAD."""
+    log = run(["git", "-C", str(repo), "log", "--format=%H", "-n", "50", "HEAD", "--", GEMINI_MCP_CONFIG])
+    if log.returncode != 0:
+        return set()
+    keys: set[str] = set()
+    for line in log.stdout.splitlines():
+        sha = line.strip()
+        if not sha:
+            continue
+        blob = run(["git", "-C", str(repo), "show", f"{sha}:{GEMINI_MCP_CONFIG}"])
+        if blob.returncode != 0:
+            continue
+        try:
+            data = json.loads(blob.stdout)
+        except ValueError:
+            continue
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        if isinstance(servers, dict):
+            keys.update(key for key in servers if isinstance(key, str))
+    return keys
+
+
+def _atomic_replace_if_unchanged(path: Path, original_text: str, new_text: str) -> bool:
+    """Atomically write new_text to path with mode 0600 if path still matches original_text."""
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.config-sync.", dir=path.parent)
+    temp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(new_text)
+        # Keep a concurrent rewrite (e.g. Antigravity / T3 Code) or relink.
+        try:
+            if path.is_symlink() or path.read_text(encoding="utf-8") != original_text:
+                return False
+        except FileNotFoundError:
+            return False
+        temp.replace(path)
+        return True
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _format_gemini_mcp_sync_summary(
+    added: list[str],
+    updated: list[str],
+    removed: list[str],
+    preserved: list[str],
+) -> str:
+    changes = []
+    if added:
+        changes.append(f"added {', '.join(added)}")
+    if updated:
+        changes.append(f"updated {', '.join(updated)}")
+    if removed:
+        changes.append(f"removed {', '.join(removed)}")
+    if not changes:
+        changes.append("reconciled config")
+    summary = ", ".join(changes)
+    if preserved:
+        summary += f"; preserved {', '.join(preserved)}"
+    return summary
+
+
+def reconcile_gemini_mcp(
+    repo: Path,
+    run: Runner,
+    prev_managed: Optional[list],
+    *,
+    allow_write: bool,
+) -> GeminiMcpResult:
+    """Keep ~/.gemini/config/mcp_config.json aligned with tracked gemini/mcp_config.json.
+
+    Accepts either a direct symlink (including a symlinked ~/.gemini/config directory) or a
+    regular JSON file holding host-local entries such as `t3-code`. When `allow_write` is
+    True, tracked server additions, updates, and removals are merged into a regular file
+    without touching host-local entries or committing per-host state.
+    """
+    gemini_config = HOME / ".gemini" / "config"
+    tracked = repo / GEMINI_MCP_CONFIG
+    if not os.path.lexists(gemini_config) or not tracked.exists():
+        return GeminiMcpResult()
+    live = gemini_config / "mcp_config.json"
+    if not os.path.lexists(live):
+        return GeminiMcpResult(
+            problems=[("gemini-mcp", f"{short(live)} is missing (link to {short(tracked)} or create a JSON config)")]
+        )
+    try:
+        resolved = live.resolve()
+    except (OSError, RuntimeError):
+        resolved = None
+    if resolved == tracked.resolve():
+        if not allow_write:
+            return GeminiMcpResult()
+        tracked_data, tracked_err = _load_mcp_config(tracked, require_servers=True)
+        if tracked_err:
+            return GeminiMcpResult(problems=[("gemini-mcp", tracked_err)])
+        return GeminiMcpResult(managed_servers=sorted(tracked_data["mcpServers"]))
+    if live.is_symlink():
+        kind = "a wrong link" if resolved is not None and live.exists() else "a broken link"
+        return GeminiMcpResult(problems=[("gemini-mcp", f"{short(live)} is {kind}, not a link to {short(tracked)}")])
+    if not live.is_file():
+        return GeminiMcpResult(problems=[("gemini-mcp", f"{short(live)} is not a file or link to {short(tracked)}")])
+    try:
+        original_text = live.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        return GeminiMcpResult(problems=[("gemini-mcp", f"could not read {short(live)}: {error}")])
+    live_data, live_err = _parse_mcp_config(original_text, live, require_servers=False)
+    if live_err:
+        return GeminiMcpResult(problems=[("gemini-mcp", live_err)])
+    if not allow_write:
+        return GeminiMcpResult()
+    tracked_data, tracked_err = _load_mcp_config(tracked, require_servers=True)
+    if tracked_err:
+        return GeminiMcpResult(problems=[("gemini-mcp", tracked_err)])
+    tracked_servers = tracked_data["mcpServers"]
+    live_servers = live_data.get("mcpServers", {})
+    if isinstance(prev_managed, list) and all(isinstance(key, str) for key in prev_managed):
+        known_managed = set(prev_managed)
+    elif any(key not in tracked_servers for key in live_servers):
+        known_managed = historical_gemini_mcp_servers(repo, run)
+    else:
+        known_managed = set()
+    removed_keys = known_managed - set(tracked_servers)
+    merged_servers = {
+        key: value
+        for key, value in live_servers.items()
+        if key not in removed_keys and key not in tracked_servers
+    }
+    merged_servers.update(tracked_servers)
+    merged_servers = {key: merged_servers[key] for key in sorted(merged_servers)}
+    merged_data = dict(live_data)
+    for key, value in tracked_data.items():
+        if key != "mcpServers":
+            merged_data[key] = value
+    merged_data["mcpServers"] = merged_servers
+    next_managed = sorted(tracked_servers)
+    if canonical(merged_data) == canonical(live_data):
+        return GeminiMcpResult(managed_servers=next_managed)
+    added = sorted(key for key in tracked_servers if key not in live_servers)
+    updated = sorted(
+        key
+        for key in tracked_servers
+        if key in live_servers and canonical(live_servers[key]) != canonical(tracked_servers[key])
+    )
+    removed = sorted(key for key in live_servers if key in removed_keys)
+    preserved = sorted(key for key in merged_servers if key not in tracked_servers)
+    formatted = json.dumps(merged_data, indent=2) + "\n"
+    try:
+        wrote = _atomic_replace_if_unchanged(live, original_text, formatted)
+    except OSError as error:
+        return GeminiMcpResult(problems=[("gemini-mcp", f"could not update {short(live)}: {error}")])
+    if not wrote:
+        return GeminiMcpResult()
+    summary = _format_gemini_mcp_sync_summary(added, updated, removed, preserved)
+    return GeminiMcpResult(synced=summary, managed_servers=next_managed)
+
+
 def sync(
     repo: Path,
     run: Runner,
@@ -357,6 +556,8 @@ def sync(
     restore_settings: bool = True,
     check_links: bool = True,
     sync_headless_browser: bool = True,
+    sync_gemini_mcp: bool = True,
+    gemini_mcp_servers: Optional[list] = None,
 ) -> Outcome:
     """Fetch and fast-forward when safe; return the problems found. A fetch can take
     minutes, so a live run may take a lock meanwhile: held() is asked again after it."""
@@ -407,8 +608,9 @@ def sync(
         else:
             ahead = git("rev-list", "--count", f"{REMOTE}/{target_branch}..HEAD").stdout.strip()
             problems.append(("diverged", f"{ahead} local commit(s) are not on {REMOTE}/{target_branch}"))
+    repo_clean = not problems
     headless_browser_synced = None
-    if sync_headless_browser and not problems and not fetch_failed:
+    if sync_headless_browser and repo_clean and not fetch_failed:
         reason = headless_browser_needs_setup(repo)
         if reason:
             setup_res = run(["sh", str(repo / HEADLESS_BROWSER_SETUP)])
@@ -433,6 +635,10 @@ def sync(
                         f"{HEADLESS_BROWSER_SETUP} failed ({reason}, exit {setup_res.returncode})",
                     )
                 )
+    mcp_result = GeminiMcpResult()
+    if sync_gemini_mcp:
+        mcp_result = reconcile_gemini_mcp(repo, run, gemini_mcp_servers, allow_write=repo_clean)
+        problems.extend(mcp_result.problems)
     if check_links:
         for link, target_path in links(repo):
             if not target_path.exists():
@@ -448,7 +654,17 @@ def sync(
                 else:
                     kind = "a copy" if link.exists() else "missing"
                 problems.append(("link", f"{short(link)} is {kind}, not a link to {short(target_path)}"))
-    return Outcome(problems, pulled, fetch_failed, head, restored, branch=target_branch, headless_browser_synced=headless_browser_synced)
+    return Outcome(
+        problems,
+        pulled,
+        fetch_failed,
+        head,
+        restored,
+        branch=target_branch,
+        headless_browser_synced=headless_browser_synced,
+        gemini_mcp_synced=mcp_result.synced,
+        gemini_mcp_servers=mcp_result.managed_servers,
+    )
 
 
 def sync_extra(repo: Path, run: Runner) -> Outcome:
@@ -460,7 +676,15 @@ def sync_extra(repo: Path, run: Runner) -> Outcome:
     inside = run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"])
     if inside.returncode != 0 or inside.stdout.strip() != "true":
         return Outcome([("not-a-repo", f"{short(repo)} is not a git repository")])
-    return sync(repo, run, branch=None, restore_settings=False, check_links=False, sync_headless_browser=False)
+    return sync(
+        repo,
+        run,
+        branch=None,
+        restore_settings=False,
+        check_links=False,
+        sync_headless_browser=False,
+        sync_gemini_mcp=False,
+    )
 
 
 def report_text(
@@ -469,17 +693,23 @@ def report_text(
     problems: list,
     restored: list,
     headless_browser_synced: Optional[str] = None,
+    gemini_mcp_synced: Optional[str] = None,
 ) -> str:
     lines = [f"config-sync on {host}: {short(repo)} is not kept current"]
     lines += [f"- {kind}: {detail}" for kind, detail in problems]
-    if restored and headless_browser_synced:
-        done = f"Only the committed text of {', '.join(restored)} (same JSON) was restored and headless-browser was synced"
-    elif restored:
-        done = f"Only the committed text of {', '.join(restored)} (same JSON) was restored"
-    elif headless_browser_synced:
-        done = "Only headless-browser was synced"
-    else:
+    done_parts = []
+    if restored:
+        done_parts.append(f"the committed text of {', '.join(restored)} (same JSON) was restored")
+    if headless_browser_synced:
+        done_parts.append("headless-browser was synced")
+    if gemini_mcp_synced:
+        done_parts.append(f"{short(HOME / '.gemini' / 'config' / 'mcp_config.json')} was synced")
+    if not done_parts:
         done = "Nothing was changed"
+    elif len(done_parts) == 1:
+        done = f"Only {done_parts[0]}"
+    else:
+        done = f"Only {', '.join(done_parts[:-1])} and {done_parts[-1]}"
     lines.append(f"{done}; fix the checkout by hand, then the next check pulls.")
     return "\n".join(lines)
 
@@ -529,6 +759,8 @@ def record_outcome(
         event["restored"] = outcome.restored
     if outcome.headless_browser_synced:
         event["headless_browser_synced"] = outcome.headless_browser_synced
+    if outcome.gemini_mcp_synced:
+        event["gemini_mcp_synced"] = outcome.gemini_mcp_synced
     signature = sorted({f"{kind}: {detail}" for kind, detail in problems})
     if signature and signature != entry.get("reported", []):
         kinds = "+".join(sorted({kind for kind, _ in problems}))
@@ -536,13 +768,20 @@ def record_outcome(
         event["reported"] = report(
             run,
             board,
-            report_text(host, repo, problems, outcome.restored, outcome.headless_browser_synced),
+            report_text(
+                host,
+                repo,
+                problems,
+                outcome.restored,
+                outcome.headless_browser_synced,
+                outcome.gemini_mcp_synced,
+            ),
             feedback_sig,
         )
         event["problems"] = signature
     entry["reported"] = signature
     entry["head"] = outcome.head
-    if outcome.pulled or outcome.restored or outcome.headless_browser_synced or "reported" in event:
+    if outcome.pulled or outcome.restored or outcome.headless_browser_synced or outcome.gemini_mcp_synced or "reported" in event:
         append_event(state_dir, event)
     prefix = "" if primary else f"{short(repo)}: "
     for kind, detail in problems:
@@ -551,6 +790,8 @@ def record_outcome(
         print(f"{prefix}restored the committed text of {path} (same JSON)")
     if outcome.headless_browser_synced:
         print(f"{prefix}synced headless-browser ({outcome.headless_browser_synced})")
+    if outcome.gemini_mcp_synced:
+        print(f"{prefix}synced {short(HOME / '.gemini' / 'config' / 'mcp_config.json')} ({outcome.gemini_mcp_synced})")
     if outcome.pulled:
         print(f"{prefix}pulled {outcome.pulled[0][:12]}..{outcome.pulled[1][:12]}")
 
@@ -567,7 +808,16 @@ def check(
     state_path = state_dir / "state.json"
     state = load_state(state_path)
     held = holds(state_dir, now)
-    outcome = None if held else sync(repo, run, lambda: holds(state_dir, now))
+    outcome = (
+        None
+        if held
+        else sync(
+            repo,
+            run,
+            lambda: holds(state_dir, now),
+            gemini_mcp_servers=state.gemini_mcp_servers,
+        )
+    )
     if held or outcome.held:
         held = held or outcome.held
         # The rest of the state stays as the last full check left it, so the problems it
@@ -589,6 +839,8 @@ def check(
     state.reported = primary_entry["reported"]
     state.fetch_failing_since = primary_entry["fetch_failing_since"]
     state.head = primary_entry["head"]
+    if outcome.gemini_mcp_servers is not None:
+        state.gemini_mcp_servers = outcome.gemini_mcp_servers
     if repos_error is None:
         new_repos_state = {}
         for extra in extra_repos:
