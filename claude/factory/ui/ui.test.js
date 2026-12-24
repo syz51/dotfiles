@@ -12,7 +12,7 @@ import {
   sumPhysicsDefects,
 } from "./checks.js";
 import { applyAutoRevert, championJobChecksOf, championOf, plateau, restoreCommand, run as runCli, scoreLine, structuralTried } from "./cli.js";
-import { canonicalJson, captureTargets, ConfigError, isRawCommitSha, MAX_IMAGES, selectCaptureTargets, validateConfig } from "./config.js";
+import { canonicalJson, captureTargets, ConfigError, isRawCommitSha, loadConfig, MAX_IMAGES, selectCaptureTargets, validateConfig } from "./config.js";
 import {
   buildPairwiseContent,
   checkRequestSize,
@@ -218,6 +218,53 @@ describe("config v2", () => {
     expect(() => validateConfig(base({ screens, journeys: [], jobChecks: [] }), FILE, { briefText: BRIEF })).toThrow(`carry 96 images`);
     expect(2 * 4 * 11).toBeLessThanOrEqual(MAX_IMAGES);
     expect(() => validateConfig(base({ screens: screens.slice(0, 11), journeys: [], jobChecks: [] }), FILE, { briefText: BRIEF })).not.toThrow();
+  });
+
+  test("checks MAX_IMAGES against the --only subset while preserving all other validation errors", () => {
+    const views = ["desktop-light", "desktop-dark", "phone-light", "phone-dark"];
+    const screens = Array.from({ length: 12 }, (_, i) => ({ id: `s${i}`, title: `S${i}`, path: "/", views }));
+    const oversized = base({ screens, journeys: [], jobChecks: [] });
+    // Full config has 48 targets (96 pairwise images > 90)
+    expect(() => validateConfig(oversized, FILE, { briefText: BRIEF })).toThrow(/carry 96 images/);
+
+    // Subsets within MAX_IMAGES (including the exact 45-target = 90-image boundary) succeed
+    const byTarget = validateConfig(oversized, FILE, { briefText: BRIEF, only: "s0" });
+    expect(selectCaptureTargets(byTarget, "s0")).toHaveLength(4);
+    expect(() => validateConfig(oversized, FILE, { briefText: BRIEF, only: "s0.desktop-light,s11.phone-dark" })).not.toThrow();
+    const fortyFive = [...Array.from({ length: 11 }, (_, i) => `s${i}`), "s11.desktop-light"].join(",");
+    expect(selectCaptureTargets(byTarget, fortyFive)).toHaveLength(45);
+    expect(() => validateConfig(oversized, FILE, { briefText: BRIEF, only: fortyFive })).not.toThrow();
+
+    // Selected subsets exceeding MAX_IMAGES still fail cleanly
+    const fortySix = [...Array.from({ length: 11 }, (_, i) => `s${i}`), "s11.desktop-light", "s11.desktop-dark"].join(",");
+    expect(() => validateConfig(oversized, FILE, { briefText: BRIEF, only: fortySix })).toThrow(ConfigError);
+    expect(() => validateConfig(oversized, FILE, { briefText: BRIEF, only: fortySix })).toThrow(/carry 92 images/);
+    const allTwelve = Array.from({ length: 12 }, (_, i) => `s${i}`).join(",");
+    expect(() => validateConfig(oversized, FILE, { briefText: BRIEF, only: allTwelve })).toThrow(/carry 96 images/);
+
+    // Invalid --only values still throw ConfigError
+    expect(() => validateConfig(oversized, FILE, { briefText: BRIEF, only: "" })).toThrow(/--only requires at least one target id/);
+    expect(() => validateConfig(oversized, FILE, { briefText: BRIEF, only: "missing-target" })).toThrow(/unknown --only target: missing-target/);
+
+    // Other config validation errors are still enforced when --only is set
+    expect(() => validateConfig({ ...oversized, extraField: true }, FILE, { briefText: BRIEF, only: "s0" })).toThrow(/unknown field "extraField"/);
+    expect(() => validateConfig({ ...oversized, budgetUsd: { call: 20, round: 10, run: 100 } }, FILE, { briefText: BRIEF, only: "s0" })).toThrow(
+      /budgetUsd\.call must not exceed budgetUsd\.round/,
+    );
+    expect(() =>
+      validateConfig({ ...oversized, jobChecks: [{ id: "bad", screen: "nope", assertion: "x" }] }, FILE, { briefText: BRIEF, only: "s0" }),
+    ).toThrow(/does not match/);
+
+    // loadConfig forwards { only } to validateConfig and keeps the full-config hash
+    const dir = join(scratch, "oversized-load");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "ui-brief.md"), BRIEF);
+    const cfgPath = join(dir, "ui-climb.json");
+    writeFileSync(cfgPath, JSON.stringify(oversized));
+    expect(() => loadConfig(cfgPath)).toThrow(/carry 96 images/);
+    const loaded = loadConfig(cfgPath, { only: "s0" });
+    expect(loaded.screens).toHaveLength(12);
+    expect(() => loadConfig(cfgPath, { only: fortySix })).toThrow(/carry 92 images/);
   });
 
   test("accepts QHD (2560x1440) and 4K (3840x2160) viewports and rejects dimensions above 3840x2160", () => {
@@ -1711,6 +1758,87 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(warnRes.code, warnRes.stderr).toBe(0);
     expect(warnRes.stderr).toContain("pins raw 40-char commit SHA");
     expect(warnRes.stderr).toContain("--baseline <ref>");
+  }, 60_000);
+
+  test("ui capture --only succeeds on configs exceeding MAX_IMAGES while full capture, oversized --only, round, and verify-judge still reject", async () => {
+    write(
+      "index.html",
+      cleanPage("Oversized Config Fixture", {
+        accent: "#1d4ed8",
+        extraCss: "@media (prefers-color-scheme: dark) { h1 { color: #93c5fd; } }",
+      }),
+    );
+    const views = ["desktop-light", "desktop-dark", "phone-light", "phone-dark"];
+    const screens = Array.from({ length: 12 }, (_, i) => ({
+      id: `s${i}`,
+      title: `Screen ${i}`,
+      path: "/",
+      views,
+    }));
+    const oversizedCfg = {
+      version: 2,
+      name: "demo-e2e-oversized",
+      brief: "ui-brief.md",
+      serve: { command: ["bun", "server.ts", "--port", "{port}"], ready: "/healthz" },
+      screens,
+      journeys: [],
+      jobChecks: [],
+      judge: { model: "gemini-4-neon", effort: "high" },
+      budgetUsd: { call: 1, round: 5, run: 20 },
+      baseline: "main",
+      settleMs: 50,
+    };
+    write("ui-climb-oversized.json", JSON.stringify(oversizedCfg, null, 2));
+
+    // 1. Targeted capture (--only) on a single shot and on a 4-view screen succeeds
+    const singleShot = await runUi(["capture", "--config", "ui-climb-oversized.json", "--only", "s0.desktop-light", "--no-sync"]);
+    expect(singleShot.code, `${singleShot.stderr}\n${singleShot.stdout}`).toBe(0);
+    expect(singleShot.stdout).toContain("s0.desktop-light.png");
+    expect(singleShot.stdout).not.toContain("s1.desktop-light.png");
+    expect(singleShot.stdout).toContain("Targeted capture (--only s0.desktop-light)");
+    expect(singleShot.stdout).toContain("UX physics floor: 0 defects");
+
+    const oneScreen = await runUi(["capture", "--config", "ui-climb-oversized.json", "--only", "s0", "--no-sync"]);
+    expect(oneScreen.code, `${oneScreen.stderr}\n${oneScreen.stdout}`).toBe(0);
+    for (const v of views) expect(oneScreen.stdout).toContain(`s0.${v}.png`);
+    expect(oneScreen.stdout).not.toContain("s1.desktop-light.png");
+
+    // 2. Unfiltered `ui capture` without --only still rejects > MAX_IMAGES
+    const fullCap = await runUi(["capture", "--config", "ui-climb-oversized.json", "--no-sync"]);
+    expect(fullCap.code).toBe(2);
+    expect(fullCap.stderr).toContain("carry 96 images");
+
+    // 3. `ui capture --only` whose selected subset itself exceeds MAX_IMAGES still rejects
+    const allIds = screens.map((s) => s.id).join(",");
+    const bigOnly = await runUi(["capture", "--config", "ui-climb-oversized.json", "--only", allIds, "--no-sync"]);
+    expect(bigOnly.code).toBe(2);
+    expect(bigOnly.stderr).toContain("carry 96 images");
+
+    // 4. `ui round` and `ui verify-judge` still enforce MAX_IMAGES with 0 judge calls
+    const oversizedCalls = join(scratch, "calls-oversized.jsonl");
+    const roundRes = await runUi(["round", "--config", "ui-climb-oversized.json", "--allow-dirty", "--no-sync"], {
+      FAKE_UI_CALLS: oversizedCalls,
+      FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
+    });
+    expect(roundRes.code).toBe(2);
+    expect(roundRes.stderr).toContain("carry 96 images");
+
+    const vjRes = await runUi(["verify-judge", "--config", "ui-climb-oversized.json"], {
+      FAKE_UI_CALLS: oversizedCalls,
+      FAKE_UI_PLAN: JSON.stringify({ alwaysPick: "A" }),
+    });
+    expect(vjRes.code).toBe(2);
+    expect(vjRes.stderr).toContain("carry 96 images");
+    expect(existsSync(oversizedCalls)).toBe(false);
+
+    // 5. Other config validation errors are still enforced under `ui capture --only`
+    write(
+      "ui-climb-oversized-invalid.json",
+      JSON.stringify({ ...oversizedCfg, budgetUsd: { call: 10, round: 5, run: 20 } }, null, 2),
+    );
+    const badCfg = await runUi(["capture", "--config", "ui-climb-oversized-invalid.json", "--only", "s0.desktop-light", "--no-sync"]);
+    expect(badCfg.code).toBe(2);
+    expect(badCfg.stderr).toContain("budgetUsd.call must not exceed budgetUsd.round");
   }, 60_000);
 });
 
