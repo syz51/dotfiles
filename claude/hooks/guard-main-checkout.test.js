@@ -1,6 +1,7 @@
+import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { changesBranch, findMainCheckoutViolation } from "./guard-main-checkout.js";
@@ -574,9 +575,9 @@ describe("hook process", () => {
   git(main, "commit", "-q", "-m", "a");
   git(main, "worktree", "add", "-q", linked, "-b", "feature");
 
-  const run = (command, cwd, tmp = otherTmp) => {
+  const run = (command, cwd, tmp = otherTmp, extraEnv = {}) => {
     const input = JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, cwd });
-    const result = spawnSync(process.execPath, [HOOK], { input, encoding: "utf8", env: { ...ENV, TMPDIR: tmp } });
+    const result = spawnSync(process.execPath, [HOOK], { input, encoding: "utf8", env: { ...ENV, TMPDIR: tmp, ...extraEnv } });
     return { code: result.status, stderr: result.stderr };
   };
 
@@ -724,6 +725,110 @@ describe("hook process", () => {
     expect(run(`source /dev/stdin <<< 'cd ${main}'; git reset --hard HEAD~1`, linked).code).toBe(2);
     expect(run(`while read l; do cd ${linked}; done <<< a | cat; git reset --hard HEAD~1`, main).code).toBe(2);
     expect(run(`eval cd ${linked}; git reset --hard HEAD~1`, root)).toEqual({ code: 0, stderr: "" });
+  });
+
+  test("refuses git worktree remove while another process or active T3 thread uses the worktree, allows caller tree and unused, fails open with warning on error (dotfiles-423)", () => {
+    const isolatedT3Home = join(root, "t3-empty-home");
+    mkdirSync(isolatedT3Home, { recursive: true });
+    const cleanEnv = { T3CODE_HOME: isolatedT3Home, T3CODE_THREAD_ID: "" };
+
+    // Unused worktree -> allowed cleanly (works with real lsof if installed; otherwise fake lsof below).
+    const hasLsof = spawnSync("lsof", ["-n", "-P", "-a", "-d", "cwd", "-FpRcn"], { encoding: "utf8" }).status === 0;
+    if (hasLsof) {
+      expect(run(`git worktree remove ${linked}`, main, otherTmp, cleanEnv)).toEqual({ code: 0, stderr: "" });
+      // Caller's own process tree running from inside `linked` -> allowed
+      expect(run(`git -C ${main} worktree remove ${linked}`, linked, otherTmp, cleanEnv)).toEqual({ code: 0, stderr: "" });
+
+      // Another running process whose cwd is inside `linked` -> refused (plain & --force)
+      const sleeper = spawn("/bin/sh", ["-c", "sleep 30"], { cwd: linked, stdio: "ignore" });
+      try {
+        expect(sleeper.pid).toBeGreaterThan(0);
+        const plain = run(`git worktree remove ${linked}`, main, otherTmp, cleanEnv);
+        expect(plain.code).toBe(2);
+        expect(plain.stderr).toContain(`PID ${sleeper.pid}`);
+        expect(plain.stderr).toContain("Leave this worktree in place");
+
+        const forced = run(`git worktree remove --force ${linked}`, main, otherTmp, cleanEnv);
+        expect(forced.code).toBe(2);
+        expect(forced.stderr).toContain(`PID ${sleeper.pid}`);
+      } finally {
+        try { sleeper.kill("SIGKILL"); } catch {}
+      }
+    }
+
+    // Active T3 running thread bound to `linked` -> refused even with no active process in `linked`
+    const t3Home = join(root, "t3-active-home");
+    const dbDir = join(t3Home, "userdata");
+    mkdirSync(dbDir, { recursive: true });
+    const db = new Database(join(dbDir, "statev2.sqlite"));
+    db.run(`
+      CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        deleted_at TEXT,
+        payload_json TEXT NOT NULL
+      );
+      CREATE TABLE orchestration_v2_projection_runs (
+        run_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        status TEXT NOT NULL
+      );
+    `);
+    db.query("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, ?)").run(
+      "mcp:child-running-423",
+      "Child thread",
+      JSON.stringify({ worktreePath: linked }),
+    );
+    db.run("INSERT INTO orchestration_v2_projection_runs VALUES ('run-1', 'mcp:child-running-423', 'running')");
+    db.close();
+
+    // Use a fake empty lsof so this T3-state assertion works regardless of host lsof
+    const emptyLsofDir = join(root, "bin-empty-lsof");
+    mkdirSync(emptyLsofDir, { recursive: true });
+    writeFileSync(join(emptyLsofDir, "lsof"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(emptyLsofDir, "lsof"), 0o755);
+    const emptyLsofPath = `${emptyLsofDir}:${process.env.PATH ?? ""}`;
+
+    const t3Blocked = run(`git worktree remove --force ${linked}`, main, otherTmp, {
+      PATH: emptyLsofPath,
+      T3CODE_HOME: t3Home,
+      T3CODE_THREAD_ID: "mcp:parent-thread",
+    });
+    expect(t3Blocked.code).toBe(2);
+    expect(t3Blocked.stderr).toContain("mcp:child-running-423");
+
+    // Same thread as caller -> allowed
+    const selfThread = run(`git worktree remove --force ${linked}`, main, otherTmp, {
+      PATH: emptyLsofPath,
+      T3CODE_HOME: t3Home,
+      T3CODE_THREAD_ID: "mcp:child-running-423",
+    });
+    expect(selfThread).toEqual({ code: 0, stderr: "" });
+
+    // Failing lsof -> allowed with warning (fail open)
+    const brokenLsofDir = join(root, "bin-broken-lsof");
+    mkdirSync(brokenLsofDir, { recursive: true });
+    writeFileSync(join(brokenLsofDir, "lsof"), "#!/bin/sh\necho 'permission denied' >&2\nexit 1\n");
+    chmodSync(join(brokenLsofDir, "lsof"), 0o755);
+    const lsofWarn = run(`git worktree remove ${linked}`, main, otherTmp, {
+      PATH: `${brokenLsofDir}:${process.env.PATH ?? ""}`,
+      T3CODE_HOME: isolatedT3Home,
+    });
+    expect(lsofWarn.code).toBe(0);
+    expect(lsofWarn.stderr).toContain("Warning (guard-main-checkout)");
+    expect(lsofWarn.stderr).toContain("lsof exited 1");
+
+    // Corrupt statev2.sqlite -> allowed with warning (fail open)
+    const corruptT3Home = join(root, "t3-corrupt-home");
+    mkdirSync(join(corruptT3Home, "userdata"), { recursive: true });
+    writeFileSync(join(corruptT3Home, "userdata", "statev2.sqlite"), "corrupt-data");
+    const dbWarn = run(`git worktree remove ${linked}`, main, otherTmp, {
+      PATH: emptyLsofPath,
+      T3CODE_HOME: corruptT3Home,
+    });
+    expect(dbWarn.code).toBe(0);
+    expect(dbWarn.stderr).toContain("Warning (guard-main-checkout)");
+    expect(dbWarn.stderr).toContain("fail open");
   });
 });
 
@@ -877,5 +982,125 @@ describe("an alias set on the command line (dotfiles-278)", () => {
     ["git --config-env=alias.sw=V sw other", "/linked"],
   ])("allows %s", (...row) => {
     expect(verdict(...row)).toBeUndefined();
+  });
+});
+
+describe("git worktree remove while worktree is in use (dotfiles-423)", () => {
+  const baseOptions = {
+    callerPid: 300,
+    callerPpid: 200,
+    callerThreadId: "thread-self",
+    home: "/Users/tester",
+    listProcessCwds: () => [
+      { pid: 200, ppid: 100, command: "claude", cwd: "/wt/caller" },
+      { pid: 300, ppid: 200, command: "bun", cwd: "/wt/caller" },
+      { pid: 301, ppid: 300, command: "lsof", cwd: "/wt/caller" },
+      { pid: 901, ppid: 100, command: "zsh", cwd: "/wt/busy" },
+      { pid: 902, ppid: 100, command: "agy", cwd: "/wt/busy-sub/packages/app" },
+      { pid: 903, ppid: 100, command: "zsh", cwd: "/Users/tester/.t3/worktrees/app/wt-home" },
+    ],
+    listT3ActiveWorktrees: () => [
+      { threadId: "mcp:active-child", status: "running", title: "Child", worktreePath: "/wt/t3-busy" },
+      { threadId: "thread-self", status: "running", title: "Self", worktreePath: "/wt/caller" },
+    ],
+  };
+
+  const gitWithWorktrees = (dir, args) => {
+    if (args[0] === "worktree" && args[1] === "list") {
+      return "worktree /main\nHEAD aaa\n\nworktree /wt/busy\nHEAD bbb\n";
+    }
+    return fakeGit(dir, args);
+  };
+
+  test.each([
+    ["git worktree remove /wt/busy", "/main", "PID 901 (zsh)"],
+    ["git worktree remove --force /wt/busy", "/main", "PID 901 (zsh)"],
+    ["git worktree remove -f /wt/busy", "/linked", "PID 901 (zsh)"],
+    ["git worktree remove -ff /wt/busy", "/scratch/repo", "PID 901 (zsh)"],
+    ["git worktree remove /wt/busy --force", "/main", "PID 901 (zsh)"],
+    ["git worktree remove -- /wt/busy", "/main", "PID 901 (zsh)"],
+    ["git -C /wt worktree remove busy", "/elsewhere", "PID 901 (zsh)"],
+    ["git -C /wt worktree remove ./busy", "/elsewhere", "PID 901 (zsh)"],
+    ["cd /wt && git worktree remove busy", "/elsewhere", "PID 901 (zsh)"],
+    ["sudo git worktree remove --force /wt/busy", "/main", "PID 901 (zsh)"],
+    ["env FOO=1 git worktree remove /wt/busy", "/main", "PID 901 (zsh)"],
+    ["sh -c 'git worktree remove -f /wt/busy'", "/main", "PID 901 (zsh)"],
+    ["eval 'git worktree remove /wt/busy'", "/main", "PID 901 (zsh)"],
+    ["GIT worktree remove /wt/busy", "/main", "PID 901 (zsh)"],
+    ["git --git-dir=/main/.git worktree remove /wt/busy", "/elsewhere", "PID 901 (zsh)"],
+    ["git -c claude.mainCheckout=allow worktree remove -f /wt/busy", "/main", "PID 901 (zsh)"],
+    ["git -c alias.wtr='worktree remove' wtr /wt/busy", "/main", "PID 901 (zsh)"],
+    ["git worktree remove /wt/busy-sub", "/main", "PID 902 (agy, cwd `/wt/busy-sub/packages/app`)"],
+    ["git worktree remove ~/.t3/worktrees/app/wt-home", "/main", "PID 903 (zsh)"],
+    ["git worktree remove busy", "/main", "PID 901 (zsh)"],
+    ["git worktree remove /wt/t3-busy", "/main", "`mcp:active-child` (running)"],
+    ["git worktree remove --force /wt/t3-busy", "/linked", "`mcp:active-child` (running)"],
+  ])("blocks %s (from %s)", (command, cwd, expected) => {
+    const reason = findMainCheckoutViolation(command, cwd, gitWithWorktrees, ["/scratch"], baseOptions);
+    expect(reason).toContain(expected);
+    expect(reason).toContain("Leave this worktree in place");
+  });
+
+  test.each([
+    ["git worktree remove /wt/unused", "/main"],
+    ["git worktree remove --force /wt/unused", "/linked"],
+    ["git worktree remove /wt/caller", "/wt/caller"],
+    ["git worktree remove /wt/bus", "/main"],
+    ["git worktree remove --help", "/main"],
+    ["git worktree remove -h", "/main"],
+    ["git worktree list", "/main"],
+    ["git worktree add /wt/busy branch", "/main"],
+    ["git worktree prune", "/main"],
+    ["ssh host 'git worktree remove --force /wt/busy'", "/main"],
+  ])("allows %s (from %s)", (command, cwd) => {
+    expect(findMainCheckoutViolation(command, cwd, gitWithWorktrees, ["/scratch"], baseOptions)).toBeUndefined();
+  });
+
+  test("fails open with a warning when lsof, T3 state DB, or dynamic target resolution fails", () => {
+    const warnings = [];
+    expect(
+      findMainCheckoutViolation("git worktree remove /wt/unused", "/main", gitWithWorktrees, ["/scratch"], {
+        ...baseOptions,
+        listProcessCwds: () => {
+          throw new Error("lsof timeout");
+        },
+        onWarning: (msg) => warnings.push(msg),
+      }),
+    ).toBeUndefined();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("lsof timeout");
+
+    const dbWarnings = [];
+    expect(
+      findMainCheckoutViolation("git worktree remove /wt/unused", "/main", gitWithWorktrees, ["/scratch"], {
+        ...baseOptions,
+        listT3ActiveWorktrees: () => {
+          throw new Error("sqlite busy");
+        },
+        onWarning: (msg) => dbWarnings.push(msg),
+      }),
+    ).toBeUndefined();
+    expect(dbWarnings).toHaveLength(1);
+    expect(dbWarnings[0]).toContain("sqlite busy");
+
+    const dynWarnings = [];
+    expect(
+      findMainCheckoutViolation("git worktree remove \"$WT\"", "/main", gitWithWorktrees, ["/scratch"], {
+        ...baseOptions,
+        onWarning: (msg) => dynWarnings.push(msg),
+      }),
+    ).toBeUndefined();
+    expect(dynWarnings).toHaveLength(1);
+    expect(dynWarnings[0]).toContain("could not statically resolve");
+
+    const xargsWarnings = [];
+    expect(
+      findMainCheckoutViolation("echo /wt/busy | xargs git worktree remove -f", "/linked", gitWithWorktrees, ["/scratch"], {
+        ...baseOptions,
+        onWarning: (msg) => xargsWarnings.push(msg),
+      }),
+    ).toBeUndefined();
+    expect(xargsWarnings).toHaveLength(1);
+    expect(xargsWarnings[0]).toContain("xargs");
   });
 });
