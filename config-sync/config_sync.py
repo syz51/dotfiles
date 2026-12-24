@@ -14,6 +14,10 @@ committed text back, so the reformat does not block the pull.
 After every check of ~/.config it also verifies the links that install the instructions from
 this checkout (`~/.claude`, on a Mac with Claude Code, `~/.gemini/config` when present, and
 Codex's AGENTS.md, on a Mac with Codex); a copy instead of a link stops pulls from reaching the agents.
+When ~/.config is clean on main and the fetch succeeded, it also checks whether
+`claude/skills/headless-browser`'s installed Playwright package and `chromium-headless-shell`
+binary match `package.json` and runs `claude/skills/headless-browser/scripts/setup.sh` when they
+drifted or are missing.
 
 A host-local list at `~/.local/state/config-sync/repos.txt` (outside this public repository;
 one path per line, `#` comments and blank lines ignored; missing means none) names additional
@@ -47,6 +51,7 @@ import argparse
 import json
 import os
 import plistlib
+import re
 import shutil
 import socket
 import subprocess
@@ -68,6 +73,9 @@ LAUNCH_AGENTS = HOME / "Library" / "LaunchAgents"
 REMOTE = "origin"
 BRANCH = "main"
 SETTINGS = "claude/settings.json"
+HEADLESS_BROWSER_DIR = "claude/skills/headless-browser"
+HEADLESS_BROWSER_SETUP = f"{HEADLESS_BROWSER_DIR}/scripts/setup.sh"
+EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 LOCKS = "locks"
 # A live suite rewrites its lock before each session (at most minutes long), so a lock
 # older than this belongs to a killed run whose PID another process now has.
@@ -75,7 +83,7 @@ MAX_HOLD = timedelta(hours=3)
 # The board agent reports file as: launchd's environment names no session, and the board
 # takes only t3, claude or codex agent ids (as the factory's friction capture does).
 AGENT = "claude:config-sync"
-SEARCH_PATH = f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+SEARCH_PATH = f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:{HOME / '.bun' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 Runner = Callable[[list], subprocess.CompletedProcess]
 
@@ -193,6 +201,62 @@ class Outcome:
     restored: list = field(default_factory=list)  # tracked paths put back to their committed text
     held: list = field(default_factory=list)  # live locks found after the fetch; nothing else ran
     branch: str = BRANCH
+    headless_browser_synced: Optional[str] = None  # reason setup.sh ran and succeeded
+
+
+def _read_json(path: Path) -> Optional[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def playwright_cache_dir(skill_dir: Path) -> Path:
+    override = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if override == "0":
+        return skill_dir / "node_modules" / "playwright-core" / ".local-browsers"
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "darwin":
+        return HOME / "Library" / "Caches" / "ms-playwright"
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    return (Path(xdg).expanduser() if xdg else HOME / ".cache") / "ms-playwright"
+
+
+def headless_browser_needs_setup(repo: Path, cache_dir: Optional[Path] = None) -> Optional[str]:
+    """Return why `claude/skills/headless-browser` needs `setup.sh`, or None when synced or absent."""
+    skill_dir = repo / HEADLESS_BROWSER_DIR
+    setup_script = repo / HEADLESS_BROWSER_SETUP
+    pkg_path = skill_dir / "package.json"
+    if not (setup_script.exists() and pkg_path.exists()):
+        return None
+    pkg = _read_json(pkg_path)
+    deps = pkg.get("dependencies") if pkg else None
+    declared = deps.get("playwright") if isinstance(deps, dict) else None
+    if not isinstance(declared, str) or not EXACT_SEMVER_RE.match(declared.strip()):
+        return None
+    declared = declared.strip()
+    installed_pkg = _read_json(skill_dir / "node_modules" / "playwright" / "package.json")
+    installed = installed_pkg.get("version") if installed_pkg else None
+    if not isinstance(installed, str) or installed.strip() != declared:
+        return f"playwright {installed or 'missing'} != {declared}"
+    browsers_data = _read_json(skill_dir / "node_modules" / "playwright-core" / "browsers.json")
+    browsers = browsers_data.get("browsers") if browsers_data else None
+    if not isinstance(browsers, list):
+        return "missing playwright-core/browsers.json"
+    shell_entry = next(
+        (item for item in browsers if isinstance(item, dict) and item.get("name") == "chromium-headless-shell"),
+        None,
+    )
+    revision = shell_entry.get("revision") if shell_entry else None
+    if not isinstance(revision, str) or not revision.strip():
+        return None
+    browsers_dir = cache_dir if cache_dir is not None else playwright_cache_dir(skill_dir)
+    marker = browsers_dir / f"chromium_headless_shell-{revision.strip()}" / "INSTALLATION_COMPLETE"
+    if not marker.exists():
+        return f"missing chromium_headless_shell-{revision.strip()}"
+    return None
 
 
 def load_repos(path: Path, primary: Path) -> tuple[list[Path], Optional[str]]:
@@ -283,6 +347,7 @@ def sync(
     branch: Optional[str] = BRANCH,
     restore_settings: bool = True,
     check_links: bool = True,
+    sync_headless_browser: bool = True,
 ) -> Outcome:
     """Fetch and fast-forward when safe; return the problems found. A fetch can take
     minutes, so a live run may take a lock meanwhile: held() is asked again after it."""
@@ -333,6 +398,32 @@ def sync(
         else:
             ahead = git("rev-list", "--count", f"{REMOTE}/{target_branch}..HEAD").stdout.strip()
             problems.append(("diverged", f"{ahead} local commit(s) are not on {REMOTE}/{target_branch}"))
+    headless_browser_synced = None
+    if sync_headless_browser and not problems and not fetch_failed:
+        reason = headless_browser_needs_setup(repo)
+        if reason:
+            setup_res = run(["sh", str(repo / HEADLESS_BROWSER_SETUP)])
+            if setup_res.returncode == 0:
+                remaining = headless_browser_needs_setup(repo)
+                if remaining is None:
+                    headless_browser_synced = reason
+                else:
+                    problems.append(
+                        (
+                            "headless-browser-setup",
+                            f"{HEADLESS_BROWSER_SETUP} exited 0 but still needs setup ({remaining})",
+                        )
+                    )
+            else:
+                output = (setup_res.stderr or "").strip() or (setup_res.stdout or "").strip()
+                if output:
+                    print(f"headless-browser-setup output: {output[-300:]}", file=sys.stderr)
+                problems.append(
+                    (
+                        "headless-browser-setup",
+                        f"{HEADLESS_BROWSER_SETUP} failed ({reason}, exit {setup_res.returncode})",
+                    )
+                )
     if check_links:
         for link, target_path in links(repo):
             if not target_path.exists():
@@ -341,7 +432,7 @@ def sync(
             if link.resolve() != target_path.resolve():
                 kind = "a copy" if link.exists() else "missing"
                 problems.append(("link", f"{short(link)} is {kind}, not a link to {short(target_path)}"))
-    return Outcome(problems, pulled, fetch_failed, head, restored, branch=target_branch)
+    return Outcome(problems, pulled, fetch_failed, head, restored, branch=target_branch, headless_browser_synced=headless_browser_synced)
 
 
 def sync_extra(repo: Path, run: Runner) -> Outcome:
@@ -353,13 +444,26 @@ def sync_extra(repo: Path, run: Runner) -> Outcome:
     inside = run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"])
     if inside.returncode != 0 or inside.stdout.strip() != "true":
         return Outcome([("not-a-repo", f"{short(repo)} is not a git repository")])
-    return sync(repo, run, branch=None, restore_settings=False, check_links=False)
+    return sync(repo, run, branch=None, restore_settings=False, check_links=False, sync_headless_browser=False)
 
 
-def report_text(host: str, repo: Path, problems: list, restored: list) -> str:
+def report_text(
+    host: str,
+    repo: Path,
+    problems: list,
+    restored: list,
+    headless_browser_synced: Optional[str] = None,
+) -> str:
     lines = [f"config-sync on {host}: {short(repo)} is not kept current"]
     lines += [f"- {kind}: {detail}" for kind, detail in problems]
-    done = f"Only the committed text of {', '.join(restored)} (same JSON) was restored" if restored else "Nothing was changed"
+    if restored and headless_browser_synced:
+        done = f"Only the committed text of {', '.join(restored)} (same JSON) was restored and headless-browser was synced"
+    elif restored:
+        done = f"Only the committed text of {', '.join(restored)} (same JSON) was restored"
+    elif headless_browser_synced:
+        done = "Only headless-browser was synced"
+    else:
+        done = "Nothing was changed"
     lines.append(f"{done}; fix the checkout by hand, then the next check pulls.")
     return "\n".join(lines)
 
@@ -407,21 +511,30 @@ def record_outcome(
         event["pulled"] = list(outcome.pulled)
     if outcome.restored:
         event["restored"] = outcome.restored
+    if outcome.headless_browser_synced:
+        event["headless_browser_synced"] = outcome.headless_browser_synced
     signature = sorted({f"{kind}: {detail}" for kind, detail in problems})
     if signature and signature != entry.get("reported", []):
         kinds = "+".join(sorted({kind for kind, _ in problems}))
         feedback_sig = f"config-sync:{kinds}" if primary else f"config-sync:{repo.name}:{kinds}"[:120]
-        event["reported"] = report(run, board, report_text(host, repo, problems, outcome.restored), feedback_sig)
+        event["reported"] = report(
+            run,
+            board,
+            report_text(host, repo, problems, outcome.restored, outcome.headless_browser_synced),
+            feedback_sig,
+        )
         event["problems"] = signature
     entry["reported"] = signature
     entry["head"] = outcome.head
-    if outcome.pulled or outcome.restored or "reported" in event:
+    if outcome.pulled or outcome.restored or outcome.headless_browser_synced or "reported" in event:
         append_event(state_dir, event)
     prefix = "" if primary else f"{short(repo)}: "
     for kind, detail in problems:
         print(f"{prefix}{kind}: {detail}", file=sys.stderr)
     for path in outcome.restored:
         print(f"{prefix}restored the committed text of {path} (same JSON)")
+    if outcome.headless_browser_synced:
+        print(f"{prefix}synced headless-browser ({outcome.headless_browser_synced})")
     if outcome.pulled:
         print(f"{prefix}pulled {outcome.pulled[0][:12]}..{outcome.pulled[1][:12]}")
 

@@ -32,16 +32,20 @@ The report has `url`, `title`, `status`, `screenshots`, `evals`, `pageErrors`,
 `consoleErrors`, `consoleWarnings`, `failedRequests` and `error`. Check the
 error fields even when the screenshot looks right. The exit code is 1 when a
 navigation or step failed, or with `--strict` when the page threw or logged an
-error. It is 3 when Playwright is not installed.
+error. It is 3 when Playwright or its Chromium binary is not installed.
 
 ## Setup
 
-When the script exits 3, or after Playwright's browser cache was cleared, run
-`sh ~/.config/claude/skills/headless-browser/scripts/setup.sh`. It installs the pinned
-package from `bun.lock` and the matching `chromium-headless-shell` into
-Playwright's cache (`~/Library/Caches/ms-playwright`), and is safe to repeat.
-Do not delete that cache or the skill's `node_modules` during task cleanup:
-they are this tool's installation, not task files.
+`browse.ts` automatically runs `setup.sh` once before launch if the installed
+Playwright package drifts from `package.json` or its `chromium-headless-shell`
+binary is missing (set `HEADLESS_BROWSER_NO_AUTO_SETUP=1` to skip auto-setup
+and exit 3 instead), and `config-sync` keeps the checkout's install synced after
+updates. When the script exits 3 (such as on a fresh checkout or while offline),
+run `sh ~/.config/claude/skills/headless-browser/scripts/setup.sh`. It installs
+the pinned package from `bun.lock` and the matching `chromium-headless-shell`
+into Playwright's cache (`~/Library/Caches/ms-playwright`), and is safe to
+repeat. Do not delete that cache or the skill's `node_modules` during task
+cleanup: they are this tool's installation, not task files.
 
 ## Habits
 
