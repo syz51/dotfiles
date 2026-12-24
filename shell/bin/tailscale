@@ -1,0 +1,75 @@
+#!/bin/sh
+# Runs the macOS Tailscale app's bundled CLI without crashing on BundleIdentifier lookup.
+# A direct symlink to /Applications/Tailscale.app/Contents/MacOS/Tailscale fails because
+# macOS resolves NSBundle from argv[0] without following symlinks out of ~/.local/bin.
+# Link it on each Mac:
+#   ln -sfn ~/.config/shell/bin/tailscale ~/.local/bin/tailscale
+set -eu
+
+app_dir=${TAILSCALE_APPLICATIONS_DIR-/Applications}
+if [ -n "$app_dir" ]; then
+  app_bin="$app_dir/Tailscale.app/Contents/MacOS/Tailscale"
+  if [ -f "$app_bin" ] && [ -x "$app_bin" ]; then
+    exec "$app_bin" "$@"
+  fi
+fi
+
+if [ -n "${HOME:-}" ]; then
+  user_app_bin="$HOME/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+  if [ -f "$user_app_bin" ] && [ -x "$user_app_bin" ]; then
+    exec "$user_app_bin" "$@"
+  fi
+fi
+
+# Fall back to another tailscale binary on PATH (e.g. Homebrew), skipping ourselves.
+realpath_cmd=$(command -v realpath 2>/dev/null || true)
+if [ -z "$realpath_cmd" ]; then
+  for p in /bin/realpath /usr/bin/realpath; do
+    if [ -x "$p" ]; then
+      realpath_cmd=$p
+      break
+    fi
+  done
+fi
+
+self=
+if [ -n "$realpath_cmd" ]; then
+  self=$("$realpath_cmd" -- "$0" 2>/dev/null || true)
+fi
+
+if [ -n "$self" ]; then
+  had_ifs=0
+  if [ "${IFS+set}" = set ]; then
+    had_ifs=1
+    old_ifs=$IFS
+  fi
+  IFS=:
+  set -f
+  for dir in ${PATH:-}; do
+    [ -n "$dir" ] || continue
+    candidate="$dir/tailscale"
+    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    resolved=$("$realpath_cmd" -- "$candidate" 2>/dev/null || true)
+    if [ -z "$resolved" ] || [ "$resolved" = "$self" ]; then
+      continue
+    fi
+    if [ "$had_ifs" -eq 1 ]; then
+      IFS=$old_ifs
+    else
+      unset IFS
+    fi
+    exec "$candidate" "$@"
+  done
+  if [ "$had_ifs" -eq 1 ]; then
+    IFS=$old_ifs
+  else
+    unset IFS
+  fi
+fi
+
+if [ -n "$app_dir" ]; then
+  echo "tailscale: Tailscale.app not found at $app_dir/Tailscale.app and no other tailscale binary on PATH" >&2
+else
+  echo "tailscale: Tailscale.app not found and no other tailscale binary on PATH" >&2
+fi
+exit 127

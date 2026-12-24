@@ -515,8 +515,8 @@ describe("global instructions", () => {
     expect(section("Autonomy")).toContain("merge them once their required checks pass (or the project's local checks, where it has no CI)");
     expect(referenceRules("merge")).toContain("- The guard-pr-merge hook refuses a `gh pr merge` with `--admin`, on a draft, or before every check on the head commit has passed, except `--auto` where GitHub waits for the base branch's required checks. An Actions job that GitHub never started for billing counts as passed when another Actions check on the same head commit with the same workflow and job name passed, or a non-Actions check named `<context>: <job name>` passed. Before a direct merge, it also waits for a check from each workflow at the head commit that runs on every pull request (a `pull_request` trigger at the head commit or a `pull_request_target` trigger on the base branch, without filters), and from CircleCI where `.circleci/config.yml` exists (unless every workflow is statically gated off under its default pipeline parameters); it passes a head commit without checks where no such CI is configured.");
     expect(referenceRules("merge")).toContain("- A pull request watch notice names a commit. Before you act on it, compare that commit with `gh pr view <number> --json headRefOid,state`: the notice can be for an old head or for a pull request already merged.");
-    expect(referenceRules("merge")).toContain("- Pin each merge that the guard checks to the head commit whose checks passed: `gh pr merge <number> --match-head-commit <SHA>`. The guard refuses a merge without the pin, and its refusal names the SHA and the command to rerun.");
-    expect(referenceRules("merge")).toContain("`--auto` skips `--match-head-commit` only while GitHub still waits on the base branch's required checks; once required checks have passed (`CLEAN`/`HAS_HOOKS`/`UNSTABLE`), `gh pr merge --auto` merges immediately and must pass `--match-head-commit <SHA>`.");
+    expect(referenceRules("merge")).toContain("- Pin each merge that the guard checks to the head commit whose checks passed: `gh pr merge <number> --match-head-commit <full 40-character SHA>`. Get the full 40-character SHA first with `gh pr view <n> --json headRefOid` and write it literally, never through `$(…)`. The guard refuses a merge without the pin or with a short SHA, and its refusal names the full SHA and the command to rerun.");
+    expect(referenceRules("merge")).toContain("`--auto` skips `--match-head-commit` only while GitHub still waits on the base branch's required checks; once required checks have passed (`CLEAN`/`HAS_HOOKS`/`UNSTABLE`), `gh pr merge --auto` merges immediately and must pass `--match-head-commit <full 40-character SHA>`.");
   });
 
   // Strict up-to-date protection makes a pull request fall behind while its CI runs; auto-merge
@@ -1112,6 +1112,8 @@ describe("work board", () => {
     expect(setups["t3-scripts"]).toMatchObject({ covers: ["t3code", "the thread cleanup and branch pruning routines kept in dotfiles, not the T3 Code app"], owner: { repo: "github.com/syz51/dotfiles", board: "dotfiles" } });
     expect(setups["agent-desktop"].owner).toEqual({ repo: "github.com/syz51/agent-desktop", board: "agent-desktop" });
     expect(setups["agent-desktop"].covers.filter(isPath)).toEqual([]);
+    expect(setups.skills).toMatchObject({ owner: { repo: "github.com/syz51/agent-skills", board: "dotfiles" }, channel: "skill-notes" });
+    expect(setups.skills.covers.filter(isPath)).toEqual([]);
   });
 
   // Filing is not a change to the work, so read-only work files too. Subagents run under

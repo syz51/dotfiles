@@ -11,10 +11,11 @@ enable rewrites claude/settings.json in its own key order and layout. When that 
 only tracked change, unstaged, on main, and parses to the same JSON as HEAD, it gets its
 committed text back, so the reformat does not block the pull.
 
-After every check of ~/.config it also verifies the links that install the instructions from
-this checkout (`~/.claude`, on a Mac with Claude Code, `~/.gemini/config` when present, and
-Codex's AGENTS.md, on a Mac with Codex); a copy instead of a link stops pulls from reaching the agents.
-When ~/.config is clean on main and the fetch succeeded, it also checks whether
+After every check of ~/.config it also verifies the links that install the instructions and
+CLI launchers from this checkout (`~/.claude`, on a Mac with Claude Code, `~/.gemini/config`
+when present, Codex's AGENTS.md, on a Mac with Codex, and `~/.local/bin/tailscale`, on a Mac
+with Tailscale.app); a copy or wrong target instead of a link stops pulls from reaching the
+agents. When ~/.config is clean on main and the fetch succeeded, it also checks whether
 `claude/skills/headless-browser`'s installed Playwright package and `chromium-headless-shell`
 binary match `package.json` and runs `claude/skills/headless-browser/scripts/setup.sh` when they
 drifted or are missing.
@@ -100,14 +101,16 @@ def run_command(args: list) -> subprocess.CompletedProcess:
 
 
 def links(repo: Path) -> list:
-    """(link, what it must resolve to): the paths that install instructions from the checkout.
+    """(link, what it must resolve to): the paths that install instructions and CLI launchers
+    from the checkout.
 
     A Mac with neither ~/.claude nor the `claude` command, such as the Pro, where no Claude
     model runs, needs no ~/.claude link; likewise a Mac with neither $CODEX_HOME (~/.codex) nor
     the `codex` command needs no AGENTS.md link. An existing ~/.claude or $CODEX_HOME is checked
     even when the command is missing, so a moved or updating install does not hide a copy. When
-    ~/.gemini/config exists, its GEMINI.md, SKILLS_CATALOG.md, hooks.json, mcp_config.json and
-    dotfiles skill links are checked as well."""
+    ~/.gemini/config exists, its GEMINI.md, SKILLS_CATALOG.md, hooks.json, mcp_config.json,
+    dotfiles skill links, and ~/.local/bin/gnotebook* launchers are checked as well. When
+    Tailscale.app is installed, ~/.local/bin/tailscale is checked against shell/bin/tailscale."""
     claude_home = HOME / ".claude"
     has_claude = os.path.lexists(claude_home) or shutil.which("claude", path=SEARCH_PATH)
     claude = [(claude_home, repo / "claude")] if has_claude else []
@@ -123,7 +126,13 @@ def links(repo: Path) -> list:
     codex_home = Path(os.environ.get("CODEX_HOME") or (HOME / ".codex"))
     has_codex = os.path.lexists(codex_home) or shutil.which("codex", path=SEARCH_PATH)
     codex = [(codex_home / "AGENTS.md", repo / "codex" / "AGENTS.md")] if has_codex else []
-    return claude + gemini + codex
+    tailscale_apps = (
+        Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
+        HOME / "Applications" / "Tailscale.app" / "Contents" / "MacOS" / "Tailscale",
+    )
+    has_tailscale_app = any(os.path.lexists(app) for app in tailscale_apps)
+    tailscale = [(HOME / ".local" / "bin" / "tailscale", repo / "shell" / "bin" / "tailscale")] if has_tailscale_app else []
+    return claude + gemini + codex + tailscale
 
 
 @dataclass
@@ -429,8 +438,15 @@ def sync(
             if not target_path.exists():
                 continue
             # The link may be the path itself or a folder above it (~/.codex linked whole).
-            if link.resolve() != target_path.resolve():
-                kind = "a copy" if link.exists() else "missing"
+            try:
+                resolved = link.resolve()
+            except (OSError, RuntimeError):
+                resolved = None
+            if resolved != target_path.resolve():
+                if link.is_symlink():
+                    kind = "a wrong link" if resolved is not None and link.exists() else "a broken link"
+                else:
+                    kind = "a copy" if link.exists() else "missing"
                 problems.append(("link", f"{short(link)} is {kind}, not a link to {short(target_path)}"))
     return Outcome(problems, pulled, fetch_failed, head, restored, branch=target_branch, headless_browser_synced=headless_browser_synced)
 

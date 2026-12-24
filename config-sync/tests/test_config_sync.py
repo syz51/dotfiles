@@ -228,6 +228,29 @@ class BlockedTests(Sandbox):
         self.assertIn("- link: ", text)
         self.assertIn("AGENTS.md is a copy, not a link to ", text)
 
+    def test_a_wrong_or_broken_symlink_is_reported_with_specific_kind(self):
+        link = self.home / ".codex" / "AGENTS.md"
+        other = self.home / "other.md"
+        other.write_text("elsewhere\n")
+        link.unlink()
+        link.symlink_to(other)
+        runner = Runner()
+        self.check(runner)
+        self.assertIn("AGENTS.md is a wrong link, not a link to ", runner.reports()[0][11])
+
+        other.unlink()
+        runner2 = Runner()
+        self.check(runner2)
+        self.assertIn("AGENTS.md is a broken link, not a link to ", runner2.reports()[0][11])
+
+    def test_a_circular_symlink_is_reported_as_a_broken_link_without_crashing(self):
+        link = self.home / ".codex" / "AGENTS.md"
+        link.unlink()
+        link.symlink_to(link)
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertIn("AGENTS.md is a broken link, not a link to ", runner.reports()[0][11])
+
 
 class ReformatTests(Sandbox):
     """A Claude Code plugin install rewrites claude/settings.json in its own layout (dotfiles-281)."""
@@ -584,7 +607,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(sync.main(["install", "--dry-run"], run=Runner()), 0)
         self.assertEqual(plistlib.loads(out.getvalue().encode())["Label"], "com.syz51.config-sync")
 
-    def links(self, *, lexists, which, gemini=False, codex_lexists=..., codex_which=..., codex_home="/codex"):
+    def links(self, *, lexists, which, gemini=False, tailscale=False, user_tailscale=False, codex_lexists=..., codex_which=..., codex_home="/codex"):
         if codex_lexists is ...:
             codex_lexists = lexists
         if codex_which is ...:
@@ -593,6 +616,10 @@ class InstallTests(unittest.TestCase):
         def fake_lexists(path):
             if path == Path.home() / ".gemini" / "config":
                 return gemini
+            if path == Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale"):
+                return tailscale
+            if path == Path.home() / "Applications" / "Tailscale.app" / "Contents" / "MacOS" / "Tailscale":
+                return user_tailscale
             if path == Path(codex_home or (Path.home() / ".codex")):
                 return codex_lexists
             return lexists
@@ -661,6 +688,12 @@ class InstallTests(unittest.TestCase):
             (Path.home() / ".local/bin/gnotebook", Path("/r/gemini/bin/gnotebook")),
             (Path.home() / ".local/bin/gnotebook-monitor", Path("/r/gemini/bin/gnotebook-monitor")),
         ])
+
+    def test_tailscale_app_checks_local_bin_tailscale_launcher_link(self):
+        expected = [(Path.home() / ".local/bin/tailscale", Path("/r/shell/bin/tailscale"))]
+        self.assertEqual(self.links(lexists=False, which=None, tailscale=True), expected)
+        self.assertEqual(self.links(lexists=False, which=None, user_tailscale=True), expected)
+        self.assertEqual(self.links(lexists=False, which=None, tailscale=False, user_tailscale=False), [])
 
 
 class ExtraReposTests(Sandbox):

@@ -10,7 +10,8 @@
 # that keep their own feedback capture), change (how a change is made and reviewed) and
 # verify (commands).
 #
-# A setup whose code is in another repository names that repository's board as owner.
+# A setup whose code is in another repository names that repository's board as owner
+# (or dotfiles when that repository has no board of its own).
 
 [[setup]]
 id = "board"
@@ -102,9 +103,9 @@ covers = [
   "the five active skills installed from syz51/agent-skills: typescript, rust, tauri, content-research-writer and find-skills",
   "their layout: ~/.claude/skills is the single discovery root, and each managed skill is a one-hop link there to ~/.local/share/agent-skills/current/skills/<skill>",
 ]
-owner = { repo = "agent-skills" }
+owner = { repo = "github.com/syz51/agent-skills", board = "dotfiles" }
 channel = "skill-notes"
-change = "Each skill records its own feedback in references/feedback.md; the agent-skills review and release workflow applies it"
+change = "Each skill records its own feedback in references/feedback.md (applied by the agent-skills review and release workflow); agent-skills repo and workflow work is tracked on the dotfiles board"
 verify = ["the skill's own evaluation in agent-skills"]
 
 [[setup]]

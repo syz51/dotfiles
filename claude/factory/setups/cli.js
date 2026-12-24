@@ -131,7 +131,10 @@ export async function run(argv) {
   else {
     const setups = registry.setup ?? [];
     const width = Math.max(...setups.map((setup) => String(setup.id).length));
-    for (const setup of setups) console.log(`${String(setup.id).padEnd(width)}  ${setup.title}  (${setup.owner?.board ?? setup.channel})`);
+    for (const setup of setups) {
+      const route = [setup.owner?.board, setup.channel && setup.channel !== "board" ? setup.channel : null].filter(Boolean);
+      console.log(`${String(setup.id).padEnd(width)}  ${setup.title}  (${route.length ? route.join(", ") : setup.channel})`);
+    }
   }
   if (found.length) console.error(`\n${found.length} problems; run with --check for the list.`);
   return found.length ? 1 : 0;
