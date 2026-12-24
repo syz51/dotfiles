@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +14,7 @@ import {
   isSecretFilename,
   parseWorktreePaths,
   resolveRealPath,
+  runGit,
 } from "./guard-file-writes.js";
 
 const HOOK = join(import.meta.dir, "guard-file-writes.js");
@@ -586,6 +587,212 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
       expect(
         findFileWriteViolation({ toolName: "edit_file", filePath: join(t3WtA, ".env"), cwd: t3WtA }, opts()),
       ).toBeUndefined();
+    });
+  });
+
+  describe("Lazy isGitIgnored and conservative linked-worktree fast-path", () => {
+    function makeGitSpy() {
+      const calls = [];
+      const git = (dir, args) => {
+        calls.push({ dir, subcmd: args[0], args });
+        return runGit(dir, args);
+      };
+      return { calls, git };
+    }
+
+    test("avoids git spawns on linked-worktree edit_file, non-secret write_file, and fixture writes", () => {
+      for (const [toolName, target, cwd] of [
+        ["edit_file", join(t3WtA, "README.md"), t3WtA],
+        ["edit_file", join(t3WtA, ".env"), t3WtA],
+        ["write_file", join(t3WtA, "new-sub", "file.ts"), t3WtA],
+        ["write_file", join(t3WtA, ".env.example"), t3WtA],
+        ["write_file", join(t3WtA, "tests", "fixtures", "dummy.pem"), t3WtA],
+        ["edit_file", join(claudeWtA, "README.md"), claudeWtA],
+        ["write_file", join(claudeWtA, "new-file.ts"), claudeWtA],
+      ]) {
+        const { calls, git } = makeGitSpy();
+        expect(findFileWriteViolation({ toolName, filePath: target, cwd }, opts({ git })), `${toolName} ${target}`).toBeUndefined();
+        expect(calls.map((c) => c.subcmd), `${toolName} ${target}`).toEqual([]);
+      }
+    });
+
+    test("runs only check-ignore for non-fixture secret writes in linked worktrees", () => {
+      const unignored = makeGitSpy();
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: join(t3WtA, ".env"), cwd: t3WtA }, opts({ git: unignored.git })),
+      ).toContain("unignored secret-like file");
+      expect(unignored.calls.map((c) => c.subcmd)).toEqual(["check-ignore"]);
+
+      const ignored = makeGitSpy();
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: join(t3WtA, ".env.ignored"), cwd: t3WtA }, opts({ git: ignored.git })),
+      ).toBeUndefined();
+      expect(ignored.calls.map((c) => c.subcmd)).toEqual(["check-ignore"]);
+    });
+
+    test("memoizes isGitIgnored across Parts C and B in shared main checkouts and skips it inside .git/", () => {
+      // Gitignored secret in main checkout: Part C checks once, Part B reuses memoized true
+      const ignoredSecret = makeGitSpy();
+      expect(
+        findFileWriteViolation(
+          { toolName: "write_file", filePath: join(mainRepo, ".env.ignored"), cwd: mainRepo },
+          opts({ git: ignoredSecret.git }),
+        ),
+      ).toBeUndefined();
+      expect(ignoredSecret.calls.filter((c) => c.subcmd === "check-ignore")).toHaveLength(1);
+      expect(ignoredSecret.calls.map((c) => c.subcmd)).toEqual(["rev-parse", "check-ignore"]);
+
+      // Unignored secret in main checkout: Part C blocks after 1 check-ignore without running git config
+      const unignoredSecret = makeGitSpy();
+      expect(
+        findFileWriteViolation(
+          { toolName: "write_file", filePath: join(mainRepo, ".env.local"), cwd: mainRepo },
+          opts({ git: unignoredSecret.git }),
+        ),
+      ).toContain("unignored secret-like file");
+      expect(unignoredSecret.calls.map((c) => c.subcmd)).toEqual(["rev-parse", "check-ignore"]);
+
+      // Fixture secret in main checkout: Part C skips, Part B still checks check-ignore once and blocks
+      const fixtureInMain = makeGitSpy();
+      expect(
+        findFileWriteViolation(
+          { toolName: "write_file", filePath: join(mainRepo, "tests", "fixtures", "dummy.pem"), cwd: mainRepo },
+          opts({ git: fixtureInMain.git }),
+        ),
+      ).toContain("shared main checkout");
+      expect(fixtureInMain.calls.filter((c) => c.subcmd === "check-ignore")).toHaveLength(1);
+
+      // Direct .git/config edit in main checkout: insideGitDir=true never calls check-ignore
+      const insideGitDir = makeGitSpy();
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(mainRepo, ".git", "config"), cwd: mainRepo },
+          opts({ git: insideGitDir.git }),
+        ),
+      ).toContain("shared main checkout");
+      expect(insideGitDir.calls.filter((c) => c.subcmd === "check-ignore")).toHaveLength(0);
+    });
+
+    test("falls back to git rev-parse on uncertain layouts while keeping check-ignore lazy and never misclassifying main checkouts or submodules", () => {
+      // 1. Linked worktree with config.worktree -> falls back to rev-parse, still skips check-ignore on edit / non-secret write
+      const wtConfig = join(t3RepoContainer, "wt-config-worktree");
+      runGitChecked(mainRepo, "worktree", "add", "-q", wtConfig, "-b", "feat-wt-config");
+      const wtConfigGitDir = runGitChecked(wtConfig, "rev-parse", "--path-format=absolute", "--git-dir");
+      writeFileSync(join(wtConfigGitDir, "config.worktree"), "# worktree config\n");
+
+      const spyEdit = makeGitSpy();
+      expect(
+        findFileWriteViolation({ toolName: "edit_file", filePath: join(wtConfig, "README.md"), cwd: wtConfig }, opts({ git: spyEdit.git })),
+      ).toBeUndefined();
+      expect(spyEdit.calls.map((c) => c.subcmd)).toEqual(["rev-parse"]);
+
+      const spyWrite = makeGitSpy();
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: join(wtConfig, "new.ts"), cwd: wtConfig }, opts({ git: spyWrite.git })),
+      ).toBeUndefined();
+      expect(spyWrite.calls.map((c) => c.subcmd)).toEqual(["rev-parse"]);
+
+      const spySecret = makeGitSpy();
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: join(wtConfig, ".env"), cwd: wtConfig }, opts({ git: spySecret.git })),
+      ).toContain("unignored secret-like file");
+      expect(spySecret.calls.map((c) => c.subcmd)).toEqual(["rev-parse", "check-ignore"]);
+
+      // 2. GIT_CEILING_DIRECTORIES env var forces rev-parse fallback, still skips check-ignore
+      const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
+      process.env.GIT_CEILING_DIRECTORIES = root;
+      try {
+        const spyEnv = makeGitSpy();
+        expect(
+          findFileWriteViolation({ toolName: "edit_file", filePath: join(t3WtA, "README.md"), cwd: t3WtA }, opts({ git: spyEnv.git })),
+        ).toBeUndefined();
+        expect(spyEnv.calls.map((c) => c.subcmd)).toEqual(["rev-parse"]);
+      } finally {
+        if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+        else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
+      }
+
+      // 3. Symlinked .git file in a linked worktree falls back to rev-parse and still skips check-ignore
+      const wtSymlinkDotGit = join(t3RepoContainer, "wt-symlink-dotgit");
+      runGitChecked(mainRepo, "worktree", "add", "-q", wtSymlinkDotGit, "-b", "feat-wt-symlink");
+      const movedDotGit = join(root, "moved-dotgit-file");
+      renameSync(join(wtSymlinkDotGit, ".git"), movedDotGit);
+      symlinkSync(movedDotGit, join(wtSymlinkDotGit, ".git"));
+      const spySymlink = makeGitSpy();
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(wtSymlinkDotGit, "README.md"), cwd: wtSymlinkDotGit },
+          opts({ git: spySymlink.git }),
+        ),
+      ).toBeUndefined();
+      expect(spySymlink.calls.map((c) => c.subcmd)).toEqual(["rev-parse"]);
+
+      // 4. Separate-git-dir main checkout has a `.git` file (not a directory) and must still be blocked as shared main checkout
+      const sepGitDir = join(root, "separate-main.git");
+      const sepMain = join(devDir, "separate-main");
+      runGitChecked(root, "init", "-q", `--separate-git-dir=${sepGitDir}`, sepMain);
+      writeFileSync(join(sepMain, "README.md"), "sep\n");
+      runGitChecked(sepMain, "add", ".");
+      runGitChecked(sepMain, "commit", "-q", "-m", "sep init");
+      const spySep = makeGitSpy();
+      expect(
+        findFileWriteViolation({ toolName: "edit_file", filePath: join(sepMain, "README.md"), cwd: sepMain }, opts({ git: spySep.git })),
+      ).toContain("shared main checkout");
+      expect(spySep.calls.map((c) => c.subcmd)).toContain("rev-parse");
+
+      // 5. Bare repo linked worktree uses fast-path with 0 git spawns on edit_file and still enforces Part C
+      const bareRepo = join(devDir, "bare-origin.git");
+      runGitChecked(root, "clone", "--bare", "-q", mainRepo, bareRepo);
+      const bareWt = join(t3Root, "bare-origin", "wt-bare");
+      mkdirSync(join(t3Root, "bare-origin"), { recursive: true });
+      runGitChecked(bareRepo, "worktree", "add", "-q", bareWt, "-b", "feat-bare");
+      const spyBareEdit = makeGitSpy();
+      expect(
+        findFileWriteViolation({ toolName: "edit_file", filePath: join(bareWt, "README.md"), cwd: bareWt }, opts({ git: spyBareEdit.git })),
+      ).toBeUndefined();
+      expect(spyBareEdit.calls.map((c) => c.subcmd)).toEqual([]);
+      const spyBareSecret = makeGitSpy();
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: join(bareWt, ".env"), cwd: bareWt }, opts({ git: spyBareSecret.git })),
+      ).toContain("unignored secret-like file");
+      expect(spyBareSecret.calls.map((c) => c.subcmd)).toEqual(["check-ignore"]);
+
+      // 6. Submodule inside linked worktree falls back cleanly with no check-ignore on edit_file; submodule in main checkout still blocked
+      const subOrigin2 = join(root, "sub-origin-2");
+      runGitChecked(root, "init", "-q", subOrigin2);
+      writeFileSync(join(subOrigin2, "lib.ts"), "export const v = 2;\n");
+      runGitChecked(subOrigin2, "add", ".");
+      runGitChecked(subOrigin2, "commit", "-q", "-m", "sub2 init");
+
+      const parentMain2 = join(devDir, "parent-sub-spy");
+      runGitChecked(root, "init", "-q", parentMain2);
+      writeFileSync(join(parentMain2, "README.md"), "p2\n");
+      runGitChecked(parentMain2, "add", ".");
+      runGitChecked(parentMain2, "commit", "-q", "-m", "p2 init");
+      runGitChecked(parentMain2, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin2, "deps/sub");
+      runGitChecked(parentMain2, "commit", "-q", "-m", "add sub2");
+
+      const parentWt2 = join(t3Root, "parent-sub-spy", "wt-sub2");
+      runGitChecked(parentMain2, "worktree", "add", "-q", parentWt2, "-b", "feat-sub2");
+      runGitChecked(parentWt2, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q");
+
+      const spySubWt = makeGitSpy();
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(parentWt2, "deps", "sub", "lib.ts"), cwd: parentWt2 },
+          opts({ git: spySubWt.git }),
+        ),
+      ).toBeUndefined();
+      expect(spySubWt.calls.filter((c) => c.subcmd === "check-ignore")).toHaveLength(0);
+
+      const spySubMain = makeGitSpy();
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(parentMain2, "deps", "sub", "lib.ts"), cwd: parentMain2 },
+          opts({ git: spySubMain.git }),
+        ),
+      ).toContain("shared main checkout");
+      expect(spySubMain.calls.filter((c) => c.subcmd === "rev-parse").length).toBeGreaterThanOrEqual(2);
     });
   });
 
