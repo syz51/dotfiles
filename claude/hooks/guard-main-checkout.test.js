@@ -148,14 +148,46 @@ describe("in a main checkout it blocks", () => {
     ["git bisect good"],
     ["gh pr checkout 12"],
     ["gh pr co 12"],
+    ["gh pr -R owner/repo checkout 12"],
     ["gh pr merge 12 --squash"],
-    ["gh pr -R owner/repo merge 12"],
-    ["gh pr --repo=owner/repo merge"],
-    // gh reads -R and other options before the subcommand
+    ["gh pr merge 12 --squash --delete-branch"],
+    ["gh pr merge 12 --auto --squash"],
+    // GH_REPO alone does not set gh's --repo flag (CanDeleteLocalBranch stays true)
+    ["GH_REPO=owner/repo gh pr merge 12 --squash"],
+    ["env GH_REPO=owner/repo gh pr merge 12 --squash --delete-branch"],
+    ["export GH_REPO=owner/repo; gh pr merge 12 --squash"],
+    // -R/--repo after `--`, consumed as another flag's value, missing/empty, or after an unknown flag
+    ["gh pr merge 12 -- -R owner/repo"],
+    ["gh pr merge 12 -- --repo=owner/repo"],
+    ["gh pr merge 12 -b -R owner/repo"],
+    ["gh pr merge 12 --body --repo=owner/repo"],
+    ["gh pr merge 12 -t -R"],
+    ["gh pr merge 12 -bRowner/repo"],
+    ["gh pr merge 12 -R"],
+    ["gh pr merge 12 --repo"],
+    ["gh pr merge 12 --repo="],
+    ["gh pr merge 12 -R="],
+    ["gh pr merge 12 -R ''"],
+    ["gh pr merge 12 -R --squash"],
+    ["gh pr merge 12 -R owner/repo --repo="],
+    ["gh pr merge 12 --unknown -R owner/repo"],
+    ["gh pr merge 12 -R owner/repo --unknown"],
+    ["gh pr merge 12 -xR owner/repo"],
+    // shell expansions or globs can drop/shift words or turn -R into another flag's value
+    ["gh pr merge -b $BODY -R 12 --squash"],
+    ["gh pr merge $FLAG -R 12 --squash"],
+    ["gh pr merge {-s,-b} -R 12"],
+    ["gh pr merge 12 -R \"$REPO\""],
+    ["gh -R \"$REPO\" pr merge 12"],
+    ["gh pr merge 12 -R owner/repo*"],
+    ["gh -R owner/repo* pr merge 12 -R owner/repo"],
+    // gh reads -R and other options before the subcommand; checkout stays blocked and unknown leading flags fail closed
     ["gh -R owner/repo pr checkout 12"],
     ["gh --repo=owner/repo pr co 12"],
-    ["gh -R owner/repo pr merge 12"],
+    ["gh --repo= pr merge 12"],
+    ["gh -R= pr merge 12"],
     ["gh --foo=bar pr merge -d"],
+    ["gh --foo=bar pr merge -d -R owner/repo"],
     // the program name ignores case, as macOS volumes do
     ["GIT switch feature"],
     ["Git reset --hard"],
@@ -223,10 +255,12 @@ describe("in a main checkout it blocks", () => {
     expect(verdict("git reset file.txt")).toContain("use `git restore --staged <path>` or `git reset -- <path>`");
   });
 
-  test("sends gh pr merge to the agent's own worktree", () => {
+  test("sends gh pr merge to the agent's own worktree or the -R route", () => {
     const reason = verdict("gh pr merge 12 --squash");
     expect(reason).toStartWith("`gh pr merge 12 --squash`: it merges a pull request from /main, a main checkout other threads share");
     expect(reason).toContain("Run it from your own worktree");
+    expect(reason).toContain("-R OWNER/REPO");
+    expect(reason).toContain("--repo");
     expect(reason).not.toContain("claude.mainCheckout=allow");
   });
 
@@ -305,6 +339,32 @@ describe("it allows", () => {
     ["gh pr view 12"],
     ["gh pr view merge"],
     ["gh pr create --title merge"],
+    // explicit -R/--repo on `gh pr merge` sets CanDeleteLocalBranch=false in gh (dotfiles-310)
+    ["gh pr merge 12 -R owner/repo --squash"],
+    ["gh pr merge 12 -R owner/repo --squash --delete-branch"],
+    ["gh pr merge 12 -R owner/repo --squash --auto"],
+    ["gh pr merge 12 -R owner/repo --squash --delete-branch --auto"],
+    ["gh pr merge 12 -R owner/repo --squash --delete-branch --match-head-commit abc123"],
+    ["gh pr merge 12 --repo owner/repo --squash"],
+    ["gh pr merge 12 --repo=owner/repo --squash"],
+    ["gh pr merge 12 --repo=owner/repo --squash --delete-branch"],
+    ["gh pr merge 12 --repo=owner/repo --auto"],
+    ["gh pr merge 12 -Rowner/repo --squash"],
+    ["gh pr merge 12 -R=owner/repo --squash"],
+    ["gh pr merge 12 -sdR owner/repo"],
+    ["gh pr merge 12 -sRowner/repo"],
+    ["gh pr merge 12 -dR=owner/repo"],
+    ["gh pr merge 12 -R github.example.com/owner/repo --squash"],
+    ["gh pr merge -R owner/repo -- 12"],
+    ["gh pr -R owner/repo merge 12"],
+    ["gh pr --repo owner/repo merge 12 --delete-branch"],
+    ["gh pr --repo=owner/repo merge"],
+    ["gh -R owner/repo pr merge 12"],
+    ["gh -Rowner/repo pr merge 12 --auto"],
+    ["gh --repo owner/repo pr merge 12 --squash --delete-branch"],
+    ["gh --repo=owner/repo pr merge 12"],
+    ["GH_REPO=other/repo gh pr merge 12 -R owner/repo --squash"],
+    ["cd /main && gh pr merge 12 -R owner/repo --squash --delete-branch", "/elsewhere"],
     ["git config --get claude.mainCheckout"],
     ["git config get claude.mainCheckout"],
     ["git config --get-all claude.mainCheckout"],
@@ -647,6 +707,17 @@ describe("hook process", () => {
     }
   });
 
+  test("allows gh pr merge with explicit -R/--repo in the main checkout, and blocks plain or GH_REPO merges (dotfiles-310)", () => {
+    const plain = run("gh pr merge 12 --squash", main);
+    expect(plain.code).toBe(2);
+    expect(plain.stderr).toContain("-R OWNER/REPO");
+    expect(run("GH_REPO=owner/repo gh pr merge 12 --squash", main).code).toBe(2);
+    expect(run("gh pr merge 12 -R owner/repo --squash", main)).toEqual({ code: 0, stderr: "" });
+    expect(run("gh pr merge 12 -R owner/repo --squash --delete-branch", main)).toEqual({ code: 0, stderr: "" });
+    expect(run("gh pr merge 12 --repo owner/repo --auto", main)).toEqual({ code: 0, stderr: "" });
+    expect(run("gh pr merge 12 --repo=owner/repo --delete-branch", main)).toEqual({ code: 0, stderr: "" });
+  });
+
   test("blocks git reset --hard after cd into main checkout via eval, source, or piped loop (dotfiles-306)", () => {
     expect(run(`eval cd ${main}; git reset --hard HEAD~1`, linked).code).toBe(2);
     expect(run(`eval cd ${main}; git reset --hard HEAD~1`, root).code).toBe(2);
@@ -751,8 +822,10 @@ describe("commands xargs supplies or extends (dotfiles-338)", () => {
     ["echo '-oProxyCommand=git\\ switch\\ feature' | xargs ssh host", "xargs runs the words it reads"],
     ["echo '; git switch x' | xargs ssh host true", "xargs runs the words it reads"],
     ["echo 'claude.mainCheckout allow' | xargs git config", "may set claude.mainCheckout"],
-    // xargs supplies gh's subcommand, or the whole command
+    // xargs supplies gh's subcommand, appends to gh pr merge, or supplies the whole command
     ["echo 'merge 12' | xargs gh pr", "merges a pull request"],
+    ["echo 'checkout 12' | xargs gh -R owner/repo pr", "merges a pull request"],
+    ["echo '12' | xargs gh pr merge -R owner/repo", "merges a pull request"],
     ["echo 'git switch feature' | xargs sudo", "xargs runs the words it reads"],
     ["echo '-exec git switch feature ;' | xargs find . -maxdepth 0", "xargs runs the words it reads"],
   ])("blocks %s", (command, reason) => {
