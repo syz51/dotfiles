@@ -873,23 +873,6 @@ const T3_PROXY_TOOLS = new Set(["mcp_t3-code_tool_call", "mcp__t3-code__tool_cal
 const MAX_T3_PROXY_DEPTH = 4;
 const MCP_REPO = /^(?:[^/\s]+\/)?[^/\s]+\/[^/\s]+$/;
 
-function parseMcpObjectArg(rawArgs, onMalformed) {
-  if (rawArgs === undefined) return {};
-  if (typeof rawArgs === "string") {
-    try {
-      const parsed = JSON.parse(rawArgs);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
-    } catch {
-      // Handled below via onMalformed.
-    }
-  } else if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
-    return rawArgs;
-  }
-  if (onMalformed === "fail-closed") return false;
-  if (onMalformed === "empty") return {};
-  return null;
-}
-
 function parseMcpEnvelopeObject(rawArgs) {
   if (typeof rawArgs === "string") {
     try {
@@ -901,6 +884,15 @@ function parseMcpEnvelopeObject(rawArgs) {
     return null;
   }
   if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) return rawArgs;
+  return null;
+}
+
+function parseMcpObjectArg(rawArgs, onMalformed) {
+  if (rawArgs === undefined) return {};
+  const parsed = parseMcpEnvelopeObject(rawArgs);
+  if (parsed !== null) return parsed;
+  if (onMalformed === "fail-closed") return false;
+  if (onMalformed === "empty") return {};
   return null;
 }
 
@@ -954,13 +946,16 @@ export function resolveMcpToolInput(
       return onMalformed === "fail-closed" ? false : null;
     }
     const rawServer = envelope.ServerName !== undefined ? envelope.ServerName : envelope.serverName;
-    const rawTool = envelope.ToolName !== undefined ? envelope.ToolName : envelope.toolName;
-    if (typeof rawServer !== "string" || rawServer.trim() === "" || typeof rawTool !== "string" || rawTool.trim() === "") {
+    if (typeof rawServer !== "string" || rawServer.trim() === "") {
       return onMalformed === "fail-closed" ? false : null;
     }
     const serverName = rawServer.trim();
-    const mcpToolName = rawTool.trim();
     if (serverName !== server) return null;
+    const rawTool = envelope.ToolName !== undefined ? envelope.ToolName : envelope.toolName;
+    if (typeof rawTool !== "string" || rawTool.trim() === "") {
+      return onMalformed === "fail-closed" ? false : null;
+    }
+    const mcpToolName = rawTool.trim();
     const innerRaw = envelope.Arguments !== undefined ? envelope.Arguments : envelope.arguments;
     if (server === "t3-code" && (mcpToolName === "tool_call" || T3_PROXY_TOOLS.has(mcpToolName))) {
       return unwrapT3ProxyArgs(innerRaw, tool, directTools, onMalformed);

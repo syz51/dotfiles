@@ -547,19 +547,19 @@ const DIRECT_BOARD_LAUNCH_TOOLS = new Map([
   ["mcp__t3-code__create_threads", "create_threads"],
 ]);
 
-function unwrapMcpArgs(rawArgs, { failClosed = false } = {}) {
+function unwrapMcpArgs(rawArgs) {
   if (rawArgs === undefined) return {};
   if (typeof rawArgs === "string") {
     try {
       const parsed = JSON.parse(rawArgs);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
-      return failClosed ? false : {};
     } catch {
-      return failClosed ? false : {};
+      return {};
     }
+    return {};
   }
   if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) return rawArgs;
-  return failClosed ? false : {};
+  return {};
 }
 
 function extractMcpToolInput(agyInput, server, tool, directTools, { onMalformed = "skip" } = {}) {

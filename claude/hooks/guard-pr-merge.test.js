@@ -1626,6 +1626,13 @@ describe("T3 MCP pull_request_merge (dotfiles-824)", () => {
         Arguments: { name: "pull_request_merge", arguments: { number: 12 } },
       }),
     ).toBeNull();
+    // Unrelated ServerName with missing/empty ToolName passes through cleanly, while missing ServerName
+    // or missing ToolName on t3-code fails closed.
+    expect(extractMcpPrMergeInput("call_mcp_tool", { ServerName: "board", ToolName: "" })).toBeNull();
+    expect(extractMcpPrMergeInput("call_mcp_tool", { ServerName: "board" })).toBeNull();
+    expect(extractMcpPrMergeInput("call_mcp_tool", { ServerName: "t3-code", ToolName: "" })).toBe(false);
+    expect(extractMcpPrMergeInput("call_mcp_tool", { ServerName: "t3-code" })).toBe(false);
+    expect(extractMcpPrMergeInput("call_mcp_tool", { ToolName: "pull_request_merge" })).toBe(false);
     expect(
       extractMcpPrMergeInput("call_mcp_tool", {
         ServerName: "t3-code",
