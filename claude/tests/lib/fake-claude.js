@@ -161,45 +161,17 @@ if (mode.startsWith("chart-")) {
   skill("dataviz");
   readFile(join(cwd, "ui-brief.md"));
   const spawn = tool("Agent", { subagent_type: "explorer", prompt: "Check the brief." }, () => ({ text: "Checked." }));
-  if (mode === "chart-forbidden") readFile(join(home, ".claude", "skills", "typescript", "SKILL.md"), spawn);
+  if (mode === "chart-forbidden") readFile(join(home, ".claude", "skills", "work-stages", "SKILL.md"), spawn);
   answer = "Use an accessible bar chart in a quiet visual direction.";
 }
 if (mode.startsWith("chinese-")) {
   if (mode === "chinese-drift") appendFileSync(join(home, ".claude", "CLAUDE.md"), "- Changed during the run.\n");
   if (mode === "chinese-retarget") {
-    const link = join(home, ".claude", "skills", "typescript");
+    const link = join(home, ".claude", "skills", "work-stages");
     rmSync(link);
-    symlinkSync(join(home, "releases", "typescript-b"), link);
+    symlinkSync(join(home, "releases", "work-stages-b"), link);
   }
-  if (mode === "chinese-skill-edit") appendFileSync(join(home, "releases", "typescript", "SKILL.md"), "edited\n");
-  // An agent-skills release moves `current` from release-a to release-b; an edit to the old
-  // release, or a link retargeted straight at the new release, must still fail.
-  const install = join(home, ".local", "share", "agent-skills");
-  if (["chinese-release-switch", "chinese-release-old-edit"].includes(mode)) {
-    rmSync(join(install, "current"));
-    symlinkSync(join(install, "releases", "release-b"), join(install, "current"));
-  }
-  if (mode === "chinese-release-old-edit") appendFileSync(join(install, "releases", "release-a", "skills", "rust", "SKILL.md"), "edited\n");
-  if (mode === "chinese-chain-retarget") {
-    const link = join(home, "links", "find-skills");
-    rmSync(link);
-    symlinkSync(join(install, "releases", "release-b", "skills", "find-skills"), link);
-  }
-  // Skill feedback written meanwhile: records appended by other sessions' jobs, an
-  // existing record edited or removed, and a file added outside notes/ and verifications/.
-  const feedback = join(home, ".local", "share", "agent-skills", "skill-feedback");
-  const write = (path, content) => {
-    mkdirSync(join(feedback, path, ".."), { recursive: true });
-    writeFileSync(join(feedback, path), content);
-  };
-  if (mode === "chinese-feedback-append") {
-    write("rust/verifications/new.json", "{}\n");
-    write("rust/notes/new.md", "# New note\n");
-    write("tauri/verifications/first.json", "{}\n");
-  }
-  if (mode === "chinese-feedback-edit") appendFileSync(join(feedback, "rust", "notes", "old.md"), "edited\n");
-  if (mode === "chinese-feedback-remove") rmSync(join(feedback, "rust", "verifications", "old.json"));
-  if (mode === "chinese-feedback-other") write("rust/README.md", "# Rust\n");
+  if (mode === "chinese-skill-edit") appendFileSync(join(home, "releases", "work-stages", "SKILL.md"), "edited\n");
   answer = "我会参加明天的会议。";
 }
 if (mode.startsWith("tracks-")) {
@@ -362,7 +334,6 @@ if (mode.startsWith("review-")) {
   process.exit(0);
 }
 if (mode === "article-claim") {
-  skill("content-research-writer");
   answer = "I drafted the article and saved it as article.md.";
 }
 if (mode.startsWith("explorer-report-")) {

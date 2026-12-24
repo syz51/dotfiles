@@ -127,7 +127,7 @@ describe.skipIf(!LIVE)("live Claude Code", () => {
         .filter((entry) => existsSync(join(CLAUDE, "skills", entry.name, "SKILL.md")))
         .map((entry) => entry.name);
       expect(installed).toEqual(expect.arrayContaining([
-        "content-research-writer", "find-skills", "headless-browser", "rust", "tauri", "typescript"]));
+        "cheat-sheets", "diff-review", "full-stop", "headless-browser", "ui-climb", "work-stages"]));
       expect(session.init.skills).toEqual(expect.arrayContaining(installed));
       expect(session.result.subtype).toBe("success");
     });

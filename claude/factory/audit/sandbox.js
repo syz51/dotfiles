@@ -11,9 +11,6 @@
 // web tools, so the profile also confines Write/Edit/NotebookEdit to the working folders
 // and denies WebFetch and WebSearch.
 //
-// maintainer-sandbox.json: the agent-skills weekly review passes it as --settings
-// (scripts/claude_cli.py there), so its paths must match that workflow's install root.
-//
 // Key names and semantics: code.claude.com/docs/en/settings-reference (sandbox.*,
 // permissions.*) and code.claude.com/docs/en/sandboxing, checked against Claude Code
 // 2.1.318.
@@ -21,7 +18,6 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const UNATTENDED = join(import.meta.dir, "sandbox-unattended.json");
-export const MAINTAINER = join(import.meta.dir, "maintainer-sandbox.json");
 
 // Every settings key the profiles may use, each documented in the settings reference.
 export const DOCUMENTED_KEYS = new Set([

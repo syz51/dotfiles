@@ -2,7 +2,7 @@
 // ~/.claude, each in a fixture folder under one temporary root per suite.
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { claudeTempDir, removeSessionArtifacts } from "./cleanup.js";
 import { conversation } from "./conversation.js";
 import { assertUnchanged, snapshot } from "./filesystem.js";
@@ -69,7 +69,6 @@ function guardedPaths() {
   const paths = ["CLAUDE.md", "settings.json", "frontend-avoid.md", "agents", "hooks"].map((name) => join(HOME_CLAUDE, name));
   const skills = join(HOME_CLAUDE, "skills");
   if (existsSync(skills)) for (const name of readdirSync(skills)) paths.push(join(skills, name));
-  paths.push(skillFeedback());
   return paths.filter((path) => existsSync(path));
 }
 const SNAPSHOT = { allowLinks: true, followRoot: true, ignore: new Set(["node_modules", ".DS_Store"]) };
@@ -87,46 +86,15 @@ function linkTexts(path) {
 const guardSnapshot = () => Object.fromEntries(guardedPaths().map((path) =>
   [path, { tree: snapshot(path, SNAPSHOT), links: linkTexts(path) }]));
 
-// Each agent-skills release (one per merged PR) lands in its own folder under releases/
-// and moves `current` to it. Each managed skill is a one-hop link from ~/.claude/skills
-// into `current`, so a release resolves it to the same skill in another release. A longer
-// link chain is followed too.
-// That passes when every link text is unchanged and the old release's copy is still as
-// it was; a retargeted link or an edit to the old copy still fails.
-const skillReleases = () => join(homedir(), ".local", "share", "agent-skills", "releases");
-function releaseSwitched(before, after) {
-  const releases = skillReleases();
-  if (!existsSync(releases)) return false;
-  const prefix = realpathSync(releases) + sep;
-  const [from, to] = [before.tree["."].resolved, after.tree["."].resolved].map((path) =>
-    path.startsWith(prefix) ? path.slice(prefix.length).split(sep) : []);
-  if (from.length < 2 || to.length < 2 || from[0] === to[0] || from.slice(1).join(sep) !== to.slice(1).join(sep)) return false;
-  if (JSON.stringify(before.links) !== JSON.stringify(after.links)) return false;
-  assertUnchanged(before.tree, snapshot(before.tree["."].resolved, SNAPSHOT));
-  return true;
-}
-
-// Skill feedback jobs in other sessions append records under <skill>/notes and
-// <skill>/verifications while a run is going, so entries added there (and a new skill's
-// folder) do not fail it. Edits and removals of existing entries still do.
-const skillFeedback = () => join(homedir(), ".local", "share", "agent-skills", "skill-feedback");
-const appendedRecord = (key, entry) =>
-  /^[^/]+\/(notes|verifications)(\/|$)/.test(key) || (entry.kind === "directory" && !key.includes("/"));
-function withoutAppendedRecords(before, after) {
-  const kept = Object.create(null);
-  for (const key of Object.keys(after)) if (key in before || !appendedRecord(key, after[key])) kept[key] = after[key];
-  return kept;
-}
-
 function assertGuarded(before) {
   const after = guardSnapshot();
   const paths = new Set([...Object.keys(before), ...Object.keys(after)]);
   for (const path of paths) {
     if (!before[path] || !after[path]) throw new Error(`Configuration changed during the run: ${path} appeared or vanished`);
     try {
-      if (releaseSwitched(before[path], after[path])) continue;
-      const [was, now] = [before[path].tree, after[path].tree];
-      assertUnchanged(was, path === skillFeedback() ? withoutAppendedRecords(was, now) : now);
+      if (JSON.stringify(before[path].links) !== JSON.stringify(after[path].links))
+        throw new Error("Type, mode or link changed: .");
+      assertUnchanged(before[path].tree, after[path].tree);
     } catch (error) {
       throw new Error(`Configuration changed during the run: ${path}: ${error.message}`);
     }

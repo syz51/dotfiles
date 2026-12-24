@@ -1112,8 +1112,7 @@ describe("work board", () => {
     expect(setups["t3-scripts"]).toMatchObject({ covers: ["t3code", "the thread cleanup and branch pruning routines kept in dotfiles, not the T3 Code app"], owner: { repo: "github.com/syz51/dotfiles", board: "dotfiles" } });
     expect(setups["agent-desktop"].owner).toEqual({ repo: "github.com/syz51/agent-desktop", board: "agent-desktop" });
     expect(setups["agent-desktop"].covers.filter(isPath)).toEqual([]);
-    expect(setups.skills).toMatchObject({ owner: { repo: "github.com/syz51/agent-skills", board: "dotfiles" }, channel: "skill-notes" });
-    expect(setups.skills.covers.filter(isPath)).toEqual([]);
+    expect(setups.skills).toBeUndefined();
   });
 
   // Filing is not a change to the work, so read-only work files too. Subagents run under
@@ -1354,8 +1353,7 @@ describe("work stages", () => {
   });
 });
 
-// Without its own id, an agent may report a skill's guidance problem as `skills`, which
-// routes to agent-skills, the wrong owner.
+// Each in-repo skill has its own setup id routing feedback to the dotfiles board.
 describe("in-repo skills' feedback channels", () => {
   const SKILLS = ["cheat-sheets", "full-stop", "headless-browser", "ui-climb"];
 
@@ -1430,13 +1428,12 @@ describe("rules the live suites test", () => {
     expect(workflow.match(/by absolute (?:or `~\/` )?path/g)).toHaveLength(1);
   });
 
-  test("Skills routes language skills and per-project ui-brief.md without mandating frontend-ui", () => {
+  test("Skills routes per-project ui-brief.md without mandating retired agent-skills", () => {
     const skills = section("Skills");
-    for (const name of ["typescript", "rust", "tauri"]) expect(skills).toContain(`\`${name}\``);
-    expect(skills).not.toContain("`frontend-ui`");
+    for (const name of ["typescript", "rust", "tauri", "frontend-ui", "content-research-writer", "find-skills"])
+      expect(skills).not.toContain(`\`${name}\``);
     expect(skills).toContain("`ui-brief.md`");
     expect(skills).toContain("`ui-climb`");
-    expect(skills).toMatch(/unrelated work in a TypeScript or Rust repository needs neither language skill/i);
     expect(skills).toMatch(/data-visualization skill/);
   });
 

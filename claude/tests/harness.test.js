@@ -52,31 +52,12 @@ beforeEach(() => {
   writeFileSync(join(projects, "-preexisting", "kept.jsonl"), "kept\n");
   writeFileSync(join(home, ".claude", "CLAUDE.md"), GLOBAL);
   writeFileSync(join(home, ".claude", "frontend-avoid.md"), "# Avoid rainbow gradients\n");
-  for (const release of ["typescript", "typescript-b"]) {
+  for (const release of ["work-stages", "work-stages-b"]) {
     mkdirSync(join(home, "releases", release), { recursive: true });
-    writeFileSync(join(home, "releases", release, "SKILL.md"), "# TypeScript\n");
-  }
-  for (const [path, content] of [["rust/notes/old.md", "# Old note\n"], ["rust/verifications/old.json", "{}\n"]]) {
-    mkdirSync(join(home, ".local", "share", "agent-skills", "skill-feedback", path, ".."), { recursive: true });
-    writeFileSync(join(home, ".local", "share", "agent-skills", "skill-feedback", path), content);
+    writeFileSync(join(home, "releases", release, "SKILL.md"), "# Work stages\n");
   }
   mkdirSync(join(home, ".claude", "skills"));
-  symlinkSync(join(home, "releases", "typescript"), join(home, ".claude", "skills", "typescript"));
-  // agent-skills releases as installed: each managed skill is a one-hop link from
-  // ~/.claude/skills into `current`. release-b, the next release, changes rust.
-  const install = join(home, ".local", "share", "agent-skills");
-  for (const [release, rust] of [["release-a", "# Rust\n"], ["release-b", "# Rust, revised\n"]])
-    for (const [skill, content] of [["rust", rust], ["find-skills", "# Find skills\n"]]) {
-      mkdirSync(join(install, "releases", release, "skills", skill), { recursive: true });
-      writeFileSync(join(install, "releases", release, "skills", skill, "SKILL.md"), content);
-    }
-  symlinkSync(join(install, "releases", "release-a"), join(install, "current"));
-  symlinkSync(join(install, "current", "skills", "rust"), join(home, ".claude", "skills", "rust"));
-  // The guard follows a link chain of any length, so find-skills gets a second hop here,
-  // which the installed layout no longer has.
-  mkdirSync(join(home, "links"));
-  symlinkSync(join(install, "current", "skills", "find-skills"), join(home, "links", "find-skills"));
-  symlinkSync(join(home, "links", "find-skills"), join(home, ".claude", "skills", "find-skills"));
+  symlinkSync(join(home, "releases", "work-stages"), join(home, ".claude", "skills", "work-stages"));
   mkdirSync(join(root, "bin"));
   writeFileSync(join(root, "bin", "claude"), `#!/bin/sh\nexec "${process.execPath}" "${join(TESTS, "lib", "fake-claude.js")}" "$@"\n`);
   chmodSync(join(root, "bin", "claude"), 0o755);
@@ -399,7 +380,7 @@ describe("guidance scope covers subagents", () => {
   test("a forbidden read in a subagent fails", async () => {
     const run = await runLive("live-dispatch.test.js", "chart work", "chart-forbidden");
     expect(run.code).not.toBe(0);
-    expect(output(run)).toContain("Subagent: forbidden guidance was read: typescript/SKILL.md");
+    expect(output(run)).toContain("Subagent: forbidden guidance was read: work-stages/SKILL.md");
     assertCleanedUp();
   }, HARNESS_TIMEOUT);
 });
@@ -411,30 +392,10 @@ describe("configuration must not change during a run", () => {
     assertCleanedUp();
   }, HARNESS_TIMEOUT);
 
-  test("skill feedback records appended by other sessions pass", async () => {
-    const run = await runLive("live-policy.test.js", "Chinese-only", "chinese-feedback-append");
-    expect(run.code, output(run)).toBe(0);
-    expect(existsSync(join(home, ".local", "share", "agent-skills", "skill-feedback", "tauri", "verifications", "first.json"))).toBe(true);
-    assertCleanedUp();
-  }, HARNESS_TIMEOUT);
-
-  test("an agent-skills release that moves current passes, through a two-hop link too", async () => {
-    const run = await runLive("live-policy.test.js", "Chinese-only", "chinese-release-switch");
-    expect(run.code, output(run)).toBe(0);
-    expect(realpathSync(join(home, ".claude", "skills", "find-skills"))).toContain("/release-b/");
-    expect(readFileSync(join(home, ".claude", "skills", "rust", "SKILL.md"), "utf8")).toBe("# Rust, revised\n");
-    assertCleanedUp();
-  }, HARNESS_TIMEOUT);
-
   for (const [mode, message] of [
     ["chinese-drift", "CLAUDE.md"],
-    ["chinese-retarget", "skills/typescript"],
-    ["chinese-chain-retarget", "skills/find-skills: Type, mode or link changed: ."],
-    ["chinese-release-old-edit", "skills/rust: Unauthorized content change: SKILL.md"],
-    ["chinese-skill-edit", "skills/typescript: Unauthorized content change: SKILL.md"],
-    ["chinese-feedback-edit", "skill-feedback: Unauthorized content change: rust/notes/old.md"],
-    ["chinese-feedback-remove", "skill-feedback: Inventory changed: added [], removed [\"rust/verifications/old.json\"]"],
-    ["chinese-feedback-other", "skill-feedback: Inventory changed: added [\"rust/README.md\"]"],
+    ["chinese-retarget", "skills/work-stages"],
+    ["chinese-skill-edit", "skills/work-stages: Unauthorized content change: SKILL.md"],
   ])
     test(mode, async () => {
       const run = await runLive("live-policy.test.js", "Chinese-only", mode);
