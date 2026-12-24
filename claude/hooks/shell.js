@@ -138,6 +138,17 @@ function doubleQuote(source, start, substitutions) {
       const { end } = parameterExpansion(source, j, true, substitutions);
       text += source.slice(j, end);
       j = end;
+    } else if (source[j] === "$" && source[j + 1] === "(" && source[j + 2] === "(") {
+      const arithEnd = arithmetic(source, j + 1, substitutions);
+      if (arithEnd !== undefined) {
+        text += source.slice(j, arithEnd);
+        j = arithEnd;
+      } else {
+        const { body, end } = substitution(source, j);
+        substitutions?.push(body);
+        text += source.slice(j, end);
+        j = end;
+      }
     } else if ((source[j] === "$" && source[j + 1] === "(") || source[j] === "`") {
       const { body, end } = substitution(source, j);
       substitutions?.push(body);
@@ -165,7 +176,15 @@ function parameterExpansion(source, start, doubleQuoted, substitutions) {
     if (c === "}") return { end: j + 1 };
     if (c === "\\") j += 2;
     else if (c === "$" && source[j + 1] === "{") j = parameterExpansion(source, j, doubleQuoted, substitutions).end;
-    else if ((c === "$" && source[j + 1] === "(") || c === "`") {
+    else if (c === "$" && source[j + 1] === "(" && source[j + 2] === "(") {
+      const arithEnd = arithmetic(source, j + 1, substitutions);
+      if (arithEnd !== undefined) j = arithEnd;
+      else {
+        const { body, end } = substitution(source, j);
+        substitutions?.push(body);
+        j = end;
+      }
+    } else if ((c === "$" && source[j + 1] === "(") || c === "`") {
       const { body, end } = substitution(source, j);
       substitutions?.push(body);
       j = end;
@@ -183,39 +202,315 @@ const reserved = (source, i, name) => source.startsWith(name, i)
   && (i + name.length === source.length || /[\s;&|)]/.test(source[i + name.length]));
 
 /**
- * The command substitution `$(…)` or `` `…` `` starting at `start`: its script (`body`) and the
- * index just past it (`end`). Inside `case … esac`, a pattern's `)` does not close it.
+ * Reads the delimiter word after a `<<` heredoc operator starting at `start`, including an
+ * optional leading `-` (`<<-`) and horizontal whitespace. Returns `{ delimiter, stripTabs,
+ * quoted, end }`, or `undefined` when no delimiter word is present (such as before a newline,
+ * operator, or `#` comment).
+ */
+function heredocDelimiter(source, start) {
+  let i = start;
+  const stripTabs = source[i] === "-";
+  if (stripTabs) i += 1;
+  while (source[i] === " " || source[i] === "\t") i += 1;
+  let delimiter = "";
+  let quoted = false;
+  let hasToken = false;
+  while (i < source.length && !/[ \t\n;&|()<>]/.test(source[i])) {
+    const c = source[i];
+    if (!hasToken && c === "#") break;
+    if (c === "'") {
+      quoted = true;
+      hasToken = true;
+      const close = source.indexOf("'", i + 1);
+      const stop = close === -1 ? source.length : close;
+      delimiter += source.slice(i + 1, stop);
+      i = close === -1 ? source.length : close + 1;
+    } else if (c === '"') {
+      quoted = true;
+      hasToken = true;
+      i += 1;
+      while (i < source.length && source[i] !== '"') {
+        if (source[i] === "\\" && i + 1 < source.length && '"\\$`\n'.includes(source[i + 1])) {
+          if (source[i + 1] !== "\n") delimiter += source[i + 1];
+          i += 2;
+        } else {
+          delimiter += source[i];
+          i += 1;
+        }
+      }
+      if (i < source.length) i += 1;
+    } else if (c === "$" && source[i + 1] === "'") {
+      quoted = true;
+      hasToken = true;
+      const { text, end } = ansiCQuote(source, i);
+      delimiter += text;
+      i = end;
+    } else if (c === "\\") {
+      if (source[i + 1] === "\n") {
+        i += 2;
+        continue;
+      }
+      quoted = true;
+      hasToken = true;
+      delimiter += source[i + 1] ?? "";
+      i += 2;
+    } else {
+      hasToken = true;
+      delimiter += c;
+      i += 1;
+    }
+  }
+  return hasToken ? { delimiter, stripTabs, quoted, end: i } : undefined;
+}
+
+/**
+ * Reads a heredoc body starting at `start` (just after the opening line's `\n`) until a line
+ * matching `delimiter` (after stripping leading tabs when `stripTabs` is true) or the end of
+ * `source`. When `allowParenClose` is true (the last heredoc inside `$(…)`), also recognizes
+ * Bash's same-line `<delimiter>)` terminator, leaving `end` at `)` so the caller closes `$(…)`.
+ */
+function readHeredoc(source, start, delimiter, stripTabs, allowParenClose = false) {
+  const lines = [];
+  let i = start;
+  while (i < source.length) {
+    const lineStart = i;
+    const newline = source.indexOf("\n", i);
+    const stop = newline === -1 ? source.length : newline;
+    const line = source.slice(lineStart, stop);
+    const stripped = stripTabs ? line.replace(/^\t+/, "") : line;
+    if (stripped === delimiter) return { text: lines.join("\n"), end: newline === -1 ? source.length : newline + 1 };
+    if (allowParenClose && stripped.startsWith(`${delimiter})`)) {
+      const leadingTabs = line.length - stripped.length;
+      return { text: lines.join("\n"), end: lineStart + leadingTabs + delimiter.length };
+    }
+    i = newline === -1 ? source.length : newline + 1;
+    lines.push(line);
+  }
+  return { text: lines.join("\n"), end: i };
+}
+
+/**
+ * Scans an array assignment subscript `[…]` starting at `open` (after an identifier), returning
+ * the index just past `]` when followed by `=` or `+=`, or `undefined` otherwise. Tracks nested
+ * brackets, quotes, parameter expansions, and command substitutions so `<<` inside `a[1<<2]=3`
+ * is not mistaken for a heredoc while still collecting any substitutions inside the subscript.
+ */
+function arraySubscript(source, open, substitutions) {
+  let depth = 1;
+  const found = substitutions ? [] : undefined;
+  let i = open + 1;
+  while (i < source.length) {
+    const c = source[i];
+    if (c === "\\") i += 2;
+    else if (c === "\n") return undefined;
+    else if (c === "$" && source[i + 1] === "'") i = closeQuote(source, i + 1, "'", true) + 1;
+    else if (c === "$" && source[i + 1] === "{") i = parameterExpansion(source, i, false, found).end;
+    else if (c === "$" && source[i + 1] === "(") {
+      const arithEnd = source[i + 2] === "(" ? arithmetic(source, i + 1, found) : undefined;
+      if (arithEnd !== undefined) i = arithEnd;
+      else {
+        const { body, end } = substitution(source, i);
+        found?.push(body);
+        i = end;
+      }
+    } else if (c === "`") {
+      const { body, end } = substitution(source, i);
+      found?.push(body);
+      i = end;
+    } else if (c === "'") i = closeQuote(source, i, "'", false) + 1;
+    else if (c === '"') i = doubleQuote(source, i, found).end;
+    else if (c === "[") {
+      depth += 1;
+      i += 1;
+    } else if (c === "]") {
+      if ((depth -= 1) === 0) {
+        const after = i + 1;
+        if (source[after] !== "=" && !(source[after] === "+" && source[after + 1] === "=")) return undefined;
+        if (found) substitutions.push(...found);
+        return after;
+      }
+      i += 1;
+    } else i += 1;
+  }
+  return undefined;
+}
+
+/**
+ * Scans an arithmetic expansion `$((…))` or arithmetic command `((…))` whose `((` starts at
+ * `open`. Returns the index just past its matching `))`, or `undefined` when the `((` is not
+ * closed by `))` (such as `$((cmd); other)`, a subshell inside `$(…)`) or contains a quote
+ * outside `[…]` subscripts. Inside arithmetic, `<<` and `<<=` are bitwise shifts, not heredocs;
+ * any nested command substitutions are appended to `substitutions` when matched.
+ */
+function arithmetic(source, open, substitutions) {
+  let depth = 1;
+  let brackets = 0;
+  const found = substitutions ? [] : undefined;
+  let i = open + 2;
+  while (i < source.length) {
+    const c = source[i];
+    if (c === "\\") i += 2;
+    else if (c === "$" && source[i + 1] === "'") i = closeQuote(source, i + 1, "'", true) + 1;
+    else if (c === "$" && source[i + 1] === "{") i = parameterExpansion(source, i, false, found).end;
+    else if (c === "$" && source[i + 1] === "(") {
+      const arithEnd = source[i + 2] === "(" ? arithmetic(source, i + 1, found) : undefined;
+      if (arithEnd !== undefined) i = arithEnd;
+      else {
+        const { body, end } = substitution(source, i);
+        found?.push(body);
+        i = end;
+      }
+    } else if (c === "`") {
+      const { body, end } = substitution(source, i);
+      found?.push(body);
+      i = end;
+    } else if (c === "[") {
+      brackets += 1;
+      i += 1;
+    } else if (c === "]") {
+      brackets = Math.max(0, brackets - 1);
+      i += 1;
+    } else if (c === "'") {
+      if (brackets === 0) return undefined;
+      i = closeQuote(source, i, "'", false) + 1;
+    } else if (c === '"') {
+      if (brackets === 0) return undefined;
+      i = doubleQuote(source, i, found).end;
+    } else if (c === "(") {
+      depth += 1;
+      i += 1;
+    } else if (c === ")") {
+      if (depth === 1) {
+        if (source[i + 1] !== ")") return undefined;
+        if (found) substitutions.push(...found);
+        return i + 2;
+      }
+      depth -= 1;
+      i += 1;
+    } else i += 1;
+  }
+  return undefined;
+}
+
+/**
+ * The command substitution `$(…)` or `` `…` `` (or process substitution `<(…)`, `>(…)`, `=(…)`)
+ * starting at `start`: its script (`body`) and the index just past it (`end`). Tracks nested
+ * quotes, expansions, arithmetic `$((…))`/`((…))`, `#` comments, `case … esac` patterns, and
+ * `<<` / `<<-` heredoc bodies so quotes, parens, or backticks inside heredocs do not end or
+ * swallow the substitution.
  */
 function substitution(source, start) {
   if (source[start] === "`") {
     const close = closeQuote(source, start, "`", true);
     return { body: source.slice(start + 1, close), end: close < source.length ? close + 1 : source.length };
   }
+  if (source[start] === "$" && source[start + 1] === "(" && source[start + 2] === "(") {
+    const arithEnd = arithmetic(source, start + 1);
+    if (arithEnd !== undefined) return { body: source.slice(start + 2, arithEnd - 1), end: arithEnd };
+  }
   let depth = 1;
   let cases = 0;
+  let atWordStart = true;
+  let heredocs = [];
   let i = start + 2;
   while (i < source.length) {
     const c = source[i];
-    if (c === "\\") i += 2;
-    else if (c === "$" && source[i + 1] === "'") i = closeQuote(source, i + 1, "'", true) + 1;
-    else if (c === "$" && source[i + 1] === "{") i = parameterExpansion(source, i, false).end;
-    else if (c === "'") i = closeQuote(source, i, "'", false) + 1;
-    else if (c === '"') i = doubleQuote(source, i).end;
-    else if (c === "`") i = closeQuote(source, i, "`", true) + 1;
-    else if (reserved(source, i, "case")) {
+    if (c === "\n") {
+      i += 1;
+      for (let idx = 0; idx < heredocs.length; idx += 1) {
+        const { delimiter, stripTabs } = heredocs[idx];
+        i = readHeredoc(source, i, delimiter, stripTabs, idx === heredocs.length - 1).end;
+      }
+      heredocs = [];
+      atWordStart = true;
+    } else if (c === " " || c === "\t") {
+      atWordStart = true;
+      i += 1;
+    } else if (c === "#" && atWordStart) {
+      while (i < source.length && source[i] !== "\n") i += 1;
+    } else if (c === "\\") {
+      if (source[i + 1] !== "\n") atWordStart = false;
+      i += 2;
+    } else if (c === "$" && source[i + 1] === "'") {
+      i = closeQuote(source, i + 1, "'", true) + 1;
+      atWordStart = false;
+    } else if (c === "$" && source[i + 1] === "{") {
+      i = parameterExpansion(source, i, false).end;
+      atWordStart = false;
+    } else if ((c === "$" || c === "<" || c === ">" || (atWordStart && c === "=")) && source[i + 1] === "(") {
+      i = substitution(source, i).end;
+      atWordStart = false;
+    } else if (c === "'") {
+      i = closeQuote(source, i, "'", false) + 1;
+      atWordStart = false;
+    } else if (c === '"') {
+      i = doubleQuote(source, i).end;
+      atWordStart = false;
+    } else if (c === "`") {
+      i = closeQuote(source, i, "`", true) + 1;
+      atWordStart = false;
+    } else if (c === "<") {
+      let end = i + 1;
+      while (source[end] === "<" && !(end === i + 1 && source[end + 1] === "(")) end += 1;
+      if (end - i === 2 && !/[>|]/.test(source[end] ?? "")) {
+        const heredoc = heredocDelimiter(source, end);
+        if (heredoc) {
+          heredocs.push(heredoc);
+          i = heredoc.end;
+          atWordStart = false;
+        } else {
+          i = end;
+          atWordStart = true;
+        }
+      } else {
+        i = end;
+        atWordStart = true;
+      }
+    } else if (c === ">") {
+      atWordStart = true;
+      i += 1;
+    } else if (atWordStart && reserved(source, i, "case")) {
       cases += 1;
+      atWordStart = false;
       i += 4;
-    } else if (reserved(source, i, "esac")) {
+    } else if (atWordStart && reserved(source, i, "esac")) {
       cases = Math.max(0, cases - 1);
+      atWordStart = false;
       i += 4;
+    } else if (c === "[" && !atWordStart && /[A-Za-z0-9_]/.test(source[i - 1] ?? "")) {
+      const subEnd = arraySubscript(source, i);
+      i = subEnd ?? i + 1;
+    } else if (c === "(" && source[i + 1] === "(" && (atWordStart || source[i - 1] === "{" || source[i - 1] === "!")) {
+      const arithEnd = arithmetic(source, i);
+      if (arithEnd !== undefined) {
+        i = arithEnd;
+        atWordStart = true;
+      } else {
+        depth += 1;
+        atWordStart = true;
+        i += 1;
+      }
     } else if (c === "(") {
       depth += 1;
+      atWordStart = true;
       i += 1;
-    } else if (c === ")" && depth === 1 && cases > 0) {
-      i += 1; // a case pattern
-    } else if (c === ")" && (depth -= 1) === 0) {
-      return { body: source.slice(start + 2, i), end: i + 1 };
-    } else i += 1;
+    } else if (c === ")") {
+      if (depth === 1 && cases > 0) {
+        atWordStart = true;
+        i += 1; // a case pattern
+      } else if ((depth -= 1) === 0) {
+        return { body: source.slice(start + 2, i), end: i + 1 };
+      } else {
+        atWordStart = true;
+        i += 1;
+      }
+    } else if (c === ";" || c === "&" || c === "|") {
+      atWordStart = true;
+      i += 1;
+    } else {
+      atWordStart = false;
+      i += 1;
+    }
   }
   return { body: source.slice(start + 2), end: source.length };
 }
@@ -226,7 +521,18 @@ function substitutionsIn(text) {
   let i = 0;
   while (i < text.length) {
     if (text[i] === "\\") i += 2;
-    else if ((text[i] === "$" && text[i + 1] === "(") || text[i] === "`") {
+    else if (text[i] === "$" && text[i + 1] === "(" && text[i + 2] === "(") {
+      const inner = [];
+      const arithEnd = arithmetic(text, i + 1, inner);
+      if (arithEnd !== undefined) {
+        if (inner.length > 0) found.push({ start: i, end: arithEnd, body: inner.join("\n") });
+        i = arithEnd;
+      } else {
+        const { body, end } = substitution(text, i);
+        found.push({ start: i, end, body });
+        i = end;
+      }
+    } else if ((text[i] === "$" && text[i + 1] === "(") || text[i] === "`") {
       const { body, end } = substitution(text, i);
       found.push({ start: i, end, body });
       i = end;
@@ -320,18 +626,11 @@ export function parseScript(source) {
       endCommand("\n");
       i += 1;
       for (const { delimiter, stripTabs, inputs, substitutions } of heredocs) {
-        const lines = [];
-        while (i < source.length) {
-          const newline = source.indexOf("\n", i);
-          const stop = newline === -1 ? source.length : newline;
-          const line = source.slice(i, stop);
-          i = stop + 1;
-          if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
-          lines.push(line);
-        }
-        inputs.push(lines.join("\n"));
+        const { text, end } = readHeredoc(source, i, delimiter, stripTabs);
+        i = end;
+        inputs.push(text);
         // The shell expands substitutions in a heredoc whose delimiter is unquoted.
-        substitutions?.push(...substitutionsIn(lines.join("\n")).map(({ body }) => body));
+        substitutions?.push(...substitutionsIn(text).map(({ body }) => body));
       }
       heredocs = [];
     } else if (c === " " || c === "\t") {
@@ -365,6 +664,17 @@ export function parseScript(source) {
       const { end } = parameterExpansion(source, i, false, current.substitutions);
       word = (word ?? "") + source.slice(i, end);
       i = end;
+    } else if (c === "$" && source[i + 1] === "(" && source[i + 2] === "(") {
+      const arithEnd = arithmetic(source, i + 1, current.substitutions);
+      if (arithEnd !== undefined) {
+        word = (word ?? "") + source.slice(i, arithEnd);
+        i = arithEnd;
+      } else {
+        const { body, end } = substitution(source, i);
+        current.substitutions.push(body);
+        word = (word ?? "") + source.slice(i, end);
+        i = end;
+      }
     } else if (((c === "$" || c === "<" || c === ">" || (word === undefined && c === "=")) && source[i + 1] === "(") || c === "`") {
       const { body, end } = substitution(source, i);
       if (c === "<" || c === ">") current.processSubs.push(body);
@@ -387,6 +697,18 @@ export function parseScript(source) {
       i += operator.length;
     } else if (c === "(" && nesting.at(-1) === "case" && word === undefined && current.argv.length === pattern) {
       i += 1; // the optional `(` before a case pattern
+    } else if (c === "(" && source[i + 1] === "(" && nesting.at(-1) !== "case"
+      && (word === undefined || (!wordQuoted && (word === "{" || word === "!")))) {
+      const arithEnd = arithmetic(source, i, current.substitutions);
+      if (arithEnd !== undefined) {
+        endWord();
+        i = arithEnd;
+      } else {
+        endCommand(c);
+        current.opens += 1;
+        nesting.push(c);
+        i += 1;
+      }
     } else if (c === "(") {
       endCommand(c);
       current.opens += 1;
@@ -439,19 +761,27 @@ export function parseScript(source) {
         i += 1;
         while (i < source.length && /[\d-]/.test(source[i])) i += 1;
       } else if (operator === "<<") {
-        const stripTabs = source[i] === "-";
-        if (stripTabs) i += 1;
-        while (source[i] === " " || source[i] === "\t") i += 1;
-        let delimiter = "";
-        let quoted = false;
-        while (i < source.length && !/[\s;&|()<>]/.test(source[i])) {
-          if ("'\"\\".includes(source[i])) quoted = true;
-          else delimiter += source[i];
-          i += 1;
+        const heredoc = heredocDelimiter(source, i);
+        if (heredoc) {
+          i = heredoc.end;
+          heredocs.push({
+            delimiter: heredoc.delimiter,
+            stripTabs: heredoc.stripTabs,
+            inputs: current.inputs,
+            substitutions: heredoc.quoted ? undefined : current.substitutions,
+          });
         }
-        heredocs.push({ delimiter, stripTabs, inputs: current.inputs, substitutions: quoted ? undefined : current.substitutions });
       } else {
         destination = operator === "<<<" ? "input" : operator === "<" ? "stdin" : "drop";
+      }
+    } else if (c === "[" && word !== undefined && !wordQuoted && /^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) {
+      const subEnd = arraySubscript(source, i, current.substitutions);
+      if (subEnd !== undefined) {
+        word += source.slice(i, subEnd);
+        i = subEnd;
+      } else {
+        word += c;
+        i += 1;
       }
     } else {
       word = (word ?? "") + c;
