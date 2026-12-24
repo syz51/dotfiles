@@ -1,6 +1,6 @@
-# Storage, Remote Hosts, Vault, Desktop & Notebook Reference
+# Storage, Remote Hosts, Vault & Desktop Reference
 
-These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, Storage, Remote Hosts, Vault & Desktop section) and have the same force. Read this file (and `~/.config/local/fleet-and-storage.md` when present) before using `storagectl`, running Pro T3 threads or cross-Mac reads, SSHing to remote hosts or Vault, or using the `desktop` or `gemini-notebook` MCP servers.
+These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, Storage, Remote Hosts, Vault & Desktop section) and have the same force. Read this file (and `~/.config/local/fleet-and-storage.md` when present) before using `storagectl`, running Pro T3 threads or cross-Mac reads, SSHing to remote hosts or Vault, or using the `desktop` MCP server.
 
 ## Shared Storage (`storagectl`)
 
@@ -29,8 +29,3 @@ These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, S
 - Desktop (`desktop` MCP server, lazy-loaded): runs `~/.local/bin/desktop mcp` (`agent-desktop` Rust client talking to `/Applications/AgentDesktop.app` `desktopd`; falls back to `~/.config/claude/marketplace/computer-use/server/desktop.js` on machines without `agent-desktop`). Machine-local credentials and fleet config live in gitignored `~/.config/agent-desktop/` (`token`, `fleet.toml`, opt-in `policy.toml`); never commit them to public dotfiles. Prefer `snapshot`/`find` (Accessibility tree `@eN` refs) + batched `act` with `focus_mode: "background"` or `"auto"`, and call `session_end` when finished (`release` on the legacy `desktop.js` fallback).
 - Browser & screenshot hygiene: navigate via address-bar `@eN` refs instead of shell `open <url>` (avoids tab sprawl); if a Chromium/Electron `snapshot` returns chrome-only nodes without `webarea`, retry `snapshot` once before falling back to `screenshot`; keep multi-step `screenshot` loops out of large (`>100k`-token) threads (compact or isolate in a lean context — Antigravity offloads MCP images to disk for 2 turns/shot and retains ~1.6k image tokens/shot permanently).
 - Report friction, bugs, or missing capabilities in `desktop`/`desktopd` via Feedback `about` `agent-desktop` (host, tool/command, error or latency, workaround) so triage routes improvements to the `agent-desktop` board.
-
-## Gemini Notebook MCP & `gnotebook`
-
-- Gemini Notebook (`gemini-notebook` MCP server, lazy-loaded, Google ADC): use MCP tools for metadata or single text/URL adds; use `~/.local/bin/gnotebook` for file/dir/code bundling, `.md` fallback, secret filtering, rate pacing, and dedupe (no delete API yet).
-- `~/.local/bin/gnotebook-monitor` tracks public API/MCP/roadmap changes. Refresh expired ADC per `~/.config/gemini/docs/gemini-notebook-mcp.md`.
