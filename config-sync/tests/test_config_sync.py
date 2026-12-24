@@ -1508,6 +1508,86 @@ class GeminiMcpSyncTests(Sandbox):
         self.assertNotIn("evil", live_servers)
         self.assertEqual(live_servers, {"board": self.BOARD, "desktop": self.DESKTOP, "t3-code": self.T3_CODE})
 
+    def test_already_synced_regular_file_tightens_permissions_to_0600_without_rewriting(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        raw = json.dumps({"mcpServers": {"desktop": self.DESKTOP, "board": self.BOARD, "t3-code": self.T3_CODE}}, indent=2) + "\n"
+        self.write_live(raw, mode=0o644)
+
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertEqual(os.stat(self.live_mcp).st_mode & 0o777, 0o600)
+        self.assertEqual(self.live_mcp.read_text(), raw)
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop"])
+
+    def test_failed_mcp_update_deduplicates_reports_without_random_temp_paths(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live({"mcpServers": {"board": self.BOARD, "t3-code": self.T3_CODE}})
+        self.gemini_dir.chmod(0o555)
+        self.addCleanup(self.gemini_dir.chmod, 0o755)
+
+        runner = Runner()
+        self.check(runner)
+        self.check(runner, NOW + timedelta(minutes=30))
+        reports = runner.reports()
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0][9], "config-sync:gemini-mcp")
+        self.assertIn("could not update ~/.gemini/config/mcp_config.json:", reports[0][11])
+        self.assertNotIn(".config-sync.", reports[0][11])
+        self.assertIsNone(self.state_json()["gemini_mcp_servers"])
+
+    def test_transient_git_history_failure_retries_bootstrap_on_next_check(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP, "gemini-notebook": self.NOTEBOOK}, message="add notebook")
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP}, message="remove notebook")
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live({"mcpServers": {"board": self.BOARD, "desktop": self.DESKTOP, "gemini-notebook": self.NOTEBOOK, "t3-code": self.T3_CODE}})
+
+        class FailingLogRunner(Runner):
+            def __call__(self, args):
+                if args[0] == "git" and "log" in args:
+                    return subprocess.CompletedProcess(args, 124, "", "timed out")
+                return super().__call__(args)
+
+        self.assertEqual(self.check(FailingLogRunner()), 0)
+        # Bootstrap did not persist gemini_mcp_servers and left live untouched to retry later.
+        self.assertIsNone(self.state_json()["gemini_mcp_servers"])
+        self.assertIn("gemini-notebook", json.loads(self.live_mcp.read_text())["mcpServers"])
+
+        # Next check succeeds and removes historically tracked gemini-notebook.
+        runner = Runner()
+        self.assertEqual(self.check(runner, NOW + timedelta(minutes=30)), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertEqual(
+            json.loads(self.live_mcp.read_text())["mcpServers"],
+            {"board": self.BOARD, "desktop": self.DESKTOP, "t3-code": self.T3_CODE},
+        )
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop"])
+
+    def test_concurrent_invalid_utf8_write_during_reconcile_does_not_crash(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live({"mcpServers": {"board": self.BOARD, "t3-code": self.T3_CODE}})
+
+        real_read = Path.read_text
+        reads = []
+
+        def read_text(path, *args, **kwargs):
+            if path == self.live_mcp:
+                reads.append(path)
+                if len(reads) == 2:
+                    path.write_bytes(b"\xff\xfeinvalid")
+            return real_read(path, *args, **kwargs)
+
+        runner = Runner()
+        with mock.patch.object(Path, "read_text", read_text):
+            self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertEqual(self.live_mcp.read_bytes(), b"\xff\xfeinvalid")
+        self.assertIsNone(self.state_json()["gemini_mcp_servers"])
+        self.assertEqual(sorted(p.name for p in self.gemini_dir.iterdir()), ["mcp_config.json"])
+
 
 if __name__ == "__main__":
     unittest.main()

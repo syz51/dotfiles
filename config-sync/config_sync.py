@@ -390,11 +390,11 @@ def _load_mcp_config(path: Path, *, require_servers: bool) -> tuple[Optional[dic
     return _parse_mcp_config(text, path, require_servers=require_servers)
 
 
-def historical_gemini_mcp_servers(repo: Path, run: Runner) -> set[str]:
-    """Return mcpServers keys previously committed in gemini/mcp_config.json at HEAD."""
+def historical_gemini_mcp_servers(repo: Path, run: Runner) -> Optional[set[str]]:
+    """Return mcpServers keys previously committed in gemini/mcp_config.json at HEAD, or None on git error."""
     log = run(["git", "-C", str(repo), "log", "--format=%H", "-n", "50", "HEAD", "--", GEMINI_MCP_CONFIG])
     if log.returncode != 0:
-        return set()
+        return None
     keys: set[str] = set()
     for line in log.stdout.splitlines():
         sha = line.strip()
@@ -402,7 +402,7 @@ def historical_gemini_mcp_servers(repo: Path, run: Runner) -> set[str]:
             continue
         blob = run(["git", "-C", str(repo), "show", f"{sha}:{GEMINI_MCP_CONFIG}"])
         if blob.returncode != 0:
-            continue
+            return None
         try:
             data = json.loads(blob.stdout)
         except ValueError:
@@ -424,7 +424,7 @@ def _atomic_replace_if_unchanged(path: Path, original_text: str, new_text: str) 
         try:
             if path.is_symlink() or path.read_text(encoding="utf-8") != original_text:
                 return False
-        except FileNotFoundError:
+        except (FileNotFoundError, UnicodeDecodeError):
             return False
         temp.replace(path)
         return True
@@ -507,9 +507,11 @@ def reconcile_gemini_mcp(
     tracked_servers = tracked_data["mcpServers"]
     live_servers = live_data.get("mcpServers", {})
     if isinstance(prev_managed, list) and all(isinstance(key, str) for key in prev_managed):
-        known_managed = set(prev_managed)
+        known_managed: Optional[set[str]] = set(prev_managed)
     elif any(key not in tracked_servers for key in live_servers):
         known_managed = historical_gemini_mcp_servers(repo, run)
+        if known_managed is None:
+            return GeminiMcpResult()
     else:
         known_managed = set()
     removed_keys = known_managed - set(tracked_servers)
@@ -527,6 +529,12 @@ def reconcile_gemini_mcp(
     merged_data["mcpServers"] = merged_servers
     next_managed = sorted(tracked_servers)
     if canonical(merged_data) == canonical(live_data):
+        try:
+            if (live.stat().st_mode & 0o777) != 0o600:
+                os.chmod(live, 0o600)
+        except OSError as error:
+            detail = error.strerror or str(error)
+            return GeminiMcpResult(problems=[("gemini-mcp", f"could not tighten permissions on {short(live)}: {detail}")])
         return GeminiMcpResult(managed_servers=next_managed)
     added = sorted(key for key in tracked_servers if key not in live_servers)
     updated = sorted(
@@ -540,7 +548,8 @@ def reconcile_gemini_mcp(
     try:
         wrote = _atomic_replace_if_unchanged(live, original_text, formatted)
     except OSError as error:
-        return GeminiMcpResult(problems=[("gemini-mcp", f"could not update {short(live)}: {error}")])
+        detail = error.strerror or str(error)
+        return GeminiMcpResult(problems=[("gemini-mcp", f"could not update {short(live)}: {detail}")])
     if not wrote:
         return GeminiMcpResult()
     summary = _format_gemini_mcp_sync_summary(added, updated, removed, preserved)
