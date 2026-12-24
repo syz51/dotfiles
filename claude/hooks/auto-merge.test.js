@@ -1,7 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { createsPullRequest, extractMcpPullRequestUrls, METHODS, OWNERS, pullRequestUrls, report, reportMcpCreate } from "./auto-merge.js";
+import {
+  createsPullRequest,
+  extractMcpPrCreateInput,
+  extractMcpPullRequestUrls,
+  METHODS,
+  OWNERS,
+  pullRequestUrls,
+  report,
+  reportMcpCreate,
+} from "./auto-merge.js";
 
 const HOOK = join(import.meta.dir, "auto-merge.js");
 const URL = "https://github.com/syz51/dotfiles/pull/12";
@@ -298,5 +307,157 @@ describe("T3 MCP pull_request_create (dotfiles-824)", () => {
     const out = JSON.parse(liveRes.stdout);
     expect(out.hookSpecificOutput.hookEventName).toBe("PostToolUse");
     expect(out.hookSpecificOutput.additionalContext).toContain("auto-merge failed");
+  });
+
+  test("extractMcpPrCreateInput unwraps direct, deferred tool_call, and nested call_mcp_tool create calls", () => {
+    // Direct tools (object, JSON string, omitted)
+    expect(extractMcpPrCreateInput("mcp__t3-code__pull_request_create", { title: "Ship" })).toEqual({ title: "Ship" });
+    expect(extractMcpPrCreateInput("mcp_t3-code_pull_request_create", JSON.stringify({ title: "Ship", draft: true }))).toEqual({
+      title: "Ship",
+      draft: true,
+    });
+    expect(extractMcpPrCreateInput("mcp__t3-code__pull_request_create", undefined)).toEqual({});
+    expect(extractMcpPrCreateInput("mcp__t3-code__pull_request_create", "{bad json")).toBeNull();
+
+    // Deferred tool_call proxy (object, JSON string, outer JSON string, omitted arguments)
+    for (const toolName of ["mcp__t3-code__tool_call", "mcp_t3-code_tool_call"]) {
+      expect(extractMcpPrCreateInput(toolName, { name: "pull_request_create", arguments: { title: "Ship" } })).toEqual({
+        title: "Ship",
+      });
+      expect(
+        extractMcpPrCreateInput(toolName, {
+          name: "pull_request_create",
+          arguments: JSON.stringify({ title: "WIP", draft: true }),
+        }),
+      ).toEqual({ title: "WIP", draft: true });
+      expect(
+        extractMcpPrCreateInput(
+          toolName,
+          JSON.stringify({ name: "pull_request_create", arguments: JSON.stringify({ title: "Ship" }) }),
+        ),
+      ).toEqual({ title: "Ship" });
+      expect(extractMcpPrCreateInput(toolName, { name: "pull_request_create" })).toEqual({});
+      // Unrelated proxied tool names and malformed payloads skip cleanly
+      expect(extractMcpPrCreateInput(toolName, { name: "pull_request_read", arguments: { number: 12 } })).toBeNull();
+      expect(extractMcpPrCreateInput(toolName, { name: "pull_request_merge", arguments: { number: 12 } })).toBeNull();
+      expect(extractMcpPrCreateInput(toolName, { name: "pull_request_create", arguments: "{bad json" })).toBeNull();
+      expect(extractMcpPrCreateInput(toolName, "{bad json")).toBeNull();
+      expect(extractMcpPrCreateInput(toolName, null)).toBeNull();
+      expect(extractMcpPrCreateInput(toolName, {})).toBeNull();
+    }
+
+    // Nested inside call_mcp_tool (object and JSON-string Arguments/arguments)
+    expect(
+      extractMcpPrCreateInput("call_mcp_tool", {
+        ServerName: "t3-code",
+        ToolName: "tool_call",
+        Arguments: { name: "pull_request_create", arguments: { title: "Nested" } },
+      }),
+    ).toEqual({ title: "Nested" });
+    expect(
+      extractMcpPrCreateInput("call_mcp_tool", {
+        serverName: "t3-code",
+        toolName: "tool_call",
+        arguments: JSON.stringify({ name: "pull_request_create", arguments: JSON.stringify({ title: "Nested", private: true }) }),
+      }),
+    ).toEqual({ title: "Nested", private: true });
+    expect(
+      extractMcpPrCreateInput("call_mcp_tool", {
+        ServerName: "t3-code",
+        ToolName: "tool_call",
+        Arguments: { name: "pull_request_read", arguments: { number: 12 } },
+      }),
+    ).toBeNull();
+    expect(
+      extractMcpPrCreateInput("call_mcp_tool", {
+        ServerName: "board",
+        ToolName: "tool_call",
+        Arguments: { name: "pull_request_create", arguments: { title: "Wrong server" } },
+      }),
+    ).toBeNull();
+  });
+
+  test("the script handles deferred mcp__t3-code__tool_call and call_mcp_tool pull_request_create and ignores unrelated or malformed calls", () => {
+    const runHook = (payload) =>
+      spawnSync(process.execPath, [HOOK], {
+        input: JSON.stringify(payload),
+        encoding: "utf8",
+        env: { PATH: "/nonexistent" },
+      });
+
+    // Proxied non-draft create (object & JSON-string arguments) reaches reportMcpCreate
+    for (const tool_input of [
+      { name: "pull_request_create", arguments: { title: "Ship" } },
+      { name: "pull_request_create", arguments: JSON.stringify({ title: "Ship" }) },
+    ]) {
+      const res = runHook({
+        cwd: "/nonexistent-auto-merge-test",
+        tool_name: "mcp__t3-code__tool_call",
+        tool_input,
+        tool_response: { url: URL },
+      });
+      expect(res.status).toBe(0);
+      const out = JSON.parse(res.stdout);
+      expect(out.hookSpecificOutput.hookEventName).toBe("PostToolUse");
+      expect(out.hookSpecificOutput.additionalContext).toContain("auto-merge failed");
+    }
+
+    // Nested call_mcp_tool -> tool_call -> pull_request_create reaches reportMcpCreate
+    const nestedRes = runHook({
+      cwd: "/nonexistent-auto-merge-test",
+      tool_name: "call_mcp_tool",
+      tool_input: {
+        ServerName: "t3-code",
+        ToolName: "tool_call",
+        Arguments: JSON.stringify({ name: "pull_request_create", arguments: { title: "Ship" } }),
+      },
+      tool_response: { url: URL },
+    });
+    expect(nestedRes.status).toBe(0);
+    expect(JSON.parse(nestedRes.stdout).hookSpecificOutput.additionalContext).toContain("auto-merge failed");
+
+    // Proxied draft/private create, unrelated proxied tool names, and malformed payloads skip quietly
+    for (const payload of [
+      {
+        cwd: "/repo",
+        tool_name: "mcp__t3-code__tool_call",
+        tool_input: { name: "pull_request_create", arguments: { title: "WIP", draft: true } },
+        tool_response: { url: URL },
+      },
+      {
+        cwd: "/repo",
+        tool_name: "mcp__t3-code__tool_call",
+        tool_input: { name: "pull_request_create", arguments: JSON.stringify({ title: "Priv", private: true }) },
+        tool_response: { url: URL },
+      },
+      {
+        cwd: "/repo",
+        tool_name: "mcp__t3-code__tool_call",
+        tool_input: { name: "pull_request_read", arguments: { number: 12 } },
+        tool_response: { url: URL },
+      },
+      {
+        cwd: "/repo",
+        tool_name: "mcp__t3-code__tool_call",
+        tool_input: { name: "pull_request_create", arguments: "{bad json" },
+        tool_response: { url: URL },
+      },
+      {
+        cwd: "/repo",
+        tool_name: "mcp__t3-code__tool_call",
+        tool_input: "{bad json",
+        tool_response: { url: URL },
+      },
+      {
+        cwd: "/repo",
+        tool_name: "call_mcp_tool",
+        tool_input: { ServerName: "t3-code", ToolName: "tool_call", Arguments: "{bad json" },
+        tool_response: { url: URL },
+      },
+    ]) {
+      const res = runHook(payload);
+      expect(res.status, JSON.stringify(payload)).toBe(0);
+      expect(res.stdout, JSON.stringify(payload)).toBe("");
+    }
   });
 });

@@ -4,7 +4,8 @@
 // main checkout (its git dir is the common git dir) it blocks commands that switch, move or
 // reset the checked-out branch or set work aside: git switch, checkout of a branch, a
 // discarding checkout -f, reset to another commit or with --hard/--keep/--merge/--soft,
-// merge, rebase, pull, stash, bisect, gh pr checkout and gh pr merge. Their read-only, continue and abort
+// merge, rebase, pull, stash, bisect, gh pr checkout, and gh pr merge without an explicit
+// -R/--repo flag. Their read-only, continue and abort
 // forms, file restores, fast-forward-only merges and pulls (see fastForwardOnly), a switch to
 // the default branch with no tracked changes, every command in a linked worktree and every
 // repository in a temporary directory still run, as does every command over `ssh`, which
@@ -28,7 +29,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
-import { ghSubcommands, gitAlias, gitGlobalOptions, visitCommands } from "./shell.js";
+import { parseMerge } from "./guard-pr-merge.js";
+import { expands, ghSubcommands, gitAlias, gitGlobalOptions, visitCommands } from "./shell.js";
 
 const OVERRIDE_KEY = "claude.maincheckout"; // git config keys ignore case
 // `git -c claude.mainCheckout=allow <command>`: the user asked for this one change here.
@@ -364,16 +366,40 @@ function gitCommand(words, cwd, git, tempRoots, appended) {
   return { reason: blockReason(top, HINTS[subcommand] ?? "", USER_ASKED_ROUTE) };
 }
 
+const isValidRepoValue = (repo) => typeof repo === "string" && repo.length > 0 && !repo.startsWith("-") && repo !== "=";
+
+/**
+ * Whether `gh pr merge` has an explicit literal, non-empty `-R`/`--repo` flag (either before
+ * `merge` as `repoBefore`, or among `args` before `--`) with no unknown options or shell
+ * expansions/globs that could shift arguments or turn `-R` into another flag's value.
+ *
+ * Proof from `cli/cli` v2.106.0 (also verified at v2.103.3) `pkg/cmd/pr/merge/merge.go`:
+ * line 124 sets `opts.CanDeleteLocalBranch = !cmd.Flags().Changed("repo")`. Every local
+ * checkout write (`CheckoutBranch` :471, `Pull` :480, `WorktreeRemove` :496,
+ * `DeleteLocalBranch` :504) sits inside `deleteLocalBranch()`, which returns early at :398
+ * when `CanDeleteLocalBranch` is false. Thus an explicit `-R`/`--repo` leaves the local
+ * checkout untouched, with or without `--delete-branch` or `--auto`. `GH_REPO` alone is read
+ * in `OverrideBaseRepoFunc` (`pkg/cmdutil/repo_override.go`) without setting the `--repo`
+ * flag, so `Changed("repo")` stays false and the checkout can still be modified.
+ */
+function ghMergeHasRepo(args, repoBefore) {
+  if (repoBefore !== undefined && (expands(repoBefore) || /[*?[]/.test(repoBefore))) return false;
+  const { repo, unknown, unresolved } = parseMerge(args, repoBefore);
+  return unknown === undefined && unresolved === undefined && isValidRepoValue(repo);
+}
+
 // `gh pr checkout` takes no git options, so the user-asked route goes through git.
 const GH_ROUTE = "If the user's own message asked for this pull request here, check it out with git: "
   + "`git fetch origin pull/<N>/head:<branch>`, then `git -c claude.mainCheckout=allow switch <branch>`; "
   + "for a pull request from a fork you will push to, add the fork as a remote, fetch its branch and switch with `--track`. "
   + "Never ask the user to run it.";
 
-// The Workflow rule keeps merges out of a main checkout; `gh pr merge` also switches and pulls the
-// local checkout when it deletes the branch, so it runs from the agent's own worktree.
+// Without an explicit `-R`/`--repo` flag, `gh pr merge` leaves `CanDeleteLocalBranch` true and
+// may switch, pull or delete branches in the local checkout (see `ghMergeHasRepo`).
 const mergeReason = (top) => `it merges a pull request from ${top}, a main checkout other threads share, and gh may switch or pull its branch. `
-  + "Run it from your own worktree (EnterWorktree in Claude Code, a worktree thread in T3). Do not run it from a script to get past this guard.";
+  + "Run it from your own worktree (EnterWorktree in Claude Code, a worktree thread in T3), "
+  + "or pass an explicit `-R OWNER/REPO` (`--repo`) flag so gh leaves this checkout untouched. "
+  + "Do not run it from a script to get past this guard.";
 
 /**
  * Returns why `command` run from `cwd` must not run, or undefined when it may. Repositories under
@@ -418,10 +444,13 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = []) {
     if (name === "gh") {
       // gh reads options anywhere, and one before the subcommand may take the next word as its
       // value, so with such an option any checkout or merge word counts.
-      const { path: [group, subcommand], other } = ghSubcommands(words, 2);
+      const { path: [group, subcommand], next, repo, other } = ghSubcommands(words, 2);
       // xargs may add the subcommand itself.
       const hidden = appended && (group === undefined || (group === "pr" && subcommand === undefined) || other !== undefined);
-      const merges = hidden || (group === "pr" && subcommand === "merge") || (other !== undefined && words.includes("pr") && words.includes("merge"));
+      const directMerge = !appended && other === undefined && group === "pr" && subcommand === "merge";
+      const merges = hidden
+        || (group === "pr" && subcommand === "merge" && (!directMerge || !ghMergeHasRepo(words.slice(next), repo)))
+        || (other !== undefined && words.includes("pr") && words.includes("merge"));
       const checksOut = (group === "pr" && ["checkout", "co"].includes(subcommand))
         || (other !== undefined && words.includes("pr") && (words.includes("checkout") || words.includes("co")));
       if (!merges && !checksOut) return undefined;

@@ -292,6 +292,7 @@ refuses one in a main checkout, unless it runs inside a remote script. Forms suc
 guard-pr-merge (Claude Code and Antigravity) enforces the merge rule in `claude/CLAUDE.md`'s
 and `gemini/GEMINI.md`'s Autonomy section on both `gh pr merge` shell calls and T3 Code's
 `pull_request_merge` MCP tool (`mcp__t3-code__pull_request_merge` / `mcp_t3-code_pull_request_merge`,
+including deferred `mcp__t3-code__tool_call` / `mcp_t3-code_tool_call` invocations, direct or nested inside `call_mcp_tool`,
 refusing `stack=true`, invalid arguments, drafts, behind/dirty branches, failing/pending/missing
 checks, stale/missing `expectedHeadSha`, and remote `environmentId` calls without explicit
 `repository` and `number`). Before a `gh pr merge` runs, it reads the pull request with `gh pr view` and refuses
@@ -368,7 +369,8 @@ GraphQL call, and its
 see gh aliases, scripts, an endpoint held wholly in a variable, a query read from a file,
 or curl.
 `claude/hooks/auto-merge.js` (Claude Code and Antigravity, a PostToolUse hook on Bash/`run_command`
-and T3 Code's `pull_request_create` MCP tool) turns on
+and T3 Code's `pull_request_create` MCP tool, including deferred `mcp__t3-code__tool_call` / `mcp_t3-code_tool_call`
+invocations, direct or nested inside `call_mcp_tool`) turns on
 auto-merge after a Bash call that ran `gh pr create` or a non-draft, non-private
 `pull_request_create` MCP call succeeds (resolving the PR URL from tool output or `gh pr view --json url -q .url` in `cwd`). For each pull request URL
 the call printed on a line of its own, it turns on auto-merge when the
@@ -391,7 +393,7 @@ its 60-second `settings.json` timeout. The user chose this hook over a GitHub wo
 guard-main-checkout (Claude Code and Antigravity via `gemini/hooks/run-hook.js`) blocks commands that switch, move or reset a main
 checkout's branch or set its work aside: git `switch`, `checkout` of a branch,
 `checkout -f`, `reset` to another commit or with `--hard`, `--keep`, `--merge` or
-`--soft`, `merge`, `rebase`, `pull`, `stash`, `bisect`, `gh pr checkout` and `gh pr merge`. Their
+`--soft`, `merge`, `rebase`, `pull`, `stash`, `bisect`, `gh pr checkout`, and `gh pr merge` without an explicit `-R`/`--repo` flag (with `-R`/`--repo`, `gh` sets `CanDeleteLocalBranch` to false and leaves the local checkout untouched; `GH_REPO` alone does not set the flag, so it stays blocked). Their
 continue, abort, list and show forms, file restores (`git checkout -- <path>`,
 `git reset -- <path>`), fast-forwards, a clean switch back to the default branch and
 every command in a linked worktree still run. A fast-forward is a `merge` or `pull` whose
