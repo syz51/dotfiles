@@ -2577,6 +2577,12 @@ describe("read-only gh api with replace-only xargs -I (dotfiles-979)", () => {
     ["echo 12345 | xargs -I{} ssh host 'gh api repos/o/r/check-suites/{}/check-runs'", "xargs adds arguments"],
     ["echo 12345 | xargs -I{} watch gh api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
     ["echo \"S 'gh pr merge 12 --admin'\" | xargs -I{} env -{} gh api repos/o/r/check-suites/1/check-runs", "xargs runs the words it reads"],
+    ["echo gh | xargs -I sudo env sudo pr merge 12 --admin", "xargs runs the words it reads"],
+    ["echo gh | xargs -I a=1 env a=1 pr merge 12 --admin", "xargs runs the words it reads"],
+    ["echo gh | xargs -I ! env ! pr merge 12 --admin", "xargs runs the words it reads"],
+    ["echo gh | xargs -I coproc env coproc pr merge 12 --admin", "xargs runs the words it reads"],
+    ["echo --foreground | xargs -I{} timeout {} 10 gh pr merge 12 --admin", "xargs runs the words it reads"],
+    ["echo -p | xargs -I -v command -v gh pr merge 12 --admin", "xargs runs the words it reads"],
     // options before `api`
     ["echo 12345 | xargs -I{} gh -X PUT api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
     ["echo 12345 | xargs -I{} gh --method=GET api repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
@@ -2600,6 +2606,17 @@ describe("read-only gh api with replace-only xargs -I (dotfiles-979)", () => {
     ["echo 12345 | xargs -I{} gh api repos/o/r/check-suites/{}/check-runs --hostname {}", "xargs adds arguments"],
     ["echo 12345 | xargs -I{} gh api ?X repos/o/r/issues", "xargs adds arguments"],
     ["echo 12345 | xargs -I{} gh api *", "xargs adds arguments"],
+    // space-separated flag values with globs that can expand to mutating flags (e.g. -XPUT)
+    ["printf 'pulls/12/%s\\n' merge | xargs -I{} gh api -t * repos/o/r/{}", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api -H * repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --jq * repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --jq ?X repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --jq [-+]* repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --jq [^a]* repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --jq []-]* repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --preview * repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --cache ?h repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
+    ["echo 12345 | xargs -I{} gh api --hostname a* repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
     // unknown flags, mutating/payload flags, bundled short flags, and non-GET/expanding/repeated -X/--method
     ["echo 12345 | xargs -I{} gh api --unknown repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
     ["echo 12345 | xargs -I{} gh api -Z repos/o/r/check-suites/{}/check-runs", "xargs adds arguments"],
@@ -2639,6 +2656,8 @@ describe("read-only gh api with replace-only xargs -I (dotfiles-979)", () => {
     [`gh --method=GET api repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh --method=GET api"],
     [`gh api graphql && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api graphql"],
     [`gh api $OPT repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api $OPT"],
+    [`gh api -t * repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api -t *"],
+    [`gh api -X GET -f * repos/o/r/issues && gh pr merge 12 --squash --match-head-commit ${HEAD}`, "also runs `gh api -X GET -f *"],
   ])("refuses %s", (command, reason) => {
     const calls = [];
     const violation = verdict(command, { calls });

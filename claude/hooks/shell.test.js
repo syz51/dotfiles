@@ -902,11 +902,18 @@ test("visit distinguishes single replace-only xargs from appending, splicing, ne
     expect(ghEntry(source), source).toMatchObject({ appended: true, xargsReplaceOnly: false, opaque: false });
   }
 
-  // Reparsed ssh/watch and placeholder inside a post-xargs wrapper flag stay opaque and non-replaceOnly
+  // Reparsed ssh/watch and placeholder replacing a post-xargs wrapper name, option, keyword,
+  // assignment name/equals, coproc, timeout duration, or `command -v` stay opaque and non-replaceOnly
   for (const source of [
     "echo 12345 | xargs -I{} ssh host 'gh api repos/o/r/check-suites/{}/check-runs'",
     "echo 12345 | xargs -I{} watch gh api repos/o/r/check-suites/{}/check-runs",
     "echo \"S 'gh pr merge 12 --admin'\" | xargs -I{} env -{} gh api repos/o/r/check-suites/1/check-runs",
+    "echo gh | xargs -I sudo env sudo pr merge 12 --admin",
+    "echo gh | xargs -I a=1 env a=1 pr merge 12 --admin",
+    "echo gh | xargs -I ! env ! pr merge 12 --admin",
+    "echo gh | xargs -I coproc env coproc pr merge 12 --admin",
+    "echo --foreground | xargs -I{} timeout {} 10 gh pr merge 12 --admin",
+    "echo -p | xargs -I -v command -v gh pr merge 12 --admin",
   ]) {
     const entries = inspectXargs(source);
     expect(entries.some(({ opaque, xargsReplaceOnly }) => opaque && !xargsReplaceOnly), source).toBe(true);

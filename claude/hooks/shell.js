@@ -1095,9 +1095,12 @@ function program(argv, dir, remote = false, dirs = undefined) {
   while (i < argv.length) {
     const name = basename(argv[i]);
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[i]) || SHELL_KEYWORDS.has(argv[i])) {
+      if (replace !== undefined && argv[i].includes(replace)) {
+        xargsReplaceOnly = false;
+        if (SHELL_KEYWORDS.has(argv[i]) || !/^[A-Za-z_][A-Za-z0-9_]*=/.test(fill(argv[i]))) filled = true;
+      }
       if (!SHELL_KEYWORDS.has(argv[i])) {
         runner = true;
-        if (replace !== undefined && argv[i].includes(replace)) xargsReplaceOnly = false;
         assignments.push(argv[i]);
       }
       i += 1;
@@ -1105,8 +1108,12 @@ function program(argv, dir, remote = false, dirs = undefined) {
     }
     if (name === "coproc") {
       // `coproc NAME { …; }` names the coprocess; `coproc command …` runs the command.
-      if (replace !== undefined) xargsReplaceOnly = false;
-      i += argv[i + 2] === "{" ? 2 : 1;
+      const step = argv[i + 2] === "{" ? 2 : 1;
+      if (replace !== undefined) {
+        xargsReplaceOnly = false;
+        if (argv.slice(i, i + step).some((word) => word.includes(replace))) filled = true;
+      }
+      i += step;
       continue;
     }
     if (name === "ssh") {
@@ -1124,7 +1131,10 @@ function program(argv, dir, remote = false, dirs = undefined) {
       // `command -v NAME` and `command -V NAME` look a command up without running it.
       let j = i + 1;
       while (j < argv.length && /^-[A-Za-z]+$/.test(argv[j]) && !/[vV]/.test(argv[j])) j += 1;
-      if (/^-[A-Za-z]*[vV]/.test(argv[j] ?? "")) return { words: [], nested: [], dir, dirs, appended, xargsReplaceOnly: false, repeating, assignments: assignments.map(fill) };
+      if (/^-[A-Za-z]*[vV]/.test(argv[j] ?? "")) {
+        const commandFilled = replace !== undefined && argv.slice(i, j + 1).some((word) => word.includes(replace));
+        return { words: [], nested: [], dir, dirs, appended, xargsReplaceOnly: false, fills: filled || commandFilled, repeating, assignments: assignments.map(fill) };
+      }
     }
     if (!Object.hasOwn(WRAPPERS, name)) break;
     runner = name !== "xargs" || appended;
@@ -1132,11 +1142,15 @@ function program(argv, dir, remote = false, dirs = undefined) {
     const start = i;
     const { next, options } = skipOptions(argv, i + 1, (option) => values.includes(option));
     i = next;
-    if (name !== "xargs" && replace !== undefined) {
+    if (replace !== undefined) {
       const skipped = argv.slice(start, name === "timeout" ? Math.min(i + 1, argv.length) : i);
       if (skipped.some((word) => word.includes(replace))) {
         xargsReplaceOnly = false;
-        if (skipped.slice(1).some((word) => word.startsWith("-") && word.includes(replace))) filled = true;
+        if (skipped[0].includes(replace)
+          || skipped.slice(1).some((word) => word.startsWith("-") && word.includes(replace))
+          || (name === "timeout" && (argv[i] ?? "").includes(replace))) {
+          filled = true;
+        }
       }
     }
     if (name === "env") {
