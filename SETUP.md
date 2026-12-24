@@ -956,9 +956,10 @@ It runs `~/.cargo/bin/board` and does nothing until that is installed. The board
 records the files a Bash call changed by the time it returns (not what a background command
 writes later) with agent-board#8 or later; reinstall with the first command below. An older
 `board` rejects that call's `pre-tool-use` event, which the script reports as a failed hook
-rather than the exit code that would block the call. A second `pre-tool-use` entry, with
-matcher `mcp__.*__(delegate_task|t3_thread_launch|create_threads)` and a 10-second timeout,
-lets the board refuse a thread an agent starts through T3 past the device's run limit.
+rather than the exit code that would block the call. A single `pre-tool-use` entry with
+matcher `*` (10-second timeout in `claude/settings.json`, 5-second timeout in
+`codex/hooks.json`) covers Bash file tracking, closing-step refusals on every tool call,
+and refusing a thread an agent starts through T3 past the device's run limit.
 Never run `board install claude --write` on `~/.claude/settings.json`: the file is tracked
 here, and the command changes it. It once added a direct `board hook` entry beside every
 wrapper entry, so each hook ran twice (dotfiles-520). After a board upgrade, run
