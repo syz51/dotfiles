@@ -1238,9 +1238,11 @@ describe("pins the merge to the head commit it checked", () => {
   test.each([
     ["gh pr merge 12 --match-head-commit 0000000", {}],
     ["gh pr merge 12 --match-head-commit=0000000 --auto", { branch: PROTECTED, view: { mergeStateStatus: "BLOCKED" } }],
-    // empty pin is not treated as a short prefix of the head commit
+    // empty or sub-4-character inputs (below Git's minimum abbreviated SHA length) are not treated as short head SHAs
     ["gh pr merge 12 --match-head-commit=", {}],
     ["gh pr merge 12 --match-head-commit ''", {}],
+    [`gh pr merge 12 --match-head-commit ${HEAD.slice(0, 1)}`, {}],
+    [`gh pr merge 12 --match-head-commit ${HEAD.slice(0, 3)}`, {}],
     // a same-length wrong SHA that shares a leading prefix with head is still a wrong commit
     ["gh pr merge 12 --match-head-commit 990711c5", { view: { headRefOid: "990711c81234567890abcdef1234567890abcdef" } }],
   ])("refuses a non-prefix wrong pin as not the head: %s", (command, options) => {
@@ -1764,6 +1766,7 @@ describe("T3 MCP pull_request_merge (dotfiles-824)", () => {
     ["a DIRTY PR", { number: 12, expectedHeadSha: HEAD }, { view: { mergeStateStatus: "DIRTY" } }, "conflicts with main"],
     ["a stale expectedHeadSha", { number: 12, expectedHeadSha: "0000000" }, {}, `expectedHeadSha 0000000 is not pull request #12's head commit ${HEAD}`],
     ["a stale expectedHeadSha with auto=true", { number: 12, auto: true, expectedHeadSha: "0000000" }, { branch: PROTECTED, view: { mergeStateStatus: "BLOCKED" } }, `expectedHeadSha 0000000 is not pull request #12's head commit ${HEAD}`],
+    ["a sub-4-char expectedHeadSha prefix", { number: 12, expectedHeadSha: HEAD.slice(0, 3) }, {}, `expectedHeadSha ${HEAD.slice(0, 3)} is not pull request #12's head commit ${HEAD}`],
     ["a short-prefix expectedHeadSha", { number: 12, expectedHeadSha: HEAD.slice(0, 4) }, {}, `expectedHeadSha ${HEAD.slice(0, 4)} is a short SHA of pull request #12's head commit; use the full 40-character SHA: rerun with expectedHeadSha "${HEAD}".`],
     ["a short-prefix expectedHeadSha with auto=true", { number: 12, auto: true, expectedHeadSha: HEAD.slice(0, 4) }, { branch: PROTECTED, view: { mergeStateStatus: "BLOCKED" } }, `expectedHeadSha ${HEAD.slice(0, 4)} is a short SHA of pull request #12's head commit; use the full 40-character SHA: rerun with expectedHeadSha "${HEAD}".`],
     ["a missing expectedHeadSha on direct merge", { number: 12 }, {}, `passing expectedHeadSha "${HEAD}"`],

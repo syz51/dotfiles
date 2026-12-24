@@ -376,14 +376,15 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
 
   test("qualifies the --auto head-commit pin rule and requires the full 40-character literal SHA in GEMINI.md and delegation-and-t3.md (dotfiles-395, dotfiles-454)", () => {
     const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
-    expect(geminiMd).toContain("pin direct merges (`--match-head-commit <full 40-character SHA>`, literal, no `$(…)`)");
+    expect(geminiMd).toContain("pin direct merges (`--match-head-commit <full 40-char SHA>`, literal, no `$(…)`)");
+    expect(geminiMd).toContain("`gh pr merge --auto` merges immediately and must pass `--match-head-commit <full 40-char SHA>`");
     expect(delegationDoc).toContain("`gh pr merge <number> --match-head-commit <full 40-character SHA>`");
     expect(delegationDoc).toContain("`gh pr view <n> --json headRefOid`");
     expect(delegationDoc).toContain("write it literally, never through `$(…)`");
+    expect(delegationDoc).toContain("`gh pr merge --auto` merges immediately and must pass `--match-head-commit <full 40-character SHA>`");
     for (const [name, text] of [["gemini/GEMINI.md", geminiMd], ["gemini/docs/delegation-and-t3.md", delegationDoc]]) {
       expect(text, name).toContain("`--auto` skips `--match-head-commit` only while GitHub");
       expect(text, name).toContain("`CLEAN`/`HAS_HOOKS`/`UNSTABLE`");
-      expect(text, name).toContain("`gh pr merge --auto` merges immediately and must pass `--match-head-commit <full 40-character SHA>`");
     }
     expect(delegationDoc).not.toContain("An `--auto` merge where the base branch requires checks needs no pin.");
   });

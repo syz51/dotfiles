@@ -525,7 +525,7 @@ function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead
   // The rollup is the checks of this commit, read in the same query.
   const head = view.headRefOid;
   if (matchHead !== undefined && matchHead !== head) {
-    if (typeof head === "string" && matchHead.length > 0 && head.startsWith(matchHead)) {
+    if (typeof head === "string" && matchHead.length >= 4 && head.startsWith(matchHead)) {
       return formatShortPin(pr, head, view.url);
     }
     return formatStalePin(pr, head, view.url);
