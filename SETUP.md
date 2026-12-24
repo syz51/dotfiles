@@ -47,8 +47,10 @@ its parsed JSON still equals `HEAD`'s, config-sync writes the committed text bac
 other change stays. Otherwise it leaves the checkout as it is and files one Feedback
 report about `config-sync` per distinct set of problems: off `main`, tracked changes,
 diverged, a fast-forward that failed (an untracked file in the way, say), a failed
-restore, a fetch failing for over 24 hours, or an instruction link (`~/.claude`, Codex's
-`AGENTS.md`) that is a copy or missing. A Mac without the `claude` command (and no `~/.claude`)
+restore, a fetch failing for over 24 hours, or an instruction/launcher link (`~/.claude`,
+`~/.gemini/config`, Codex's `AGENTS.md`, or `~/.local/bin/tailscale` when `Tailscale.app`
+is installed) that is a copy, wrong link, broken link, or missing. A Mac without the
+`claude` command (and no `~/.claude`)
 needs no `~/.claude` link, and a Mac without the `codex` command (and no `$CODEX_HOME` / `~/.codex`)
 needs no Codex `AGENTS.md` link. It uses plain `board feedback` where the
 installed CLI lacks `--about`, and a macOS notification when the board is unreachable.
@@ -177,6 +179,20 @@ project it exits with status 127 and says to run `bun install`. Link it on each 
 
 ```sh
 ln -s ~/.config/shell/bin/vp ~/.local/bin/vp
+```
+
+Tailscale on macOS installs its CLI inside `/Applications/Tailscale.app/Contents/MacOS/Tailscale`,
+which is not on `PATH` in non-interactive agent shells (`zsh -c`) or SSH sessions. A direct
+symlink into `~/.local/bin/tailscale` crashes on macOS (`Fatal error: The current
+bundleIdentifier is unknown to the registry`) because macOS resolves the app bundle from
+`argv[0]` without following symlinks. `shell/bin/tailscale` `exec`s the app bundle's binary
+at its bundle path (checking `/Applications/Tailscale.app` and `~/Applications/Tailscale.app`,
+then falling back to any other `tailscale` binary on `PATH`), and `config-sync` verifies the
+link whenever `Tailscale.app` is installed. Link it on each Mac:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -sfn ~/.config/shell/bin/tailscale ~/.local/bin/tailscale
 ```
 
 A process that an agent starts from its Bash tool inherits the Claude Code session's
@@ -1377,6 +1393,7 @@ bun test nvim/tests/bun-outdated.test.js nvim/tests/protect-skim-notes.test.js c
 uv run --no-project --python 3.11 python -B -m unittest discover -s rex/tests -v
 uv run --no-project python -B shell/test-startup-fixes.py -v
 uv run --no-project python -B shell/test-vp-launcher.py -v
+uv run --no-project python -B shell/test-tailscale-launcher.py -v
 uv run --no-project --python 3.11 python -B -m unittest discover -s t3code/tests -v
 uv run --no-project --python 3.11 python -B -m unittest discover -s disk-alert/tests -v
 uv run --no-project --python 3.11 python -B -m unittest discover -s cargo/tests -v
