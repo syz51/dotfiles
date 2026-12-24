@@ -6,6 +6,7 @@
 import { basename } from "node:path";
 import { contentText, FAILED_OUTPUT, promptText as codexPrompt, readThread } from "../lib/codex.js";
 import { promptText, readRecords, textOf } from "../lib/transcripts.js";
+import { simpleCommands } from "../scoring/detectors.js";
 
 const OUTPUT = 800;
 const clip = (text, max) => {
@@ -163,12 +164,55 @@ const effectiveName = (call) => {
   return call?.name ?? "";
 };
 
+// Shell commands invoked by a call: shell command lines parsed with simpleCommands, plus
+// quoted commands passed to `exec(...)` inside Codex's custom JS tool.
+const EXEC_ARG = /\bexec(?:Sync|File|FileSync)?\s*\(\s*(['"`])((?:\\.|(?!\1)[\s\S])*)\1/g;
+function shellCommandsOf(call) {
+  const input = call.input ?? {};
+  const commands = [input.command, input.cmd, input.CommandLine]
+    .flat()
+    .filter((part) => typeof part === "string")
+    .flatMap(simpleCommands);
+  if (typeof input.input === "string") {
+    commands.push(...simpleCommands(input.input));
+    for (const [, quote, body] of input.input.matchAll(EXEC_ARG))
+      commands.push(...simpleCommands(body.replaceAll(`\\${quote}`, quote)));
+  }
+  return commands;
+}
+
+// Returns "feedback" or "resolve" when a simple command invokes `board [global-opts] <subcommand>`
+// with real arguments (not `-h`/`--help`/`-V`/`--version`), or null otherwise.
+function boardAction(words) {
+  if (!words.length || basename(words[0]) !== "board") return null;
+  let i = 1;
+  while (i < words.length && words[i].startsWith("-")) {
+    const flag = words[i];
+    if (flag === "-h" || flag === "--help" || flag === "-V" || flag === "--version") return null;
+    i += flag === "--agent" ? 2 : 1;
+  }
+  const subcommand = words[i];
+  if (subcommand !== "feedback" && subcommand !== "resolve") return null;
+  const rest = words.slice(i + 1);
+  const dd = rest.indexOf("--");
+  const flags = dd >= 0 ? rest.slice(0, dd) : rest;
+  if (flags.some((word) => word === "-h" || word === "--help")) return null;
+  if (!rest.some((word) => word !== "--")) return null;
+  return subcommand;
+}
+
 // A call that filed feedback: the board's MCP tool, or `board feedback` run in a shell. A
 // call that failed (an older `board` rejecting its options, say) filed nothing, so the
 // capture still judges that turn.
 const FEEDBACK_TOOL = /(?:^|__|\.)feedback$|^mcp_board_feedback$/;
-const FEEDBACK_COMMAND = /\bboard\s+feedback\b/;
-export const filedFeedback = (turn) => turn.calls.some((call) => call.ok !== false && (FEEDBACK_TOOL.test(effectiveName(call)) || FEEDBACK_COMMAND.test(commandText(call))));
+export const filedFeedback = (turn) => turn.calls.some((call) => call.ok !== false && (FEEDBACK_TOOL.test(effectiveName(call)) || shellCommandsOf(call).some((words) => boardAction(words) === "feedback")));
+
+// A call that resolved feedback (a triage turn): the board's MCP tool, or `board resolve`
+// run in a shell. Triage turns read quoted feedback reports and would otherwise have those
+// reports re-filed as new friction. A call that failed resolved nothing, so capture still
+// judges a turn where `board resolve` itself broke.
+const RESOLVE_TOOL = /(?:^|__|\.)feedback_resolve$|^mcp_board_feedback_resolve$/;
+export const resolvedFeedback = (turn) => turn.calls.some((call) => call.ok !== false && (RESOLVE_TOOL.test(effectiveName(call)) || shellCommandsOf(call).some((words) => boardAction(words) === "resolve")));
 
 const BOARD_CALL = /(?:^|__|\.)board(?:__|\.)|^mcp_board_|^board$/;
 const BOARD_COMMAND = /(?:^|[\s;&|(/"'])board\s+[a-z]/;

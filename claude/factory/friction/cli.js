@@ -19,7 +19,7 @@ import { agentStatus, installAgent, plistPath, plistText, toolPath, uninstallAge
 import { acquireLock, appendJsonl, readJson, readJsonl, stateDir, statePath, writeJsonAtomic } from "../lib/state.js";
 import { isAutomation, projectsRoot, sessionFiles } from "../lib/transcripts.js";
 import { loadSetups } from "../setups/cli.js";
-import { claudeTurns, codexTurns, digest, filedFeedback, signals } from "./turns.js";
+import { claudeTurns, codexTurns, digest, filedFeedback, resolvedFeedback, signals } from "./turns.js";
 
 export const LABEL = "com.syz51.claude-factory.friction";
 export const ACTIVITIES = ["explore", "research", "design", "plan", "build", "review", "operate", "other"];
@@ -89,7 +89,7 @@ export const skippedCwd = (cwd, state = stateDir()) => isAutomation(cwd) || (cwd
 // the cursor stays until the turn ends or goes stale (no activity since staleBefore).
 export function completedTurns({ from, to, staleBefore = -Infinity, claudeRoot = projectsRoot(), codexRoot = codexSessionsRoot(), antigravityRoots = antigravityBrainRoots() }) {
   const found = [];
-  const skipped = { automation: 0, feedback: 0 };
+  const skipped = { automation: 0, feedback: 0, triage: 0 };
   let holdAt = Infinity;
   const take = (harness, session, turn) => {
     const end = Date.parse(turn.end);
@@ -100,6 +100,10 @@ export function completedTurns({ from, to, staleBefore = -Infinity, claudeRoot =
     }
     if (filedFeedback(turn)) {
       skipped.feedback++;
+      return;
+    }
+    if (resolvedFeedback(turn)) {
+      skipped.triage++;
       return;
     }
     found.push({ harness, sessionId: session.sessionId, cwd: session.cwd, turn, key: keyOf(harness, session.sessionId, turn.index) });
@@ -515,7 +519,7 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
     const pending = [...known.judged.values()].filter((record) => Date.parse(record.endedAt) > oldest)
       .flatMap((record) => record.findings.map((finding, index) => ({ record, finding, n: index + 1, filing: filingOf(record.sessionId, record.turn, index + 1) })))
       .filter(({ filing }) => !known.filed.has(filing) && (known.fileErrors.get(filing) ?? 0) < MAX_FILE_ERRORS);
-    console.log(`${turns.length} completed turns since ${new Date(from).toISOString()} (skipped ${skipped.automation} automation sessions, ${skipped.feedback} turns that filed feedback); ${candidates.length} show friction; judging up to ${options.maxTurns} with ${options.model}.`);
+    console.log(`${turns.length} completed turns since ${new Date(from).toISOString()} (skipped ${skipped.automation} automation sessions, ${skipped.feedback} turns that filed feedback, ${skipped.triage} triage turns); ${candidates.length} show friction; judging up to ${options.maxTurns} with ${options.model}.`);
     if (options.dryRun) {
       for (const entry of candidates.slice(0, options.maxTurns))
         console.log(`  ${entry.harness} ${entry.sessionId} turn ${entry.turn.index}: score ${entry.signals.score} (${entry.signals.toolErrors} tool errors, ${entry.signals.boardErrors} board (${entry.signals.serverErrors} server-counted), ${entry.signals.hookBlocks} hook, ${entry.signals.retries} retries, ${entry.signals.phrases} phrases); digest ${digest(entry.turn).length} chars`);
