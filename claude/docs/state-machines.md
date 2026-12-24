@@ -159,13 +159,13 @@ Machines: 17
 - Where: `claude/hooks/stale-base.js` (`BUSY`, `fetchEnv`, `git`, and `withLock` were inlined here from `freshen-base.js` in dotfiles-1044).
 - States: fetched; fetch failed or timed out; lock busy; no note
 - Transitions:
-  - lock held -> fetched: the fetch succeeds and the note has no suffix. Enforced at `claude/hooks/stale-base.js:60`.
-  - lock held -> fetch failed: the fetch fails or times out and the note gets a suffix. Enforced at `claude/hooks/stale-base.js:60`.
-  - lock busy (`BUSY`) -> note with the failed-fetch suffix. Enforced at `claude/hooks/stale-base.js:60`.
+  - lock held -> fetched: the fetch succeeds and the note has no suffix. Enforced at `claude/hooks/stale-base.js:114`.
+  - lock held -> fetch failed: the fetch fails or times out and the note gets a suffix. Enforced at `claude/hooks/stale-base.js:114`.
+  - lock busy (`BUSY`) -> note with the failed-fetch suffix. Enforced at `claude/hooks/stale-base.js:114`.
 - Gaps:
   - G1 (B16): A skipped fetch (lock busy) gets the "fetch failed" suffix. Verdict: confirmed. Evidence: probe `p-stale.js busy` (exit 0): 0 fetch lines and the suffix "as last fetched"; the free run has 1 fetch line and no suffix. Task: dotfiles-439.
-  - G2 (B17): No test covers the busy branch. Verdict: confirmed. Evidence: `grep -ci busy claude/hooks/stale-base.test.js` prints 0. Task: dotfiles-439.
-- Tests: `claude/hooks/stale-base.test.js:54-71`
+  - G2 (B17): `staleBase()`'s own `BUSY` suffix branch remains untested (while `withLock`'s `BUSY` timeout is now covered in `claude/hooks/stale-base.test.js`). Task: dotfiles-439.
+- Tests: `claude/hooks/stale-base.test.js`
 
 ### auto-merge and the --auto rule in guard-pr-merge
 

@@ -1728,7 +1728,8 @@ describe("rules the live suites test", () => {
   // still keeps its concise rule while Codex omits it.
   test("Workflow keeps the worktree-isolation note in claude/CLAUDE.md without adding it to Codex", () => {
     const workflow = section("Workflow");
-    expect(workflow).toContain("- Enter a worktree before you start subagents. In a worktree-isolated session (after EnterWorktree, or in a subagent with worktree isolation), Claude Code refuses each Bash command it cannot verify stays in the worktree, and a hook lists the refused forms when isolation starts; write around them. Pass long text that may mention git, such as a PR body, through MCP tools (such as `task_add`) or a file.\n");
+    expect(workflow).toContain("- Enter a worktree before you start subagents. In a worktree-isolated session (after EnterWorktree, or in a subagent with worktree isolation), Claude Code refuses each Bash command it cannot verify stays in the worktree; write around those forms. Pass long text that may mention git, such as a PR body, through MCP tools (such as `task_add`) or a file.\n");
+    expect(workflow).not.toContain("a hook lists the refused forms");
     // The old ban sent agents to scripts that hide commands from the guard (board-feedback-542).
     expect(workflow).not.toMatch(/without loops, variables/);
     // Codex has no such guard, so its instructions leave the rule out.
@@ -1852,13 +1853,13 @@ describe("lean prompt", () => {
     expect(setups.find((setup) => setup.id === "lean-prompt")).toBeUndefined();
   });
 
-  test("Artifact is deferred, not turned off, so a session can still opt in", () => {
+  test("Artifact is not turned off in settings and docs no longer claim ToolSearch deferral after lean-prompt retirement", () => {
     expect(settings.enableArtifact).toBeUndefined();
     expect(settings.disableArtifact).toBeUndefined();
     expect(settings.permissions.deny ?? []).not.toContain("Artifact");
-    expect(section("Working preferences")).toMatch(/Artifact tool is hidden behind ToolSearch\. Load it for your own session with `select:Artifact` only when you must publish, read, open or update an artifact/);
-    // A deferred tool is not in the tool list, so "when that tool is available" would skip it.
-    expect(read("claude/skills/ui-climb/SKILL.md")).toContain("load that tool with ToolSearch `select:Artifact`");
+    expect(section("Working preferences")).not.toContain("select:Artifact");
+    expect(read("claude/skills/ui-climb/SKILL.md")).not.toContain("select:Artifact");
+    expect(read("claude/skills/ui-climb/SKILL.md")).toContain("publish it as a private Artifact");
   });
 
   // UI Hill-Climb v2 pins: $0 UX physics floor, multi-step journeys, binary jobChecks,
