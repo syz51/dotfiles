@@ -12,6 +12,7 @@ import {
   parseElementArg,
   parseFillArg,
   readPlaywrightVersionDrift,
+  runSetupScript,
   sanitizePlaywrightError,
   splitFillArg,
 } from "../skills/headless-browser/scripts/browse.ts";
@@ -148,6 +149,33 @@ describe("browse.ts missing-browser handling and npx sanitization", () => {
     expect(msg).toContain("bunx playwright install chromium-headless-shell");
     expect(msg).toContain("Auto-setup failed: failed after bunx playwright install");
     expect(msg).not.toMatch(/\bnpx\b/i);
+
+    const boxedMsg = formatMissingBrowserError(setupScript, {
+      cause: new Error(
+        "\n╔══════════════════════════════════════════════╗\n║ No chromium-based browser found on the system. ║\n║     npx playwright install chromium          ║\n╚══════════════════════════════════════════════╝",
+      ),
+    });
+    expect(boxedMsg).toContain("Launch error: No chromium-based browser found on the system.");
+    expect(boxedMsg).not.toContain("╔");
+    expect(boxedMsg).not.toMatch(/\bnpx\b/i);
+  });
+
+  test("runSetupScript prefers stderr over long stdout when setup fails", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hb-setup-stderr-"));
+    try {
+      const script = join(dir, "setup.sh");
+      writeFileSync(
+        script,
+        "#!/bin/sh\nprintf 'real stderr failure reason\\n' >&2\nawk 'BEGIN { for (i=0; i<500; i++) printf \"x\" }'\nexit 1\n",
+      );
+      chmodSync(script, 0o755);
+      const res = runSetupScript(script);
+      expect(res.ok).toBe(false);
+      expect(res.exitCode).toBe(1);
+      expect(res.detail).toContain("real stderr failure reason");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("readPlaywrightVersionDrift and ensurePlaywrightSynced detect version drift", () => {

@@ -51,6 +51,7 @@ import argparse
 import json
 import os
 import plistlib
+import re
 import shutil
 import socket
 import subprocess
@@ -74,6 +75,7 @@ BRANCH = "main"
 SETTINGS = "claude/settings.json"
 HEADLESS_BROWSER_DIR = "claude/skills/headless-browser"
 HEADLESS_BROWSER_SETUP = f"{HEADLESS_BROWSER_DIR}/scripts/setup.sh"
+EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 LOCKS = "locks"
 # A live suite rewrites its lock before each session (at most minutes long), so a lock
 # older than this belongs to a killed run whose PID another process now has.
@@ -232,7 +234,7 @@ def headless_browser_needs_setup(repo: Path, cache_dir: Optional[Path] = None) -
     pkg = _read_json(pkg_path)
     deps = pkg.get("dependencies") if pkg else None
     declared = deps.get("playwright") if isinstance(deps, dict) else None
-    if not isinstance(declared, str) or not declared.strip():
+    if not isinstance(declared, str) or not EXACT_SEMVER_RE.match(declared.strip()):
         return None
     declared = declared.strip()
     installed_pkg = _read_json(skill_dir / "node_modules" / "playwright" / "package.json")
@@ -402,10 +404,26 @@ def sync(
         if reason:
             setup_res = run(["sh", str(repo / HEADLESS_BROWSER_SETUP)])
             if setup_res.returncode == 0:
-                headless_browser_synced = reason
+                remaining = headless_browser_needs_setup(repo)
+                if remaining is None:
+                    headless_browser_synced = reason
+                else:
+                    problems.append(
+                        (
+                            "headless-browser-setup",
+                            f"{HEADLESS_BROWSER_SETUP} exited 0 but still needs setup ({remaining})",
+                        )
+                    )
             else:
-                detail = (setup_res.stderr or setup_res.stdout).strip()[:300] or f"exit {setup_res.returncode}"
-                problems.append(("headless-browser-setup", f"{HEADLESS_BROWSER_SETUP} failed ({reason}): {detail}"))
+                output = (setup_res.stderr or "").strip() or (setup_res.stdout or "").strip()
+                if output:
+                    print(f"headless-browser-setup output: {output[-300:]}", file=sys.stderr)
+                problems.append(
+                    (
+                        "headless-browser-setup",
+                        f"{HEADLESS_BROWSER_SETUP} failed ({reason}, exit {setup_res.returncode})",
+                    )
+                )
     if check_links:
         for link, target_path in links(repo):
             if not target_path.exists():

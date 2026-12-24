@@ -145,7 +145,7 @@ export function formatMissingBrowserError(
   if (opts.cause !== undefined) {
     const firstLine = (opts.cause instanceof Error ? opts.cause.message : String(opts.cause))
       .split('\n')
-      .map((line) => line.trim())
+      .map((line) => line.replace(/[╔╗╚╝═║]/g, '').trim())
       .find(Boolean);
     if (firstLine) lines.push(`Launch error: ${sanitizePlaywrightError(firstLine)}`);
   }
@@ -175,7 +175,7 @@ export function readPlaywrightVersionDrift(skillDir: string): { declared: string
   return { declared, installed };
 }
 
-export function runSetupScript(setupScript: string, timeoutMs = 120_000): SetupResult {
+export function runSetupScript(setupScript: string, timeoutMs = 90_000): SetupResult {
   const res = spawnSync('sh', [setupScript], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -187,8 +187,10 @@ export function runSetupScript(setupScript: string, timeoutMs = 120_000): SetupR
   if (res.status === 0) {
     return { ok: true, exitCode: 0, detail: '' };
   }
-  const combined = `${res.stderr ?? ''}\n${res.stdout ?? ''}`.trim();
-  const detail = combined ? combined.slice(-300) : `exit ${res.status ?? 'unknown'}`;
+  const stderr = (res.stderr ?? '').trim();
+  const stdout = (res.stdout ?? '').trim();
+  const output = stderr || stdout;
+  const detail = output ? output.slice(-300) : `exit ${res.status ?? 'unknown'}`;
   return { ok: false, exitCode: res.status, detail: sanitizePlaywrightError(detail) };
 }
 

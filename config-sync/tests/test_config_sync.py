@@ -993,16 +993,42 @@ class HeadlessBrowserSyncTests(Sandbox):
     def setup_calls(self, runner):
         return [call for call in runner.calls if call[0] == "sh"]
 
+    def syncing_runner(self, *, version="1.66.1", revision="1260", noop=False, fail=(), varying_stderr=False):
+        test = self
+        counter = {"n": 0}
+
+        class SetupRunner(Runner):
+            def __call__(self, args):
+                if args[0] == "sh":
+                    self.calls.append(args)
+                    counter["n"] += 1
+                    if "sh" in self.fail:
+                        stderr = f"err run {counter['n']} [12.{counter['n']}ms]\n" if varying_stderr else "failed\n"
+                        return subprocess.CompletedProcess(args, 1, "progress\n", stderr)
+                    if not noop:
+                        test.install_local(version, revision, with_browser=True)
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return super().__call__(args)
+
+        return SetupRunner(fail=fail)
+
     def test_synced_headless_browser_runs_no_setup(self):
-        runner = Runner()
+        runner = self.syncing_runner(version="1.65.2", revision="1255")
         self.assertEqual(self.check(runner), 0)
         self.assertEqual(self.setup_calls(runner), [])
         self.assertEqual(runner.reports(), [])
         self.assertFalse((self.state / "events.jsonl").exists())
 
+    def test_non_exact_semver_range_does_not_loop_setup_sh(self):
+        self.commit_skill("^1.66.1")
+        runner = self.syncing_runner(noop=True)
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(self.setup_calls(runner), [])
+        self.assertEqual(runner.reports(), [])
+
     def test_playwright_version_bump_pull_runs_setup_sh(self):
         target = self.commit_skill("1.66.1")
-        runner = Runner()
+        runner = self.syncing_runner(version="1.66.1", revision="1260")
         self.assertEqual(self.check(runner), 0)
         self.assertEqual(self.head(), target)
         self.assertEqual(self.setup_calls(runner), [["sh", str(self.repo / sync.HEADLESS_BROWSER_SETUP)]])
@@ -1011,27 +1037,40 @@ class HeadlessBrowserSyncTests(Sandbox):
         event = json.loads((self.state / "events.jsonl").read_text())
         self.assertEqual(event["pulled"][1], target)
         self.assertEqual(event["headless_browser_synced"], "playwright 1.65.2 != 1.66.1")
+        # Next check converges with zero setup calls.
+        self.assertEqual(self.check(runner, NOW + timedelta(minutes=30)), 0)
+        self.assertEqual(len(self.setup_calls(runner)), 1)
 
     def test_missing_browser_binary_runs_setup_sh_even_without_pull(self):
         (self.cache / "chromium_headless_shell-1255" / "INSTALLATION_COMPLETE").unlink()
-        runner = Runner()
+        runner = self.syncing_runner(version="1.65.2", revision="1255")
         self.assertEqual(self.check(runner), 0)
         self.assertEqual(self.setup_calls(runner), [["sh", str(self.repo / sync.HEADLESS_BROWSER_SETUP)]])
         self.assertEqual(runner.reports(), [])
         event = json.loads((self.state / "events.jsonl").read_text())
         self.assertEqual(event["headless_browser_synced"], "missing chromium_headless_shell-1255")
 
-    def test_failed_setup_sh_reports_once_and_clears_on_recovery(self):
+    def test_noop_setup_sh_exiting_zero_without_fixing_reports_once(self):
         self.commit_skill("1.66.1")
-        failing = Runner(fail={"sh"})
+        runner = self.syncing_runner(noop=True)
+        self.check(runner)
+        self.check(runner, NOW + timedelta(minutes=30))
+        reports = runner.reports()
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0][9], "config-sync:headless-browser-setup")
+        self.assertIn("exited 0 but still needs setup", reports[0][11])
+
+    def test_failed_setup_sh_deduplicates_varying_output_and_clears_on_recovery(self):
+        self.commit_skill("1.66.1")
+        failing = self.syncing_runner(fail={"sh"}, varying_stderr=True)
         self.check(failing)
         self.check(failing, NOW + timedelta(minutes=30))
         reports = failing.reports()
         self.assertEqual(len(reports), 1)
         self.assertEqual(reports[0][9], "config-sync:headless-browser-setup")
-        self.assertIn("claude/skills/headless-browser/scripts/setup.sh failed", reports[0][11])
+        self.assertIn("claude/skills/headless-browser/scripts/setup.sh failed (playwright 1.65.2 != 1.66.1, exit 1)", reports[0][11])
 
-        recovering = Runner()
+        recovering = self.syncing_runner(version="1.66.1", revision="1260")
         self.check(recovering, NOW + timedelta(hours=1))
         self.assertEqual(self.setup_calls(recovering), [["sh", str(self.repo / sync.HEADLESS_BROWSER_SETUP)]])
         self.assertEqual(recovering.reports(), [])
