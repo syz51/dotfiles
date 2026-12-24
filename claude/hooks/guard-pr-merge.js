@@ -513,7 +513,7 @@ function missingCi(query, dir, api, repo, owner, name, oid, base, rollup) {
  * Core GitHub verification shared by `gh pr merge` (Bash) and T3's `pull_request_merge` (MCP).
  * Returns why the merge must not run, or undefined.
  */
-function judgePullRequest({ selector, repo: repoFlag, auto, matchHead, formatStalePin, formatMissingPin, formatBehind }, where, query) {
+function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead, formatStalePin, formatMissingPin, formatBehind }, where, query) {
   const view = query(where, ["pr", "view", ...(selector === undefined ? [] : [selector]),
     ...(repoFlag === undefined ? [] : ["--repo", repoFlag]), "--json", VIEW_FIELDS], "read the pull request");
   if (view.state !== "OPEN") return undefined; // gh refuses to merge a closed or merged pull request itself
@@ -528,12 +528,46 @@ function judgePullRequest({ selector, repo: repoFlag, auto, matchHead, formatSta
     return formatStalePin(pr, head, view.url);
   }
   if (view.isDraft) return `${pr} is a draft. Mark it ready with \`gh pr ready\` only when the work is done and its checks pass.`;
-  if (auto && !MERGEABLE_NOW.has(view.mergeStateStatus) && requiresChecks(query, where, api, repo, view.baseRefName)) return undefined;
+  let baseProtected;
+  const baseRequiresChecks = () => (baseProtected ??= requiresChecks(query, where, api, repo, view.baseRefName));
+  if (auto && !MERGEABLE_NOW.has(view.mergeStateStatus) && baseRequiresChecks()) return undefined;
+  // Explain why --auto / auto: true fell through to direct-merge checks: either the base branch
+  // requires no status checks (distinguished even when mergeStateStatus is in MERGEABLE_NOW) or
+  // required checks already passed so GitHub considers the PR mergeable now and would merge at once.
+  const autoFallthrough = () => {
+    if (!auto) return null;
+    let protectedBase;
+    try {
+      protectedBase = baseRequiresChecks();
+    } catch (error) {
+      if (error instanceof Refusal) return null;
+      throw error;
+    }
+    if (!protectedBase) return "no-required-checks";
+    if (MERGEABLE_NOW.has(view.mergeStateStatus)) return "mergeable-now";
+    return null;
+  };
+  const autoReason = (cause, forPin = false) => {
+    if (cause === "no-required-checks") {
+      return `${view.baseRefName} requires no status checks, so GitHub would not wait and ${autoLabel} is checked like a direct merge${forPin ? " and requires a head-commit pin" : ""}`;
+    }
+    if (cause === "mergeable-now") {
+      return `GitHub already considers ${pr} mergeable (${view.mergeStateStatus}) because ${view.baseRefName}'s required checks passed, so ${autoLabel} would merge immediately instead of waiting${forPin ? " and requires a head-commit pin" : " for the remaining checks"}`;
+    }
+    return undefined;
+  };
   if (view.mergeStateStatus === "BEHIND") {
     // A required check makes GitHub wait, so auto-merge saves re-waiting each time the branch falls behind.
-    return formatBehind(pr, view.baseRefName, view.url, !auto && requiresChecks(query, where, api, repo, view.baseRefName));
+    const cause = autoFallthrough();
+    return formatBehind(pr, view.baseRefName, view.url, !auto && baseRequiresChecks(), autoReason(cause));
   }
-  if (view.mergeStateStatus === "DIRTY") return `${pr} conflicts with ${view.baseRefName}. Resolve the conflicts first, then wait for its checks to pass.`;
+  if (view.mergeStateStatus === "DIRTY") {
+    const why = autoReason(autoFallthrough());
+    if (why) {
+      return `${pr} conflicts with ${view.baseRefName}. ${why}. Resolve the conflicts first, then watch the pull request (\`watch_pull_request\` in T3) instead of polling, and merge once checks pass.`;
+    }
+    return `${pr} conflicts with ${view.baseRefName}. Resolve the conflicts first, then wait for its checks to pass.`;
+  }
   const rollup = view.statusCheckRollup ?? [];
   let checks = classifyChecks(rollup);
   // The GraphQL call costs time and rate-limit points, so it runs only when billing can decide
@@ -542,16 +576,44 @@ function judgePullRequest({ selector, repo: repoFlag, auto, matchHead, formatSta
     checks = classifyChecks(rollup, billingSkippedJobs(query, where, api, owner, name, head));
   }
   const { pending, failed } = checks;
-  if (failed.length > 0) return `checks failed on ${pr}'s head commit: ${list(failed)}. Fix them; merge only once every check passes.`;
-  if (pending.length > 0) return `checks are still running on ${pr}'s head commit: ${list(pending)}. Wait until they finish and pass, then merge.`;
+  if (failed.length > 0) {
+    const cause = autoFallthrough();
+    const why = autoReason(cause);
+    if (cause === "no-required-checks") {
+      return `checks failed on ${pr}'s head commit: ${list(failed)}. ${why}. Fix them, watch the pull request (\`watch_pull_request\` in T3) instead of polling, and merge once every check passes.`;
+    }
+    if (cause === "mergeable-now") {
+      return `checks failed on ${pr}'s head commit: ${list(failed)}. ${why}. Fix them, wait or watch (\`watch_pull_request\` in T3) until every check passes, then merge (or leave a ready PR for the dispatcher).`;
+    }
+    return `checks failed on ${pr}'s head commit: ${list(failed)}. Fix them; merge only once every check passes.`;
+  }
+  if (pending.length > 0) {
+    const cause = autoFallthrough();
+    const why = autoReason(cause);
+    if (cause === "no-required-checks") {
+      return `checks are still running on ${pr}'s head commit: ${list(pending)}. ${why}. Watch the pull request (\`watch_pull_request\` in T3) instead of polling, and merge once checks pass.`;
+    }
+    if (cause === "mergeable-now") {
+      return `checks are still running on ${pr}'s head commit: ${list(pending)}. ${why}. Wait or watch (\`watch_pull_request\` in T3) until they finish and pass, then merge (or leave a ready PR for the dispatcher).`;
+    }
+    return `checks are still running on ${pr}'s head commit: ${list(pending)}. Wait until they finish and pass, then merge.`;
+  }
   const missing = missingCi(query, where, api, repo, owner, name, head, view.baseRefName, rollup);
   if (missing.length > 0) {
+    const cause = autoFallthrough();
+    const why = autoReason(cause);
+    if (cause === "no-required-checks") {
+      return `${pr}'s head commit has no check yet from ${list(missing)}, which run on every pull request, so CI may not have started. ${why}. Watch the pull request (\`watch_pull_request\` in T3) instead of polling, and merge once checks appear and pass.`;
+    }
+    if (cause === "mergeable-now") {
+      return `${pr}'s head commit has no check yet from ${list(missing)}, which run on every pull request, so CI may not have started. ${why}. Wait or watch (\`watch_pull_request\` in T3) for their checks to appear and pass, then merge (or leave a ready PR for the dispatcher).`;
+    }
     return `${pr}'s head commit has no check yet from ${list(missing)}, which run on every pull request, so CI may not have started. Wait for their checks to appear and pass, then merge.`;
   }
   // GitHub refuses a merge whose --match-head-commit / expectedHeadSha is not the head, so a
   // commit pushed after this check cannot merge on the checks of the one before.
   if (matchHead === undefined) {
-    return formatMissingPin(pr, head, view.url);
+    return formatMissingPin(pr, head, view.url, autoReason(autoFallthrough(), true));
   }
   return undefined;
 }
@@ -582,14 +644,18 @@ function judgeMerge(merge, words, next, dir, query, { setsHost, setsRepo, setsGi
       selector: merge.selector,
       repo: merge.repo,
       auto: merge.auto,
+      autoLabel: "`--auto`",
       matchHead: merge.matchHead,
       formatStalePin: (pr, head, url) =>
         `--match-head-commit ${merge.matchHead} is not ${pr}'s head commit ${head}. Wait for that commit's checks to pass, then rerun with it: ${rerun(words, next, merge, url, head)}.`,
-      formatMissingPin: (pr, head, url) =>
-        `the checks passed on ${pr}'s head commit ${head}. Pin the merge to that commit, so GitHub refuses it if the head moves: ${rerun(words, next, merge, url, head)}.`,
-      formatBehind: (pr, base, url, suggestAuto) => {
+      formatMissingPin: (pr, head, url, autoWhy) =>
+        `the checks passed on ${pr}'s head commit ${head}.${autoWhy ? ` ${autoWhy}.` : ""} Pin the merge to that commit, so GitHub refuses it if the head moves: ${rerun(words, next, merge, url, head)}.`,
+      formatBehind: (pr, base, url, suggestAuto, autoWhy) => {
         // The URL names the pull request from any directory, whatever -R or selector the merge used.
-        const update = `${pr} is behind ${base}. Update it first (\`gh pr update-branch ${url}\`)`;
+        const update = `${pr} is behind ${base}.${autoWhy ? ` ${autoWhy}.` : ""} Update it first (\`gh pr update-branch ${url}\`)`;
+        if (autoWhy) {
+          return `${update}, then wait for its checks to pass. Watch the pull request (\`watch_pull_request\` in T3) instead of polling, and merge once checks pass.`;
+        }
         return suggestAuto
           ? `${update}, then, in a separate command, rerun this merge with --auto and watch the pull request; GitHub merges it once ${base}'s required checks pass.`
           : `${update}, then wait for its checks to pass.`;
@@ -1049,13 +1115,17 @@ export function findMcpMergeViolation(toolInput, cwd, run, { budgetMs = BUDGET_M
         selector,
         repo,
         auto,
+        autoLabel: "`auto: true`",
         matchHead,
         formatStalePin: (pr, head) =>
           `expectedHeadSha ${matchHead} is not ${pr}'s head commit ${head}. Wait for that commit's checks to pass, then rerun with expectedHeadSha "${head}".`,
-        formatMissingPin: (pr, head) =>
-          `the checks passed on ${pr}'s head commit ${head}. Pin the merge to that commit by passing expectedHeadSha "${head}", so GitHub refuses it if the head moves.`,
-        formatBehind: (pr, base, url, suggestAuto) => {
-          const update = `${pr} is behind ${base}. Update it first (\`gh pr update-branch ${url}\`)`;
+        formatMissingPin: (pr, head, _url, autoWhy) =>
+          `the checks passed on ${pr}'s head commit ${head}.${autoWhy ? ` ${autoWhy}.` : ""} Pin the merge to that commit by passing expectedHeadSha "${head}", so GitHub refuses it if the head moves.`,
+        formatBehind: (pr, base, url, suggestAuto, autoWhy) => {
+          const update = `${pr} is behind ${base}.${autoWhy ? ` ${autoWhy}.` : ""} Update it first (\`gh pr update-branch ${url}\`)`;
+          if (autoWhy) {
+            return `${update}, then wait for its checks to pass. Watch the pull request (\`watch_pull_request\` in T3) instead of polling, and merge once checks pass.`;
+          }
           return suggestAuto
             ? `${update}, then rerun this merge with auto=true and watch the pull request; GitHub merges it once ${base}'s required checks pass.`
             : `${update}, then wait for its checks to pass.`;
