@@ -8,20 +8,23 @@
 // friction.jsonl (judged turns and filed findings) in the factory's state folder.
 import { rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { boardBin, call as boardCall, FEEDBACK_BOARD, listTasks } from "../board/cli.js";
-import { judge } from "../lib/claude.js";
 import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns } from "../lib/antigravity.js";
+import { judge } from "../lib/claude.js";
 import { codexSessionsRoot, rolloutThreads } from "../lib/codex.js";
+import { hostId } from "../lib/host.js";
 import { agentStatus, installAgent, plistPath, plistText, toolPath, uninstallAgent } from "../lib/launchd.js";
+import { SNAPSHOT_INTERVAL_MS, storagectlBin } from "../lib/snapshots.js";
 import { acquireLock, appendJsonl, readJson, readJsonl, stateDir, statePath, writeJsonAtomic } from "../lib/state.js";
 import { isAutomation, projectsRoot, sessionFiles } from "../lib/transcripts.js";
 import { loadSetups } from "../setups/cli.js";
 import { claudeTurns, codexTurns, digest, filedFeedback, resolvedFeedback, signals } from "./turns.js";
 
 export const LABEL = "com.syz51.factory.friction";
+export const DEFAULT_CLI = resolve(import.meta.dir, "..", "cli.js");
 export const ACTIVITIES = ["explore", "research", "design", "plan", "build", "review", "operate", "other"];
 const HOUR = 3_600_000;
 // Judge failures after which a turn is left alone: one may be bad luck, a second is the
@@ -29,8 +32,11 @@ const HOUR = 3_600_000;
 const MAX_JUDGE_ERRORS = 2;
 // Failed filings after which a finding is left alone, as the board keeps rejecting it.
 const MAX_FILE_ERRORS = 3;
-// The board agent capture reports file as: launchd's environment names no session.
-export const AGENT = "claude:factory-friction";
+// The host-qualified board agent capture reports file as: launchd's environment names no
+// session, and each Mac keeps its own identity and local cursor while reporting into the
+// shared board-feedback board without colliding.
+export const frictionAgent = (env = process.env) => `antigravity:factory-friction-${hostId(env)}`;
+export const AGENT = frictionAgent();
 const TITLE = 72;
 const DETAIL = 400;
 const ERROR_LINE = 160;
@@ -336,22 +342,26 @@ export function checkFindings(output, ids, items = new Map()) {
 }
 
 // The feedback text: the title line, what happened, at most one error line, and where it
-// was seen, with the project folder so triage can find a project's own board.
-export const feedbackText = (finding, { harness, sessionId, turn, cwd }) => {
+// was seen, with the host and project folder so triage can find a project's own board.
+export const feedbackText = (finding, { harness, sessionId, turn, cwd, host }) => {
   const home = homedir();
+  const onHost = host ? ` on ${host}` : "";
   const where = cwd ? ` in ${cwd === home || cwd.startsWith(`${home}/`) ? `~${cwd.slice(home.length)}` : cwd}` : "";
   return [
     finding.title, "", ...(finding.detail ? [finding.detail, ""] : []), ...(finding.error ? [`Error: ${finding.error}`, ""] : []),
-    `Captured from ${{ claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" }[harness] ?? "Claude Code"} session ${sessionId}, turn ${turn}${where}.`,
+    `Captured from ${{ claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" }[harness] ?? "Claude Code"} session ${sessionId}, turn ${turn}${onHost}${where}.`,
   ].join("\n");
 };
 
 // Whether the board CLI files capture reports: `board feedback --source` came with the
-// feedback endpoint (agent-board-23). An older CLI rejects the flag, so nothing is judged
-// that could not be filed.
-async function boardFilesCapture() {
+// feedback endpoint (agent-board-23), and `--register` lets a host-qualified capture
+// identity register on first use.
+async function boardCapabilities() {
   const help = await runProcess([boardBin(), "feedback", "--help"], { env: childEnv(process.env), timeout: 30_000 });
-  return help.code === 0 && /--source\b/.test(help.stdout);
+  return {
+    capture: help.code === 0 && /--source\b/.test(help.stdout),
+    register: help.code === 0 && /--register\b/.test(help.stdout),
+  };
 }
 
 // Whether item `id` still takes reports, as the board decides: unresolved and open,
@@ -406,7 +416,7 @@ function findLiveRecurrence(live, state) {
 // recurrence when a closed item already recurred, and otherwise files a new item that
 // recurs it. A match closed after the turn ended is skipped: its fix, such as a raised
 // limit, came later.
-async function file(record, finding, n, filed, live = new Map()) {
+async function file(record, finding, n, filed, live = new Map(), { agent = frictionAgent(), register = false } = {}) {
   const filing = filingOf(record.sessionId, record.turn, n);
   if (filed.has(filing)) return null;
   let about = finding.about;
@@ -434,7 +444,7 @@ async function file(record, finding, n, filed, live = new Map()) {
       if (!state.live) recurredFrom = state.id;
     }
   }
-  const args = ["--agent", AGENT, "feedback", "--source", "capture", "--about", about, "--activity", finding.activity];
+  const args = ["--agent", agent, ...(register ? ["--register"] : []), "feedback", "--source", "capture", "--about", about, "--activity", finding.activity];
   if (sentSignature) args.push("--signature", sentSignature);
   const result = await boardCall([...args, "--json", "--", feedbackText(finding, record)], { what: `board feedback for ${filing}` });
   // The board answers with the item the report was filed on or added to.
@@ -442,7 +452,7 @@ async function file(record, finding, n, filed, live = new Map()) {
   if (typeof task !== "string") throw new Error("board feedback: expected {task: {id}, duplicate, reports}");
   const filedAbout = typeof result.task?.feedback?.about === "string" ? result.task.feedback.about : about;
   const at = new Date().toISOString();
-  const entry = { kind: "filed", key: record.key, filing, about: filedAbout, task, ...(match ? { match } : {}), duplicate: result.duplicate === true, reports: result.reports ?? null, at };
+  const entry = { kind: "filed", key: record.key, filing, ...(record.host ? { host: record.host } : {}), about: filedAbout, task, ...(match ? { match } : {}), duplicate: result.duplicate === true, reports: result.reports ?? null, at };
   appendJsonl(recordsFile(), entry);
   filed.add(filing);
   if (!live.has(task)) {
@@ -527,14 +537,17 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
       console.log("Dry run: nothing called or written.");
       return 0;
     }
-    if (!(await boardFilesCapture())) {
+    const caps = await boardCapabilities();
+    if (!caps.capture) {
       // The cursor stays, so these turns are judged once the CLI is updated (within
       // --max-age-hours).
       const note = `${boardBin()} cannot file capture reports yet (its \`feedback\` lacks --source); nothing judged. Update it with agent-board's feedback endpoint (agent-board-23).`;
-      writeJsonAtomic(stateFile(), { ...state, lastRun: { at: new Date(now).toISOString(), judged: 0, filed: 0, errors: 0, costUSD: 0, note } });
+      writeJsonAtomic(stateFile(), { ...state, host: hostId(), lastRun: { at: new Date(now).toISOString(), judged: 0, filed: 0, errors: 0, costUSD: 0, note } });
       console.log(note);
       return 0;
     }
+    const host = hostId();
+    const agent = frictionAgent();
 
     let errors = 0;
     let spent = 0;
@@ -564,7 +577,7 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
     const runItems = [];
     const fileOne = async (record, finding, n) => {
       try {
-        const entry = await file(record, finding, n, known.filed, live);
+        const entry = await file(record, finding, n, known.filed, live, { agent, register: caps.register });
         if (entry?.kind === "skipped") skippedFixed.push(entry);
         else if (entry) {
           filed.push(entry);
@@ -593,7 +606,7 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
         resumeAt = Math.min(resumeAt, Date.parse(entry.turn.end) - 1);
         continue;
       }
-      const base = { key: entry.key, harness: entry.harness, sessionId: entry.sessionId, cwd: entry.cwd, turn: entry.turn.index, endedAt: entry.turn.end, signals: entry.signals, model: options.model, at: new Date(now).toISOString() };
+      const base = { key: entry.key, host, harness: entry.harness, sessionId: entry.sessionId, cwd: entry.cwd, turn: entry.turn.index, endedAt: entry.turn.end, signals: entry.signals, model: options.model, at: new Date(now).toISOString() };
       // A failed turn is tried again next run, until it has failed MAX_JUDGE_ERRORS times.
       const failed = (costUSD, error) => {
         errors++;
@@ -624,7 +637,25 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
       judgedCount++;
       for (const [n, finding] of findings.entries()) await fileOne(record, finding, n + 1);
     }
-    writeJsonAtomic(stateFile(), { cursor: new Date(Math.max(from, resumeAt)).toISOString(), lastRun: { at: new Date(now).toISOString(), judged: judgedCount, filed: filed.length, skipped: skippedFixed.length, errors, costUSD: spent } });
+    let lastSnapshotAt = state.lastSnapshotAt ?? null;
+    if (process.env.CLAUDE_FACTORY_SNAPSHOT_SYNC !== "off" && (!lastSnapshotAt || now - Date.parse(lastSnapshotAt) >= SNAPSHOT_INTERVAL_MS)) {
+      const hasStoragectl = process.env.CLAUDE_FACTORY_STORAGECTL
+        || (await runProcess(["/usr/bin/which", storagectlBin()], { timeout: 10_000 })).code === 0;
+      if (hasStoragectl) {
+        const snapEnv = { ...childEnv(process.env), CLAUDE_FACTORY_STATE: stateDir() };
+        for (const name of Object.keys(process.env))
+          if (/^CLAUDE_FACTORY_|^BOARD_HOME$|^T3CODE_HOME$|^AGY_BRAIN_ROOT$|^CODEX_HOME$|^CLAUDE_CONFIG_DIR$/.test(name)) snapEnv[name] = process.env[name];
+        const snap = await runProcess([process.execPath, process.env.CLAUDE_FACTORY_WEEKLY_CLI || DEFAULT_CLI, "weekly", "snapshot", "--score-sample", "0"], { env: snapEnv, timeout: 180_000 }).catch((error) => ({ code: 1, stderr: error.message, stdout: "" }));
+        if (snap.code === 0) lastSnapshotAt = new Date(now).toISOString();
+        else console.error(`Snapshot sync warning (non-fatal): ${line(snap.stderr || snap.stdout, 200)}`);
+      }
+    }
+    writeJsonAtomic(stateFile(), {
+      host,
+      cursor: new Date(Math.max(from, resumeAt)).toISOString(),
+      ...(lastSnapshotAt ? { lastSnapshotAt } : {}),
+      lastRun: { at: new Date(now).toISOString(), judged: judgedCount, filed: filed.length, skipped: skippedFixed.length, errors, costUSD: spent },
+    });
     const duplicates = filed.filter((entry) => entry.duplicate).length;
     console.log(`Judged ${judgedCount} turns for ${usd(spent)}; filed ${filed.length} findings${duplicates ? ` (${duplicates} added to existing items)` : ""}${skippedFixed.length ? `; skipped ${skippedFixed.length} whose item closed after their turn` : ""}${errors ? `; ${errors} errors` : ""}.`);
     for (const entry of filed) console.log(`  ${entry.task} about ${entry.about} (${entry.filing})${entry.match ? `, matched ${entry.match}` : ""}`);
@@ -638,13 +669,15 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
 }
 
 // The LaunchAgent: every hour. launchd starts no second copy while one is running.
-export function plist({ bun = process.execPath, cli = join(homedir(), ".config", "agents", "factory", "cli.js"), path = process.env.PATH, home = homedir(), logs = stateDir() } = {}) {
+export function plist({ bun = process.execPath, cli = DEFAULT_CLI, path = process.env.PATH, home = homedir(), logs = stateDir() } = {}) {
   return plistText({ label: LABEL, args: [bun, cli, "friction", "run"], schedule: { everySeconds: 3600 }, path, home, logs, logName: "friction" });
 }
 
 async function status() {
   console.log(await agentStatus(LABEL));
-  const last = readJson(stateFile(), {}).lastRun;
+  const state = readJson(stateFile(), {});
+  const last = state.lastRun;
+  console.log(`Host: ${hostId()}; Agent: ${frictionAgent()}${state.lastSnapshotAt ? `; Last snapshot: ${state.lastSnapshotAt}` : ""}`);
   console.log(last ? `Last run: ${last.at}; judged ${last.judged} turns for ${usd(last.costUSD)}, filed ${last.filed}, ${last.errors} errors${last.note ? `. ${last.note}` : ""}` : "Last run: none");
   return 0;
 }
@@ -667,7 +700,7 @@ export async function run(argv, context) {
     case "run":
       return runFriction(options, context);
     case "install": {
-      const text = plist({ path: await toolPath({ required: ["agy-run"], purpose: "friction capture" }) });
+      const text = plist({ path: await toolPath({ required: ["agy-run"], optional: ["storagectl", "rclone"], purpose: "friction capture" }) });
       if (options.print) {
         console.log(text);
         return 0;

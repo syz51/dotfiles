@@ -104,10 +104,16 @@ Since 2026-11-12 no Claude model runs on the Pro: no Claude Code, Agent SDK or C
 call, in a LaunchAgent, a `storagectl run --on pro` job or a local T3 thread. Both Air and
 Pro run **Antigravity / Gemini 4 Neon** (`gemini/`) and **Codex** (`codex/`), backed by
 harness-neutral shared assets under `agents/`. The Pro keeps this checkout, `config-sync`,
-the storage pool and runner, T3 Code (Antigravity), `board watch`, and
-`disk-space-alert` / `disk-space-daily` (`--low-gb 80 --critical-gb 40`). The factory
-`friction` (`com.syz51.factory.friction`) and `weekly` (`com.syz51.factory.weekly`)
-LaunchAgents run on the Air. The Pro's earlier Claude data is in `cloud:archive/pro-claude/`.
+the storage pool and runner, T3 Code (Antigravity), `board watch`,
+`disk-space-alert` / `disk-space-daily` (`--low-gb 80 --critical-gb 40`), and the factory
+`friction` LaunchAgent (`com.syz51.factory.friction`, running `gemini-4-neon` via `agy-run`
+with zero Claude dependency and no `~/.claude` directory). Both Air and Pro run
+`com.syz51.factory.friction` with isolated per-host cursors and host-qualified board agent
+identities (`antigravity:factory-friction-<host>`), periodically exporting compact host
+summary snapshots (no raw transcripts) to `sai:factory/snapshots/` via `storagectl` (¥0/GB
+Tailscale). The Air runs `com.syz51.factory.weekly`, which pulls remote host snapshots from
+`sai:factory/snapshots/` and aggregates both Air and Pro metrics and scores. The Pro's
+earlier Claude data is in `cloud:archive/pro-claude/`.
 
 ## Rex
 
@@ -584,7 +590,9 @@ git config --global core.excludesFile "$HOME/.config/git/ignore"
 ## Factory
 
 `agents/factory/` measures and improves the agent setup. It reads Antigravity transcripts
-(`~/.t3/userdata/providers/antigravity`), Codex rollouts (`${CODEX_HOME:-~/.codex}/sessions`),
+(both T3 Code sessions under `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain`
+and headless `AcpRunner` sessions under `~/.gemini/antigravity-cli/brain`, deduplicated by
+conversation id and path), Codex rollouts (`${CODEX_HOME:-~/.codex}/sessions`),
 and historical Claude Code transcripts (`~/.claude/projects`), keeping its reports, scores,
 benchmark results and proposal records in `${XDG_DATA_HOME:-~/.local/share}/claude-factory/`,
 never in this repository. Commands that call a model state a budget and stay within it.
@@ -636,8 +644,9 @@ raster images. The list is by file kind, never by repository, and the loader ref
 repository entries. The `review-skipped` detector fails a session that pushed or merged a
 change to a file off the list with no review, a `reviewer` agent run or a
 `/code-review`, started since the first edit. It finds each edited file's repository
-through the board client's `[projects]` checkouts and their worktrees, then through git
-and the `origin` remote for any other checkout on the device. A removed T3 Code worktree
+through the board client's `[projects]` checkouts and their worktrees (including
+`~/.t3/worktrees/<checkout>/<name>/` and `$BOARD_HOME/worktrees/<repo-slug>/<run-id>/`),
+then through git and the `origin` remote for any other checkout on the device. A removed T3 Code worktree
 maps through T3's project list (`projection_projects` in `userdata/statev2.sqlite` under
 T3's home, `T3CODE_HOME` or `~/.t3`): its checkout folder name names a project root that
 is still on disk, which git then names. It resolves symbolic links
@@ -660,7 +669,8 @@ none of its own): `t3` is the T3 Code fork, on
 the `t3code` board, and `t3-scripts` is the routines in `t3code/` here.
 
 Most friction never gets reported, so `friction run` looks for it. It reads the main
-sessions of Antigravity (`~/.t3/userdata/providers/antigravity`), Claude Code and Codex turns that ended since its last run (at most 48 hours
+sessions of Antigravity (`~/.t3/userdata/providers/antigravity` and
+`~/.gemini/antigravity-cli/brain`), Claude Code and Codex turns that ended since its last run (at most 48 hours
 back), skipping automation, the factory's own runs, turns that ran the `feedback` tool
 or `board feedback`, and triage turns that succeeded in calling `feedback_resolve` or
 `board resolve` (skipping the whole triage turn, including any failed calls of its own, so
@@ -674,9 +684,10 @@ points. A turn whose only friction is board errors the server counts itself scor
 nothing: answers with a server error code (`invalid: …`) and text the CLI refused before
 sending (`(not sent)`), which the board turns into `signal` items. Refusals no server saw,
 such as a runtime's schema check, still count. Up to 8 of those scoring at least 4 go to a restricted judge (`gemini-4-neon` at `low` effort by default,
-$0.05 per call, $0.30 per run). Each finding is filed once as the `claude:factory-friction`
-agent with `board feedback --source capture --about <id> --activity <stage>`, in a few
-factual lines quoting at most one error line and naming the session, turn and project
+$0.05 per call, $0.30 per run). Each finding is filed once as the host-qualified
+`antigravity:factory-friction-<host>` agent (using `--register` on first use)
+with `board feedback --source capture --about <id> --activity <stage>`, in a few
+factual lines quoting at most one error line and naming the session, turn, host and project
 folder. The board merges reports with the same signature, by default the setup and title,
 so the same friction seen in many turns is one item. Titles differ between turns, so the
 judge also sees the items already filed: `# Known items` lists the board's live
@@ -693,18 +704,27 @@ when one already exists for a closed item, or files a new item that recurs it. A
 whose item was fixed, or whose work was done, after its turn ended is skipped as a
 `skipped` record: the fix, such as a raised limit, came later. Records stay in `friction.jsonl` and the cursor in
 `friction-state.json` in the state folder; a filing that fails is retried next run without
-judging again, up to three times. `friction install` loads a LaunchAgent that runs it every
-hour; `friction status` shows it and the last run. It needs the `board` CLI with
-`feedback --source` (agent-board-23). It is currently installed on the Air only (each run
-reads only that Mac's local transcripts and keeps its own cursor; Pro transcripts and
-`AcpRunner` `$BOARD_HOME/state/transcripts/` files are not yet ingested).
+judging again, up to three times. `friction install` loads a LaunchAgent (`com.syz51.factory.friction`) that runs it every
+hour using `agents/factory/cli.js` (resolved without `~/.claude`); `friction status` shows
+it, the host/agent identity, and the last run. It needs `agy-run` (`gemini-4-neon`, zero
+Claude dependency) and the `board` CLI with `feedback --source` (agent-board-23). It runs on
+both Macs (Air and Pro), each reading its own local transcripts with an isolated per-host
+cursor and host-qualified identity reporting into shared `board-feedback`. When `storagectl`
+is available, `friction run` also refreshes the host's compact summary snapshot at most once
+every 6 hours (running `$0` local detectors and uploading to
+`sai:factory/snapshots/<host>.json` over free Tailscale storage, never copying raw
+transcripts over billed COS egress).
 
-`weekly install` loads a LaunchAgent that runs the loop on Mondays at 13:30: metrics,
-audit, scoring (judge budget $3), the work board, the feedback loop and proposals ($3 per proposer session;
-no session starts once the next one could take the run past $10, though a session can end
-slightly over its own budget). Proposals open draft PRs on this
-repository only for the deterministic detector dimensions, and their bodies hold session
-ids, not transcript text, because the repository is public.
+`weekly install` loads a LaunchAgent on the Air that runs the loop on Mondays at 13:30:
+first pulling remote host snapshots from `sai:factory/snapshots/` (`storagectl`, merging
+remote score records into `scores.jsonl` and combining remote session summaries into
+`metrics` deduplicated by session id), then running metrics, audit, scoring (judge budget
+$3), the work board, the feedback loop, the review of main, and proposals ($3 per proposer
+session; no session starts once the next one could take the run past $10, though a session
+can end slightly over its own budget). Run `bun ~/.config/agents/factory/cli.js weekly snapshot`
+on any Mac to export and upload its compact summary snapshot on demand. Proposals open draft
+PRs on this repository only for the deterministic detector dimensions, and their bodies hold
+session ids, not transcript text, because the repository is public.
 
 The board step runs `~/.cargo/bin/board stats --days 7 --json` and `board ls --board
 board-feedback --json` (the tasks agents file with `board feedback`) and writes them to

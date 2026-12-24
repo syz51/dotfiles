@@ -2,9 +2,10 @@
 // lib/transcripts.js and lib/codex.js with harness "antigravity".
 // Transcripts live under:
 //   ~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/brain/<conv-id>/.system_generated/logs/transcript.jsonl
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+//   ~/.gemini/antigravity-cli/brain/<conv-id>/.system_generated/logs/transcript.jsonl
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { excerpt, isAgentBrief, isAutomation, priceRequests, timestamps, topKey } from "./transcripts.js";
 
 const TOOL_ERROR = /^(?:Command exited with code [1-9]\d*|Encountered error in (?:tool|step) execution)/im;
@@ -35,36 +36,69 @@ function clipOutput(text, max = TURN_OUTPUT) {
   return `${value.slice(0, head)}\n[... ${value.length - max} characters omitted ...]\n${value.slice(value.length - (max - head))}`;
 }
 
+function safeRealpath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 export function antigravityBrainRoots(env = process.env) {
   if (env.AGY_BRAIN_ROOT) return [env.AGY_BRAIN_ROOT];
   const home = env.HOME || homedir();
   const t3Home = env.T3CODE_HOME || join(home, ".t3");
   const providersDir = join(t3Home, "userdata", "providers", "antigravity");
   const roots = [];
+  const seen = new Set();
+  const addRoot = (dir) => {
+    if (!existsSync(dir)) return;
+    const canonical = safeRealpath(dir);
+    if (seen.has(canonical)) return;
+    seen.add(canonical);
+    roots.push(dir);
+  };
   if (existsSync(providersDir)) {
-    for (const entry of readdirSync(providersDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const brain = join(providersDir, entry.name, "antigravity-acp", "brain");
-      if (existsSync(brain)) roots.push(brain);
+    for (const entry of readdirSync(providersDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      addRoot(join(providersDir, entry.name, "antigravity-acp", "brain"));
     }
   }
+  addRoot(join(home, ".gemini", "antigravity-cli", "brain"));
   return roots;
 }
 
 export function antigravityTranscriptFiles(roots = antigravityBrainRoots()) {
-  const files = [];
+  const seenRoots = new Set();
+  const seenPaths = new Set();
+  const byId = new Map();
   for (const root of roots) {
     if (!existsSync(root)) continue;
+    const realRoot = safeRealpath(root);
+    if (seenRoots.has(realRoot)) continue;
+    seenRoots.add(realRoot);
     for (const conv of readdirSync(root, { withFileTypes: true })) {
-      if (!conv.isDirectory()) continue;
+      if (!conv.isDirectory() && !conv.isSymbolicLink()) continue;
       const file = join(root, conv.name, ".system_generated", "logs", "transcript.jsonl");
-      if (!existsSync(file)) continue;
+      let stat;
       try {
-        files.push({ id: conv.name, file, mtimeMs: statSync(file).mtimeMs });
-      } catch {}
+        stat = statSync(file);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile()) continue;
+      const canonical = conv.isSymbolicLink()
+        ? safeRealpath(file)
+        : join(realRoot, conv.name, ".system_generated", "logs", "transcript.jsonl");
+      if (seenPaths.has(canonical)) continue;
+      seenPaths.add(canonical);
+      const prev = byId.get(conv.name);
+      if (!prev || stat.mtimeMs > prev.mtimeMs) {
+        byId.set(conv.name, { id: conv.name, file, mtimeMs: stat.mtimeMs });
+      }
     }
   }
-  return files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return [...byId.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
 function readJsonlRecords(file) {

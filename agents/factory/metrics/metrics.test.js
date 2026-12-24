@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../cli.js";
 import { LITELLM_FILE, LITELLM_URL } from "../lib/litellm.js";
+import { buildHostSnapshot, remoteSnapshotsDir } from "../lib/snapshots.js";
 import { readJson, readJsonl, writeJsonAtomic } from "../lib/state.js";
 import { codexUsage, Rollout, writeRollouts } from "../lib/testing/codex.js";
 import { Transcript, usage, writeProjects } from "../lib/testing/transcripts.js";
@@ -38,6 +39,7 @@ beforeEach(() => {
     CODEX_HOME: join(scratch, "codex"),
     AGY_BRAIN_ROOT: join(scratch, "agy-brain"),
     CLAUDE_FACTORY_STATE: join(scratch, "state"),
+    CLAUDE_FACTORY_HOST: "host-air",
     CLAUDE_FACTORY_GH: FAKE_GH,
     FAKE_GH_DATA: join(scratch, "gh.json"),
     FAKE_GH_LOG: join(scratch, "gh.log"),
@@ -526,7 +528,7 @@ describe("outputs", () => {
     write([{ transcript: session("2026-11-03T10:00:00Z") }, { transcript: session("2026-10-30T10:00:00Z") }]);
     const json = await report("--no-gh");
     expect(Object.keys(json).sort()).toEqual(["current", "excluded", "filters", "generatedAt", "notes", "previous", "previousWindow", "projects", "prs", "topSessions", "window"]);
-    expect(Object.keys(json.current).sort()).toEqual(["apiErrors", "compactions", "corrections", "cost", "harness", "interrupts", "modelMix", "origin", "prompts", "prs", "pushes", "reviews", "sessions", "skills", "subagents", "toolErrors"]);
+    expect(Object.keys(json.current).sort()).toEqual(["apiErrors", "compactions", "corrections", "cost", "harness", "hosts", "interrupts", "modelMix", "origin", "prompts", "prs", "pushes", "reviews", "sessions", "skills", "subagents", "toolErrors"]);
     expect(json.filters).toEqual({ project: null, includeAutomation: false, gh: false });
     expect(json.projects[0]).toMatchObject({ project: "-Users-test-project", current: { sessions: 1 }, previous: { sessions: 1 } });
     const reports = join(scratch, "state", "reports");
@@ -580,5 +582,86 @@ describe("outputs", () => {
     output.length = 0;
     expect(await run(["--history", "--json"])).toBe(0);
     expect(JSON.parse(output.join("\n"))).toEqual(history);
+  });
+
+  test("aggregates remote host snapshots with local sessions, deduplicates by session id, and keeps raw transcripts out of snapshots", async () => {
+    const airShared = new Transcript({ start: at("2026-11-03T10:00:00Z"), cwd: "/Users/test/app" })
+      .prompt("Run build")
+      .tool("Skill", { skill: "headless-browser" }, "ok", { use: free })
+      .prompt("no, fix lint")
+      .text("ok", { use: free })
+      .costState(4)
+      .prLink("https://github.com/o/r/pull/10");
+    const airOnly = session("2026-11-04T10:00:00Z", { cost: 2, prompts: ["Check logs"] });
+    write([{ transcript: airShared }, { transcript: airOnly }]);
+
+    // Build a realistic Pro snapshot from separate synthetic Pro transcripts.
+    const proRoot = join(scratch, "pro-config", "projects");
+    const proOnly = new Transcript({ start: at("2026-11-05T10:00:00Z"), cwd: "/Users/roy/app" })
+      .prompt("Secret prompt text")
+      .tool("Skill", { skill: "headless-browser" }, "ok", { use: free })
+      .prompt("no, wrong file")
+      .tool("Bash", { command: "git push -u origin feat-pro" }, "To https://github.com/o/r.git\n * [new branch]      feat-pro -> feat-pro\n", { use: free })
+      .text("ok", { use: free })
+      .costState(6)
+      .prLink("https://github.com/o/r/pull/10")
+      .prLink("https://github.com/o/r/pull/11");
+    // Same session id as airShared: local Air session must win during merge.
+    const proDup = new Transcript({ sessionId: airShared.sessionId, start: at("2026-11-03T10:00:00Z") })
+      .prompt("Duplicate copy").costState(99);
+    const proPrev = session("2026-10-28T10:00:00Z", { cost: 3, cwd: "/Users/roy/app" });
+    writeProjects([{ transcript: proOnly }, { transcript: proDup }, { transcript: proPrev }], proRoot);
+
+    const proScoresPath = join(scratch, "pro-scores.jsonl");
+    writeFileSync(proScoresPath, [
+      { sessionId: proOnly.sessionId, transcriptSha: "sha-pro", rubricVersion: 14, scoredAt: "2026-11-05T11:00:00Z", endedAt: "2026-11-05T10:05:00Z", detectors: {} },
+      { sessionId: "foreign-1", host: "other-host", transcriptSha: "sha-other", rubricVersion: 14, scoredAt: "2026-11-05T11:00:00Z", endedAt: "2026-11-05T10:05:00Z", detectors: {} },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    const { loadSessionsParallel } = await import("../lib/transcripts.js");
+    const proSnapshot = await buildHostSnapshot({
+      host: "host-pro",
+      days: 14,
+      now: at(UNTIL),
+      loadClaude: (opts) => loadSessionsParallel({ ...opts, root: proRoot }),
+      loadCodex: () => [],
+      loadAntigravity: () => [],
+      scoresPath: proScoresPath,
+    });
+    // Raw prompt text and foreign scores are excluded from the compact snapshot.
+    expect(JSON.stringify(proSnapshot)).not.toContain("Secret prompt text");
+    expect(proSnapshot.scores.map((r) => [r.sessionId, r.host])).toEqual([[proOnly.sessionId, "host-pro"]]);
+
+    const remoteDir = remoteSnapshotsDir(join(scratch, "state"));
+    mkdirSync(remoteDir, { recursive: true });
+    writeJsonAtomic(join(remoteDir, "host-pro.json"), proSnapshot);
+    // A snapshot with the local host name is ignored so local live transcripts always win.
+    writeJsonAtomic(join(remoteDir, "host-air.json"), { ...proSnapshot, host: "host-air" });
+
+    const aggregated = await report("--no-gh");
+    // 2 local Air sessions + 1 unique Pro session (duplicate dropped) = 3 current, 1 previous (Pro).
+    expect([aggregated.current.sessions, aggregated.previous.sessions]).toEqual([3, 1]);
+    expect(aggregated.current.cost.totalUSD).toBe(4 + 2 + 6);
+    expect(aggregated.current.hosts).toEqual({
+      "host-air": expect.objectContaining({ sessions: 2, costUSD: 6, prompts: 3 }),
+      "host-pro": expect.objectContaining({ sessions: 1, costUSD: 6, prompts: 2 }),
+    });
+    expect(aggregated.previous.hosts).toEqual({
+      "host-pro": expect.objectContaining({ sessions: 1, costUSD: 3 }),
+    });
+    // Shared PR #10 attributes both Air ($4) and Pro ($3 = half of $6 split across PR 10 & 11) without double-counting PR #10.
+    expect(aggregated.prs.map((entry) => [entry.number, entry.sessions.length, entry.costUSD])).toEqual([[10, 2, 7], [11, 1, 3]]);
+    expect(aggregated.current.pushes).toEqual({ branches: 1, created: 1, sessions: 1 });
+    // Post-load skill corrections preserved across Air + Pro without raw prompts.
+    const hb = aggregated.current.skills.find((s) => s.name === "headless-browser");
+    expect(hb).toMatchObject({ loads: 2, sessions: 2, corrections: { sessions: 2, withCorrection: 2, rate: 1 } });
+    expect(aggregated.notes).toContainEqual(expect.stringContaining("Included remote host snapshots: host-pro"));
+    const markdown = readFileSync(join(scratch, "state", "reports", "metrics-2026-11-08.md"), "utf8");
+    expect(markdown).toContain("By host: host-air 2 sessions, $6.00");
+    expect(markdown).toContain("host-pro 1 sessions, $6.00");
+
+    // --no-snapshots restricts to local host only.
+    const localOnly = await report("--no-gh", "--no-snapshots");
+    expect([localOnly.current.sessions, localOnly.previous.sessions]).toEqual([2, 0]);
   });
 });

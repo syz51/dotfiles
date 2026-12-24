@@ -21,18 +21,23 @@ export function quantile(values, q) {
   return sorted[low] + (sorted[Math.min(low + 1, sorted.length - 1)] - sorted[low]) * (position - low);
 }
 
+export const promptCountOf = (entry) => (typeof entry.promptCount === "number" ? entry.promptCount : entry.prompts.length);
+
 // Each linked PR with the cost and prompts of its sessions, split evenly when a session
 // has several PRs: [{ key, url, repository, number, sessions, costUSD, prompts }].
 export function attributePrs(entries) {
   const prs = new Map();
-  for (const { session, prompts, prs: links } of entries)
+  for (const entry of entries) {
+    const { session, prs: links } = entry;
+    const count = promptCountOf(entry);
     for (const link of links) {
       const pr = prs.get(link.key) ?? { ...link, sessions: [], costUSD: 0, prompts: 0 };
       pr.sessions.push(session.id);
       pr.costUSD += session.costUSD / links.length;
-      pr.prompts += prompts.length / links.length;
+      pr.prompts += count / links.length;
       prs.set(link.key, pr);
     }
+  }
   return [...prs.values()];
 }
 
@@ -104,7 +109,7 @@ function modelMix(sessions) {
 
 export function windowStats(entries, prInfo) {
   const sessions = entries.map((entry) => entry.session);
-  const promptCounts = entries.map((entry) => entry.prompts.length);
+  const promptCounts = entries.map(promptCountOf);
   const costs = sessions.map((session) => session.costUSD);
   const pricedCosts = sessions.filter(costKnown).map((session) => session.costUSD);
   const totalCost = sum(costs);
@@ -114,8 +119,18 @@ export function windowStats(entries, prInfo) {
   const personEntries = entries.filter((entry) => entry.session.origin !== "agent");
   const followUps = sum(personEntries.map((entry) => entry.corrections.followUps));
   const corrections = sum(personEntries.map((entry) => entry.corrections.corrections));
-  const known = sessions.flatMap((session) => session.toolCalls.filter((call) => call.ok !== null));
-  const mainErrors = known.filter((call) => call.ok === false).length;
+  let mainKnown = 0;
+  let mainErrors = 0;
+  for (const session of sessions) {
+    if (session.toolErrorSummary) {
+      mainKnown += session.toolErrorSummary.known ?? 0;
+      mainErrors += session.toolErrorSummary.errors ?? 0;
+    } else {
+      const known = session.toolCalls.filter((call) => call.ok !== null);
+      mainKnown += known.length;
+      mainErrors += known.filter((call) => call.ok === false).length;
+    }
+  }
   const agents = sessions.flatMap((session) => session.subagents);
   const agentCalls = sum(agents.map((agent) => agent.toolCalls));
   const agentErrors = sum(agents.map((agent) => agent.toolErrors));
@@ -126,6 +141,17 @@ export function windowStats(entries, prInfo) {
   const compactions = sum(sessions.map((session) => session.compactions));
   const subagentCost = sum(agents.map((agent) => agent.costUSD));
   const estimatedTotal = sum(sessions.map((session) => session.estimatedCostUSD));
+  const hostMap = new Map();
+  for (const entry of entries) {
+    const host = entry.session.host ?? "local";
+    const row = hostMap.get(host) ?? { sessions: 0, costUSD: 0, prompts: 0, tokens: 0 };
+    row.sessions += 1;
+    row.costUSD += entry.session.costUSD;
+    row.prompts += promptCountOf(entry);
+    row.tokens += tokens(entry.session.usage) + sum(entry.session.subagents.map((agent) => tokens(agent.usage)));
+    hostMap.set(host, row);
+  }
+  const hosts = Object.fromEntries([...hostMap.entries()].sort(([a], [b]) => a.localeCompare(b)));
   return {
     sessions: sessions.length,
     prompts: { total: totalPrompts, meanPerSession: ratio(totalPrompts, sessions.length), medianPerSession: quantile(promptCounts, 0.5) },
@@ -148,13 +174,13 @@ export function windowStats(entries, prInfo) {
     corrections: { heuristic: true, followUps, corrections, rate: ratio(corrections, followUps) },
     interrupts: { total: interrupts, perSession: ratio(interrupts, sessions.length) },
     toolErrors: {
-      main: { known: known.length, errors: mainErrors, rate: ratio(mainErrors, known.length) },
+      main: { known: mainKnown, errors: mainErrors, rate: ratio(mainErrors, mainKnown) },
       subagents: { calls: agentCalls, errors: agentErrors, rate: ratio(agentErrors, agentCalls) },
     },
     apiErrors,
     compactions: { total: compactions, perSession: ratio(compactions, sessions.length) },
     subagents: { runs: agents.length, costUSD: subagentCost, share: ratio(subagentCost, estimatedTotal) },
-    // Sessions, cost and tokens (subagents included) per harness: Claude Code or Codex.
+    // Sessions, cost and tokens (subagents included) per harness: Claude Code, Codex or Antigravity.
     harness: Object.fromEntries(Object.keys(HARNESSES).map((harness) => {
       const of = sessions.filter((session) => session.harness === harness);
       return [harness, {
@@ -165,6 +191,7 @@ export function windowStats(entries, prInfo) {
         subagentRuns: sum(of.map((session) => session.subagents.length)),
       }];
     })),
+    hosts,
     // Sessions a person ran vs threads an orchestrating agent launched with a brief.
     origin: Object.fromEntries(["person", "agent"].map((origin) => {
       const of = sessions.filter((session) => (session.origin ?? "person") === origin);

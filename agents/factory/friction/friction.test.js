@@ -2,12 +2,13 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { antigravityTurns } from "../lib/antigravity.js";
+import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns } from "../lib/antigravity.js";
 import { rolloutThreads } from "../lib/codex.js";
 import { readJson, readJsonl } from "../lib/state.js";
 import { Rollout, writeRollouts } from "../lib/testing/codex.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
-import { AGENT, checkFindings, feedbackText, filedItems, judgeSchema, judgeSystem, LABEL, liveItems, matchItems, plist, run, unresolvedItems } from "./cli.js";
+import { locate } from "../scoring/review-scope.js";
+import { checkFindings, completedTurns, DEFAULT_CLI, feedbackText, filedItems, frictionAgent, judgeSchema, judgeSystem, LABEL, liveItems, matchItems, plist, run, unresolvedItems } from "./cli.js";
 import { claudeTurns, codexTurns, digest, filedFeedback, resolvedFeedback, signals } from "./turns.js";
 
 const FAKE_CLAUDE = join(import.meta.dir, "..", "lib", "testing", "fake-claude.js");
@@ -43,7 +44,7 @@ beforeEach(() => {
 import { appendFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args.includes("--help")) {
-  console.log("Usage: board feedback [OPTIONS] <TEXT>\\n      --agent <AGENT>\\n" + (process.env.FAKE_BOARD_OLD ? "" : "      --about <ABOUT>\\n      --source <SOURCE>\\n      --signature <SIGNATURE>\\n") + "      --json");
+  console.log("Usage: board feedback [OPTIONS] <TEXT>\\n      --agent <AGENT>\\n" + (process.env.FAKE_BOARD_NO_REGISTER ? "" : "      --register\\n") + (process.env.FAKE_BOARD_OLD ? "" : "      --about <ABOUT>\\n      --source <SOURCE>\\n      --signature <SIGNATURE>\\n") + "      --json");
   process.exit(0);
 }
 appendFileSync(process.env.FAKE_BOARD_LOG, JSON.stringify(args) + "\\n");
@@ -94,9 +95,10 @@ console.log(JSON.stringify({ task: { id: "board-feedback-" + count, board: "boar
   const launchctl = script(join(scratch, "launchctl"), "#!/bin/sh\nexit 1\n");
   setEnv({
     CLAUDE_FACTORY_STATE: join(scratch, "state"), CLAUDE_FACTORY_BIN: FAKE_CLAUDE, CLAUDE_FACTORY_BOARD: board,
+    CLAUDE_FACTORY_HOST: "test-host", CLAUDE_FACTORY_SNAPSHOT_SYNC: "off",
     CLAUDE_FACTORY_LAUNCH_AGENTS: join(scratch, "LaunchAgents"), CLAUDE_FACTORY_LAUNCHCTL: launchctl,
     FAKE_CLAUDE_LOG: join(scratch, "claude.jsonl"), FAKE_BOARD_LOG: join(scratch, "board.jsonl"), FAKE_CLAUDE_MODE: "structured",
-    FAKE_CLAUDE_COST: "0.01", FAKE_BOARD_FAIL: undefined, FAKE_BOARD_OLD: undefined, FAKE_BOARD_TASKS: undefined, FAKE_BOARD_TASKS_FILE: undefined, FAKE_BOARD_LS_FAIL: undefined, FAKE_BOARD_NO_LIVE: undefined, FAKE_BOARD_IGNORE_OPEN: undefined,
+    FAKE_CLAUDE_COST: "0.01", FAKE_BOARD_FAIL: undefined, FAKE_BOARD_OLD: undefined, FAKE_BOARD_NO_REGISTER: undefined, FAKE_BOARD_TASKS: undefined, FAKE_BOARD_TASKS_FILE: undefined, FAKE_BOARD_LS_FAIL: undefined, FAKE_BOARD_NO_LIVE: undefined, FAKE_BOARD_IGNORE_OPEN: undefined,
     FAKE_CLAUDE_OUTPUT: JSON.stringify({ findings: [{ about: "board", activity: "build", title: "Claims are refused for a task the agent owns", detail: "The agent retried the claim twice.", error: "claim refused: owned by\nanother agent" }] }),
   });
   spyOn(console, "log").mockImplementation(() => {});
@@ -534,11 +536,11 @@ describe("friction run", () => {
     expect(judged.some((call) => call.stdin.includes("Claim it"))).toBe(false);
     const filed = feedbackCalls();
     expect(filed).toHaveLength(2);
-    // As the capture agent, without a signature, so the board merges the same friction
-    // across turns by setup and title.
+    // As the host-qualified capture agent (with --register), without a signature, so the
+    // board merges the same friction across turns by setup and title.
     const claude = filed.find((args) => args.at(-1).includes(roots.person.sessionId));
-    expect(claude.slice(0, -1)).toEqual(["--agent", AGENT, "feedback", "--source", "capture", "--about", "board", "--activity", "build", "--json", "--"]);
-    expect(claude.at(-1)).toBe(`Claims are refused for a task the agent owns\n\nThe agent retried the claim twice.\n\nError: claim refused: owned by another agent\n\nCaptured from Claude Code session ${roots.person.sessionId}, turn 1 in ${PROJECT}.`);
+    expect(claude.slice(0, -1)).toEqual(["--agent", frictionAgent(), "--register", "feedback", "--source", "capture", "--about", "board", "--activity", "build", "--json", "--"]);
+    expect(claude.at(-1)).toBe(`Claims are refused for a task the agent owns\n\nThe agent retried the claim twice.\n\nError: claim refused: owned by another agent\n\nCaptured from Claude Code session ${roots.person.sessionId}, turn 1 on test-host in ${PROJECT}.`);
     expect(filed.some((args) => args.includes("--signature"))).toBe(false);
     const filedRecords = records().filter((record) => record.kind === "filed");
     expect(filedRecords.map((record) => record.filing).sort()).toEqual([`capture:${roots.codex.id}:1:1`, `capture:${roots.person.sessionId}:1:1`].sort());
@@ -589,7 +591,7 @@ describe("friction run", () => {
   test("the real board needs an agent: without --agent the filing would fail", async () => {
     const roots = fixture();
     expect(await run(["run"], context(roots))).toBe(0);
-    for (const args of feedbackCalls()) expect(args.slice(0, 2)).toEqual(["--agent", AGENT]);
+    for (const args of feedbackCalls()) expect(args.slice(0, 3)).toEqual(["--agent", frictionAgent(), "--register"]);
   }, FRICTION_TIMEOUT);
 
   test("a turn that has not ended holds the cursor and is judged once it ends", async () => {
@@ -750,7 +752,7 @@ describe("friction run", () => {
     expect(judged[0].stdin).toContain('[Tool 1 run_command FAILED] {"CommandLine":"board claim x-1"}');
     const filed = feedbackCalls();
     expect(filed).toHaveLength(1);
-    expect(filed[0].at(-1)).toContain("Captured from Antigravity session agy-friction, turn 1.");
+    expect(filed[0].at(-1)).toContain("Captured from Antigravity session agy-friction, turn 1 on test-host.");
     expect(console.log.mock.calls.flat().join("\n")).toContain("skipped 0 automation sessions, 1 turns that filed feedback, 0 triage turns");
     const cursor = readJson(join(scratch, "state", "friction-state.json")).cursor;
     expect(Date.parse(cursor)).toBeLessThan(Date.parse("2026-11-01T10:03:06Z"));
@@ -902,7 +904,7 @@ describe("matching known items", () => {
     expect(log("board.jsonl").filter((args) => args[0] === "ls")).toEqual([["ls", "--live", "--board", "board-feedback", "--json", "--limit", "1000"]]);
     const filed = feedbackCalls();
     expect(filed).toHaveLength(2);
-    for (const args of filed) expect(args.slice(0, -2)).toEqual(["--agent", AGENT, "feedback", "--source", "capture", "--about", "board", "--activity", "build", "--signature", "board:item board-feedback-40", "--json"]);
+    for (const args of filed) expect(args.slice(0, -2)).toEqual(["--agent", frictionAgent(), "--register", "feedback", "--source", "capture", "--about", "board", "--activity", "build", "--signature", "board:item board-feedback-40", "--json"]);
     expect(records().filter((record) => record.kind === "filed").map((record) => record.match)).toEqual(["board-feedback-40", "board-feedback-40"]);
 
     // A match about another setup files under the matched item's canonical about and signature.
@@ -911,7 +913,7 @@ describe("matching known items", () => {
     expect(await run(["run"], context(roots))).toBe(0);
     const crossFiled = feedbackCalls();
     expect(crossFiled).toHaveLength(2);
-    for (const args of crossFiled) expect(args.slice(0, -2)).toEqual(["--agent", AGENT, "feedback", "--source", "capture", "--about", "hooks", "--activity", "build", "--signature", "hooks:item board-feedback-41", "--json"]);
+    for (const args of crossFiled) expect(args.slice(0, -2)).toEqual(["--agent", frictionAgent(), "--register", "feedback", "--source", "capture", "--about", "hooks", "--activity", "build", "--signature", "hooks:item board-feedback-41", "--json"]);
     expect(records().filter((record) => record.kind === "filed").map((record) => [record.about, record.match])).toEqual([["hooks", "board-feedback-41"], ["hooks", "board-feedback-41"]]);
 
     // An id the judge was not given still files a new item without a signature.
@@ -938,7 +940,7 @@ describe("matching known items", () => {
     });
     answer("board-feedback-511", "other");
     expect(await run(["run"], context(roots))).toBe(0);
-    for (const args of feedbackCalls()) expect(args.slice(0, -2)).toEqual(["--agent", AGENT, "feedback", "--source", "capture", "--about", "t3", "--activity", "build", "--signature", "t3:live-700", "--json"]);
+    for (const args of feedbackCalls()) expect(args.slice(0, -2)).toEqual(["--agent", frictionAgent(), "--register", "feedback", "--source", "capture", "--about", "t3", "--activity", "build", "--signature", "t3:live-700", "--json"]);
     expect(records().filter((r) => r.kind === "filed" && r.key !== "claude:earlier:1").map((r) => [r.about, r.match])).toEqual([["t3", "board-feedback-700"], ["t3", "board-feedback-700"]]);
 
     // Case 2: Pending finding matching a live duplicate alias (`hooks`) targeting live
@@ -960,7 +962,7 @@ describe("matching known items", () => {
     answer("board-feedback-192", "hooks");
     expect(await run(["run"], context(roots))).toBe(0);
     expect(feedbackCalls()).toHaveLength(3);
-    for (const args of feedbackCalls()) expect(args.slice(0, -2)).toEqual(["--agent", AGENT, "feedback", "--source", "capture", "--about", "board", "--activity", "build", "--signature", "board:live-192", "--json"]);
+    for (const args of feedbackCalls()) expect(args.slice(0, -2)).toEqual(["--agent", frictionAgent(), "--register", "feedback", "--source", "capture", "--about", "board", "--activity", "build", "--signature", "board:live-192", "--json"]);
 
     // Case 3: Cross-about match to an item fixed after the turn ended is still skipped.
     reset();
@@ -1042,7 +1044,7 @@ describe("matching known items", () => {
     expect(call.system).not.toContain("board-feedback-53");
     const filed = feedbackCalls();
     expect(filed).toHaveLength(2);
-    for (const args of filed) expect(args.slice(0, -2)).toEqual(["--agent", AGENT, "feedback", "--source", "capture", "--about", "board", "--activity", "build", "--signature", "board:item board-feedback-50", "--json"]);
+    for (const args of filed) expect(args.slice(0, -2)).toEqual(["--agent", frictionAgent(), "--register", "feedback", "--source", "capture", "--about", "board", "--activity", "build", "--signature", "board:item board-feedback-50", "--json"]);
     expect(records().filter((record) => record.kind === "filed").map((record) => record.match)).toEqual(["board-feedback-50", "board-feedback-50"]);
   }, FRICTION_TIMEOUT);
 
@@ -1435,23 +1437,104 @@ describe("judge answer", () => {
 });
 
 describe("LaunchAgent", () => {
-  test("the plist runs friction run every hour", () => {
+  test("the plist runs friction run every hour and defaults cli without ~/.claude", () => {
+    const defaultText = plist({ bun: "/b/bun", path: "/x:/y", home: "/h", logs: "/logs" });
+    expect(DEFAULT_CLI).toEndWith("/agents/factory/cli.js");
+    expect(DEFAULT_CLI).not.toContain("/.claude/");
+    expect(defaultText).toContain(`<string>${DEFAULT_CLI}</string>`);
+    expect(defaultText).not.toContain("/.claude/");
+
     const text = plist({ bun: "/b/bun", cli: "/c/cli.js", path: "/x:/y", home: "/h", logs: "/logs" });
     expect(text).toContain(`<string>${LABEL}</string>`);
     for (const value of ["/b/bun", "/c/cli.js", "friction", "run", "/x:/y", "/logs/friction-launchd.log"]) expect(text).toContain(`<string>${value}</string>`);
     expect(text).toMatch(/<key>StartInterval<\/key>\s*<integer>3600<\/integer>/);
   });
 
+  test("scans both T3 and ACP Antigravity brain roots without duplicates, uses host-qualified identities, and maps $BOARD_HOME/worktrees", async () => {
+    const fakeHome = join(scratch, "pro-home");
+    const t3Brain = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain");
+    const acpBrain = join(fakeHome, ".gemini", "antigravity-cli", "brain");
+    writeAntigravity(t3Brain, "shared-conv", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:00:00Z", content: "<user_request>Shared turn</user_request>" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:00:05Z", content: "Done." },
+    ]);
+    writeAntigravity(acpBrain, "shared-conv", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:00:00Z", content: "<user_request>Shared turn</user_request>" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:00:05Z", content: "Done." },
+    ]);
+    writeAntigravity(acpBrain, "acp-only", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:05:00Z", content: "<user_request>ACP worker turn</user_request>" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:05:01Z", tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("board claim x-1") } }, { name: "run_command", args: { CommandLine: JSON.stringify("board claim x-1") } }] },
+      { type: "GENERIC", created_at: "2026-11-01T10:05:02Z", status: "DONE", content: "Command exited with code 1.\nerror: connection refused" },
+      { type: "GENERIC", created_at: "2026-11-01T10:05:03Z", status: "DONE", content: "Command exited with code 1.\nerror: connection refused" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:05:05Z", content: "I had to work around the board outage." },
+    ]);
+
+    const roots = antigravityBrainRoots({ HOME: fakeHome });
+    expect(roots).toEqual([t3Brain, acpBrain]);
+    expect(antigravityTranscriptFiles(roots).map((f) => f.id).sort()).toEqual(["acp-only", "shared-conv"]);
+
+    const found = completedTurns({ from: Date.parse("2026-11-01T09:00:00Z"), to: NOW, claudeRoot: join(scratch, "none-c"), codexRoot: join(scratch, "none-x"), antigravityRoots: roots });
+    expect(found.turns.map((t) => t.sessionId).sort()).toEqual(["acp-only", "shared-conv"]);
+
+    setEnv({ CLAUDE_FACTORY_HOST: "workstation-pro" });
+    expect(frictionAgent()).toBe("antigravity:factory-friction-workstation-pro");
+    expect(await run(["run"], { now: NOW, claudeRoot: join(scratch, "none-c"), codexRoot: join(scratch, "none-x"), antigravityRoots: roots })).toBe(0);
+    const filed = feedbackCalls();
+    expect(filed).toHaveLength(1);
+    expect(filed[0].slice(0, 3)).toEqual(["--agent", "antigravity:factory-friction-workstation-pro", "--register"]);
+    expect(filed[0].at(-1)).toContain("on workstation-pro.");
+    expect(readJson(join(scratch, "state", "friction-state.json")).host).toBe("workstation-pro");
+
+    // $BOARD_HOME/worktrees/ maps cleanly alongside T3 worktrees.
+    const checkouts = [{ repo: "github.com/syz51/dotfiles", root: "/Users/roy/.config" }];
+    expect(locate("/tmp/bh/worktrees/github.com-syz51-dotfiles/run-1/agents/factory/cli.js", checkouts, { BOARD_HOME: "/tmp/bh" })).toEqual({
+      repo: "github.com/syz51/dotfiles",
+      root: "/Users/roy/.config",
+      path: "agents/factory/cli.js",
+    });
+  }, FRICTION_TIMEOUT);
+
+  test("refreshes the host snapshot periodically when enabled and ignores non-fatal sync failures", async () => {
+    const roots = fixture();
+    const snapLog = join(scratch, "snap.log");
+    const fakeCli = script(join(scratch, "fake-weekly-cli.js"), `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(snapLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.env.FAKE_SNAP_FAIL) { console.error("sai offline"); process.exit(1); }
+`);
+    setEnv({ CLAUDE_FACTORY_SNAPSHOT_SYNC: "1", CLAUDE_FACTORY_STORAGECTL: "/bin/true", CLAUDE_FACTORY_WEEKLY_CLI: fakeCli });
+    expect(await run(["run"], context(roots))).toBe(0);
+    expect(readJsonl(snapLog)).toEqual([["weekly", "snapshot", "--score-sample", "0"]]);
+    expect(readJson(join(scratch, "state", "friction-state.json")).lastSnapshotAt).toBe(new Date(NOW).toISOString());
+
+    // Within 6 hours it does not snapshot again.
+    expect(await run(["run"], context(roots, NOW + 3_600_000))).toBe(0);
+    expect(readJsonl(snapLog)).toHaveLength(1);
+
+    // After 6 hours a failed snapshot warns without failing friction run.
+    setEnv({ FAKE_SNAP_FAIL: "1" });
+    expect(await run(["run"], context(roots, NOW + 7 * 3_600_000))).toBe(0);
+    expect(readJsonl(snapLog)).toHaveLength(2);
+    expect(console.error.mock.calls.flat().join("\n")).toContain("Snapshot sync warning (non-fatal): sai offline");
+  }, FRICTION_TIMEOUT);
+
   test("install loads it, status reports it, uninstall removes it", async () => {
     const agents = join(scratch, "agents");
     const launchctl = script(join(scratch, "launchctl"), `#!/bin/sh\necho "$@" >> "${join(scratch, "launchctl.log")}"\n[ "$1" = bootout ] && exit 3\nexit 0\n`);
     const tools = join(scratch, "tools");
+    const brewBin = join(scratch, "brew-bin");
     mkdirSync(tools);
+    mkdirSync(brewBin);
     script(join(tools, "agy-run"), "#!/bin/sh\n");
-    setEnv({ CLAUDE_FACTORY_LAUNCH_AGENTS: agents, CLAUDE_FACTORY_LAUNCHCTL: launchctl, PATH: `${tools}:/usr/bin:/bin` });
+    script(join(tools, "storagectl"), "#!/bin/sh\n");
+    script(join(brewBin, "rclone"), "#!/bin/sh\n");
+    setEnv({ CLAUDE_FACTORY_LAUNCH_AGENTS: agents, CLAUDE_FACTORY_LAUNCHCTL: launchctl, PATH: `${tools}:${brewBin}:/usr/bin:/bin` });
     expect(await run(["install"])).toBe(0);
     const file = join(agents, `${LABEL}.plist`);
-    expect(readFileSync(file, "utf8")).toContain(`<string>${tools}:`);
+    const installedPlist = readFileSync(file, "utf8");
+    expect(installedPlist).toContain(`<string>${tools}:`);
+    expect(installedPlist).toContain(brewBin);
     expect(await run(["status"])).toBe(0);
     expect(console.log.mock.calls.flat().join("\n")).toContain(`LaunchAgent: ${file}; loaded`);
     expect(readFileSync(join(scratch, "launchctl.log"), "utf8")).toMatch(new RegExp(`bootout gui/\\d+/${LABEL}\\nbootstrap gui/\\d+ .*\\nprint gui/\\d+/${LABEL}`));
