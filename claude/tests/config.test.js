@@ -726,7 +726,7 @@ describe("settings", () => {
     ["codex/hooks.json", "$HOME/.config/claude/hooks", "guard-runtimes.js"],
   ])("%s registers the guard in %s/%s for Bash PreToolUse", (path, dir, script) => {
     const guard = JSON.parse(read(path)).hooks.PreToolUse.filter((group) =>
-      new RegExp(group.matcher).test("Bash")
+      (group.matcher == null || group.matcher === "*" || new RegExp(group.matcher).test("Bash"))
       && group.hooks.some((hook) => hook.type === "command"
         && hook.command === `"$HOME/.bun/bin/bun" "${dir}/${script}"`));
     expect(guard).toHaveLength(1);
@@ -932,14 +932,10 @@ describe("work board", () => {
     Stop: "stop", SessionEnd: "session-end",
   };
 
-  // The threads an agent starts through T3: board refuses one past the device's run limit.
-  // Its timeout covers T3 listing the device's threads (agent-board hook/launch.rs).
-  const LAUNCH = "mcp__.*__(delegate_task|t3_thread_launch|create_threads)";
-
   // A second entry for an event and matcher runs board twice: each session then gets the
   // board state twice in its first prompt, and every reminder twice (agent-board-524).
   test.each([
-    ["claude/settings.json", "claude", "$HOME/.claude/hooks", [...Object.entries(CLAUDE_EVENTS), ["PreToolUse", "pre-tool-use"]]],
+    ["claude/settings.json", "claude", "$HOME/.claude/hooks", Object.entries(CLAUDE_EVENTS)],
     ["codex/hooks.json", "codex", "$HOME/.config/claude/hooks", Object.entries(CODEX_EVENTS)],
   ])("%s runs exactly one board hook per event and matcher, through the tracked script", (path, runtime, dir, events) => {
     const found = boardHooks(JSON.parse(read(path)).hooks);
@@ -947,10 +943,10 @@ describe("work board", () => {
     expect(pairs(found.map(({ event, match }) => [event, match?.[1]]))).toEqual(pairs(events));
     const keys = found.map(({ event, matcher }) => `${event} ${matcher ?? ""}`);
     expect(new Set(keys).size).toBe(keys.length);
-    for (const { matcher, hook, match } of found) {
+    for (const { event, hook, match } of found) {
       expect(match?.[2]).toBe(runtime);
       expect(hook.command).toStartWith(`/bin/sh "${dir}/board-hook.sh" `);
-      expect(hook.timeout).toBeLessThanOrEqual(matcher === LAUNCH ? 10 : 5);
+      expect(hook.timeout).toBeLessThanOrEqual(runtime === "claude" && event === "PreToolUse" ? 10 : 5);
     }
     expect(tracked("claude/hooks/board-hook.sh")).toBe(true);
   });
@@ -973,25 +969,31 @@ describe("work board", () => {
     // No matcher and "*" both match every value.
     const rows = (hooks) => boardHooks(hooks).map(({ event, matcher, hook }) => `${event} ${matcher === "*" ? "" : matcher ?? ""} ${hook.timeout}`).sort();
     expect(rows(JSON.parse(read(path)).hooks)).toEqual(rows(JSON.parse(block).hooks));
+    const checked = spawnSync(BOARD, ["install", runtime, "--check", join(REPO, path)], { encoding: "utf8", timeout: 10_000 });
+    expect(checked.status, checked.stdout || checked.stderr || String(checked.error)).toBe(0);
   });
 
-  // Matchers as `board install` writes them. board marks each shell call's start, so
-  // PostToolUse (or PostToolUseFailure, as a failing command may still change files) can
-  // record the files it changed.
+  // Matchers as `board install` writes them. PreToolUse uses wildcard "*" (agent-board-956)
+  // so board covers Bash file tracking, T3 launch limits, and closing-step refusals on every
+  // tool call; PostToolUseFailure keeps "Bash" for failed shell commands that may still change files.
   test.each([
-    ["claude/settings.json", { PostToolUse: ["*"], SessionStart: ["startup|resume|clear|compact"], PreToolUse: ["Bash", LAUNCH], PostToolUseFailure: ["Bash"] }],
-    ["codex/hooks.json", { SessionStart: ["startup|resume|clear|compact|fork"], PreToolUse: ["Bash"] }],
+    ["claude/settings.json", { PostToolUse: ["*"], SessionStart: ["startup|resume|clear|compact"], PreToolUse: ["*"], PostToolUseFailure: ["Bash"] }],
+    ["codex/hooks.json", { SessionStart: ["startup|resume|clear|compact|fork"], PreToolUse: ["*"] }],
   ])("%s gives the board hooks the matchers board install writes", (path, matchers) => {
     const found = boardHooks(JSON.parse(read(path)).hooks);
     // Every entry of the event, in order: a second copy under another spelling of a matcher
-    // (`^Bash$`) would run board twice, and a changed launch matcher would end the launch limit.
+    // (`^Bash$` or a separate launch matcher) would run board twice.
     for (const [event, expected] of Object.entries(matchers)) expect(found.filter((entry) => entry.event === event).map((entry) => entry.matcher), event).toEqual(expected);
   });
 
-  test("claude/settings.json gives the launch-limit hook the timeout board install writes", () => {
-    const launch = boardHooks(JSON.parse(read("claude/settings.json")).hooks).filter((entry) => entry.matcher === LAUNCH);
-    expect(launch.map((entry) => [entry.event, entry.hook.timeout])).toEqual([["PreToolUse", 10]]);
-    for (const tool of ["mcp__t3-code__delegate_task", "mcp__t3-code__t3_thread_launch", "mcp__t3-code__create_threads"]) expect(new RegExp(LAUNCH).test(tool), tool).toBe(true);
+  // Claude's PreToolUse timeout covers T3 listing the device's threads (agent-board hook/launch.rs);
+  // Codex keeps the 5-second timeout.
+  test.each([
+    ["claude/settings.json", 10],
+    ["codex/hooks.json", 5],
+  ])("%s gives the wildcard PreToolUse hook the timeout board install writes", (path, timeout) => {
+    const pre = boardHooks(JSON.parse(read(path)).hooks).filter((entry) => entry.event === "PreToolUse");
+    expect(pre.map((entry) => [entry.matcher, entry.hook.timeout])).toEqual([["*", timeout]]);
   });
 
   function withHome(body) {

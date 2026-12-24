@@ -38,17 +38,7 @@
         ]
       },
       {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/bin/sh \"$HOME/.claude/hooks/board-hook.sh\" pre-tool-use claude",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "mcp__.*__(delegate_task|t3_thread_launch|create_threads)",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
