@@ -1,10 +1,19 @@
 # Gemini Notebook MCP (`gemini-notebook`) Runbook
 
-`gemini/mcp_config.json` connects Antigravity to Google's official remote Gemini Notebook MCP server (`https://notebook.googleapis.com/mcp`) using `"authProviderType": "google_credentials"` (Google Application Default Credentials, ADC).
+> **Status (2026-12-24): Disabled by default.** `gemini-notebook` was removed from `gemini/mcp_config.json` (and the `com.syz51.gnotebook-monitor` LaunchAgent unloaded) because NotebookLM is currently unused and leaving the MCP server registered injects 10 tools into every Antigravity session. To re-enable it, add the following entry back under `mcpServers` in `gemini/mcp_config.json`:
+>
+> ```json
+> "gemini-notebook": {
+>   "serverUrl": "https://notebook.googleapis.com/mcp",
+>   "authProviderType": "google_credentials"
+> }
+> ```
+
+When enabled, `gemini/mcp_config.json` connects Antigravity to Google's official remote Gemini Notebook MCP server (`https://notebook.googleapis.com/mcp`) using `"authProviderType": "google_credentials"` (Google Application Default Credentials, ADC).
 
 - **No secrets or project IDs live in dotfiles.** Antigravity reads the refresh token and `quota_project_id` directly from local gitignored `~/.config/gcloud/application_default_credentials.json`.
 - **Supported accounts:** Personal Google Accounts only during Public Preview (Google Workspace accounts return `403 WORKSPACE_ACCOUNT_NOT_SUPPORTED`). The account must have signed in to `https://notebook.google.com` at least once.
-- **Available MCP tools:** `create_notebook`, `get_notebook`, `list_notebooks`, `update_notebook`, `create_source`, `get_source`, `list_sources`.
+- **Available MCP tools:** `ask_notebook`, `create_notebook`, `create_source`, `get_notebook`, `get_source`, `list_notebooks`, `list_sources`, `read_source_content`, `update_notebook`, `upload_source`.
 
 ## 1. Check whether ADC is valid
 

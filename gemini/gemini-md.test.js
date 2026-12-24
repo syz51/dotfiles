@@ -216,17 +216,13 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(storageDoc).toContain("Feedback `about` `agent-desktop`");
   });
 
-  test("configures official gemini-notebook remote MCP with ADC and no hardcoded headers", () => {
+  test("keeps unused gemini-notebook MCP disabled while retaining dormant gnotebook CLI and runbook", () => {
     const storageDoc = docs["gemini/docs/storage-remote-desktop.md"];
-    expect(mcpConfig.mcpServers["gemini-notebook"]).toEqual({
-      serverUrl: "https://notebook.googleapis.com/mcp",
-      authProviderType: "google_credentials",
-    });
-    expect(geminiMd).toContain("`gemini-notebook` MCP");
-    expect(storageDoc).toContain("`gemini-notebook` MCP server");
-    expect(storageDoc).toContain("~/.local/bin/gnotebook");
-    expect(storageDoc).toContain("~/.local/bin/gnotebook-monitor");
-    expect(storageDoc).toContain("~/.config/gemini/docs/gemini-notebook-mcp.md");
+    expect(mcpConfig.mcpServers["gemini-notebook"]).toBeUndefined();
+    expect(geminiMd).not.toContain("gemini-notebook");
+    expect(geminiMd).not.toContain("gnotebook");
+    expect(storageDoc).not.toContain("## Gemini Notebook MCP");
+    expect(existsSync(join(REPO, "gemini/docs/gemini-notebook-mcp.md"))).toBe(true);
     expect(existsSync(join(REPO, "gemini/bin/gnotebook"))).toBe(true);
     expect(existsSync(join(REPO, "gemini/bin/gnotebook-monitor"))).toBe(true);
   });
