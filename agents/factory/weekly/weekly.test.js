@@ -377,6 +377,21 @@ process.exit(1);
     setEnv({ CLAUDE_CONFIG_DIR: join(scratch, "empty-c"), CODEX_HOME: join(scratch, "empty-x"), AGY_BRAIN_ROOT: join(scratch, "empty-a") });
     expect(await run(["snapshot", "--no-score"])).toBe(0);
     expect(readJsonl(storagectlLog).at(-1)).toEqual(["put", join(scratch, "state", "snapshots", "host-air.json"), "sai:factory/snapshots/host-air.json"]);
+
+    // Pruning stale cache files when a retired remote host disappears from storagectl ls,
+    // plus respecting explicit `env` overrides in syncRemoteSnapshots.
+    const customState = join(scratch, "custom-state");
+    const customRemote = remoteSnapshotsDir(customState);
+    mkdirSync(customRemote, { recursive: true });
+    writeJsonAtomic(join(customRemote, "retired-host.json"), { ...proSnap, host: "retired-host" });
+    rmSync(join(pool, "host-pro.json"));
+    const { syncRemoteSnapshots } = await import("../lib/snapshots.js");
+    const pruned = await syncRemoteSnapshots({
+      env: { ...process.env, CLAUDE_FACTORY_STATE: customState, CLAUDE_FACTORY_HOST: "host-air", CLAUDE_FACTORY_STORAGECTL: fakeStoragectl },
+    });
+    expect(pruned.ok).toBe(true);
+    expect(pruned.hosts).toEqual([]);
+    expect(existsSync(join(customRemote, "retired-host.json"))).toBe(false);
   }, 30_000);
 
   test("install writes and loads the plist; uninstall unloads and removes it", async () => {

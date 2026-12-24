@@ -315,8 +315,10 @@ export function parseStoragectlList(stdout) {
   return [...new Set(files)].sort();
 }
 
-export async function uploadSnapshot(file, { host = hostId(), dest = snapshotDest(), env = process.env } = {}) {
-  const target = `${dest}/${host}.json`;
+export async function uploadSnapshot(file, { host, dest, env = process.env } = {}) {
+  const resolvedHost = host ?? hostId(env);
+  const resolvedDest = (dest ?? snapshotDest(env)).replace(/\/+$/, "");
+  const target = `${resolvedDest}/${resolvedHost}.json`;
   const result = await runProcess([storagectlBin(env), "put", file, target], { env: childEnv(env), timeout: 60_000 });
   if (result.code !== 0) {
     const detail = result.stderr.trim() || result.stdout.trim() || "no output";
@@ -326,55 +328,75 @@ export async function uploadSnapshot(file, { host = hostId(), dest = snapshotDes
 }
 
 export async function publishHostSnapshot({
-  host = hostId(),
-  dest = snapshotDest(),
+  host,
+  dest,
   days = 14,
   scoreDays = 30,
   now = Date.now(),
   upload = true,
   out,
+  scoresPath,
   env = process.env,
   ...buildOptions
 } = {}) {
-  const snapshot = await buildHostSnapshot({ host, days, scoreDays, now, ...buildOptions });
-  const file = out ?? localSnapshotFile(host);
+  const resolvedState = stateDir(env);
+  const resolvedHost = host ?? hostId(env);
+  const resolvedDest = (dest ?? snapshotDest(env)).replace(/\/+$/, "");
+  const resolvedScoresPath = scoresPath ?? join(resolvedState, "scores.jsonl");
+  const snapshot = await buildHostSnapshot({ host: resolvedHost, days, scoreDays, now, scoresPath: resolvedScoresPath, ...buildOptions });
+  const file = out ?? localSnapshotFile(resolvedHost, resolvedState);
   writeJsonAtomic(file, snapshot);
   let target = null;
-  if (upload) target = await uploadSnapshot(file, { host, dest, env });
+  if (upload) target = await uploadSnapshot(file, { host: resolvedHost, dest: resolvedDest, env });
   return { file, target, snapshot };
 }
 
 export async function syncRemoteSnapshots({
-  dest = snapshotDest(),
-  localHost = hostId(),
-  remoteDir = remoteSnapshotsDir(),
-  scoresPath = join(stateDir(), "scores.jsonl"),
+  dest,
+  localHost,
+  remoteDir,
+  scoresPath,
   env = process.env,
 } = {}) {
+  const resolvedState = stateDir(env);
+  const resolvedDest = (dest ?? snapshotDest(env)).replace(/\/+$/, "");
+  const resolvedHost = localHost ?? hostId(env);
+  const resolvedRemoteDir = remoteDir ?? remoteSnapshotsDir(resolvedState);
+  const resolvedScoresPath = scoresPath ?? join(resolvedState, "scores.jsonl");
   const errors = [];
   const downloaded = [];
   let listing;
   try {
-    listing = await runProcess([storagectlBin(env), "ls", dest], { env: childEnv(env), timeout: 30_000 });
+    listing = await runProcess([storagectlBin(env), "ls", resolvedDest], { env: childEnv(env), timeout: 30_000 });
   } catch (error) {
-    errors.push(`storagectl ls ${dest}: ${error.message}`);
-    const cached = loadRemoteSnapshots(remoteDir, { localHost });
-    const merged = mergeRemoteScores(cached, { localHost, scoresPath });
-    return { ok: false, dest, downloaded, hosts: cached.map((s) => s.host), scoresAdded: merged.added, scoresSkipped: merged.skipped, errors };
+    errors.push(`storagectl ls ${resolvedDest}: ${error.message}`);
+    const cached = loadRemoteSnapshots(resolvedRemoteDir, { localHost: resolvedHost });
+    const merged = mergeRemoteScores(cached, { localHost: resolvedHost, scoresPath: resolvedScoresPath });
+    return { ok: false, dest: resolvedDest, downloaded, hosts: cached.map((s) => s.host), scoresAdded: merged.added, scoresSkipped: merged.skipped, errors };
   }
   let files = [];
+  let listingAuthoritative = false;
   if (listing.code === 0) {
     files = parseStoragectlList(listing.stdout);
+    listingAuthoritative = true;
   } else {
     const detail = listing.stderr.trim() || listing.stdout.trim() || "no output";
-    if (!MISSING_REMOTE_DIR.test(detail)) errors.push(`storagectl ls ${dest} exited ${listing.code}: ${detail}`);
+    if (MISSING_REMOTE_DIR.test(detail)) listingAuthoritative = true;
+    else errors.push(`storagectl ls ${resolvedDest} exited ${listing.code}: ${detail}`);
   }
 
-  mkdirSync(remoteDir, { recursive: true });
-  for (const name of files) {
-    if (name === `${localHost}.json`) continue;
-    const remotePath = `${dest}/${name}`;
-    const target = join(remoteDir, name);
+  mkdirSync(resolvedRemoteDir, { recursive: true });
+  const expectedFiles = new Set(files.filter((name) => name !== `${resolvedHost}.json`));
+  if (listingAuthoritative) {
+    for (const entry of readdirSync(resolvedRemoteDir, { withFileTypes: true })) {
+      if (entry.isFile() && SAFE_SNAPSHOT_FILE.test(entry.name) && !expectedFiles.has(entry.name)) {
+        rmSync(join(resolvedRemoteDir, entry.name), { force: true });
+      }
+    }
+  }
+  for (const name of expectedFiles) {
+    const remotePath = `${resolvedDest}/${name}`;
+    const target = join(resolvedRemoteDir, name);
     const tmp = `${target}.${process.pid}.tmp`;
     try {
       const got = await runProcess([storagectlBin(env), "get", remotePath, tmp], { env: childEnv(env), timeout: 60_000 });
@@ -398,11 +420,11 @@ export async function syncRemoteSnapshots({
     }
   }
 
-  const snapshots = loadRemoteSnapshots(remoteDir, { localHost });
-  const merged = mergeRemoteScores(snapshots, { localHost, scoresPath });
+  const snapshots = loadRemoteSnapshots(resolvedRemoteDir, { localHost: resolvedHost });
+  const merged = mergeRemoteScores(snapshots, { localHost: resolvedHost, scoresPath: resolvedScoresPath });
   return {
     ok: errors.length === 0,
-    dest,
+    dest: resolvedDest,
     downloaded: downloaded.sort(),
     hosts: snapshots.map((s) => s.host).sort(),
     scoresAdded: merged.added,

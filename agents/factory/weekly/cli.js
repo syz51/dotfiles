@@ -251,8 +251,8 @@ export function plist({ bun = process.execPath, cli = DEFAULT_CLI, path = proces
 }
 
 async function install({ print }) {
-  // cargo only tests agent-board proposals; storagectl syncs remote host snapshots.
-  const text = plist({ path: await toolPath({ required: ["agy-run", "git", "gh", "uv"], optional: ["cargo", "storagectl"], purpose: "the weekly run" }) });
+  // cargo only tests agent-board proposals; storagectl + rclone sync remote host snapshots.
+  const text = plist({ path: await toolPath({ required: ["agy-run", "git", "gh", "uv"], optional: ["cargo", "storagectl", "rclone"], purpose: "the weekly run" }) });
   if (print) {
     console.log(text);
     return 0;

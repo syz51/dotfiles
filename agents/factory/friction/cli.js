@@ -700,7 +700,7 @@ export async function run(argv, context) {
     case "run":
       return runFriction(options, context);
     case "install": {
-      const text = plist({ path: await toolPath({ required: ["agy-run"], optional: ["storagectl"], purpose: "friction capture" }) });
+      const text = plist({ path: await toolPath({ required: ["agy-run"], optional: ["storagectl", "rclone"], purpose: "friction capture" }) });
       if (options.print) {
         console.log(text);
         return 0;
