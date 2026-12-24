@@ -10,7 +10,6 @@
 - Validate unknown inputs at their boundary, then pass typed values inward; do not recheck invariants already established.
 - Let errors propagate unless this layer recovers, adds context or translates them. Keep `try`/`catch` narrow; never swallow errors.
 - Never turn on fast mode, the `ultrathink` or `ultracode` effort levels, or an `ultra` code review.
-- The Artifact tool is hidden behind ToolSearch. Load it for your own session with `select:Artifact` only when you must publish, read, open or update an artifact; never turn it on for other sessions.
 
 ## Skills
 
@@ -27,7 +26,7 @@
 - In a T3 thread, before you end the turn that finishes your work, read `~/.claude/reference/t3-settle.md`: filing the session's setup and tool problems or missing tools, the final check, and when to settle the thread.
 - Prefer dedicated tools. Inspect UI with the `headless-browser` skill; use the in-app browser only when I ask for it.
 - A repository's main checkout is shared by every thread that starts in it. Read there freely, but change files, commits or branches only in your own worktree (EnterWorktree, or a T3 worktree thread), unless I asked for that change in that checkout. A `--ff-only` merge or pull to its upstream or a commit I approved may run there, as may a clean switch back to its default branch. A hook enforces this; when it refuses a change I asked for there, run the route its message gives yourself, never hand it back to me.
-- Enter a worktree before you start subagents. In a worktree-isolated session (after EnterWorktree, or in a subagent with worktree isolation), Claude Code refuses each Bash command it cannot verify stays in the worktree, and a hook lists the refused forms when isolation starts; write around them. Pass long text that may mention git, such as a PR body, through MCP tools (such as `task_add`) or a file.
+- Enter a worktree before you start subagents. In a worktree-isolated session (after EnterWorktree, or in a subagent with worktree isolation), Claude Code refuses each Bash command it cannot verify stays in the worktree; write around those forms. Pass long text that may mention git, such as a PR body, through MCP tools (such as `task_add`) or a file.
 - Before continuing a branch another worktree holds, read `~/.claude/reference/held-branch.md`.
 - In replies, cite a file outside the folder the session started in, or any file after EnterWorktree, by absolute or `~/` path: an app such as T3 Code resolves a relative path against that folder. Otherwise a path relative to that folder is fine.
 - Keep responses and instructions concise. State substantial actions first, share material progress, and report results and blockers. Verify uncertain or time-sensitive claims and cite sources.

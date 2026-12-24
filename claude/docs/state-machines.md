@@ -58,8 +58,8 @@ No measure supports a change at these sites.
 | PreToolUse Bash guards | 8 to 13.5 ms each, over a 4.9 ms `bun` start floor | Claude Code starts them together. |
 | `board-hook.sh` | 5.5 to 82 ms | The time is inside the board binary, which is in another repository. |
 | `zsh -i` start | 54 ms | No slow step found. |
-| `freshen-base` | 26.6 ms | Small. |
-| `open-items`, `worktree-rule`, `guard-asks`, `auto-merge` | 7.3, 6.7, 7.1, 8.3 ms | Near the `bun` start floor. |
+| `freshen-base` (retired in dotfiles-1044) | 26.6 ms | Small. |
+| `open-items`, `worktree-rule` (retired in dotfiles-1044), `guard-asks`, `auto-merge` | 7.3, 6.7, 7.1, 8.3 ms | Near the `bun` start floor. |
 | atuin shell hook | 4.6 ms | Small. |
 | config-sync check | `git fetch --quiet origin main` 754 to 801 ms (5 runs); four local reads 42 to 98 ms in total | The fetch is the cost, and it is one call. |
 
@@ -96,7 +96,7 @@ This audit does not change agent-skills. Each site has a task.
 | Scripts-area files not read in full | dotfiles-658 |
 | agent-skills files not read (tests, `skills/`, `public/`, prompts, CI files) | dotfiles-741 |
 | Scripts-area gaps without a verdict | dotfiles-657, dotfiles-744 |
-| lean-prompt host effect without a repeatable check | dotfiles-747 |
+| lean-prompt host effect without a repeatable check (plugin retired in dotfiles-1044) | dotfiles-747 |
 | Factory candidates without a verdict | dotfiles-742, dotfiles-743 |
 | agent-skills capture gaps without a verdict | dotfiles-724 |
 | agent-skills jobs, sync and test candidates without a verdict | dotfiles-745, dotfiles-746 |
@@ -121,25 +121,26 @@ Machines: 17
   - G4: A too-deep script returns `tooDeep`, and the callers differ in what they do with it. Verdict: by design. Evidence: `claude/hooks/shell.test.js:251-256`; `bun test claude/hooks` exit 0, 1366 pass. Task: none (by design, finding #6754).
 - Tests: `claude/hooks/shell.test.js`, `claude/hooks/guard-git-push.test.js`, `claude/hooks/guard-runtimes.test.js`, `claude/hooks/guard-main-checkout.test.js`
 
-### freshen-base lock (withLock)
+### stale-base lock (withLock)
 
-- Where: `claude/hooks/freshen-base.js:15-18`, `:60-88`; used by `claude/hooks/stale-base.js:11`.
-- States: free; held; aged (lock older than 120 s); waiting; busy (wait over 30 s); stolen
+- Where: moved from `claude/hooks/freshen-base.js` into `claude/hooks/stale-base.js` in dotfiles-1044 (originally audited at `claude/hooks/freshen-base.js:15-18`, `:60-88`).
+- States: free; held; aged (lock older than 120 s); waiting; busy (wait over 2 s in `stale-base.js`); stolen
 - Transitions:
-  - free -> held: `mkdir` of `freshen-base.lock` in the git common directory succeeds. Enforced at `claude/hooks/freshen-base.js:67`.
-  - held -> waiting: another run holds the lock, and the caller retries every 100 ms. Enforced at `claude/hooks/freshen-base.js:81`.
-  - waiting -> busy: the wait passes 30 s and the lock is younger than 120 s; the call returns `BUSY`. Enforced at `claude/hooks/freshen-base.js:80`.
-  - held -> aged and removed: the lock mtime is older than 120 s; the caller removes it and retries. Enforced at `claude/hooks/freshen-base.js:79`.
-  - held -> free: the work ends and `finally` removes the lock by path. Enforced at `claude/hooks/freshen-base.js:86`.
+  - free -> held: `mkdir` of `stale-base.lock` in the git common directory succeeds (previously `freshen-base.lock`).
+  - held -> waiting: another run holds the lock, and the caller retries every 100 ms.
+  - waiting -> busy: the wait passes `waitMs` and the lock is younger than 120 s; the call returns `BUSY`.
+  - held -> aged and removed: the lock mtime is older than 120 s; the caller removes it and retries.
+  - held -> free: the work ends and `finally` removes the lock by path.
 - Gaps:
   - G1 (B14): `finally` removes the lock by path, so a late holder deletes the lock of a newer holder. Verdict: confirmed. Evidence: probe `p-lock.js` (exit 0): holder `out` at 6143 ms while the thief's lock exists; late holder `in` at 6252 ms while the thief stays in until 8216 ms. Task: dotfiles-342.
   - G2 (B14): A run takes over a lock older than 120 s while its holder still works. Verdict: confirmed. Evidence: probe `p-lock.js`: lock aged to 200 s at 3144 ms; thief `in` at 3213 ms while the holder works. Task: dotfiles-342.
-  - G3 (B15): The stolen-lock and busy states have no test. Verdict: confirmed. Evidence: `grep -c` of `LOCK_STALE|120_000|steal|stale lock|aged|utimes` in `claude/hooks/freshen-base.test.js` prints 0. Task: dotfiles-342.
-- Tests: `claude/hooks/freshen-base.test.js:192` (parallel calls take turns)
+  - G3 (B15): `stale-base.test.js` now covers the busy and stale-lock states (originally missing in `freshen-base.test.js`). Task: dotfiles-342.
+- Tests: `claude/hooks/stale-base.test.js` (parallel sibling worktrees, `BUSY` timeout, and stale-lock takeover)
 
-### freshen-base fast-forward
+### freshen-base fast-forward (retired in dotfiles-1044)
 
-- Where: `claude/hooks/freshen-base.js:91-127`
+- Status: `claude/hooks/freshen-base.js` and `claude/hooks/freshen-base.test.js` were removed in dotfiles-1044 as an unused Claude-Code-only hook; `{ BUSY, fetchEnv, git, withLock }` moved into `claude/hooks/stale-base.js`. Historical audit record below:
+- Where: `claude/hooks/freshen-base.js:91-127` (at commit 3525a13)
 - States: fetched; dirty (tracked changes); clean; merged; merge failed; merge timed out
 - Transitions:
   - fetched -> dirty or clean: the output of `git status --porcelain --untracked-files=no` decides. Enforced at `claude/hooks/freshen-base.js:117`.
@@ -155,16 +156,16 @@ Machines: 17
 
 ### stale-base lock and note
 
-- Where: `claude/hooks/stale-base.js:20-62` (note at `:60`); `BUSY` and `withLock` come from `claude/hooks/freshen-base.js` at `:11`.
+- Where: `claude/hooks/stale-base.js` (`BUSY`, `fetchEnv`, `git`, and `withLock` were inlined here from `freshen-base.js` in dotfiles-1044).
 - States: fetched; fetch failed or timed out; lock busy; no note
 - Transitions:
-  - lock held -> fetched: the fetch succeeds and the note has no suffix. Enforced at `claude/hooks/stale-base.js:60`.
-  - lock held -> fetch failed: the fetch fails or times out and the note gets a suffix. Enforced at `claude/hooks/stale-base.js:60`.
-  - lock busy (`BUSY`) -> note with the failed-fetch suffix. Enforced at `claude/hooks/stale-base.js:60`.
+  - lock held -> fetched: the fetch succeeds and the note has no suffix. Enforced at `claude/hooks/stale-base.js:114`.
+  - lock held -> fetch failed: the fetch fails or times out and the note gets a suffix. Enforced at `claude/hooks/stale-base.js:114`.
+  - lock busy (`BUSY`) -> note with the failed-fetch suffix. Enforced at `claude/hooks/stale-base.js:114`.
 - Gaps:
   - G1 (B16): A skipped fetch (lock busy) gets the "fetch failed" suffix. Verdict: confirmed. Evidence: probe `p-stale.js busy` (exit 0): 0 fetch lines and the suffix "as last fetched"; the free run has 1 fetch line and no suffix. Task: dotfiles-439.
-  - G2 (B17): No test covers the busy branch. Verdict: confirmed. Evidence: `grep -ci busy claude/hooks/stale-base.test.js` prints 0. Task: dotfiles-439.
-- Tests: `claude/hooks/stale-base.test.js:54-71`
+  - G2 (B17): `staleBase()`'s own `BUSY` suffix branch remains untested (while `withLock`'s `BUSY` timeout is now covered in `claude/hooks/stale-base.test.js`). Task: dotfiles-439.
+- Tests: `claude/hooks/stale-base.test.js`
 
 ### auto-merge and the --auto rule in guard-pr-merge
 
@@ -288,9 +289,10 @@ Machines: 17
   - G2 (B19): No test pins the exit mapping. Verdict: confirmed. Evidence: `claude/tests/config.test.js:530-560` expects status 0 only; a count of `toBe([12])` in lines 462-560 prints 0. Task: dotfiles-435.
 - Tests: `claude/tests/config.test.js:462-500` (wiring), `:530-560` (behaviour, status 0 only)
 
-### worktree-rule
+### worktree-rule (retired in dotfiles-1044)
 
-- Where: `claude/hooks/worktree-rule.js:13` (marker), `:19` (lastIndexOf)
+- Status: `claude/hooks/worktree-rule.js` and `claude/hooks/worktree-rule.test.js` were removed in dotfiles-1044 as an unused Claude-Code-only hook. Historical audit record below:
+- Where: `claude/hooks/worktree-rule.js:13` (marker), `:19` (lastIndexOf) (at commit 3525a13)
 - States: inside a worktree (silent); outside (rule shown)
 - Transitions:
   - path contains `/.claude/worktrees/` -> silent. Enforced at `claude/hooks/worktree-rule.js:19`.
@@ -312,9 +314,10 @@ Machines: 17
   - G1 (tooling, P6): The gate checks only the label, so an action ask labelled `only-me` passes for a merge decision, although `claude/hooks/ask-policy.json:7` defines only-me as an in-person step. Verdict: by design. Evidence: probe `probe-ask.js`: "full-stop hand-over (merge decision, only-me): ALLOWED" and "action ask with cost reason: BLOCKED"; pins at `claude/tests/config.test.js:854-858` and `claude/hooks/guard-asks.test.js:17-18`. Task: dotfiles-573 (owner decision, ask #181).
 - Tests: `claude/hooks/guard-asks.test.js:17-18`, `:89`; `claude/tests/config.test.js:405-406`, `:854-858`
 
-### lean-prompt isDeferred
+### lean-prompt isDeferred (retired in dotfiles-1044)
 
-- Where: `claude/marketplace/lean-prompt/hooks/register.ts:6-10`; `claude/marketplace/lean-prompt/hooks/hooks.json`
+- Status: `claude/marketplace/lean-prompt/` was removed in dotfiles-1044 as an unused Claude-Code-only plugin. Historical audit record below:
+- Where: `claude/marketplace/lean-prompt/hooks/register.ts:6-10`; `claude/marketplace/lean-prompt/hooks/hooks.json` (at commit 3525a13)
 - States: Artifact tool deferred (`isDeferred` true, description kept); other tools unchanged
 - Transitions:
   - `tool.describe` for Artifact -> `isDeferred` true. Enforced at `claude/marketplace/lean-prompt/hooks/register.ts:6-10`.
@@ -340,7 +343,7 @@ Machines: 17
 
 ### Exit-code and timeout contract per hook
 
-- Where: `claude/settings.json:36` (guard-pr-merge 45 s), `:56` (guard-asks 10 s), `:65-66` (freshen-base 90 s), `:82` (auto-merge 60 s); block exits at `claude/hooks/guard-pr-merge.js:623`, `claude/hooks/guard-git-push.js:274`, `claude/hooks/guard-main-checkout.js:355`, `claude/hooks/guard-runtimes.js:246`, `claude/hooks/guard-asks.js:45`, `claude/hooks/open-items.js:125`
+- Where: `claude/settings.json:36` (guard-pr-merge 45 s), `:56` (guard-asks 10 s), `:82` (auto-merge 60 s; `freshen-base` retired in dotfiles-1044); block exits at `claude/hooks/guard-pr-merge.js:623`, `claude/hooks/guard-git-push.js:274`, `claude/hooks/guard-main-checkout.js:355`, `claude/hooks/guard-runtimes.js:246`, `claude/hooks/guard-asks.js:45`, `claude/hooks/open-items.js:125`
 - States: allow (exit 0); non-blocking error (exit 1); block (exit 2); timed out (not tested)
 - Transitions:
   - block condition -> exit 2. Enforced at the block exits above.

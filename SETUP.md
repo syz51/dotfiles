@@ -541,38 +541,17 @@ watch, delegate, subagent, or background task in the session transcript, the hoo
 the stop once so the agent starts the wake mechanism or revises the reply. Set
 `GUARD_WAKEUP=off` to disable it in tests.
 `claude/settings.json` cuts worktrees from the local HEAD (`worktree.baseRef` `head`) so
-they keep unpushed commits. Before EnterWorktree or an Agent call with worktree
-isolation, `claude/hooks/freshen-base.js` fetches the checkout's default branch and
-fast-forwards it when it is checked out, has no tracked changes and is strictly behind
-its remote, so the worktree does not start on stale code. It leaves any other branch
-alone, tells Claude when it fast-forwarded or why it did not (including a failed fetch),
-and never blocks the call. Its fetch never prompts for credentials, and parallel calls
-take turns on a lock in the repository's git folder, so one fetches for all of them.
-Worktrees cut without a tool call, such as T3's `delegate_task` worktrees and
-`claude --worktree` sessions, get a check at session start instead.
+they keep unpushed commits. At session start (`SessionStart`, wired in `gemini/hooks.json`
+for Antigravity via `gemini/hooks/run-hook.js` and in `claude/settings.json`),
 `claude/hooks/stale-base.js` acts in a clean linked worktree whose HEAD has no commits of
-its own. It fetches origin's default branch with a 4-second limit, sharing
-`freshen-base.js`'s lock. It warns Claude to fast-forward when HEAD is behind that branch.
-It never changes the worktree. It stays quiet in a main checkout, with tracked changes,
-on a branch with its own commits or another upstream, and when HEAD is current. When the
-fetch fails, it compares with the last fetched branch and says so. It adds about 1 to 2
-seconds to the start of such a session, and about 0.2 seconds offline. Claude Code reads
-hooks when a session starts, so a session that started before config-sync installed a
-hook never runs it.
-In a worktree-isolated session, Claude Code refuses each Bash command that it cannot
-verify stays in the worktree. This guard runs inside Bash execution, after every hook,
-and no setting turns it off. `claude/hooks/worktree-rule.js` tells the session which
-forms the guard refuses, as measured on Claude Code 2.1.319, so agents write around them.
-It speaks after a successful EnterWorktree, for the worktree that was entered. It also
-speaks when a subagent starts, and at session start or after compaction, when the working
-folder is under `.claude/worktrees/`. T3 worktree threads live elsewhere and run without
-the guard. Re-measure the forms when a Claude Code update changes the
-guard's messages.
-After a context compaction, Claude Code re-attaches skills invoked earlier in the session as
-"for context only" guidelines. `claude/hooks/compact-skills.js` runs on `SessionStart` only
-for source `compact` (adding nothing on `startup`, `resume` or `clear`) and injects a
-one-line reminder that loaded skills still apply and to invoke the skill again before the
-next step it covers.
+its own. It fetches origin's default branch with a 4-second limit, never prompts for
+credentials, and serializes concurrent fetches across sibling worktrees with a lock in the
+repository's common git directory (`stale-base.lock`). It warns the session to fast-forward
+when HEAD is behind that branch. It never changes the worktree. It stays quiet in a main
+checkout, with tracked changes, on a branch with its own commits or another upstream, and
+when HEAD is current. When the fetch fails, it compares with the last fetched branch and
+says so. It adds about 1 to 2 seconds to the start of such a session, and about 0.2 seconds
+offline.
 
 `claude/settings.json` sets `autoCompactWindow` to `200000`, the context window that Claude
 Code compacts against. It compacts about 33K below the window, so near 167K instead of near
