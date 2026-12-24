@@ -47,22 +47,14 @@ describe("setups", () => {
     const ids = loadSetups().map((entry) => entry.id);
     for (const id of REQUIRED) expect(ids).toContain(id);
     expect(loadSetups().find((entry) => entry.id === "storage").owner).toEqual({ repo: "github.com/syz51/vps", board: "vps", parent: "vps-44" });
-    // agent-skills has no separate board: repo work routes to dotfiles while skill guidance stays on skill-notes.
-    const skills = loadSetups().find((entry) => entry.id === "skills");
-    expect(skills).toMatchObject({
-      owner: { repo: "github.com/syz51/agent-skills", board: "dotfiles" },
-      channel: "skill-notes",
-      change: expect.stringContaining("dotfiles"),
-    });
-    expect(skills.covers.filter(isPath)).toEqual([]);
+    expect(loadSetups().find((entry) => entry.id === "skills")).toBeUndefined();
     console.log.mockClear();
     expect(await run([])).toBe(0);
     const listed = console.log.mock.calls.flat();
-    expect(listed.find((line) => line.startsWith("skills "))).toContain("(dotfiles, skill-notes)");
     expect(listed.find((line) => line.startsWith("factory "))).toContain("(dotfiles)");
     // CI friction goes to the board of the repository whose workflows or branch rules got in the way.
     expect(loadSetups().find((entry) => entry.id === "ci").owner).toEqual({ repo: "<project>", board: "<project>" });
-    // In-repo skills route to the dotfiles board, not to agent-skills' skill notes.
+    // In-repo skills route to the dotfiles board.
     expect(loadSetups().find((entry) => entry.id === "cheat-sheets")).toMatchObject({
       covers: expect.arrayContaining(["claude/skills/cheat-sheets"]),
       owner: { repo: "github.com/syz51/dotfiles", board: "dotfiles" },
@@ -171,18 +163,18 @@ verify = ["y"]
   test("owners: <project>, skill-notes with or without a board, and phrase/local-path owner.repo are valid; ids are bounded", () => {
     const registry = valid();
     registry.setup.find((entry) => entry.id === "project").owner = { repo: "<project>", board: "<project>" };
-    Object.assign(registry.setup.find((entry) => entry.id === "skills"), { channel: "skill-notes", owner: { repo: "agent-skills" } });
     registry.setup.push(
       setup("a:b_c-1", { owner: { repo: "local masters repository (no git remote)", board: "research-factory" } }),
       setup("local-path", { owner: { repo: "~/Documents/project", board: "research-factory" } }),
-      setup("skill-with-board", { channel: "skill-notes", owner: { repo: "github.com/syz51/agent-skills", board: "dotfiles" } }),
+      setup("custom-skill", { channel: "skill-notes", owner: { repo: "external-skills" } }),
+      setup("skill-with-board", { channel: "skill-notes", owner: { repo: "github.com/o/skills", board: "dotfiles" } }),
       setup("x".repeat(41)),
     );
     expect(problems(registry)).toEqual([`${"x".repeat(41)}: id must be 1-40 characters of [a-z0-9:_-]`]);
     registry.setup.pop();
-    registry.setup.find((entry) => entry.id === "skills").owner = { repo: "agent-skills", board: "Not A Board" };
-    expect(problems(registry)).toEqual(["skills: owner.board must be a board slug or <project>"]);
-    registry.setup.find((entry) => entry.id === "skills").owner = { repo: "agent-skills" };
+    registry.setup.find((entry) => entry.id === "custom-skill").owner = { repo: "external-skills", board: "Not A Board" };
+    expect(problems(registry)).toEqual(["custom-skill: owner.board must be a board slug or <project>"]);
+    registry.setup.find((entry) => entry.id === "custom-skill").owner = { repo: "external-skills" };
     registry.setup.find((entry) => entry.id === "other").owner = { repo: "r" };
     expect(problems(registry)).toEqual(["other: owner.board must be a board slug or <project>"]);
   });

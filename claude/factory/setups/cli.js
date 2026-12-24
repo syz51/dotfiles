@@ -22,7 +22,7 @@ const CHANNELS = new Set(["board", "skill-notes"]);
 const FIELDS = new Set(["id", "title", "covers", "owner", "channel", "change", "verify"]);
 const OWNER_FIELDS = new Set(["repo", "board", "parent"]);
 // Ids every registry must have: the setups the feedback loop names in its instructions.
-export const REQUIRED = ["board", "instructions", "agents", "hooks", "settings", "skills", "work-stages", "factory", "storage", "t3", "project", "other"];
+export const REQUIRED = ["board", "instructions", "agents", "hooks", "settings", "work-stages", "factory", "storage", "t3", "project", "other"];
 // The owner of a project's own setup: whichever project the report came from.
 const PROJECT = "<project>";
 const BOARD = /^[a-z0-9][a-z0-9-]*$/;
