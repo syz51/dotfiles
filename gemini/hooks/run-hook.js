@@ -8,11 +8,12 @@
  *              guard-asks | guard-file-writes | board-launch | auto-merge | stale-base |
  *              open-items | deck-view | guard-wakeup
  *
- * Hot-path command guards (guard-git-push, guard-runtimes, guard-main-checkout,
- * guard-pr-merge, guard-asks, guard-file-writes, auto-merge) execute in-process via their exported functions so a
- * single Bun invocation handles all PreToolUse guards instead of spawning nested Bun VMs.
- * Low-frequency hooks (stale-base, open-items, deck-view, guard-wakeup) still delegate via spawnSync to share
- * the exact same Claude Code hook scripts.
+ * Hot-path guards (guard-git-push, guard-runtimes, guard-main-checkout, guard-pr-merge,
+ * guard-asks, guard-file-writes, auto-merge) and Stop hooks (guard-wakeup, open-items,
+ * deck-view) execute in-process via lazily loaded exported functions so a single Bun invocation
+ * handles combined PreToolUse or Stop guards instead of spawning nested Bun VMs.
+ * Low-frequency hooks (stale-base) still delegate via spawnSync to share the exact same Claude Code
+ * hook scripts.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
@@ -485,13 +486,8 @@ const AGY_SYSTEM_ENVELOPE_RE =
 const AGY_MESSAGE_RE = /^\[Message\][^\n]*\bsender=/;
 const AGY_STOP_BLOCK_RE = /^Stop hook blocked termination:/;
 
-function readTranscriptLines(transcriptPath) {
-  if (typeof transcriptPath !== "string" || !transcriptPath || !existsSync(transcriptPath)) return null;
-  try {
-    return readFileSync(transcriptPath, "utf8").split("\n");
-  } catch {
-    return null;
-  }
+function scanTranscriptTail(transcriptPath, scanLines) {
+  return loadHookModule("open-items").scanTranscriptTail(transcriptPath, scanLines);
 }
 
 function systemMessageBody(content) {
@@ -530,8 +526,7 @@ function isStopHookPayloadActive(agyInput) {
   return isPositiveExecutionNum(agyInput.executionNum) || isPositiveExecutionNum(agyInput.execution_num);
 }
 
-function hasStopHookBlockInCurrentTurnLines(lines) {
-  if (!lines) return false;
+function scanStopHookBlockLines(lines, isStartOfFile) {
   let seenAgyMessage = false;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim();
@@ -543,9 +538,9 @@ function hasStopHookBlockInCurrentTurnLines(lines) {
       continue;
     }
     if (!rec || typeof rec !== "object" || rec.isSidechain || rec.forkedFrom) continue;
-    if (rec.type === "USER_INPUT") return false;
-    if (rec.type === "ERROR_MESSAGE" && rec.source === "SYSTEM_SDK") return false;
-    if (isAgyStopHookBlockRecord(rec)) return true;
+    if (rec.type === "USER_INPUT") return { done: true, value: false };
+    if (rec.type === "ERROR_MESSAGE" && rec.source === "SYSTEM_SDK") return { done: true, value: false };
+    if (isAgyStopHookBlockRecord(rec)) return { done: true, value: true };
     if (isAgyMessageRecord(rec)) {
       seenAgyMessage = true;
       continue;
@@ -554,10 +549,10 @@ function hasStopHookBlockInCurrentTurnLines(lines) {
       if (Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) continue;
       if (rec.status === "ERROR") continue;
       // A completed no-tool PLANNER_RESPONSE before a `[Message] ... sender=` wakeup ended the previous turn.
-      if (seenAgyMessage) return false;
+      if (seenAgyMessage) return { done: true, value: false };
     }
   }
-  return false;
+  return { done: isStartOfFile, value: false };
 }
 
 /**
@@ -565,7 +560,7 @@ function hasStopHookBlockInCurrentTurnLines(lines) {
  * (`SYSTEM_MESSAGE` with `Stop hook blocked termination:` after the latest turn boundary).
  */
 export function hasStopHookBlockInCurrentTurn(transcriptPath) {
-  return hasStopHookBlockInCurrentTurnLines(readTranscriptLines(transcriptPath));
+  return scanTranscriptTail(transcriptPath, (lines, { isStartOfFile }) => scanStopHookBlockLines(lines, isStartOfFile)) === true;
 }
 
 /**
@@ -579,8 +574,7 @@ export function isStopHookActive(agyInput, transcriptPath = agyInput?.transcript
   return hasStopHookBlockInCurrentTurn(transcriptPath);
 }
 
-function extractLastAssistantMessageLines(lines) {
-  if (!lines) return "";
+function scanLastAssistantMessageLines(lines, isStartOfFile) {
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim();
     if (!line) continue;
@@ -593,18 +587,49 @@ function extractLastAssistantMessageLines(lines) {
     if (!rec || typeof rec !== "object" || rec.isSidechain || rec.forkedFrom) continue;
     // Stop at turn boundaries, errors, tool execution, or prior Stop blocks so a previous turn's
     // reply or an intermediate pre-tool message never bleeds into an empty/failed current turn.
-    if (rec.type === "USER_INPUT" || rec.type === "GENERIC" || rec.type === "ERROR_MESSAGE") return "";
-    if (isAgyMessageRecord(rec) || isAgyStopHookBlockRecord(rec)) return "";
+    if (rec.type === "USER_INPUT" || rec.type === "GENERIC" || rec.type === "ERROR_MESSAGE") {
+      return { done: true, value: "" };
+    }
+    if (isAgyMessageRecord(rec) || isAgyStopHookBlockRecord(rec)) {
+      return { done: true, value: "" };
+    }
     if (rec.type === "PLANNER_RESPONSE") {
-      if (Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) return "";
-      return typeof rec.content === "string" && rec.content.trim() ? rec.content : "";
+      if (Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) return { done: true, value: "" };
+      const msg = typeof rec.content === "string" && rec.content.trim() ? rec.content : "";
+      return { done: true, value: msg };
     }
   }
-  return "";
+  return { done: isStartOfFile, value: "" };
 }
 
 export function extractLastAssistantMessage(transcriptPath) {
-  return extractLastAssistantMessageLines(readTranscriptLines(transcriptPath));
+  return (
+    scanTranscriptTail(transcriptPath, (lines, { isStartOfFile }) => scanLastAssistantMessageLines(lines, isStartOfFile))
+    ?? ""
+  );
+}
+
+/**
+ * Reads both `stopHookBlock` and `lastAssistantMessage` from `transcriptPath` in a single
+ * progressive tail-read so combined Stop hooks only open/read the transcript once.
+ */
+function readStopTranscriptState(transcriptPath, { needStopBlock, needLastMessage }) {
+  if (!needStopBlock && !needLastMessage) return { stopHookBlock: false, lastAssistantMessage: "" };
+  let stopResult = needStopBlock ? null : { done: true, value: false };
+  let msgResult = needLastMessage ? null : { done: true, value: "" };
+  const scanned = scanTranscriptTail(transcriptPath, (lines, { isStartOfFile }) => {
+    if (!stopResult?.done) stopResult = scanStopHookBlockLines(lines, isStartOfFile);
+    if (!msgResult?.done) msgResult = scanLastAssistantMessageLines(lines, isStartOfFile);
+    const done = Boolean(stopResult?.done && msgResult?.done);
+    return {
+      done,
+      value: {
+        stopHookBlock: Boolean(stopResult?.value),
+        lastAssistantMessage: msgResult?.value ?? "",
+      },
+    };
+  });
+  return scanned ?? { stopHookBlock: false, lastAssistantMessage: "" };
 }
 
 function extractCommand(agyInput) {
@@ -880,12 +905,15 @@ export function translateInput(event, hookName, agyInput, { runners = {} } = {})
     const transcriptPath = typeof agyInput?.transcriptPath === "string" ? agyInput.transcriptPath : "";
     const needsLastMessage = hookName === "open-items" || hookName === "guard-wakeup";
     const payloadActive = isStopHookPayloadActive(agyInput);
-    const lines = !payloadActive || needsLastMessage ? readTranscriptLines(transcriptPath) : null;
+    const state = readStopTranscriptState(transcriptPath, {
+      needStopBlock: !payloadActive,
+      needLastMessage: needsLastMessage,
+    });
     return {
       cwd,
-      stop_hook_active: payloadActive || hasStopHookBlockInCurrentTurnLines(lines),
+      stop_hook_active: payloadActive || state.stopHookBlock,
       transcript_path: transcriptPath,
-      last_assistant_message: needsLastMessage ? extractLastAssistantMessageLines(lines) : "",
+      last_assistant_message: needsLastMessage ? state.lastAssistantMessage : "",
     };
   }
   return { cwd };
@@ -1081,6 +1109,32 @@ const IN_PROCESS_PRE = new Set([
   "guard-asks",
   "guard-file-writes",
 ]);
+const IN_PROCESS_STOP = new Set(["guard-wakeup", "open-items", "deck-view"]);
+
+function runInProcessStopHook(hookName, claudeInput) {
+  if (hookName === "guard-wakeup") {
+    if (typeof claudeInput.last_assistant_message !== "string" || !claudeInput.last_assistant_message.trim()) {
+      return { decision: "allow" };
+    }
+    const { checkStopWakeup } = loadHookModule("guard-wakeup");
+    const result = checkStopWakeup(claudeInput);
+    return result?.block ? { decision: "continue", reason: result.reason } : { decision: "allow" };
+  }
+  if (hookName === "open-items") {
+    if (typeof claudeInput.last_assistant_message !== "string" || !claudeInput.last_assistant_message.trim()) {
+      return { decision: "allow" };
+    }
+    const { checkOpenItems } = loadHookModule("open-items");
+    const result = checkOpenItems(claudeInput);
+    return result?.block ? { decision: "continue", reason: result.reason } : { decision: "allow" };
+  }
+  if (hookName === "deck-view") {
+    const { checkDeckView } = loadHookModule("deck-view");
+    const result = checkDeckView(claudeInput);
+    return result?.block ? { decision: "continue", reason: result.reason } : { decision: "allow" };
+  }
+  return null;
+}
 
 function runSubprocessHook(event, hookName, agyInput, hooksDir, bunBin, runners = {}) {
   const scriptPath = join(hooksDir, `${hookName}.js`);
@@ -1246,9 +1300,38 @@ export function runAdaptedHook(
     if (isAbnormalStop(agyInput)) {
       return { decision: "allow" };
     }
+    const hasInProcessStop = useInProcess && hookNames.some((name) => IN_PROCESS_STOP.has(name));
+    let sharedStopInput = null;
+    if (hasInProcessStop) {
+      const transcriptPath = typeof agyInput?.transcriptPath === "string" ? agyInput.transcriptPath : "";
+      const payloadActive = isStopHookPayloadActive(agyInput);
+      const needsLastMessage = hookNames.includes("open-items") || hookNames.includes("guard-wakeup");
+      const state = payloadActive
+        ? { stopHookBlock: false, lastAssistantMessage: "" }
+        : readStopTranscriptState(transcriptPath, { needStopBlock: true, needLastMessage: needsLastMessage });
+      const stopHookActive = payloadActive || state.stopHookBlock;
+      if (stopHookActive && hookNames.every((name) => IN_PROCESS_STOP.has(name))) {
+        return { decision: "allow" };
+      }
+      sharedStopInput = {
+        cwd,
+        stop_hook_active: stopHookActive,
+        transcript_path: transcriptPath,
+        last_assistant_message: state.lastAssistantMessage,
+      };
+    }
     for (const hookName of hookNames) {
-      const res = runSubprocessHook(event, hookName, agyInput, hooksDir, bunBin);
-      if (res.decision === "continue") return res;
+      try {
+        if (useInProcess && IN_PROCESS_STOP.has(hookName)) {
+          const res = runInProcessStopHook(hookName, sharedStopInput);
+          if (res && res.decision === "continue") return res;
+          continue;
+        }
+        const res = runSubprocessHook(event, hookName, agyInput, hooksDir, bunBin);
+        if (res.decision === "continue") return res;
+      } catch (err) {
+        process.stderr.write(`run-hook stop error (${hookName}): ${err.message}\n`);
+      }
     }
     return { decision: "allow" };
   }

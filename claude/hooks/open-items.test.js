@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isAgySubagentTranscript, openItems, openItemsSection, turnUsedTools, unfiledItems } from "./open-items.js";
+import { checkOpenItems, isAgySubagentTranscript, openItems, openItemsSection, turnUsedTools, unfiledItems } from "./open-items.js";
 
 const config = JSON.parse(readFileSync(join(import.meta.dir, "open-items.json"), "utf8"));
 const HOOK = join(import.meta.dir, "open-items.js");
@@ -363,6 +363,27 @@ test("turnUsedTools detects tool use in the latest turn for Claude Code and Anti
       JSON.stringify({ type: "PLANNER_RESPONSE", content: "Done." }),
     ].join("\n") + "\n";
     expect(turnUsedTools(write("agy-sdk-quoted.jsonl", agySdkQuoted))).toBe(true);
+
+    // Progressive 64KB tail-read fallback: >80KB of non-boundary SYSTEM_SDK noise after a tool
+    // turn or text-only turn still finds the true turn boundary accurately.
+    const fillerLine = JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM_SDK", content: "x".repeat(4000) });
+    const bigNoise = Array.from({ length: 24 }, () => fillerLine).join("\n");
+    expect(
+      turnUsedTools(
+        write(
+          "agy-big-tools.jsonl",
+          [AGY_TOOL_TURN.trimEnd(), bigNoise, JSON.stringify({ type: "PLANNER_RESPONSE", content: "Done." })].join("\n") + "\n",
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      turnUsedTools(
+        write(
+          "agy-big-text.jsonl",
+          [AGY_TEXT_ONLY_AFTER_TOOLS.trimEnd(), bigNoise, JSON.stringify({ type: "PLANNER_RESPONSE", content: "Still text." })].join("\n") + "\n",
+        ),
+      ),
+    ).toBe(false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -411,6 +432,11 @@ test("isAgySubagentTranscript identifies native Antigravity invoke_subagent tran
     expect(isAgySubagentTranscript(join(dir, "missing.jsonl"))).toBe(false);
     expect(isAgySubagentTranscript("")).toBe(false);
     expect(isAgySubagentTranscript(undefined)).toBe(false);
+
+    // >80KB transcripts: head fast-path finds USER_INPUT in first 64KB, and large subagent falls back accurately.
+    const filler = Array.from({ length: 24 }, () => JSON.stringify({ type: "GENERIC", content: "y".repeat(4000) })).join("\n");
+    expect(isAgySubagentTranscript(write("big-coord.jsonl", `${AGY_TOOL_TURN}${filler}\n`))).toBe(false);
+    expect(isAgySubagentTranscript(write("big-subagent.jsonl", `${agySubagent}${filler}\n`))).toBe(true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -541,4 +567,30 @@ test("the hook passes empty/whitespace replies and native Antigravity invoke_sub
     JSON.stringify({ type: "PLANNER_RESPONSE", content: "Noted, waiting on the next track." }),
   ].join("\n") + "\n";
   expect(run({ last_assistant_message: "Noted, waiting on the next track." }, { transcript: agyCoordinatorWakeupTextOnly }).code).toBe(0);
+});
+
+test("checkOpenItems runs in-process with identical block and pass decisions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "open-items-inproc-"));
+  try {
+    const board = join(dir, "board");
+    writeFileSync(board, `#!/bin/sh\nif [ "$1" = boards ]; then printf '${BOARDS}\\n'; else printf '${STATUS}\\n'; fi\n`);
+    chmodSync(board, 0o755);
+    const transcript_path = join(dir, "t.jsonl");
+    writeFileSync(transcript_path, AGY_TOOL_TURN);
+
+    const missing = checkOpenItems(
+      { cwd: dir, transcript_path, last_assistant_message: "Done." },
+      { boardBin: board, env: { ...process.env, AGENT_BOARD_HOOKS: "" } },
+    );
+    expect(missing.block).toBe(true);
+    expect(missing.reason).toContain("Open items:");
+
+    const okRes = checkOpenItems(
+      { cwd: dir, transcript_path, last_assistant_message: "Done.\n\nOpen items: none." },
+      { boardBin: board, env: { ...process.env, AGENT_BOARD_HOOKS: "" } },
+    );
+    expect(okRes).toEqual({ block: false });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -16,32 +16,59 @@ const HOOK = join(import.meta.dir, "auto-merge.js");
 const URL = "https://github.com/syz51/dotfiles/pull/12";
 const CREATE = "git push -u origin feature && gh pr create --base main --title t --body-file /tmp/b";
 const ok = (value) => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" });
-const NOT_FOUND = { code: 1, stdout: "", stderr: "gh: Branch not protected (HTTP 404)" };
 const VIEW = { id: "PR_node12", state: "OPEN", isDraft: false, baseRefName: "main", mergeStateStatus: "BLOCKED", autoMergeRequest: null };
 const REPO = { allow_auto_merge: true, allow_merge_commit: true, allow_squash_merge: true, allow_rebase_merge: true };
-const CHECKS = { required_status_checks: { contexts: ["Portable tests"], checks: [{ context: "Portable tests" }] },
-  required_pull_request_reviews: { required_approving_review_count: 0 } };
+const REF_UPDATE_RULE = { requiredStatusCheckContexts: ["Portable tests"], requiredApprovingReviewCount: 0 };
 
-// A stubbed gh. `view`, `repo`, `protection` and `rules` override the answers (protection
-// null: HTTP 404); `merge` is the auto-merge mutation's result. `calls` records each call's args.
-function fakeGh({ view = {}, repo = {}, protection = CHECKS, rules = [], merge = ok({ data: {} }), calls = [] } = {}) {
+// A stubbed gh. `view`, `repo`, `refUpdateRule` (null: unprotected) and `rules` override the
+// single GraphQL read response; `read` overrides the entire read call; `merge` is the auto-merge
+// mutation's result. `calls` records each call's args.
+function fakeGh({
+  view = {},
+  repo = {},
+  branchProtectionRule = null,
+  refUpdateRule = REF_UPDATE_RULE,
+  rules = [],
+  read,
+  merge = ok({ data: {} }),
+  calls = [],
+} = {}) {
   return (args) => {
     calls.push(args);
-    if (args[0] === "pr" && args[1] === "view") return ok({ ...VIEW, ...view });
     const path = args[3];
-    if (path === "graphql") return typeof merge === "function" ? merge() : merge;
-    if (path.endsWith("/protection")) return protection === null ? NOT_FOUND : typeof protection === "function" ? protection() : ok(protection);
-    if (path.includes("/rules/branches/")) return ok(rules);
-    if (/^repos\/[^/]+\/[^/]+$/.test(path)) return ok({ ...REPO, ...repo });
+    if (path === "graphql") {
+      const queryArg = args.find((arg) => arg.startsWith("query=")) ?? "";
+      if (queryArg.includes("enablePullRequestAutoMerge(")) {
+        return typeof merge === "function" ? merge() : merge;
+      }
+      if (read !== undefined) return typeof read === "function" ? read(args) : read;
+      return ok({
+        data: {
+          repository: {
+            ...REPO,
+            ...repo,
+            pullRequest: {
+              ...VIEW,
+              ...view,
+              baseRef: {
+                branchProtectionRule,
+                refUpdateRule,
+                rules: { nodes: rules },
+              },
+            },
+          },
+        },
+      });
+    }
     throw new Error(`unexpected gh call: ${args.join(" ")}`);
   };
 }
 
 // The auto-merge mutations, as [pull request node id, merge method].
-const mergeCalls = (calls) => calls.filter((args) => args[3] === "graphql").map((args) => {
-  expect(args.find((arg) => arg.startsWith("query="))).toContain("enablePullRequestAutoMerge(");
-  return [args.find((arg) => arg.startsWith("id=")).slice(3), args.find((arg) => arg.startsWith("method=")).slice(7)];
-});
+const mergeCalls = (calls) =>
+  calls
+    .filter((args) => args[3] === "graphql" && args.some((arg) => arg.startsWith("query=") && arg.includes("enablePullRequestAutoMerge(")))
+    .map((args) => [args.find((arg) => arg.startsWith("id=")).slice(3), args.find((arg) => arg.startsWith("method=")).slice(7)]);
 const hook = (options = {}, { command = CREATE, stdout = `${URL}\n` } = {}) => {
   const calls = [];
   const text = report(command, "/repo", stdout, fakeGh({ ...options, calls }));
@@ -49,9 +76,13 @@ const hook = (options = {}, { command = CREATE, stdout = `${URL}\n` } = {}) => {
 };
 
 describe("turns on auto-merge", () => {
-  test("for a syz51 pull request whose base requires checks, with a merge commit first", () => {
+  test("for a syz51 pull request whose base requires checks, with a merge commit first in 2 gh calls (1 GraphQL read + 1 mutation)", () => {
     const { text, merges, calls } = hook();
     expect(merges).toEqual([["PR_node12", "MERGE"]]);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toContain("owner=syz51");
+    expect(calls[0]).toContain("name=dotfiles");
+    expect(calls[0]).toContain("number=12");
     expect(text).toContain(`${URL}: auto-merge is on (merge commit)`);
     // gh pr merge --auto would merge at once a pull request that can merge now, so the hook never runs it.
     expect(calls.filter((args) => args[0] === "pr" && args[1] === "merge")).toEqual([]);
@@ -66,11 +97,40 @@ describe("turns on auto-merge", () => {
   });
 
   test.each([
-    ["required reviews in branch protection", { protection: { required_pull_request_reviews: { required_approving_review_count: 1 } } }],
-    ["a required-checks ruleset", { protection: null, rules: [{ type: "required_status_checks" }] }],
-    ["a ruleset that requires an approval", { protection: null, rules: [{ type: "pull_request", parameters: { required_approving_review_count: 1 } }] }],
+    ["required reviews in refUpdateRule", { refUpdateRule: { requiredStatusCheckContexts: [], requiredApprovingReviewCount: 1 } }],
+    [
+      "required checks in branchProtectionRule when admin-bypass refUpdateRule is empty",
+      {
+        refUpdateRule: { requiredStatusCheckContexts: [], requiredApprovingReviewCount: 0 },
+        branchProtectionRule: {
+          requiresStatusChecks: true,
+          requiredStatusCheckContexts: ["Infra API Merge Gate"],
+          requiredStatusChecks: [],
+          requiresApprovingReviews: false,
+          requiredApprovingReviewCount: 0,
+        },
+      },
+    ],
+    [
+      "required reviews in branchProtectionRule when admin-bypass refUpdateRule is empty",
+      {
+        refUpdateRule: { requiredStatusCheckContexts: [], requiredApprovingReviewCount: 0 },
+        branchProtectionRule: {
+          requiresStatusChecks: false,
+          requiredStatusCheckContexts: [],
+          requiredStatusChecks: [],
+          requiresApprovingReviews: true,
+          requiredApprovingReviewCount: 1,
+        },
+      },
+    ],
+    ["a required-checks ruleset", { refUpdateRule: null, rules: [{ type: "REQUIRED_STATUS_CHECKS" }] }],
+    ["a required-workflow-checks ruleset", { refUpdateRule: null, rules: [{ type: "REQUIRED_WORKFLOW_STATUS_CHECKS" }] }],
+    ["a ruleset that requires an approval", { refUpdateRule: null, rules: [{ type: "PULL_REQUEST", parameters: { requiredApprovingReviewCount: 1 } }] }],
   ])("where the base has %s", (_, options) => {
-    expect(hook(options).merges).toHaveLength(1);
+    const { merges, calls } = hook(options);
+    expect(merges).toHaveLength(1);
+    expect(calls).toHaveLength(2);
   });
 
   test("for each pull request the call printed, once each", () => {
@@ -99,17 +159,32 @@ describe("does nothing", () => {
     ["a closed pull request", { view: { state: "CLOSED" } }, "skipped, it is closed"],
     ["auto-merge already on", { view: { autoMergeRequest: { enabledAt: "2026-11-12T00:00:00Z" } } }, "auto-merge is already on"],
     ["allow_auto_merge off", { repo: { allow_auto_merge: false } }, "does not allow auto-merge"],
-    ["a base without protection or rulesets", { protection: null }, "requires no checks or reviews"],
-    ["a base whose protection requires neither checks nor approvals", { protection: { required_status_checks: { contexts: [], checks: [] }, required_pull_request_reviews: { required_approving_review_count: 0 } } }, "requires no checks or reviews"],
-    ["a ruleset that requires a pull request but no approval", { protection: null, rules: [{ type: "pull_request", parameters: { required_approving_review_count: 0 } }] }, "requires no checks or reviews"],
+    ["a base without protection or rulesets", { refUpdateRule: null }, "requires no checks or reviews"],
+    ["a base whose protection requires neither checks nor approvals", { refUpdateRule: { requiredStatusCheckContexts: [], requiredApprovingReviewCount: 0 } }, "requires no checks or reviews"],
+    [
+      "a branchProtectionRule with requiresStatusChecks=false and requiredApprovingReviewCount=0",
+      {
+        refUpdateRule: null,
+        branchProtectionRule: {
+          requiresStatusChecks: false,
+          requiredStatusCheckContexts: ["stale-check"],
+          requiredStatusChecks: [{ context: "stale-check" }],
+          requiresApprovingReviews: true,
+          requiredApprovingReviewCount: 0,
+        },
+      },
+      "requires no checks or reviews",
+    ],
+    ["a ruleset that requires a pull request but no approval", { refUpdateRule: null, rules: [{ type: "PULL_REQUEST", parameters: { requiredApprovingReviewCount: 0 } }] }, "requires no checks or reviews"],
     ["no merge method allowed", { repo: { allow_merge_commit: false, allow_squash_merge: false, allow_rebase_merge: false } }, "allows no merge method"],
     // gh would merge a CLEAN or UNSTABLE pull request at once; only guard-pr-merge may let that through
     ["an UNSTABLE pull request", { view: { mergeStateStatus: "UNSTABLE" } }, "it can merge now"],
     ["a HAS_HOOKS pull request", { view: { mergeStateStatus: "HAS_HOOKS" } }, "it can merge now"],
   ])("for %s", (_, options, reason) => {
-    const { text, merges } = hook(options);
+    const { text, merges, calls } = hook(options);
     expect(text).toContain(reason);
     expect(merges).toEqual([]);
+    expect(calls).toHaveLength(1);
   });
 
   test.each([
@@ -128,7 +203,9 @@ describe("reports a gh failure without throwing", () => {
   test.each([
     ["a failed mutation", { merge: { code: 1, stdout: "", stderr: "GraphQL: Pull request is not in the correct state (enablePullRequestAutoMerge)" } }, "could not turn on auto-merge (GraphQL: Pull request is not in the correct state"],
     ["a gh that cannot run", { merge: () => { throw new Error("spawnSync gh ETIMEDOUT"); } }, "could not turn on auto-merge (spawnSync gh ETIMEDOUT)"],
-    ["a refused protection read", { protection: () => ({ code: 1, stdout: "", stderr: "gh: Must have admin rights to Repository. (HTTP 403)" }) }, "could not read the base branch's protection (gh: Must have admin rights"],
+    ["a refused GraphQL read", { read: () => ({ code: 1, stdout: "", stderr: "gh: Resource not accessible by integration (HTTP 403)" }) }, "could not read the pull request (gh: Resource not accessible"],
+    ["a GraphQL errors payload on read", { read: ok({ data: null, errors: [{ message: "Could not resolve to a PullRequest" }] }) }, "could not read the pull request (Could not resolve to a PullRequest)"],
+    ["a null pullRequest on read", { read: ok({ data: { repository: { ...REPO, pullRequest: null } } }) }, "could not read the pull request (pull request not found)"],
   ])("%s", (_, options, reason) => {
     const { text } = hook(options);
     expect(text).toContain(`${URL}: auto-merge failed: gh ${reason}`);

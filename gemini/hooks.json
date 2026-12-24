@@ -71,8 +71,8 @@
     "Stop": [
       {
         "type": "command",
-        "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" stop guard-wakeup",
-        "timeout": 10
+        "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" stop guard-wakeup,open-items,deck-view",
+        "timeout": 15
       }
     ]
   },
@@ -125,16 +125,6 @@
         "type": "command",
         "command": "/bin/sh \"$HOME/.config/claude/hooks/board-hook.sh\" stop antigravity",
         "timeout": 5
-      },
-      {
-        "type": "command",
-        "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" stop open-items",
-        "timeout": 10
-      },
-      {
-        "type": "command",
-        "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" stop deck-view",
-        "timeout": 10
       }
     ]
   }
