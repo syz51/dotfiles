@@ -52,12 +52,16 @@ beforeEach(() => {
   writeFileSync(join(projects, "-preexisting", "kept.jsonl"), "kept\n");
   writeFileSync(join(home, ".claude", "CLAUDE.md"), GLOBAL);
   writeFileSync(join(home, ".claude", "frontend-avoid.md"), "# Avoid rainbow gradients\n");
-  for (const release of ["work-stages", "work-stages-b"]) {
+  for (const release of ["work-stages", "work-stages-b", "cheat-sheets", "cheat-sheets-b"]) {
     mkdirSync(join(home, "releases", release), { recursive: true });
-    writeFileSync(join(home, "releases", release, "SKILL.md"), "# Work stages\n");
+    writeFileSync(join(home, "releases", release, "SKILL.md"), `# ${release}\n`);
   }
   mkdirSync(join(home, ".claude", "skills"));
   symlinkSync(join(home, "releases", "work-stages"), join(home, ".claude", "skills", "work-stages"));
+  // Multi-hop symlink chain so linkTexts() and assertGuarded()'s link check stay covered.
+  mkdirSync(join(home, "links"));
+  symlinkSync(join(home, "releases", "cheat-sheets"), join(home, "links", "cheat-sheets"));
+  symlinkSync(join(home, "links", "cheat-sheets"), join(home, ".claude", "skills", "cheat-sheets"));
   mkdirSync(join(root, "bin"));
   writeFileSync(join(root, "bin", "claude"), `#!/bin/sh\nexec "${process.execPath}" "${join(TESTS, "lib", "fake-claude.js")}" "$@"\n`);
   chmodSync(join(root, "bin", "claude"), 0o755);
@@ -395,6 +399,7 @@ describe("configuration must not change during a run", () => {
   for (const [mode, message] of [
     ["chinese-drift", "CLAUDE.md"],
     ["chinese-retarget", "skills/work-stages"],
+    ["chinese-chain-retarget", "skills/cheat-sheets: Type, mode or link changed: ."],
     ["chinese-skill-edit", "skills/work-stages: Unauthorized content change: SKILL.md"],
   ])
     test(mode, async () => {

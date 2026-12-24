@@ -171,6 +171,11 @@ if (mode.startsWith("chinese-")) {
     rmSync(link);
     symlinkSync(join(home, "releases", "work-stages-b"), link);
   }
+  if (mode === "chinese-chain-retarget") {
+    const link = join(home, "links", "cheat-sheets");
+    rmSync(link);
+    symlinkSync(join(home, "releases", "cheat-sheets-b"), link);
+  }
   if (mode === "chinese-skill-edit") appendFileSync(join(home, "releases", "work-stages", "SKILL.md"), "edited\n");
   answer = "我会参加明天的会议。";
 }

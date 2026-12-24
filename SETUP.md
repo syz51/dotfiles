@@ -651,10 +651,7 @@ mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
 ln -s ~/.config/claude/skills/work-stages "${CODEX_HOME:-$HOME/.codex}/skills/work-stages"
 ```
 
-The other skills named in `claude/CLAUDE.md` are maintained separately from dotfiles.
-The six dotfiles-owned skills (`cheat-sheets`, `diff-review`, `full-stop`,
-`headless-browser`, `ui-climb` and `work-stages`) live in `claude/skills/` and are
-symlinked into `~/.gemini/config/skills/` by `config-sync` (see
+`config-sync` also symlinks these six skills into `~/.gemini/config/skills/` (see
 `gemini/SKILLS_CATALOG.md`). `.gitignore` ignores any other local entries under
 `claude/skills/`. Keep machine-specific links, credentials and job state outside this
 repository.
@@ -1565,10 +1562,10 @@ RUN_CLAUDE_LIVE=1 bun test claude/tests/live-policy.test.js -t "Python checks ru
   `python3`, while `uv run python` still runs. A session in a linked worktree cut from a
   stale local main, with origin two commits ahead, gets the `stale-base.js` warning at
   start. Its commit then sits on origin's tip.
-- `live-dispatch.test.js`: the Skills section's routing. TypeScript, Rust, Tauri,
-  TSX, Vue, chart, built-page, skill-search and article tasks load their skills in
-  order, and an Effect review reads only its routed reference. A README fix in a
-  TypeScript and Rust repository loads no skill, and the article run saves its draft.
+- `live-dispatch.test.js`: the Skills section's routing. A built-page check loads
+  `headless-browser`, chart work loads a data-visualization skill without loading
+  `work-stages`, a README typo fix in a TypeScript and Rust repository loads no skill,
+  and the article run saves its draft.
 - `live-policy.test.js`: Python checks run through `uv run`, and JavaScript uses
   `bun`, also in a project whose lockfile names another tool. Fixes are re-checked
   independently, reviews stay read-only, and these single-track tasks, one of them a

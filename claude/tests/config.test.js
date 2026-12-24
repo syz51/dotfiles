@@ -1264,7 +1264,8 @@ describe("feedback rule", () => {
     expect(rule).toContain("then continue with a workaround; a problem you got past still needs its report.");
     expect(rule).toMatch(/an id from `~\/\.config\/setups\.toml`, `other` when unsure/);
     expect(rule).toMatch(/triage routes it to the setup's owner, so don't follow it up/);
-    expect(rule).toMatch(/not defects in the work itself: a project's bugs stay on its board, and a skill's guidance problems go through that skill's own feedback capture/);
+    expect(rule).toMatch(/not defects in the work itself: a project's bugs stay on its board\./);
+    expect(rule).not.toContain("skill's own feedback capture");
   });
 
   test("the setups it names are in the registry", () => {
