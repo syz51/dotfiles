@@ -47,10 +47,20 @@ its parsed JSON still equals `HEAD`'s, config-sync writes the committed text bac
 other change stays. Otherwise it leaves the checkout as it is and files one Feedback
 report about `config-sync` per distinct set of problems: off `main`, tracked changes,
 diverged, a fast-forward that failed (an untracked file in the way, say), a failed
-restore, a failed `headless-browser` setup, a fetch failing for over 24 hours, or an
+restore, a failed `headless-browser` setup, a `gemini-mcp` config error, a fetch failing
+for over 24 hours, or an
 instruction/launcher link (`~/.claude`, `~/.gemini/config`, Codex's `AGENTS.md`, or
 `~/.local/bin/tailscale` when `Tailscale.app` is installed) that is a copy, wrong link,
-broken link, or missing. When `~/.config` is clean on `main` and the fetch succeeded, it
+broken link, or missing. Under `~/.gemini/config`, `GEMINI.md`, `SKILLS_CATALOG.md`,
+`hooks.json`, the dotfiles skill links, and `~/.local/bin/gnotebook*` stay verified as
+symlinks, while `~/.gemini/config/mcp_config.json` accepts either a symlink to
+`~/.config/gemini/mcp_config.json` or a `0600` regular JSON file (for example when T3 Code /
+Antigravity replaces the symlink to add a host-local `t3-code` relay entry). When it is a
+regular file and `~/.config` is clean on `main`, `config-sync` merges tracked `mcpServers`
+additions, updates, and removals (tracking synced server names in `state.json` and
+bootstrapping from `gemini/mcp_config.json`'s Git history on first run) while preserving
+host-local entries without committing them or reporting link drift. When `~/.config` is
+clean on `main` and the fetch succeeded, it
 also checks whether `claude/skills/headless-browser`'s installed Playwright package and
 `chromium-headless-shell` binary match `package.json` and runs
 `claude/skills/headless-browser/scripts/setup.sh` if they drifted or are missing. A Mac

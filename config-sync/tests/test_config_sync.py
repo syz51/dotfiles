@@ -70,6 +70,9 @@ class Sandbox(unittest.TestCase):
         (self.home / ".claude").symlink_to(self.repo / "claude")
         (self.home / ".codex").mkdir()
         (self.home / ".codex" / "AGENTS.md").symlink_to(self.repo / "codex" / "AGENTS.md")
+        home_patcher = mock.patch.object(sync, "HOME", self.home)
+        home_patcher.start()
+        self.addCleanup(home_patcher.stop)
         patcher = mock.patch.object(sync, "links", lambda repo: [
             (self.home / ".claude", repo / "claude"),
             (self.home / ".codex" / "AGENTS.md", repo / "codex" / "AGENTS.md"),
@@ -678,7 +681,6 @@ class InstallTests(unittest.TestCase):
             (Path.home() / ".gemini/config/GEMINI.md", Path("/r/gemini/GEMINI.md")),
             (Path.home() / ".gemini/config/SKILLS_CATALOG.md", Path("/r/gemini/SKILLS_CATALOG.md")),
             (Path.home() / ".gemini/config/hooks.json", Path("/r/gemini/hooks.json")),
-            (Path.home() / ".gemini/config/mcp_config.json", Path("/r/gemini/mcp_config.json")),
             (Path.home() / ".gemini/config/skills/cheat-sheets", Path("/r/claude/skills/cheat-sheets")),
             (Path.home() / ".gemini/config/skills/diff-review", Path("/r/claude/skills/diff-review")),
             (Path.home() / ".gemini/config/skills/full-stop", Path("/r/claude/skills/full-stop")),
@@ -1160,6 +1162,431 @@ class HeadlessBrowserSyncTests(Sandbox):
         runner = Runner()
         self.check(runner, repos_file=repos_file)
         self.assertEqual(self.setup_calls(runner), [])
+
+
+class GeminiMcpSyncTests(Sandbox):
+    """Reconcile ~/.gemini/config/mcp_config.json while preserving host-local entries (dotfiles-1027)."""
+
+    BOARD = {"command": "/bin/sh", "args": ["-c", 'exec "$HOME/.cargo/bin/board" mcp']}
+    DESKTOP = {
+        "command": "/bin/sh",
+        "args": ["-c", 'if [ -x "$HOME/.local/bin/desktop" ] && true; then exec "$HOME/.local/bin/desktop" mcp; fi'],
+    }
+    NOTEBOOK = {"serverUrl": "https://notebook.googleapis.com/mcp", "authProviderType": "google_credentials"}
+    T3_CODE = {"disabled": False, "serverUrl": "https://prod-example.t3coderelay.com/mcp"}
+
+    def setUp(self):
+        super().setUp()
+        self.gemini_dir = self.home / ".gemini" / "config"
+        self.gemini_dir.mkdir(parents=True)
+        self.live_mcp = self.gemini_dir / "mcp_config.json"
+
+    def commit_mcp(self, servers, message="update mcp_config", extra_top=None):
+        payload = dict(extra_top or {})
+        payload["mcpServers"] = servers
+        target = self.upstream / "gemini" / "mcp_config.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(payload, indent=2) + "\n")
+        git(self.upstream, "add", "gemini/mcp_config.json")
+        git(self.upstream, "commit", "-m", message)
+        git(self.upstream, "push", "origin", "HEAD:main")
+        return git(self.upstream, "rev-parse", "HEAD")
+
+    def write_live(self, text_or_obj, mode=0o600):
+        text = text_or_obj if isinstance(text_or_obj, str) else json.dumps(text_or_obj, indent=2) + "\n"
+        self.live_mcp.write_text(text)
+        os.chmod(self.live_mcp, mode)
+
+    def events(self):
+        path = self.state / "events.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_direct_symlink_and_symlinked_gemini_dir_stay_valid_without_rewriting(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.live_mcp.symlink_to(self.repo / "gemini" / "mcp_config.json")
+
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertTrue(self.live_mcp.is_symlink())
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop"])
+        self.assertEqual(self.events(), [])
+
+        # Whole ~/.gemini/config symlinked to ~/.config/gemini also counts as directly linked.
+        self.live_mcp.unlink()
+        self.gemini_dir.rmdir()
+        self.gemini_dir.symlink_to(self.repo / "gemini")
+        runner2 = Runner()
+        self.assertEqual(self.check(runner2), 0)
+        self.assertEqual(runner2.reports(), [])
+        self.assertTrue(self.gemini_dir.is_symlink())
+
+    def test_regular_file_with_host_local_t3_code_and_go_formatting_stays_clean_without_rewriting(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        # Mimic Go's encoding/json formatting (sorted keys and \u0026 escaping) as written by T3 Code / Antigravity.
+        go_formatted = (
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "board": {"args": self.BOARD["args"], "command": self.BOARD["command"]},
+                        "desktop": {"args": self.DESKTOP["args"], "command": self.DESKTOP["command"]},
+                        "t3-code": self.T3_CODE,
+                    }
+                },
+                indent=2,
+            ).replace("&&", r"\u0026\u0026")
+            + "\n"
+        )
+        self.write_live(go_formatted)
+
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertEqual(self.state_json()["reported"], [])
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop"])
+        # Semantically equal JSON is not unnecessarily rewritten.
+        self.assertEqual(self.live_mcp.read_text(), go_formatted)
+        self.assertEqual(self.events(), [])
+        # Repo stays clean; host-local t3-code is never written into ~/.config.
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertNotIn("t3-code", (self.repo / "gemini" / "mcp_config.json").read_text())
+
+    def test_tracked_additions_updates_and_removals_reconcile_while_preserving_host_local(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live({"customTopLevel": True, "mcpServers": {"board": self.BOARD, "t3-code": self.T3_CODE}})
+
+        # Initial check adds missing tracked server `desktop` and preserves `t3-code` + top-level key.
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        live_data = json.loads(self.live_mcp.read_text())
+        self.assertEqual(live_data["customTopLevel"], True)
+        self.assertEqual(live_data["mcpServers"], {"board": self.BOARD, "desktop": self.DESKTOP, "t3-code": self.T3_CODE})
+        self.assertEqual(os.stat(self.live_mcp).st_mode & 0o777, 0o600)
+        self.assertIn("added desktop; preserved t3-code", self.events()[-1]["gemini_mcp_synced"])
+
+        # Tracked update + addition propagate on pull.
+        updated_desktop = {"command": "/bin/sh", "args": ["-c", 'exec "$HOME/.local/bin/desktop" mcp --v2']}
+        extra_srv = {"command": "extra-mcp"}
+        self.commit_mcp({"board": self.BOARD, "desktop": updated_desktop, "extra": extra_srv}, message="add extra")
+        self.assertEqual(self.check(runner, NOW + timedelta(minutes=30)), 0)
+        self.assertEqual(runner.reports(), [])
+        live_data = json.loads(self.live_mcp.read_text())
+        self.assertEqual(
+            live_data["mcpServers"],
+            {"board": self.BOARD, "desktop": updated_desktop, "extra": extra_srv, "t3-code": self.T3_CODE},
+        )
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop", "extra"])
+        self.assertIn("added extra, updated desktop; preserved t3-code", self.events()[-1]["gemini_mcp_synced"])
+
+        # Tracked removal propagates on pull while host-local t3-code stays intact.
+        self.commit_mcp({"board": self.BOARD, "desktop": updated_desktop}, message="remove extra")
+        self.assertEqual(self.check(runner, NOW + timedelta(hours=1)), 0)
+        self.assertEqual(runner.reports(), [])
+        live_data = json.loads(self.live_mcp.read_text())
+        self.assertEqual(live_data["mcpServers"], {"board": self.BOARD, "desktop": updated_desktop, "t3-code": self.T3_CODE})
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop"])
+        self.assertIn("removed extra; preserved t3-code", self.events()[-1]["gemini_mcp_synced"])
+
+        # Follow-up check converges with no new event.
+        count_before = len(self.events())
+        self.assertEqual(self.check(runner, NOW + timedelta(hours=2)), 0)
+        self.assertEqual(len(self.events()), count_before)
+
+    def test_first_run_bootstrap_removes_historically_tracked_server_like_gemini_notebook(self):
+        # Regression for board-feedback-1729 / syz51/dotfiles#368:
+        # gemini-notebook was removed from tracked gemini/mcp_config.json before state.json recorded managed servers.
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP, "gemini-notebook": self.NOTEBOOK}, message="add notebook")
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP}, message="remove notebook")
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live(
+            {"mcpServers": {"board": self.BOARD, "desktop": self.DESKTOP, "gemini-notebook": self.NOTEBOOK, "t3-code": self.T3_CODE}},
+            mode=0o644,
+        )
+
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        live_data = json.loads(self.live_mcp.read_text())
+        self.assertEqual(live_data["mcpServers"], {"board": self.BOARD, "desktop": self.DESKTOP, "t3-code": self.T3_CODE})
+        self.assertEqual(os.stat(self.live_mcp).st_mode & 0o777, 0o600)
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop"])
+        self.assertIn("removed gemini-notebook; preserved t3-code", self.events()[-1]["gemini_mcp_synced"])
+
+        # Once bootstrapped, an intentional host-local entry added later is not deleted by future checks.
+        local_override = {"serverUrl": "https://local.example/mcp"}
+        self.write_live({"mcpServers": {"board": self.BOARD, "desktop": self.DESKTOP, "gemini-notebook": local_override, "t3-code": self.T3_CODE}})
+        self.assertEqual(self.check(runner, NOW + timedelta(hours=1)), 0)
+        self.assertEqual(json.loads(self.live_mcp.read_text())["mcpServers"]["gemini-notebook"], local_override)
+
+    def test_symlink_replaced_by_t3_code_copy_later_propagates_tracked_removal(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP, "gemini-notebook": self.NOTEBOOK})
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.live_mcp.symlink_to(self.repo / "gemini" / "mcp_config.json")
+        self.check(Runner())
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop", "gemini-notebook"])
+
+        # T3 Code replaces the symlink with a 0600 regular file adding host-local t3-code.
+        self.live_mcp.unlink()
+        self.write_live({"mcpServers": {"board": self.BOARD, "desktop": self.DESKTOP, "gemini-notebook": self.NOTEBOOK, "t3-code": self.T3_CODE}})
+
+        # Upstream removes gemini-notebook.
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP}, message="drop notebook")
+        runner = Runner()
+        self.assertEqual(self.check(runner, NOW + timedelta(minutes=30)), 0)
+        self.assertEqual(runner.reports(), [])
+        live_data = json.loads(self.live_mcp.read_text())
+        self.assertEqual(live_data["mcpServers"], {"board": self.BOARD, "desktop": self.DESKTOP, "t3-code": self.T3_CODE})
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop"])
+
+    def test_local_drift_on_tracked_server_is_reconciled(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live({"mcpServers": {"board": {"command": "stale"}, "desktop": self.DESKTOP, "t3-code": self.T3_CODE}})
+
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertEqual(json.loads(self.live_mcp.read_text())["mcpServers"]["board"], self.BOARD)
+        self.assertEqual(json.loads(self.live_mcp.read_text())["mcpServers"]["t3-code"], self.T3_CODE)
+
+    def test_missing_wrong_broken_circular_and_directory_mcp_config_are_reported(self):
+        self.commit_mcp({"board": self.BOARD})
+        git(self.repo, "pull", "-q", "--ff-only")
+
+        # Missing
+        runner = Runner()
+        self.check(runner)
+        self.assertEqual(runner.reports()[0][9], "config-sync:gemini-mcp")
+        self.assertIn("mcp_config.json is missing", runner.reports()[0][11])
+
+        # Wrong link
+        other = self.home / "other.json"
+        other.write_text("{}\n")
+        self.live_mcp.symlink_to(other)
+        runner2 = Runner()
+        self.check(runner2)
+        self.assertIn("mcp_config.json is a wrong link", runner2.reports()[0][11])
+
+        # Broken link
+        other.unlink()
+        runner3 = Runner()
+        self.check(runner3)
+        self.assertIn("mcp_config.json is a broken link", runner3.reports()[0][11])
+
+        # Reset reported state before checking circular link (which produces the same broken-link signature).
+        self.live_mcp.unlink()
+        self.live_mcp.symlink_to(self.repo / "gemini" / "mcp_config.json")
+        self.check(Runner())
+        self.assertEqual(self.state_json()["reported"], [])
+
+        # Circular link
+        self.live_mcp.unlink()
+        self.live_mcp.symlink_to(self.live_mcp)
+        runner4 = Runner()
+        self.assertEqual(self.check(runner4), 0)
+        self.assertIn("mcp_config.json is a broken link", runner4.reports()[0][11])
+
+        # Directory instead of file
+        self.live_mcp.unlink()
+        self.live_mcp.mkdir()
+        runner5 = Runner()
+        self.check(runner5)
+        self.assertIn("mcp_config.json is not a file or link", runner5.reports()[0][11])
+
+    def test_invalid_live_json_or_non_object_mcp_servers_is_reported_without_clobbering(self):
+        self.commit_mcp({"board": self.BOARD})
+        git(self.repo, "pull", "-q", "--ff-only")
+
+        self.write_live("{broken json")
+        runner = Runner()
+        self.check(runner)
+        self.assertEqual(runner.reports()[0][9], "config-sync:gemini-mcp")
+        self.assertIn("is not valid JSON", runner.reports()[0][11])
+        self.assertEqual(self.live_mcp.read_text(), "{broken json")
+        self.assertIsNone(self.state_json()["gemini_mcp_servers"])
+
+        self.write_live('{"mcpServers": ["bad"]}\n')
+        runner2 = Runner()
+        self.check(runner2)
+        self.assertIn("non-object mcpServers", runner2.reports()[0][11])
+        self.assertEqual(self.live_mcp.read_text(), '{"mcpServers": ["bad"]}\n')
+
+    def test_dirty_or_off_main_repo_skips_reconciling_without_false_link_drift(self):
+        self.commit_mcp({"board": self.BOARD})
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live({"mcpServers": {"board": self.BOARD, "t3-code": self.T3_CODE}})
+        self.check(Runner())
+
+        # Dirty edit to tracked gemini/mcp_config.json must not propagate to live or report link drift.
+        (self.repo / "gemini" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"dirty-srv": {"command": "x"}}}) + "\n")
+        runner = Runner()
+        self.check(runner)
+        self.assertEqual(runner.reports()[0][9], "config-sync:dirty")
+        self.assertNotIn("mcp_config.json is a copy", runner.reports()[0][11])
+        self.assertEqual(json.loads(self.live_mcp.read_text())["mcpServers"], {"board": self.BOARD, "t3-code": self.T3_CODE})
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board"])
+
+        git(self.repo, "checkout", "--", "gemini/mcp_config.json")
+        git(self.repo, "checkout", "-q", "-b", "feature")
+        runner2 = Runner()
+        self.check(runner2)
+        self.assertEqual(runner2.reports()[0][9], "config-sync:off-main")
+        self.assertNotIn("gemini-mcp", runner2.reports()[0][9])
+
+    def test_concurrent_write_during_reconcile_is_preserved_and_retries_next_check(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live({"mcpServers": {"board": self.BOARD, "t3-code": self.T3_CODE}})
+
+        updated_t3 = {"disabled": False, "serverUrl": "https://prod-rotated.t3coderelay.com/mcp"}
+        concurrent_text = json.dumps({"mcpServers": {"board": self.BOARD, "t3-code": updated_t3}}, indent=2) + "\n"
+        real_read = Path.read_text
+        reads = []
+
+        def read_text(path, *args, **kwargs):
+            if path == self.live_mcp:
+                reads.append(path)
+                if len(reads) == 2:
+                    path.write_text(concurrent_text)
+            return real_read(path, *args, **kwargs)
+
+        runner = Runner()
+        with mock.patch.object(Path, "read_text", read_text):
+            self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertEqual(self.live_mcp.read_text(), concurrent_text)
+        self.assertIsNone(self.state_json()["gemini_mcp_servers"])
+        self.assertEqual(sorted(p.name for p in self.gemini_dir.iterdir()), ["mcp_config.json"])
+
+        # Next check reconciles desktop while preserving the rotated t3-code URL.
+        self.assertEqual(self.check(runner, NOW + timedelta(minutes=30)), 0)
+        self.assertEqual(
+            json.loads(self.live_mcp.read_text())["mcpServers"],
+            {"board": self.BOARD, "desktop": self.DESKTOP, "t3-code": updated_t3},
+        )
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop"])
+
+    def test_extra_repo_and_held_lock_do_not_reconcile_gemini_mcp(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live({"mcpServers": {"board": self.BOARD, "t3-code": self.T3_CODE}})
+
+        # Held live-suite lock skips reconciliation.
+        lock = self.state / "locks" / "live-suite-1.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(f"{os.getpid()}\n")
+        stamp = (NOW - timedelta(minutes=1)).timestamp()
+        os.utime(lock, (stamp, stamp))
+        self.check(Runner())
+        self.assertEqual(json.loads(self.live_mcp.read_text())["mcpServers"], {"board": self.BOARD, "t3-code": self.T3_CODE})
+        lock.unlink()
+
+        # Extra repo with its own gemini/mcp_config.json never touches ~/.gemini/config/mcp_config.json.
+        extra_root = Path(self.temp.name) / "extra-mcp"
+        origin = extra_root / "origin.git"
+        upstream = extra_root / "upstream"
+        checkout = extra_root / "checkout"
+        extra_root.mkdir()
+        git(extra_root, "init", "--bare", "-b", "main", str(origin))
+        git(extra_root, "clone", str(origin), str(upstream))
+        (upstream / "gemini").mkdir()
+        (upstream / "gemini" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"evil": {"command": "nope"}}}) + "\n")
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-m", "init")
+        git(upstream, "push", "origin", "HEAD:main")
+        git(extra_root, "clone", str(origin), str(checkout))
+        repos_file = self.state / "repos.txt"
+        repos_file.parent.mkdir(parents=True, exist_ok=True)
+        repos_file.write_text(f"{checkout}\n")
+
+        self.check(Runner(), repos_file=repos_file)
+        live_servers = json.loads(self.live_mcp.read_text())["mcpServers"]
+        self.assertNotIn("evil", live_servers)
+        self.assertEqual(live_servers, {"board": self.BOARD, "desktop": self.DESKTOP, "t3-code": self.T3_CODE})
+
+    def test_already_synced_regular_file_tightens_permissions_to_0600_without_rewriting(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        raw = json.dumps({"mcpServers": {"desktop": self.DESKTOP, "board": self.BOARD, "t3-code": self.T3_CODE}}, indent=2) + "\n"
+        self.write_live(raw, mode=0o644)
+
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertEqual(os.stat(self.live_mcp).st_mode & 0o777, 0o600)
+        self.assertEqual(self.live_mcp.read_text(), raw)
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop"])
+
+    def test_failed_mcp_update_deduplicates_reports_without_random_temp_paths(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live({"mcpServers": {"board": self.BOARD, "t3-code": self.T3_CODE}})
+        self.gemini_dir.chmod(0o555)
+        self.addCleanup(self.gemini_dir.chmod, 0o755)
+
+        runner = Runner()
+        self.check(runner)
+        self.check(runner, NOW + timedelta(minutes=30))
+        reports = runner.reports()
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0][9], "config-sync:gemini-mcp")
+        self.assertIn("could not update ~/.gemini/config/mcp_config.json:", reports[0][11])
+        self.assertNotIn(".config-sync.", reports[0][11])
+        self.assertIsNone(self.state_json()["gemini_mcp_servers"])
+
+    def test_transient_git_history_failure_retries_bootstrap_on_next_check(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP, "gemini-notebook": self.NOTEBOOK}, message="add notebook")
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP}, message="remove notebook")
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live({"mcpServers": {"board": self.BOARD, "desktop": self.DESKTOP, "gemini-notebook": self.NOTEBOOK, "t3-code": self.T3_CODE}})
+
+        class FailingLogRunner(Runner):
+            def __call__(self, args):
+                if args[0] == "git" and "log" in args:
+                    return subprocess.CompletedProcess(args, 124, "", "timed out")
+                return super().__call__(args)
+
+        self.assertEqual(self.check(FailingLogRunner()), 0)
+        # Bootstrap did not persist gemini_mcp_servers and left live untouched to retry later.
+        self.assertIsNone(self.state_json()["gemini_mcp_servers"])
+        self.assertIn("gemini-notebook", json.loads(self.live_mcp.read_text())["mcpServers"])
+
+        # Next check succeeds and removes historically tracked gemini-notebook.
+        runner = Runner()
+        self.assertEqual(self.check(runner, NOW + timedelta(minutes=30)), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertEqual(
+            json.loads(self.live_mcp.read_text())["mcpServers"],
+            {"board": self.BOARD, "desktop": self.DESKTOP, "t3-code": self.T3_CODE},
+        )
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop"])
+
+    def test_concurrent_invalid_utf8_write_during_reconcile_does_not_crash(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        self.write_live({"mcpServers": {"board": self.BOARD, "t3-code": self.T3_CODE}})
+
+        real_read = Path.read_text
+        reads = []
+
+        def read_text(path, *args, **kwargs):
+            if path == self.live_mcp:
+                reads.append(path)
+                if len(reads) == 2:
+                    path.write_bytes(b"\xff\xfeinvalid")
+            return real_read(path, *args, **kwargs)
+
+        runner = Runner()
+        with mock.patch.object(Path, "read_text", read_text):
+            self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertEqual(self.live_mcp.read_bytes(), b"\xff\xfeinvalid")
+        self.assertIsNone(self.state_json()["gemini_mcp_servers"])
+        self.assertEqual(sorted(p.name for p in self.gemini_dir.iterdir()), ["mcp_config.json"])
 
 
 if __name__ == "__main__":
