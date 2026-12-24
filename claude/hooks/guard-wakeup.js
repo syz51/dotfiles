@@ -315,8 +315,8 @@ function extractJsonObjects(text) {
       let chunk = "";
       let endIdx = -1;
       for (let k = idx; k < lines.length && k < idx + 500; k += 1) {
-        const l = lines[k];
-        chunk = k === idx ? l.trimStart() : `${chunk}\n${l}`;
+        const l = k === idx ? lines[k].trimStart() : lines[k];
+        let endCol = -1;
         for (let c = 0; c < l.length; c += 1) {
           const ch = l[c];
           if (inString) {
@@ -330,12 +330,17 @@ function extractJsonObjects(text) {
           else if (ch === "}") {
             depth -= 1;
             if (depth === 0) {
-              endIdx = k;
+              endCol = c;
               break;
             }
           }
         }
-        if (endIdx !== -1) break;
+        const piece = endCol !== -1 ? l.slice(0, endCol + 1) : l;
+        chunk = k === idx ? piece : `${chunk}\n${piece}`;
+        if (endCol !== -1) {
+          endIdx = k;
+          break;
+        }
       }
       if (endIdx !== -1) {
         const parsed = tryParseJsonObject(chunk);
@@ -743,6 +748,29 @@ function classifyManageTaskListItem(item, { activeCrons, daemonTasks }) {
   return { id, isSchedule, isCron, isDaemon, isTerminal };
 }
 
+function parseJsonArrayTail(text) {
+  const jsonArrayMatch = /^\s*\[/m.exec(text);
+  if (!jsonArrayMatch) return null;
+  const jsonStart = jsonArrayMatch.index + jsonArrayMatch[0].indexOf("[");
+  const tail = text.slice(jsonStart).trim();
+  let parsed = null;
+  try {
+    const candidate = JSON.parse(tail);
+    if (Array.isArray(candidate)) parsed = candidate;
+  } catch {
+    const lastBracket = tail.lastIndexOf("]");
+    if (lastBracket > 0) {
+      try {
+        const candidate = JSON.parse(tail.slice(0, lastBracket + 1));
+        if (Array.isArray(candidate)) parsed = candidate;
+      } catch {
+        // Fall through to partial object extraction by caller.
+      }
+    }
+  }
+  return { tail, parsed };
+}
+
 function applyManageTaskList(body, sets) {
   const { activeBgTasks, activeTimers, activeCrons, daemonTasks, endedTasks } = sets;
   const { text, truncated } = stripAgyToolOutputPrefix(body);
@@ -755,25 +783,9 @@ function applyManageTaskList(body, sets) {
     return;
   }
 
-  const jsonArrayMatch = /^\s*\[/m.exec(text);
-  if (jsonArrayMatch) {
-    const jsonStart = jsonArrayMatch.index + jsonArrayMatch[0].indexOf("[");
-    let parsed = null;
-    const tail = text.slice(jsonStart).trim();
-    try {
-      const candidate = JSON.parse(tail);
-      if (Array.isArray(candidate)) parsed = candidate;
-    } catch {
-      const lastBracket = tail.lastIndexOf("]");
-      if (lastBracket > 0) {
-        try {
-          const candidate = JSON.parse(tail.slice(0, lastBracket + 1));
-          if (Array.isArray(candidate)) parsed = candidate;
-        } catch {
-          // Fall through to partial object extraction below.
-        }
-      }
-    }
+  const arrayTail = parseJsonArrayTail(text);
+  if (arrayTail) {
+    const { tail, parsed } = arrayTail;
 
     if (parsed && !truncated) {
       const nextBg = new Set();
@@ -863,26 +875,9 @@ function applyManageSubagentsList(body, { activeSubagents, knownSubagents }) {
     return;
   }
 
-  const jsonArrayMatch = /^\s*\[/m.exec(text);
-  if (!jsonArrayMatch) return;
-
-  const jsonStart = jsonArrayMatch.index + jsonArrayMatch[0].indexOf("[");
-  const tail = text.slice(jsonStart).trim();
-  let parsed = null;
-  try {
-    const candidate = JSON.parse(tail);
-    if (Array.isArray(candidate)) parsed = candidate;
-  } catch {
-    const lastBracket = tail.lastIndexOf("]");
-    if (lastBracket > 0) {
-      try {
-        const candidate = JSON.parse(tail.slice(0, lastBracket + 1));
-        if (Array.isArray(candidate)) parsed = candidate;
-      } catch {
-        // Fall through to partial object extraction below.
-      }
-    }
-  }
+  const arrayTail = parseJsonArrayTail(text);
+  if (!arrayTail) return;
+  const { tail, parsed } = arrayTail;
 
   if (parsed && !truncated) {
     if (parsed.length === 0) {

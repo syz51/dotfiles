@@ -1967,6 +1967,47 @@ test("manage_subagents list reconciles running/idle/empty states and preserves u
     },
   );
 
+  // 4b. Truncated pretty-printed JSON array recovers intact non-final entries (whose closing lines end with "},").
+  const listTruncatedPrettyPrinted = [
+    { type: "CHECKPOINT", status: "DONE", content: "# Resuming from compaction" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_subagents", args: { Action: '"list"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content:
+        `${agyMeta}The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/out.txt.\n\n`
+        + "Here is a preview with the middle of the output truncated:\n"
+        + "You have 3 active subagent(s):\n"
+        + "[\n"
+        + "  {\n"
+        + '    "conversationId": "sub-pretty-run",\n'
+        + '    "state": "running"\n'
+        + "  },\n"
+        + "  {\n"
+        + '    "conversationId": "sub-pretty-idle",\n'
+        + '    "state": "idle"\n'
+        + "  },\n"
+        + "  {\n"
+        + '    "conversationId": "sub-pretty-cut",\n'
+        + '    "state": "run...',
+    },
+  ];
+  withTranscript(listTruncatedPrettyPrinted, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+  withTranscript(
+    [
+      ...listTruncatedPrettyPrinted,
+      { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=t1 sender=sub-pretty-run priority=HIGH content=Done" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "send_message", args: { Recipient: '"sub-pretty-idle"', Message: '"Resume"' } }] },
+      { type: "GENERIC", status: "DONE", content: `${agyMeta}Message sent to "sub-pretty-idle".` },
+    ],
+    (tp) => {
+      // Proves both sub-pretty-run (active) and sub-pretty-idle (known, resumable via send_message) were recovered.
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+    },
+  );
+
   // 5. Unknown manage_subagents("list") output format leaves existing subagent state intact.
   const listUnknownFormat = [
     { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { Role: '"Reviewer"' } }] },
