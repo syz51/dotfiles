@@ -50,6 +50,7 @@ const PATH_ARG_KEYS = ["file_path", "Path", "path", "TargetFile", "AbsolutePath"
 const FIXTURE_DIR_RE = /^(?:__fixtures__|fixtures?|testdata|test[-_]data|test[-_]fixtures?)$/i;
 const AGENT_SCRATCH_RE = /\/(?:\.t3\/userdata\/.+|\.gemini\/.+)\/brain\/[^/]+\/scratch(?:\/|$)/;
 const OVERRIDE_SCRIPT_DISPLAY = '"$HOME/.config/claude/hooks/guard-file-writes.js"';
+const GIT_ENV_OVERRIDE_VARS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"];
 
 /** Classifies a Claude Code or Antigravity file tool name as "write", "edit", or null. */
 export function classifyFileTool(toolName) {
@@ -455,9 +456,143 @@ function resolveMainCheckoutFlag(top, isMainCheckout, { git, home }) {
   return true;
 }
 
+function readSingleLineGitMetaFile(filePath) {
+  let st;
+  try {
+    st = lstatSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile() || st.size <= 0 || st.size > 4096) return null;
+  let raw;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+  const trimmed = raw.replace(/\r?\n$/, "");
+  if (!trimmed || /[\r\n]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Conservative pure-JS fast-path for standard linked git worktrees so common linked-worktree
+ * edits and non-secret writes avoid spawning `git rev-parse`. Returns `null` whenever anything
+ * is missing, unusual, or uncertain so `findGitCheckout` falls back to `git rev-parse`.
+ * Never classifies a shared main checkout, separate-git-dir main checkout, or submodule as a
+ * linked worktree.
+ */
+function findLinkedWorktreeFast(realPath, dir, { home }) {
+  if (/(?:^|\/)\.git(?:\/|$)/i.test(realPath)) return null;
+  for (const key of GIT_ENV_OVERRIDE_VARS) {
+    if (process.env[key]) return null;
+  }
+
+  let startDev;
+  try {
+    startDev = statSync(dir).dev;
+  } catch {
+    return null;
+  }
+
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  let cur = stripTrailingSlashes(dir);
+  while (true) {
+    let curStat;
+    try {
+      curStat = statSync(cur);
+    } catch {
+      return null;
+    }
+    if (curStat.dev !== startDev) return null;
+
+    const dotGit = join(cur, ".git");
+    let dotGitStat;
+    try {
+      dotGitStat = lstatSync(dotGit);
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return null;
+      const parent = dirname(cur);
+      if (parent === cur) return null;
+      cur = parent;
+      continue;
+    }
+
+    // Stop at the nearest `.git` entry. Directories (main checkouts), symlinks, or foreign-owned
+    // entries always fall back to `git rev-parse`.
+    if (!dotGitStat.isFile()) return null;
+    if (uid !== null && (curStat.uid !== uid || dotGitStat.uid !== uid)) return null;
+
+    const gitFileLine = readSingleLineGitMetaFile(dotGit);
+    if (!gitFileLine || !gitFileLine.startsWith("gitdir: ")) return null;
+    const rawTarget = gitFileLine.slice("gitdir: ".length).replace(/^[ \t]+/, "");
+    if (!rawTarget) return null;
+
+    let top;
+    let gitDir;
+    let commonDir;
+    let backRef;
+    try {
+      top = stripTrailingSlashes(resolveRealPath(cur, "/", home));
+      if (!isWithinDir(realPath, top)) return null;
+      const canonicalDotGit = join(top, ".git");
+
+      const rawGitDir = isAbsolute(rawTarget) ? rawTarget : resolve(top, rawTarget);
+      gitDir = stripTrailingSlashes(resolveRealPath(rawGitDir, "/", home));
+      const gitDirStat = statSync(gitDir);
+      if (!gitDirStat.isDirectory()) return null;
+      if (uid !== null && gitDirStat.uid !== uid) return null;
+      if (!statSync(join(gitDir, "HEAD")).isFile()) return null;
+      try {
+        lstatSync(join(gitDir, "config.worktree"));
+        return null;
+      } catch (err) {
+        if (err?.code !== "ENOENT") return null;
+      }
+
+      const commonRaw = readSingleLineGitMetaFile(join(gitDir, "commondir"));
+      if (!commonRaw) return null;
+      const rawCommonDir = isAbsolute(commonRaw) ? commonRaw : resolve(gitDir, commonRaw);
+      commonDir = stripTrailingSlashes(resolveRealPath(rawCommonDir, "/", home));
+      if (samePath(gitDir, commonDir)) return null;
+
+      // Require standard `<commonDir>/worktrees/<name>` layout so submodules and separate-git-dir
+      // main checkouts always fall back to `git rev-parse`.
+      const worktreesParent = dirname(gitDir);
+      if (basename(worktreesParent) !== "worktrees") return null;
+      if (!samePath(dirname(worktreesParent), commonDir)) return null;
+
+      const commonDirStat = statSync(commonDir);
+      if (!commonDirStat.isDirectory()) return null;
+      if (uid !== null && commonDirStat.uid !== uid) return null;
+      if (!statSync(join(commonDir, "HEAD")).isFile()) return null;
+      if (!statSync(join(commonDir, "objects")).isDirectory()) return null;
+
+      const backRaw = readSingleLineGitMetaFile(join(gitDir, "gitdir"));
+      if (!backRaw) return null;
+      const rawBackRef = isAbsolute(backRaw) ? backRaw : resolve(gitDir, backRaw);
+      backRef = stripTrailingSlashes(resolveRealPath(rawBackRef, "/", home));
+      if (!samePath(backRef, canonicalDotGit)) return null;
+    } catch {
+      return null;
+    }
+
+    return {
+      top,
+      gitDir,
+      commonDir,
+      isMainCheckout: false,
+      insideGitDir: false,
+    };
+  }
+}
+
 function findGitCheckout(realPath, { git, nearestExistingDir, home }) {
   const dir = nearestExistingDir(realPath);
   if (!dir) return null;
+
+  const fastCheckout = findLinkedWorktreeFast(realPath, dir, { home });
+  if (fastCheckout) return fastCheckout;
 
   const res = git(dir, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"]);
   if (res && res.status === 0) {
@@ -550,24 +685,34 @@ export function findFileWriteViolation(
   if (isScratchPath(checkout.top, effectiveTempRoots)) return undefined;
 
   const relPath = relative(checkout.top, realPath).split(sep).join("/");
-  const ignored = !checkout.insideGitDir && isGitIgnored(checkout.top, relPath, git);
+  let ignoredMemo;
+  const isIgnored = () => {
+    if (ignoredMemo === undefined) {
+      ignoredMemo = !checkout.insideGitDir && isGitIgnored(checkout.top, relPath, git);
+    }
+    return ignoredMemo;
+  };
 
   // Part C: Unignored secret-like filenames across any git repo checkout (including linked worktrees).
-  if (op === "write" && !checkout.insideGitDir && isSecretFilename(basename(realPath))) {
-    if (!ignored && !isFixtureRelPath(relPath)) {
-      const via = !samePath(filePath, realPath) ? ` (via "${filePath}")` : "";
-      return (
-        `creating unignored secret-like file "${realPath}"${via} (${relPath} in git checkout "${checkout.top}") ` +
-        `is blocked to prevent committing credentials. Add an ignore entry to "${join(checkout.top, ".gitignore")}" ` +
-        `(or an enclosing .gitignore) first, write the file outside the repository (or under a temp/scratch directory), ` +
-        `or use a non-secret template name such as ".env.example".`
-      );
-    }
+  if (
+    op === "write" &&
+    !checkout.insideGitDir &&
+    isSecretFilename(basename(realPath)) &&
+    !isFixtureRelPath(relPath) &&
+    !isIgnored()
+  ) {
+    const via = !samePath(filePath, realPath) ? ` (via "${filePath}")` : "";
+    return (
+      `creating unignored secret-like file "${realPath}"${via} (${relPath} in git checkout "${checkout.top}") ` +
+      `is blocked to prevent committing credentials. Add an ignore entry to "${join(checkout.top, ".gitignore")}" ` +
+      `(or an enclosing .gitignore) first, write the file outside the repository (or under a temp/scratch directory), ` +
+      `or use a non-secret template name such as ".env.example".`
+    );
   }
 
   // Part B: Shared main checkouts & symlinks into shared main checkouts.
   if (!checkout.isMainCheckout) return undefined;
-  if (ignored) return undefined;
+  if (isIgnored()) return undefined;
 
   const configRes = git(checkout.top, ["config", "--get", OVERRIDE_KEY]);
   if (configRes && configRes.status === 0 && configRes.stdout.trim().toLowerCase() === "allow") {
