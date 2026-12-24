@@ -757,6 +757,16 @@ describe("settings", () => {
     for (const tool of ["Bash", "mcp__board__task_add", "AskUserQuestion"]) expect(new RegExp(groups[0].matcher).test(tool)).toBe(false);
   });
 
+  test("claude/settings.json runs guard-file-writes on Write and Edit PreToolUse", () => {
+    const groups = settings.hooks.PreToolUse.filter((group) =>
+      group.hooks.some((hook) => hook.command === '"$HOME/.bun/bin/bun" "$HOME/.claude/hooks/guard-file-writes.js"'));
+    expect(groups).toHaveLength(1);
+    const re = new RegExp(groups[0].matcher);
+    for (const tool of ["Write", "Edit"]) expect(re.test(tool), tool).toBe(true);
+    for (const tool of ["Read", "Bash", "WriteFile", "NotebookEdit"]) expect(re.test(tool), tool).toBe(false);
+    expect(tracked("claude/hooks/guard-file-writes.js")).toBe(true);
+  });
+
   // guard-asks reads its policy at run time, so a missing or broken file would let every ask through.
   test("the ask gate's policy file is tracked and valid", () => {
     expect(tracked("claude/hooks/ask-policy.json")).toBe(true);
