@@ -373,4 +373,15 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(geminiMd).toContain("`cargo test --quiet`");
     expect(geminiMd).toContain("tail-on-failure");
   });
+
+  test("qualifies the --auto head-commit pin rule in GEMINI.md and delegation-and-t3.md (dotfiles-395)", () => {
+    const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
+    expect(geminiMd).toContain("pin direct merges (`--match-head-commit <SHA>`)");
+    for (const [name, text] of [["gemini/GEMINI.md", geminiMd], ["gemini/docs/delegation-and-t3.md", delegationDoc]]) {
+      expect(text, name).toContain("`--auto` skips `--match-head-commit` only while GitHub");
+      expect(text, name).toContain("`CLEAN`/`HAS_HOOKS`/`UNSTABLE`");
+      expect(text, name).toContain("`gh pr merge --auto` merges immediately and must pass `--match-head-commit <SHA>`");
+    }
+    expect(delegationDoc).not.toContain("An `--auto` merge where the base branch requires checks needs no pin.");
+  });
 });
