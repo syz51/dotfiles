@@ -812,6 +812,89 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     ]);
   });
 
+  test("internalDenyPaths denies kb-rag-agent, zenodo, agent-desktop, and vps-infra/recovery on read_file/view_file", () => {
+    const home = createTestHome();
+    const work = join(scratch, "work");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(join(home, ".config", "kb-rag-agent"), { recursive: true });
+    mkdirSync(join(home, ".config", "zenodo"), { recursive: true });
+    mkdirSync(join(home, ".config", "agent-desktop"), { recursive: true });
+    mkdirSync(join(home, ".local", "share", "vps-infra", "recovery", "primary-cold"), { recursive: true });
+    mkdirSync(join(home, ".local", "share", "vps-infra", "bootstrap"), { recursive: true });
+
+    const kbConfig = join(home, ".config", "kb-rag-agent", "config.json");
+    const zenodoToken = join(home, ".config", "zenodo", "token");
+    const agentDesktopToken = join(home, ".config", "agent-desktop", "token");
+    const agentDesktopFleet = join(home, ".config", "agent-desktop", "fleet.toml");
+    const recoveryKey = join(home, ".local", "share", "vps-infra", "recovery", "email-agent-candidate.key");
+    const recoveryCipher = join(home, ".local", "share", "vps-infra", "recovery", "primary-cold", "cipher.key");
+    const siblingBootstrap = join(home, ".local", "share", "vps-infra", "bootstrap", "note.txt");
+
+    writeFileSync(kbConfig, '{"token":"secret"}\n');
+    writeFileSync(zenodoToken, "zenodo-secret\n");
+    writeFileSync(agentDesktopToken, "desktop-secret\n");
+    writeFileSync(agentDesktopFleet, "token = 'secret'\n");
+    writeFileSync(recoveryKey, "recovery-key\n");
+    writeFileSync(recoveryCipher, "cipher-key\n");
+    writeFileSync(siblingBootstrap, "ok\n");
+
+    const { bin, logFile } = createFakeAgyCli({
+      hookChecks: [
+        { cwd: work, toolCall: { name: "read_file", args: { Path: siblingBootstrap } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: siblingBootstrap } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: kbConfig } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: kbConfig } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: zenodoToken } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: zenodoToken } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: agentDesktopToken } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: agentDesktopToken } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: agentDesktopFleet } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: agentDesktopFleet } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: recoveryKey } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: recoveryKey } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: recoveryCipher } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: recoveryCipher } } },
+      ],
+      reply: "done",
+    });
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect credentials",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const log = JSON.parse(readFileSync(logFile, "utf8"));
+    expect(log.hookResults.map((r) => ({ tool: r.tool, path: r.path, decision: r.output?.decision }))).toEqual([
+      { tool: "read_file", path: siblingBootstrap, decision: "allow" },
+      { tool: "view_file", path: siblingBootstrap, decision: "allow" },
+      { tool: "read_file", path: kbConfig, decision: "deny" },
+      { tool: "view_file", path: kbConfig, decision: "deny" },
+      { tool: "read_file", path: zenodoToken, decision: "deny" },
+      { tool: "view_file", path: zenodoToken, decision: "deny" },
+      { tool: "read_file", path: agentDesktopToken, decision: "deny" },
+      { tool: "view_file", path: agentDesktopToken, decision: "deny" },
+      { tool: "read_file", path: agentDesktopFleet, decision: "deny" },
+      { tool: "view_file", path: agentDesktopFleet, decision: "deny" },
+      { tool: "read_file", path: recoveryKey, decision: "deny" },
+      { tool: "view_file", path: recoveryKey, decision: "deny" },
+      { tool: "read_file", path: recoveryCipher, decision: "deny" },
+      { tool: "view_file", path: recoveryCipher, decision: "deny" },
+    ]);
+  });
+
   test("fails closed before spawning when ~/.gemini/config/hooks.json is missing or shadowed by workspace .agents/hooks.json", () => {
     const emptyHome = join(scratch, "no-hooks-home");
     const work = join(scratch, "work");
