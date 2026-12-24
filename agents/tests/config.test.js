@@ -304,6 +304,40 @@ describe("shared hooks and timeouts", () => {
     expect(mainCheckout).toContain("never ask the user to run it.");
     expect(read("codex/AGENTS.md")).toContain("~/.config/agents/hooks/node-repos.json");
   });
+
+  test("codex/hooks.json wires guard-git-push, guard-runtimes, and board-hook.sh under agents/hooks/", () => {
+    const preBash = codexHooks.hooks.PreToolUse.find((g) => g.matcher === "^Bash$");
+    expect(preBash).toBeDefined();
+    const bashCmds = preBash.hooks.map((h) => h.command);
+    expect(bashCmds.some((c) => c.includes("agents/hooks/guard-git-push.js"))).toBe(true);
+    expect(bashCmds.some((c) => c.includes("agents/hooks/guard-runtimes.js"))).toBe(true);
+
+    const preBoard = codexHooks.hooks.PreToolUse.find((g) => g.matcher === "*");
+    expect(preBoard).toBeDefined();
+    expect(preBoard.hooks.some((h) => h.command.includes("agents/hooks/board-hook.sh"))).toBe(true);
+  });
+
+  test("codex/AGENTS.md contains no retired ~/.claude/ paths, private hostnames, or broken ~/.config/ refs", () => {
+    const codexMd = read("codex/AGENTS.md");
+    expect(codexMd).not.toContain("~/.claude/");
+    expect(codexMd).not.toContain("/Users/");
+    expect(codexMd).not.toMatch(/\.ts\.net\b/);
+    for (const [, rel] of codexMd.matchAll(/~\/\.config\/([A-Za-z0-9._/-]+)/g)) {
+      if (rel === "local" || rel.startsWith("local/")) continue;
+      if (rel === "agent-desktop" || rel.startsWith("agent-desktop/")) continue;
+      expect(existsSync(join(REPO, rel)), `~/.config/${rel}`).toBe(true);
+    }
+  });
+
+  test("agents/hooks/open-items.json is enabled and every exempt pattern is a valid regex", () => {
+    const openItems = JSON.parse(read("agents/hooks/open-items.json"));
+    expect(openItems.enabled).toBe(true);
+    expect(Array.isArray(openItems.exempt)).toBe(true);
+    expect(openItems.exempt.length).toBeGreaterThan(0);
+    for (const pattern of openItems.exempt) {
+      expect(() => new RegExp(pattern, "i"), pattern).not.toThrow();
+    }
+  });
 });
 
 // git/ignore keeps local Claude Code scratch/worktree paths ignored in any repository.

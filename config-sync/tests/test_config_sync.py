@@ -620,8 +620,8 @@ class ExtraReposTests(Sandbox):
         self.assertEqual(reports[0][9], "config-sync:research-factory:pull-failed")
         self.assertIn("- pull-failed:", reports[0][11])
 
-    def test_dirty_extra_checkout_is_left_unchanged_and_reported_without_settings_restore(self):
-        # Extra repos never run ~/.config's claude/settings.json reformat restore.
+    def test_dirty_extra_checkout_is_left_unchanged_and_reported(self):
+        # Dirty tracked JSON files in extra repos are left untouched and reported as dirty.
         extra = self.make_extra("guwen")
         (extra["upstream"] / "claude").mkdir()
         (extra["upstream"] / "claude" / "settings.json").write_text('{"a": 1, "b": 2}\n')

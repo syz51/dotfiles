@@ -43,7 +43,7 @@ notification when the board cannot be reached. A fetch that keeps failing (the M
 offline, say) is reported only after 24 hours.
 
 State lives in `~/.local/state/config-sync/state.json` and each check that pulled,
-restored, reported or skipped adds a line to `events.jsonl` there. `status` prints the state,
+reported or skipped adds a line to `events.jsonl` there. `status` prints the state,
 `install` writes and loads the LaunchAgent.
 """
 
@@ -209,7 +209,6 @@ class Outcome:
     pulled: Optional[tuple] = None  # (old head, new head)
     fetch_failed: bool = False
     head: Optional[str] = None
-    restored: list = field(default_factory=list)  # tracked paths put back to their committed text
     held: list = field(default_factory=list)  # live locks found after the fetch; nothing else ran
     branch: str = BRANCH
     headless_browser_synced: Optional[str] = None  # reason setup.sh ran and succeeded
@@ -551,9 +550,7 @@ def sync(
     current = git("symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
     head = git("rev-parse", "HEAD").stdout.strip()
     target = git("rev-parse", f"{REMOTE}/{target_branch}").stdout.strip()
-    changed = [line for line in git("status", "--porcelain", "--untracked-files=no").stdout.splitlines() if line.strip()]
-    restored = []
-    changed = [line[3:] for line in changed]
+    changed = [line[3:] for line in git("status", "--porcelain", "--untracked-files=no").stdout.splitlines() if line.strip()]
     if current != target_branch:
         off_kind = "off-main" if target_branch == BRANCH else "off-branch"
         problems.append((off_kind, f"the checkout is on {current or 'a detached HEAD'}, not {target_branch}"))
@@ -623,7 +620,6 @@ def sync(
         pulled,
         fetch_failed,
         head,
-        restored,
         branch=target_branch,
         headless_browser_synced=headless_browser_synced,
         gemini_mcp_synced=mcp_result.synced,
@@ -654,15 +650,12 @@ def report_text(
     host: str,
     repo: Path,
     problems: list,
-    restored: list,
     headless_browser_synced: Optional[str] = None,
     gemini_mcp_synced: Optional[str] = None,
 ) -> str:
     lines = [f"config-sync on {host}: {short(repo)} is not kept current"]
     lines += [f"- {kind}: {detail}" for kind, detail in problems]
     done_parts = []
-    if restored:
-        done_parts.append(f"the committed text of {', '.join(restored)} (same JSON) was restored")
     if headless_browser_synced:
         done_parts.append("headless-browser was synced")
     if gemini_mcp_synced:
@@ -718,8 +711,6 @@ def record_outcome(
         event["repo"] = short(repo)
     if outcome.pulled:
         event["pulled"] = list(outcome.pulled)
-    if outcome.restored:
-        event["restored"] = outcome.restored
     if outcome.headless_browser_synced:
         event["headless_browser_synced"] = outcome.headless_browser_synced
     if outcome.gemini_mcp_synced:
@@ -735,7 +726,6 @@ def record_outcome(
                 host,
                 repo,
                 problems,
-                outcome.restored,
                 outcome.headless_browser_synced,
                 outcome.gemini_mcp_synced,
             ),
@@ -744,13 +734,11 @@ def record_outcome(
         event["problems"] = signature
     entry["reported"] = signature
     entry["head"] = outcome.head
-    if outcome.pulled or outcome.restored or outcome.headless_browser_synced or outcome.gemini_mcp_synced or "reported" in event:
+    if outcome.pulled or outcome.headless_browser_synced or outcome.gemini_mcp_synced or "reported" in event:
         append_event(state_dir, event)
     prefix = "" if primary else f"{short(repo)}: "
     for kind, detail in problems:
         print(f"{prefix}{kind}: {detail}", file=sys.stderr)
-    for path in outcome.restored:
-        print(f"{prefix}restored the committed text of {path} (same JSON)")
     if outcome.headless_browser_synced:
         print(f"{prefix}synced headless-browser ({outcome.headless_browser_synced})")
     if outcome.gemini_mcp_synced:

@@ -16,7 +16,9 @@ describe("the policy file", () => {
     expect(Object.keys(POLICY.reasons)).toEqual(listed);
     expect(listed).toContain("only-me");
     expect(POLICY.action_reasons).toEqual(["only-me"]);
-    expect(POLICY.never.length).toBeGreaterThanOrEqual(4);
+    const neverLine = autonomy.match(/^- Never ask for:\s*(.+)$/m)[1];
+    const neverItems = neverLine.replace(/\([^)]*\)/g, "").split(";").map((item) => item.trim()).filter(Boolean);
+    expect(POLICY.never).toHaveLength(neverItems.length);
   });
 });
 

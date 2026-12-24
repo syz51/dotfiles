@@ -133,8 +133,14 @@ export function agentOverride(text, { model, effort }) {
 // Writes <workspace>/.claude/agents/<role>.md from agentsDir/<role>.md with the matrix
 // model and effort. A project agent takes precedence over the user's agent of that name.
 export function writeAgentOverride(workspace, role, { model, effort }, agentsDir) {
+  const source = join(agentsDir, `${role}.md`);
+  if (!existsSync(source)) {
+    throw new Error(
+      `Missing agent definition ${source} (claude/agents/ was retired in dotfiles-924; set CLAUDE_FACTORY_AGENTS_DIR to run legacy Claude --agent benchmarks)`,
+    );
+  }
   const path = join(workspace, ".claude", "agents", `${role}.md`);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, agentOverride(readFileSync(join(agentsDir, `${role}.md`), "utf8"), { model, effort }));
+  writeFileSync(path, agentOverride(readFileSync(source, "utf8"), { model, effort }));
   return path;
 }

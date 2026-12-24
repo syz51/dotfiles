@@ -33,12 +33,6 @@ const quietEnv = (overrides = {}) => childEnv(process.env, {
   ...overrides,
 });
 
-// claude-api logs an API run's cost from its transcript, which a call with
-// --no-session-persistence does not keep. So when the factory runs claude-api, each
-// attempt's result cost goes to claude-api's log too, keyed by session; the spend summary
-// counts it only for an API run that has no other cost. env is the attempt's environment.
-const logCost = () => {};
-
 // A failed call. costUSD is what its stream reported, an explicit override (e.g. 0 for
 // $0 Antigravity runs), or null when it never reported a result on a billed CLI.
 export class ClaudeCallError extends Error {
@@ -159,11 +153,9 @@ export async function judge({ prompt, content, system, schema, model, effort = "
         // A deadline, the output bound or a spawn failure: one failed call, not a crash of
         // the caller's loop. The partial stream may still say what it cost.
         const events = partialEvents(error.stdout);
-        logCost(events, env);
         throw new ClaudeCallError(`Judge call did not finish: ${error.message}`, { events, stderr: (error.stderr ?? "").slice(-2000) });
       }
       const events = eventsOf(result, "Judge call");
-      logCost(events, env);
       return { result, events };
     }, timeoutMs);
     const spentUSD = refused ? cost(refused.events) : 0;
@@ -300,11 +292,9 @@ export async function runTask({
         if (!/^Process timeout/.test(error.message ?? "")) throw error;
         const stdout = error.stdout ?? "";
         const events = partialEvents(stdout);
-        logCost(events, attemptEnv);
         return { result: { code: null, stdout, stderr: error.stderr ?? "", durationMs: timeout }, events, timedOut: true };
       }
       const events = eventsOf(result, "Task run");
-      logCost(events, attemptEnv);
       return { result, events };
     }, timeoutMs);
   } finally {

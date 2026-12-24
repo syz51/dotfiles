@@ -24,7 +24,7 @@ import { compositeFilmstrip } from "./filmstrip.js";
 const FETCH_TIMEOUT_MS = 10_000;
 
 const LOCAL_BROWSE = join(import.meta.dir, "..", "..", "skills", "headless-browser", "scripts", "browse.ts");
-const CONFIG_BROWSE = join(homedir(), ".config", "claude", "skills", "headless-browser", "scripts", "browse.ts");
+const CONFIG_BROWSE = join(homedir(), ".config", "agents", "skills", "headless-browser", "scripts", "browse.ts");
 const SETUP_SCRIPT = join(import.meta.dir, "..", "..", "skills", "headless-browser", "scripts", "setup.sh");
 
 // Prefer explicit env override, then the repo's own headless-browser install, then ~/.config fallback (for worktrees).

@@ -1273,7 +1273,7 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
 const browsePath = [
   process.env.CLAUDE_FACTORY_BROWSE,
   join(import.meta.dir, "..", "..", "skills", "headless-browser", "scripts", "browse.ts"),
-  join(homedir(), ".config", "claude", "skills", "headless-browser", "scripts", "browse.ts"),
+  join(homedir(), ".config", "agents", "skills", "headless-browser", "scripts", "browse.ts"),
 ].find((file) => file && existsSync(join(file, "..", "..", "node_modules", "playwright")));
 
 if (!browsePath) console.warn("ui v2 end to end: skipped, Playwright is not installed.");
