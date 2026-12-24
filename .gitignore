@@ -107,5 +107,6 @@ __pycache__/
 
 # Local CLI runtime state and credentials.
 /colab-cli/
+/kb-rag-agent/
 /rclone/
-/zenodo/token
+/zenodo/

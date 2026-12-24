@@ -568,8 +568,12 @@ export async function runAgyPrompt({
       join(home, ".gemini", "antigravity-cli"),
       join(home, ".gemini", "config"),
       join(home, ".t3", "userdata", "providers", "antigravity"),
+      join(home, ".config", "agent-desktop"),
       join(home, ".config", "colab-cli", "accounts"),
+      join(home, ".config", "kb-rag-agent"),
       join(home, ".config", "rclone", "colab-drive.conf"),
+      join(home, ".config", "zenodo"),
+      join(home, ".local", "share", "vps-infra", "recovery"),
       join(home, ".local", "share", "vps-infra", "secrets"),
     ];
 

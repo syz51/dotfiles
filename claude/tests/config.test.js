@@ -840,6 +840,31 @@ test.each(["agent-desktop/token", "agent-desktop/fleet.toml", "agent-desktop/pol
   },
 );
 
+// Local CLI runtime state and credentials under ~/.config/ must stay untracked and
+// gitignored (dotfiles-970, dotfiles-1025).
+test.each([
+  ["kb-rag-agent/config.json", "/kb-rag-agent/"],
+  ["colab-cli/accounts/ultra-a.json", "/colab-cli/"],
+  ["colab-cli/accounts.json", "/colab-cli/"],
+  ["rclone/colab-drive.conf", "/rclone/"],
+  ["zenodo/token", "/zenodo/"],
+  ["zenodo/config.json", "/zenodo/"],
+])(
+  "the repository .gitignore excludes %s via %s",
+  (path, pattern) => {
+    expect(tracked(path)).toBe(false);
+    const result = spawnSync(
+      "git",
+      ["-c", "core.excludesFile=/dev/null", "check-ignore", "-v", "--", path],
+      { cwd: REPO, encoding: "utf8" },
+    );
+    if (result.error) throw result.error;
+    expect(result.status, result.stderr).toBe(0);
+    const escapedPattern = pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    expect(result.stdout).toMatch(new RegExp(`^\\.gitignore:\\d+:${escapedPattern}\\t`));
+  },
+);
+
 // lazy.nvim updates plugin commits per host (dotfiles-936). Keep nvim/lazy-lock.json untracked
 // and gitignored while pointing lazy.nvim's lockfile at stdpath("state") so plugin updates never
 // dirty ~/.config or stall config-sync.
