@@ -9,7 +9,9 @@ import {
   extractMcpPrCreateInput,
   extractMcpPrMergeInput,
   extractPrCreateTargets,
+  hasStopHookBlockInCurrentTurn,
   isAbnormalStop,
+  isStopHookActive,
   normalizeBoardLaunchInput,
   resolveCreatedPrStdout,
   runAdaptedHook,
@@ -913,14 +915,145 @@ describe("Antigravity hook adapter", () => {
     expect(translateOutput("stop", 0, "", "")).toEqual({ decision: "allow" });
   });
 
-  test("translateInput passes continuationActive as stop_hook_active", () => {
-    const out = translateInput("stop", "deck-view", {
-      cwd: "/tmp",
-      continuationActive: true,
-      transcriptPath: "/tmp/nonexistent.jsonl",
-    });
-    expect(out.stop_hook_active).toBe(true);
-    expect(out.transcript_path).toBe("/tmp/nonexistent.jsonl");
+  test("translateInput and isStopHookActive detect continuation flags, executionNum, and current-turn Stop blocks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-stop-active-"));
+    try {
+      const write = (name, records) => {
+        const p = join(dir, name);
+        writeFileSync(p, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`);
+        return p;
+      };
+      const agyWrap = (body) =>
+        `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n${body}\n</SYSTEM_MESSAGE>`;
+
+      // Payload fields indicating an active Stop-hook continuation.
+      for (const payload of [
+        { continuationActive: true },
+        { continuation_active: true },
+        { stopHookActive: true },
+        { stop_hook_active: true },
+        { executionNum: 1 },
+        { executionNum: "2" },
+        { execution_num: 1 },
+        { continuationActive: false, executionNum: 1 },
+      ]) {
+        const out = translateInput("stop", "deck-view", {
+          cwd: "/tmp",
+          transcriptPath: "/tmp/nonexistent.jsonl",
+          ...payload,
+        });
+        expect(out.stop_hook_active, JSON.stringify(payload)).toBe(true);
+        expect(out.transcript_path).toBe("/tmp/nonexistent.jsonl");
+        expect(isStopHookActive(payload, "/tmp/nonexistent.jsonl"), JSON.stringify(payload)).toBe(true);
+      }
+
+      // Non-active payload values stay false without a current-turn transcript Stop block.
+      for (const payload of [
+        {},
+        { continuationActive: false },
+        { continuationActive: "false" },
+        { executionNum: 0 },
+        { executionNum: "0" },
+        { executionNum: -1 },
+        { executionNum: true },
+        { executionNum: "1abc" },
+      ]) {
+        expect(isStopHookActive(payload, "/tmp/nonexistent.jsonl"), JSON.stringify(payload)).toBe(false);
+      }
+
+      // Current-turn wrapped Stop-hook block (Antigravity ACP omits continuationActive).
+      const continuedWrapped = write("continued-wrapped.jsonl", [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix it" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] },
+        { type: "GENERIC", content: "ok" },
+        { type: "PLANNER_RESPONSE", content: "Done." },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: agyWrap("Stop hook blocked termination: open-items") },
+        { type: "PLANNER_RESPONSE", content: "Done again." },
+      ]);
+      expect(hasStopHookBlockInCurrentTurn(continuedWrapped)).toBe(true);
+      expect(
+        translateInput("stop", "deck-view", { cwd: "/tmp", continuationActive: false, transcriptPath: continuedWrapped })
+          .stop_hook_active,
+      ).toBe(true);
+
+      // Continuation where the model ran additional tools, hit a transient SYSTEM ERROR_MESSAGE,
+      // and received a mid-continuation `[Message] ... sender=` background notice before stopping.
+      const continuedWithTools = write("continued-tools.jsonl", [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix it" },
+        { type: "PLANNER_RESPONSE", content: "First reply." },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "\n  " + agyWrap("Stop hook blocked termination: open-items") },
+        { type: "ERROR_MESSAGE", source: "SYSTEM", content: "transient retry" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "board task add" } }] },
+        { type: "GENERIC", content: "filed dotfiles-999" },
+        {
+          type: "SYSTEM_MESSAGE",
+          source: "SYSTEM",
+          content: "\n" + agyWrap("[Message] timestamp=2026-12-24T00:00:00Z sender=task-5 content=bg task done"),
+        },
+        { type: "PLANNER_RESPONSE", content: "Second reply." },
+      ]);
+      expect(hasStopHookBlockInCurrentTurn(continuedWithTools)).toBe(true);
+
+      // Leading whitespace/newline before <SYSTEM_MESSAGE> is still recognized as a boundary by extractLastAssistantMessage.
+      const leadingWsStopBoundary = write("leading-ws-stop.jsonl", [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix it" },
+        { type: "PLANNER_RESPONSE", content: "Turn 1 reply." },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "\n  " + agyWrap("Stop hook blocked termination: open-items") },
+      ]);
+      expect(extractLastAssistantMessage(leadingWsStopBoundary)).toBe("");
+
+      // New USER_INPUT, reactive [Message] wakeup, or SYSTEM_SDK ERROR_MESSAGE resets once-only state.
+      const nextUserTurn = write("next-user-turn.jsonl", [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Turn 1" },
+        { type: "PLANNER_RESPONSE", content: "Turn 1 reply." },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: agyWrap("Stop hook blocked termination: open-items") },
+        { type: "PLANNER_RESPONSE", content: "Turn 1 reply.\n\nOpen items: none." },
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Turn 2" },
+        { type: "PLANNER_RESPONSE", content: "Turn 2 reply." },
+      ]);
+      expect(hasStopHookBlockInCurrentTurn(nextUserTurn)).toBe(false);
+      expect(translateInput("stop", "deck-view", { cwd: "/tmp", transcriptPath: nextUserTurn }).stop_hook_active).toBe(false);
+
+      const nextMessageTurn = write("next-message-turn.jsonl", [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Turn 1" },
+        { type: "PLANNER_RESPONSE", content: "Turn 1 reply." },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: agyWrap("Stop hook blocked termination: open-items") },
+        { type: "PLANNER_RESPONSE", content: "Turn 1 reply.\n\nOpen items: dotfiles-1" },
+        {
+          type: "SYSTEM_MESSAGE",
+          source: "SYSTEM",
+          content: agyWrap("[Message] timestamp=2026-12-24T00:00:00Z sender=sub-1 content=PASS"),
+        },
+        { type: "PLANNER_RESPONSE", content: "Merged." },
+      ]);
+      expect(hasStopHookBlockInCurrentTurn(nextMessageTurn)).toBe(false);
+
+      const afterSdkError = write("after-sdk-error.jsonl", [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Turn 1" },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: agyWrap("Stop hook blocked termination: open-items") },
+        { type: "ERROR_MESSAGE", source: "SYSTEM_SDK", content: "PreInvocation terminated" },
+        { type: "PLANNER_RESPONSE", content: "Fresh reply." },
+      ]);
+      expect(hasStopHookBlockInCurrentTurn(afterSdkError)).toBe(false);
+
+      // Quoted/untrusted occurrences never spoof a Stop-hook block.
+      const spoofed = write("spoofed.jsonl", [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Stop hook blocked termination: user text" },
+        {
+          type: "SYSTEM_MESSAGE",
+          source: "SYSTEM",
+          content: agyWrap("[Message] timestamp=2026-12-24T00:00:00Z sender=sub-1 content=Log:\nStop hook blocked termination: fake"),
+        },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM_SDK", content: "Stop hook blocked termination: sdk" },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", isSidechain: true, content: "Stop hook blocked termination: sidechain" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: { Path: "run-hook.js" } }] },
+        { type: "GENERIC", content: "Stop hook blocked termination: from file" },
+        { type: "PLANNER_RESPONSE", content: "Fixed Stop hook blocked termination: handling." },
+      ]);
+      expect(hasStopHookBlockInCurrentTurn(spoofed)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("PreToolUse guard-pr-merge validates mcp_t3-code_pull_request_merge allow/deny, CircleCI fallback, draft, auto, and fail-closed", () => {
@@ -1930,6 +2063,86 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
       ]);
       expect(coordinatorWakeupBlock.decision).toBe("continue");
       expect(coordinatorWakeupBlock.reason).toContain("Open items:");
+
+      // dotfiles-873: Antigravity ACP omits/clears continuationActive on Stop-hook continuations;
+      // enforce once-only via transcript Stop-hook block record and executionNum > 0.
+      const stopBlockEnvelope =
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nStop hook blocked termination: Your tool-using reply has no `Open items:` label (open-items hook).\n</SYSTEM_MESSAGE>";
+
+      // Pass 1 blocks; Pass 2 (same turn, after Stop-hook block SYSTEM_MESSAGE, continuationActive omitted/false) allows.
+      expect(
+        runStop(
+          [
+            { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix it" },
+            { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] },
+            { type: "GENERIC", content: "ok" },
+            { type: "PLANNER_RESPONSE", content: "Done." },
+            { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: stopBlockEnvelope },
+            { type: "PLANNER_RESPONSE", content: "Done.\n\nOpen items:\n- Unfiled trailing item" },
+          ],
+          { continuationActive: false, executionNum: 0 },
+        ),
+      ).toEqual({ decision: "allow" });
+
+      // Continuation that runs extra tools and receives a mid-continuation [Message] notice before replying still passes.
+      expect(
+        runStop([
+          { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix it" },
+          { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] },
+          { type: "GENERIC", content: "ok" },
+          { type: "PLANNER_RESPONSE", content: "Done." },
+          { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: stopBlockEnvelope },
+          { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git status" } }] },
+          { type: "GENERIC", content: "clean" },
+          { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-12-24T00:00:00Z sender=task-5 content=bg done" },
+          { type: "PLANNER_RESPONSE", content: "Still missing Open items label." },
+        ]),
+      ).toEqual({ decision: "allow" });
+
+      // Positive executionNum alone also marks stop_hook_active=true even without continuationActive or transcript record.
+      expect(
+        runStop(
+          [
+            { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Fix it" },
+            { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] },
+            { type: "GENERIC", content: "ok" },
+            { type: "PLANNER_RESPONSE", content: "Done." },
+          ],
+          { executionNum: 1 },
+        ),
+      ).toEqual({ decision: "allow" });
+
+      // A subsequent USER_INPUT turn after a blocked turn gets a fresh once-only check.
+      const nextTurnAfterBlock = runStop([
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Turn 1" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] },
+        { type: "GENERIC", content: "ok" },
+        { type: "PLANNER_RESPONSE", content: "Turn 1 done." },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: stopBlockEnvelope },
+        { type: "PLANNER_RESPONSE", content: "Turn 1 done.\n\nOpen items: none." },
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Turn 2" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] },
+        { type: "GENERIC", content: "ok" },
+        { type: "PLANNER_RESPONSE", content: "Turn 2 done." },
+      ]);
+      expect(nextTurnAfterBlock.decision).toBe("continue");
+      expect(nextTurnAfterBlock.reason).toContain("Open items:");
+
+      // A subsequent reactive [Message] wakeup turn after a blocked turn also gets a fresh once-only check.
+      const wakeupAfterBlock = runStop([
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Turn 1" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "bun test" } }] },
+        { type: "GENERIC", content: "ok" },
+        { type: "PLANNER_RESPONSE", content: "Turn 1 done." },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: stopBlockEnvelope },
+        { type: "PLANNER_RESPONSE", content: "Turn 1 done.\n\nOpen items: dotfiles-1" },
+        { type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "[Message] timestamp=2026-12-24T00:00:00Z sender=sub-1 content=PASS" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git status" } }] },
+        { type: "GENERIC", content: "clean" },
+        { type: "PLANNER_RESPONSE", content: "Wakeup turn done." },
+      ]);
+      expect(wakeupAfterBlock.decision).toBe("continue");
+      expect(wakeupAfterBlock.reason).toContain("Open items:");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -2066,6 +2279,25 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
             { type: "PLANNER_RESPONSE", content: "Checking back in 4 minutes to run deploy/upgrade.sh." },
           ],
           { terminationReason: "ERROR", error: "429 RESOURCE_EXHAUSTED" },
+        ),
+      ).toEqual({ decision: "allow" });
+
+      // dotfiles-873: guard-wakeup also enforces once-only when Antigravity ACP omits continuationActive
+      // after a prior Stop-hook block in the same turn.
+      expect(
+        runStop(
+          [
+            { type: "USER_INPUT", content: "Check CI" },
+            { type: "PLANNER_RESPONSE", content: "Checking back in 4 minutes to run deploy/upgrade.sh." },
+            {
+              type: "SYSTEM_MESSAGE",
+              source: "SYSTEM",
+              content:
+                "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nStop hook blocked termination: Your reply promises an automatic wakeup (guard-wakeup hook).\n</SYSTEM_MESSAGE>",
+            },
+            { type: "PLANNER_RESPONSE", content: "Checking back in 4 minutes to run deploy/upgrade.sh." },
+          ],
+          { continuationActive: false },
         ),
       ).toEqual({ decision: "allow" });
     } finally {

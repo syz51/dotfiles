@@ -47,10 +47,14 @@ its parsed JSON still equals `HEAD`'s, config-sync writes the committed text bac
 other change stays. Otherwise it leaves the checkout as it is and files one Feedback
 report about `config-sync` per distinct set of problems: off `main`, tracked changes,
 diverged, a fast-forward that failed (an untracked file in the way, say), a failed
-restore, a fetch failing for over 24 hours, or an instruction/launcher link (`~/.claude`,
-`~/.gemini/config`, Codex's `AGENTS.md`, or `~/.local/bin/tailscale` when `Tailscale.app`
-is installed) that is a copy, wrong link, broken link, or missing. A Mac without the
-`claude` command (and no `~/.claude`)
+restore, a failed `headless-browser` setup, a fetch failing for over 24 hours, or an
+instruction/launcher link (`~/.claude`, `~/.gemini/config`, Codex's `AGENTS.md`, or
+`~/.local/bin/tailscale` when `Tailscale.app` is installed) that is a copy, wrong link,
+broken link, or missing. When `~/.config` is clean on `main` and the fetch succeeded, it
+also checks whether `claude/skills/headless-browser`'s installed Playwright package and
+`chromium-headless-shell` binary match `package.json` and runs
+`claude/skills/headless-browser/scripts/setup.sh` if they drifted or are missing. A Mac
+without the `claude` command (and no `~/.claude`)
 needs no `~/.claude` link, and a Mac without the `codex` command (and no `$CODEX_HOME` / `~/.codex`)
 needs no Codex `AGENTS.md` link. It uses plain `board feedback` where the
 installed CLI lacks `--about`, and a macOS notification when the board is unreachable.

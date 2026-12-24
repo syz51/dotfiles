@@ -1,11 +1,19 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ensurePlaywrightSynced,
   findSelectorDelimiter,
+  formatMissingBrowserError,
+  isMissingBrowserError,
+  launchBrowser,
+  MissingBrowserError,
   parseElementArg,
   parseFillArg,
+  readPlaywrightVersionDrift,
+  runSetupScript,
+  sanitizePlaywrightError,
   splitFillArg,
 } from "../skills/headless-browser/scripts/browse.ts";
 
@@ -100,6 +108,254 @@ describe("browse.ts --element selector/path splitting", () => {
   });
 });
 
+describe("browse.ts missing-browser handling and npx sanitization", () => {
+  const RAW_PLAYWRIGHT_ERROR = new Error(
+    [
+      "browserType.launch: Executable doesn't exist at /Users/test/Library/Caches/ms-playwright/chromium_headless_shell-1260/chrome-headless-shell",
+      "╔═════════════════════════════════════════════════════════════════════════╗",
+      "║ Looks like Playwright was just installed or updated.                    ║",
+      "║ Please run the following command to download new browsers:              ║",
+      "║                                                                         ║",
+      "║     npx playwright install                                              ║",
+      "║                                                                         ║",
+      "║ <3 Playwright Team                                                      ║",
+      "╚═════════════════════════════════════════════════════════════════════════╝",
+    ].join("\n"),
+  );
+
+  test("sanitizePlaywrightError replaces npx playwright with bunx playwright", () => {
+    expect(sanitizePlaywrightError("Please run: npx playwright install")).toBe("Please run: bunx playwright install");
+    expect(sanitizePlaywrightError("Install deps: sudo npx playwright install-deps chromium")).toBe(
+      "Install deps: sudo bunx playwright install-deps chromium",
+    );
+    expect(sanitizePlaywrightError("normal error without command")).toBe("normal error without command");
+  });
+
+  test("isMissingBrowserError distinguishes missing browser binaries from other errors", () => {
+    expect(isMissingBrowserError(RAW_PLAYWRIGHT_ERROR)).toBe(true);
+    expect(isMissingBrowserError(new Error("No chromium-based browser found on the system."))).toBe(true);
+    expect(isMissingBrowserError(new Error("Please run the following command to download one:\n  npx playwright install"))).toBe(true);
+    expect(isMissingBrowserError(new Error("Target page, context or browser has been closed"))).toBe(false);
+    expect(isMissingBrowserError(new Error("Missing system dependencies. Run sudo npx playwright install-deps"))).toBe(false);
+  });
+
+  test("formatMissingBrowserError points to setup.sh and bunx without leaking npx", () => {
+    const setupScript = "/tmp/headless-browser/scripts/setup.sh";
+    const msg = formatMissingBrowserError(setupScript, {
+      cause: new Error("Executable doesn't exist; run npx playwright install"),
+      setupDetail: "failed after npx playwright install",
+    });
+    expect(msg).toContain(`Run: sh ${setupScript}`);
+    expect(msg).toContain("bunx playwright install chromium-headless-shell");
+    expect(msg).toContain("Auto-setup failed: failed after bunx playwright install");
+    expect(msg).not.toMatch(/\bnpx\b/i);
+
+    const boxedMsg = formatMissingBrowserError(setupScript, {
+      cause: new Error(
+        "\n╔══════════════════════════════════════════════╗\n║ No chromium-based browser found on the system. ║\n║     npx playwright install chromium          ║\n╚══════════════════════════════════════════════╝",
+      ),
+    });
+    expect(boxedMsg).toContain("Launch error: No chromium-based browser found on the system.");
+    expect(boxedMsg).not.toContain("╔");
+    expect(boxedMsg).not.toMatch(/\bnpx\b/i);
+  });
+
+  test("runSetupScript prefers stderr over long stdout when setup fails", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hb-setup-stderr-"));
+    try {
+      const script = join(dir, "setup.sh");
+      writeFileSync(
+        script,
+        "#!/bin/sh\nprintf 'real stderr failure reason\\n' >&2\nawk 'BEGIN { for (i=0; i<500; i++) printf \"x\" }'\nexit 1\n",
+      );
+      chmodSync(script, 0o755);
+      const res = runSetupScript(script);
+      expect(res.ok).toBe(false);
+      expect(res.exitCode).toBe(1);
+      expect(res.detail).toContain("real stderr failure reason");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("readPlaywrightVersionDrift and ensurePlaywrightSynced detect version drift", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hb-drift-"));
+    try {
+      mkdirSync(join(dir, "node_modules", "playwright"), { recursive: true });
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ dependencies: { playwright: "1.66.1" } }));
+      writeFileSync(join(dir, "node_modules", "playwright", "package.json"), JSON.stringify({ version: "1.66.1" }));
+      expect(readPlaywrightVersionDrift(dir)).toBeNull();
+
+      let calls = 0;
+      const noop = () => {
+        calls++;
+        return { ok: true, exitCode: 0, detail: "" };
+      };
+      expect(ensurePlaywrightSynced(dir, join(dir, "scripts", "setup.sh"), { runSetup: noop })).toEqual({ attempted: false });
+      expect(calls).toBe(0);
+
+      writeFileSync(join(dir, "node_modules", "playwright", "package.json"), JSON.stringify({ version: "1.65.2" }));
+      expect(readPlaywrightVersionDrift(dir)).toEqual({ declared: "1.66.1", installed: "1.65.2" });
+
+      expect(ensurePlaywrightSynced(dir, join(dir, "scripts", "setup.sh"), { autoSetup: false, runSetup: noop })).toEqual({
+        attempted: false,
+      });
+      expect(calls).toBe(0);
+
+      expect(ensurePlaywrightSynced(dir, join(dir, "scripts", "setup.sh"), { runSetup: noop })).toEqual({ attempted: true });
+      expect(calls).toBe(1);
+
+      const failing = () => ({ ok: false, exitCode: 1, detail: "offline: npx playwright install" });
+      expect(ensurePlaywrightSynced(dir, join(dir, "scripts", "setup.sh"), { runSetup: failing })).toEqual({
+        attempted: true,
+        detail: "offline: npx playwright install",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("launchBrowser auto-runs setup.sh once and retries on missing browser", async () => {
+    let launches = 0;
+    let setups = 0;
+    const fakeBrowser = { ok: true };
+    const result = await launchBrowser(
+      async () => {
+        launches++;
+        if (launches === 1) throw RAW_PLAYWRIGHT_ERROR;
+        return fakeBrowser;
+      },
+      {
+        setupScript: "/tmp/hb/scripts/setup.sh",
+        runSetup: () => {
+          setups++;
+          return { ok: true, exitCode: 0, detail: "" };
+        },
+      },
+    );
+    expect(result).toBe(fakeBrowser);
+    expect(launches).toBe(2);
+    expect(setups).toBe(1);
+  });
+
+  async function captureError(fn) {
+    try {
+      await fn();
+    } catch (err) {
+      return err;
+    }
+    throw new Error("expected function to throw");
+  }
+
+  test("launchBrowser throws MissingBrowserError without npx when auto-setup is disabled or fails", async () => {
+    let setups = 0;
+    const disabledErr = await captureError(() =>
+      launchBrowser(
+        async () => {
+          throw RAW_PLAYWRIGHT_ERROR;
+        },
+        {
+          setupScript: "/tmp/hb/scripts/setup.sh",
+          autoSetup: false,
+          runSetup: () => {
+            setups++;
+            return { ok: true, exitCode: 0, detail: "" };
+          },
+        },
+      ),
+    );
+    expect(disabledErr).toBeInstanceOf(MissingBrowserError);
+    expect(disabledErr.message).toContain("sh /tmp/hb/scripts/setup.sh");
+    expect(disabledErr.message).toContain("bunx playwright install chromium-headless-shell");
+    expect(disabledErr.message).not.toMatch(/\bnpx\b/i);
+    expect(setups).toBe(0);
+
+    const failedErr = await captureError(() =>
+      launchBrowser(
+        async () => {
+          throw RAW_PLAYWRIGHT_ERROR;
+        },
+        {
+          setupScript: "/tmp/hb/scripts/setup.sh",
+          runSetup: () => {
+            setups++;
+            return { ok: false, exitCode: 1, detail: "network down" };
+          },
+        },
+      ),
+    );
+    expect(failedErr).toBeInstanceOf(MissingBrowserError);
+    expect(failedErr.message).toContain("Auto-setup failed: network down");
+    expect(failedErr.message).not.toMatch(/\bnpx\b/i);
+    expect(setups).toBe(1);
+  });
+
+  test("launchBrowser does not re-run setup when already attempted or loop on persistent missing binary", async () => {
+    let setups = 0;
+    const alreadyErr = await captureError(() =>
+      launchBrowser(
+        async () => {
+          throw RAW_PLAYWRIGHT_ERROR;
+        },
+        {
+          setupScript: "/tmp/hb/scripts/setup.sh",
+          setupAlreadyAttempted: true,
+          priorSetupDetail: "offline",
+          runSetup: () => {
+            setups++;
+            return { ok: true, exitCode: 0, detail: "" };
+          },
+        },
+      ),
+    );
+    expect(alreadyErr).toBeInstanceOf(MissingBrowserError);
+    expect(alreadyErr.message).toContain("Auto-setup failed: offline");
+    expect(alreadyErr.message).not.toMatch(/\bnpx\b/i);
+    expect(setups).toBe(0);
+
+    const persistentErr = await captureError(() =>
+      launchBrowser(
+        async () => {
+          throw RAW_PLAYWRIGHT_ERROR;
+        },
+        {
+          setupScript: "/tmp/hb/scripts/setup.sh",
+          runSetup: () => {
+            setups++;
+            return { ok: true, exitCode: 0, detail: "" };
+          },
+        },
+      ),
+    );
+    expect(persistentErr).toBeInstanceOf(MissingBrowserError);
+    expect(persistentErr.message).toContain("setup.sh completed, but the browser binary is still missing");
+    expect(persistentErr.message).not.toMatch(/\bnpx\b/i);
+    expect(setups).toBe(1);
+  });
+
+  test("launchBrowser sanitizes non-missing-browser launch errors without running setup", async () => {
+    let setups = 0;
+    const depErr = await captureError(() =>
+      launchBrowser(
+        async () => {
+          throw new Error("Missing system deps. Run: sudo npx playwright install-deps chromium");
+        },
+        {
+          setupScript: "/tmp/hb/scripts/setup.sh",
+          runSetup: () => {
+            setups++;
+            return { ok: true, exitCode: 0, detail: "" };
+          },
+        },
+      ),
+    );
+    expect(depErr).not.toBeInstanceOf(MissingBrowserError);
+    expect(depErr.message).toContain("sudo bunx playwright install-deps chromium");
+    expect(depErr.message).not.toMatch(/\bnpx\b/i);
+    expect(setups).toBe(0);
+  });
+});
+
 describe("browse.ts CLI", () => {
   test("--help prints usage and exits 0", () => {
     const result = Bun.spawnSync(["bun", SCRIPT, "--help"], { stdout: "pipe", stderr: "pipe" });
@@ -107,6 +363,125 @@ describe("browse.ts CLI", () => {
     const out = result.stdout.toString();
     expect(out).toContain("--fill SEL=TEXT");
     expect(out).toContain("--element SEL[=PATH]");
+  });
+
+  test("CLI handles missing browser, auto-repair, and version drift with clean JSON stdout and no npx", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "hb-cli-")));
+    try {
+      const scriptsDir = join(root, "scripts");
+      const pwDir = join(root, "node_modules", "playwright");
+      const marker = join(root, "browser-installed");
+      const setupLog = join(root, "setup-calls.log");
+      const fakeBrowse = join(scriptsDir, "browse.ts");
+      const fakeSetup = join(scriptsDir, "setup.sh");
+
+      mkdirSync(scriptsDir, { recursive: true });
+      copyFileSync(SCRIPT, fakeBrowse);
+      writeFileSync(join(root, "package.json"), JSON.stringify({ name: "hb", type: "module", dependencies: { playwright: "1.66.1" } }));
+
+      // 1. Missing node_modules/playwright exits 3 naming setup.sh.
+      const missingPkg = Bun.spawnSync(["bun", fakeBrowse, "http://127.0.0.1:1"], { stdout: "pipe", stderr: "pipe" });
+      expect(missingPkg.exitCode).toBe(3);
+      expect(missingPkg.stderr.toString()).toContain(`sh ${fakeSetup}`);
+      expect(missingPkg.stderr.toString()).not.toMatch(/\bnpx\b/i);
+
+      // Install fake playwright module that throws Playwright's missing-browser error until marker exists.
+      mkdirSync(pwDir, { recursive: true });
+      writeFileSync(join(pwDir, "package.json"), JSON.stringify({ name: "playwright", version: "1.66.1", type: "module", main: "index.js" }));
+      writeFileSync(
+        join(pwDir, "index.js"),
+        `import { existsSync, writeFileSync } from "node:fs";
+export const chromium = {
+  async launch() {
+    if (!existsSync(${JSON.stringify(marker)})) {
+      throw new Error("Executable doesn't exist at /cache/chromium_headless_shell-1260\\nPlease run the following command to download new browsers:\\n\\n    npx playwright install\\n");
+    }
+    return {
+      async newPage() {
+        return {
+          setDefaultTimeout() {},
+          on() {},
+          async goto() { return { status: () => 200 }; },
+          async screenshot({ path }) { writeFileSync(path, "png"); },
+          url() { return "http://127.0.0.1:1/"; },
+          async title() { return "Synthetic"; },
+        };
+      },
+      async close() {},
+    };
+  },
+};
+`,
+      );
+      writeFileSync(
+        fakeSetup,
+        `#!/bin/sh
+set -eu
+echo "noisy setup stdout that must not corrupt browse.ts JSON"
+echo "ran" >> ${JSON.stringify(setupLog)}
+if [ "\${FAIL_SETUP:-0}" = "1" ]; then
+  echo "simulated setup failure" >&2
+  exit 1
+fi
+touch ${JSON.stringify(marker)}
+cat > ${JSON.stringify(join(pwDir, "package.json"))} <<'EOF'
+{"name":"playwright","version":"1.66.1","type":"module","main":"index.js"}
+EOF
+`,
+      );
+      chmodSync(fakeSetup, 0o755);
+
+      // 2. With auto-setup disabled, exits 3 with setup.sh + bunx guidance and no npx.
+      const noAuto = Bun.spawnSync(["bun", fakeBrowse, "http://127.0.0.1:1", "--dir", join(root, "shots")], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, HEADLESS_BROWSER_NO_AUTO_SETUP: "1" },
+      });
+      expect(noAuto.exitCode).toBe(3);
+      expect(noAuto.stdout.toString()).toBe("");
+      expect(noAuto.stderr.toString()).toContain(`sh ${fakeSetup}`);
+      expect(noAuto.stderr.toString()).toContain("bunx playwright install chromium-headless-shell");
+      expect(noAuto.stderr.toString()).not.toMatch(/\bnpx\b/i);
+      expect(existsSync(setupLog)).toBe(false);
+
+      // 3. When setup.sh fails, exits 3 with setup failure detail and no npx.
+      const failAuto = Bun.spawnSync(["bun", fakeBrowse, "http://127.0.0.1:1", "--dir", join(root, "shots")], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, FAIL_SETUP: "1" },
+      });
+      expect(failAuto.exitCode).toBe(3);
+      expect(failAuto.stderr.toString()).toContain("Auto-setup failed:");
+      expect(failAuto.stderr.toString()).toContain("simulated setup failure");
+      expect(failAuto.stderr.toString()).not.toMatch(/\bnpx\b/i);
+
+      // 4. Auto-setup succeeds on missing browser and stdout remains valid JSON.
+      rmSync(setupLog, { force: true });
+      const repaired = Bun.spawnSync(["bun", fakeBrowse, "http://127.0.0.1:1", "--dir", join(root, "shots")], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(repaired.exitCode).toBe(0);
+      const report = JSON.parse(repaired.stdout.toString());
+      expect(report.title).toBe("Synthetic");
+      expect(report.status).toBe(200);
+      expect(report.error).toBeNull();
+      expect(readFileSync(setupLog, "utf8").trim().split("\n")).toEqual(["ran"]);
+
+      // 5. Version drift triggers setup.sh once before import, even when browser marker exists.
+      rmSync(setupLog, { force: true });
+      writeFileSync(join(pwDir, "package.json"), JSON.stringify({ name: "playwright", version: "1.65.2", type: "module", main: "index.js" }));
+      const drifted = Bun.spawnSync(["bun", fakeBrowse, "http://127.0.0.1:1", "--dir", join(root, "shots")], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(drifted.exitCode).toBe(0);
+      expect(JSON.parse(drifted.stdout.toString()).title).toBe("Synthetic");
+      expect(readFileSync(setupLog, "utf8").trim().split("\n")).toEqual(["ran"]);
+      expect(JSON.parse(readFileSync(join(pwDir, "package.json"), "utf8")).version).toBe("1.66.1");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -204,5 +579,32 @@ describe.skipIf(!HAS_PLAYWRIGHT)("browse.ts end-to-end in headless Chromium", ()
     expect(result.exitCode).toBe(1);
     const report = JSON.parse(result.stdout);
     expect(report.error).toBe("--fill takes SEL=TEXT");
+  }, 30_000);
+
+  test("catches real Playwright missing-browser launch error without leaking npx", async () => {
+    const emptyBrowsers = mkdtempSync(join(tmpdir(), "hb-empty-browsers-"));
+    try {
+      const proc = Bun.spawn(["bun", SCRIPT, baseUrl, "--dir", scratch], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          PLAYWRIGHT_BROWSERS_PATH: emptyBrowsers,
+          HEADLESS_BROWSER_NO_AUTO_SETUP: "1",
+        },
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(exitCode).toBe(3);
+      expect(stdout).toBe("");
+      expect(stderr).toContain("setup.sh");
+      expect(stderr).toContain("bunx playwright install chromium-headless-shell");
+      expect(stderr).not.toMatch(/\bnpx\b/i);
+    } finally {
+      rmSync(emptyBrowsers, { recursive: true, force: true });
+    }
   }, 30_000);
 });

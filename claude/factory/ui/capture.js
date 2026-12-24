@@ -242,8 +242,10 @@ async function browse(argv) {
   const result = await runProcess(argv, { env: childEnv(process.env), timeout: 120_000 }).catch((error) => {
     throw new CaptureError(`the headless browser did not finish: ${error.message}`);
   });
-  if (result.code === 3)
-    throw new CaptureError(`Playwright is not installed for the headless-browser skill: run sh ${SETUP_SCRIPT}`);
+  if (result.code === 3) {
+    const detail = tail(result.stderr.trim());
+    throw new CaptureError(detail || `Playwright is not installed for the headless-browser skill: run sh ${SETUP_SCRIPT}`);
+  }
   try {
     return JSON.parse(result.stdout);
   } catch {
