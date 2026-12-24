@@ -47,10 +47,20 @@ its parsed JSON still equals `HEAD`'s, config-sync writes the committed text bac
 other change stays. Otherwise it leaves the checkout as it is and files one Feedback
 report about `config-sync` per distinct set of problems: off `main`, tracked changes,
 diverged, a fast-forward that failed (an untracked file in the way, say), a failed
-restore, a failed `headless-browser` setup, a fetch failing for over 24 hours, or an
+restore, a failed `headless-browser` setup, a `gemini-mcp` config error, a fetch failing
+for over 24 hours, or an
 instruction/launcher link (`~/.claude`, `~/.gemini/config`, Codex's `AGENTS.md`, or
 `~/.local/bin/tailscale` when `Tailscale.app` is installed) that is a copy, wrong link,
-broken link, or missing. When `~/.config` is clean on `main` and the fetch succeeded, it
+broken link, or missing. Under `~/.gemini/config`, `GEMINI.md`, `SKILLS_CATALOG.md`,
+`hooks.json`, the dotfiles skill links, and `~/.local/bin/gnotebook*` stay verified as
+symlinks, while `~/.gemini/config/mcp_config.json` accepts either a symlink to
+`~/.config/gemini/mcp_config.json` or a `0600` regular JSON file (for example when T3 Code /
+Antigravity replaces the symlink to add a host-local `t3-code` relay entry). When it is a
+regular file and `~/.config` is clean on `main`, `config-sync` merges tracked `mcpServers`
+additions, updates, and removals (tracking synced server names in `state.json` and
+bootstrapping from `gemini/mcp_config.json`'s Git history on first run) while preserving
+host-local entries without committing them or reporting link drift. When `~/.config` is
+clean on `main` and the fetch succeeded, it
 also checks whether `claude/skills/headless-browser`'s installed Playwright package and
 `chromium-headless-shell` binary match `package.json` and runs
 `claude/skills/headless-browser/scripts/setup.sh` if they drifted or are missing. A Mac
@@ -288,7 +298,7 @@ Link the whole `claude/hooks` directory, not single scripts: the Bash guards imp
 `codex/hooks.json` runs the same guards on Codex shell calls, which Codex names `Bash` in
 hook input. It runs them from the checkout, `~/.config/claude/hooks`, so Codex needs no
 `~/.claude` link, as on the Pro. Approve changed hooks as [Work board](#work-board) says.
-The guards see only Bash tool calls, so `claude/settings.json` sets `disableSkillShellExecution`: a
+The shell guards see only Bash tool calls, so `claude/settings.json` sets `disableSkillShellExecution`: a
 `` !`command` `` line in a user, project or plugin skill or custom slash command is
 replaced with a placeholder instead of running unchecked before the model reads it.
 guard-git-push blocks a push whose subcommand, refspec, remote or option name comes from
@@ -457,6 +467,22 @@ change the branch, as `echo feature | xargs git checkout` can, but not file rest
 opaque command, in a main checkout. It fails
 open when it cannot tell the repository, such as with `--git-dir` or a directory held
 in a variable, and for scripts nested too deeply to parse.
+guard-file-writes (Claude Code `Write|Edit` in `claude/settings.json` and Antigravity
+`write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|sed_file`
+via `gemini/hooks.json` and `gemini/hooks/run-hook.js`) enforces three offline PreToolUse
+checks using `realpathSync`-backed target resolution (following symlinks and falling back to
+the nearest existing ancestor for new files): (A) denies writes/edits to non-git phantom
+directories under `~/.t3/worktrees/<repo>/<dir>` or `<repo>/.claude/worktrees/<dir>` or to a
+different sibling worktree than the session's `cwd` worktree, naming the corrected path in
+the active worktree; (B) denies edits/writes whose resolved target (including through symlinks
+such as `~/.config/local/...`) lies inside a shared main checkout (not gitignored, not in a
+linked worktree or submodule of one, not temp/scratch, and not `claude.mainCheckout=allow`),
+with a narrow single-use 120s override (`bun "$HOME/.config/claude/hooks/guard-file-writes.js" allow-once <path>`)
+for explicit user-requested edits without loosening `git config claude.mainCheckout`; and (C)
+on write/create tools (`Write`, `write_file`, `write_to_file`), denies creating unignored
+secret-like filenames (`token`, `*.pem`, `*.key`, `.env*` excluding `.env.example`) inside
+any git checkout (including linked worktrees), pointing to `.gitignore` while exempting
+gitignored paths, temp/scratch roots, and explicit test fixture directories.
 guard-asks checks each board `ask_user` call against
 `claude/hooks/ask-policy.json`, the reasons the Autonomy section of `claude/CLAUDE.md` and
 `gemini/GEMINI.md` let agents notify the user for: `design`, `cost`, `irreversible`, `outside`,
@@ -733,10 +759,12 @@ agents, hooks, settings, skills, storage and T3 Code to each tool configured her
 project's own setup and `other`. Each entry gives the `id` agents name with
 `board feedback --about <id>`, what it covers, its owner (repository, board and optional
 parent task), its channel (`skill-notes` for agent-skills skills, which record their own
-feedback), how a change is made and how to verify it. The feedback board's triage routes
+guidance feedback while naming `board = "dotfiles"` for `agent-skills` repository work),
+how a change is made and how to verify it. The feedback board's triage routes
 reports with it. `setups --check` validates the schema and ids and checks that the
 repository paths in `covers` exist; add an entry when you add a component. A setup whose
-code is in another repository names that repository's board: `t3` is the T3 Code fork, on
+code is in another repository names that repository's board (or `dotfiles` when it has
+none of its own, as with `skills` for `syz51/agent-skills`): `t3` is the T3 Code fork, on
 the `t3code` board, and `t3-scripts` is the routines in `t3code/` here.
 
 Most friction never gets reported, so `friction run` looks for it. It reads the main

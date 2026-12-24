@@ -757,6 +757,16 @@ describe("settings", () => {
     for (const tool of ["Bash", "mcp__board__task_add", "AskUserQuestion"]) expect(new RegExp(groups[0].matcher).test(tool)).toBe(false);
   });
 
+  test("claude/settings.json runs guard-file-writes on Write and Edit PreToolUse", () => {
+    const groups = settings.hooks.PreToolUse.filter((group) =>
+      group.hooks.some((hook) => hook.command === '"$HOME/.bun/bin/bun" "$HOME/.claude/hooks/guard-file-writes.js"'));
+    expect(groups).toHaveLength(1);
+    const re = new RegExp(groups[0].matcher);
+    for (const tool of ["Write", "Edit"]) expect(re.test(tool), tool).toBe(true);
+    for (const tool of ["Read", "Bash", "WriteFile", "NotebookEdit"]) expect(re.test(tool), tool).toBe(false);
+    expect(tracked("claude/hooks/guard-file-writes.js")).toBe(true);
+  });
+
   // guard-asks reads its policy at run time, so a missing or broken file would let every ask through.
   test("the ask gate's policy file is tracked and valid", () => {
     expect(tracked("claude/hooks/ask-policy.json")).toBe(true);
@@ -1102,6 +1112,8 @@ describe("work board", () => {
     expect(setups["t3-scripts"]).toMatchObject({ covers: ["t3code", "the thread cleanup and branch pruning routines kept in dotfiles, not the T3 Code app"], owner: { repo: "github.com/syz51/dotfiles", board: "dotfiles" } });
     expect(setups["agent-desktop"].owner).toEqual({ repo: "github.com/syz51/agent-desktop", board: "agent-desktop" });
     expect(setups["agent-desktop"].covers.filter(isPath)).toEqual([]);
+    expect(setups.skills).toMatchObject({ owner: { repo: "github.com/syz51/agent-skills", board: "dotfiles" }, channel: "skill-notes" });
+    expect(setups.skills.covers.filter(isPath)).toEqual([]);
   });
 
   // Filing is not a change to the work, so read-only work files too. Subagents run under

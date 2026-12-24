@@ -78,6 +78,16 @@
         ]
       },
       {
+        "matcher": "^(Write|Edit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.claude/hooks/guard-file-writes.js\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "^(EnterWorktree|Agent|Task)$",
         "hooks": [
           {

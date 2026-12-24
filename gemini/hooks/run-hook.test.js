@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -2302,6 +2302,204 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
       ).toEqual({ decision: "allow" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("gemini/hooks.json wires guard-file-writes on Antigravity file write/edit tools and run-hook enforces Parts A, B, and C", () => {
+    const hooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "hooks.json"), "utf8"));
+    const fileGuard = hooksJson["command-guards"].PreToolUse.find((g) =>
+      g.hooks.some((h) => h.command.includes("pre-tool-use guard-file-writes")),
+    );
+    expect(fileGuard).toBeDefined();
+    const re = new RegExp(`^(?:${fileGuard.matcher})$`);
+    for (const tool of [
+      "write_file",
+      "write_to_file",
+      "edit_file",
+      "replace_file_content",
+      "multi_replace_file_content",
+      "sed_file",
+    ]) {
+      expect(re.test(tool), tool).toBe(true);
+    }
+    for (const nonTool of ["read_file", "run_command", "call_mcp_tool"]) {
+      expect(re.test(nonTool), nonTool).toBe(false);
+    }
+
+    // translateInput maps Antigravity write/edit tools and skips non-file tools
+    expect(
+      translateInput("pre-tool-use", "guard-file-writes", {
+        cwd: "/repo",
+        toolCall: { name: "write_file", args: { Path: "/repo/a.ts" } },
+      }),
+    ).toEqual({ cwd: "/repo", tool_name: "Write", tool_input: { file_path: "/repo/a.ts" } });
+    expect(
+      translateInput("pre-tool-use", "guard-file-writes", {
+        cwd: "/repo",
+        toolCall: { name: "replace_file_content", args: { TargetFile: "/repo/a.ts" } },
+      }),
+    ).toEqual({ cwd: "/repo", tool_name: "Edit", tool_input: { file_path: "/repo/a.ts" } });
+    expect(
+      translateInput("pre-tool-use", "guard-file-writes", {
+        cwd: "/repo",
+        toolCall: { name: "read_file", args: { Path: "/repo/a.ts" } },
+      }),
+    ).toBeNull();
+
+    // End-to-end against real git repos (in-process runAdaptedHook and CLI subprocess)
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "agy-guard-file-writes-")));
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.invalid",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.invalid",
+    };
+    const runGit = (cwd, ...args) => {
+      const res = spawnSync("git", ["-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false", ...args], {
+        cwd,
+        env: gitEnv,
+        encoding: "utf8",
+      });
+      if (res.status !== 0) throw new Error(`git ${args.join(" ")}: ${res.stderr}`);
+    };
+    try {
+      const home = join(root, "home");
+      const t3Root = join(home, ".t3", "worktrees");
+      const isolatedTmp = join(root, "hook-tmp");
+      const grantFile = join(root, "grants.json");
+      mkdirSync(join(t3Root, "app"), { recursive: true });
+      mkdirSync(isolatedTmp, { recursive: true });
+
+      const mainRepo = join(root, "app-main");
+      runGit(root, "init", "-q", mainRepo);
+      writeFileSync(join(mainRepo, ".gitignore"), "/agent-desktop/\n");
+      writeFileSync(join(mainRepo, "index.ts"), "export const x = 1;\n");
+      runGit(mainRepo, "add", ".");
+      runGit(mainRepo, "commit", "-q", "-m", "init");
+
+      const wtA = join(t3Root, "app", "feat-a-1234");
+      const wtB = join(t3Root, "app", "feat-b-5678");
+      runGit(mainRepo, "worktree", "add", "-q", wtA, "-b", "feat-a");
+      runGit(mainRepo, "worktree", "add", "-q", wtB, "-b", "feat-b");
+
+      const symlinkToMain = join(home, "linked-index.ts");
+      symlinkSync(join(mainRepo, "index.ts"), symlinkToMain);
+
+      const runners = { home, t3WorktreesRoot: t3Root, tempRoots: [isolatedTmp], grantFile };
+
+      // Part A: phantom sibling worktree denied with corrected path
+      const phantom = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-writes",
+        {
+          cwd: wtA,
+          toolCall: {
+            id: "fw1",
+            name: "write_file",
+            args: { Path: join(t3Root, "app", "feat-a-untruncated", "src", "new.ts") },
+          },
+        },
+        { runners },
+      );
+      expect(phantom.decision).toBe("deny");
+      expect(phantom.reason).toContain("guard-file-writes");
+      expect(phantom.reason).toContain(join(wtA, "src", "new.ts"));
+
+      // Part A: sibling worktree denied via multi_replace_file_content
+      const sibling = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-writes",
+        {
+          cwd: wtA,
+          toolCall: { id: "fw2", name: "multi_replace_file_content", args: { TargetFile: join(wtB, "index.ts") } },
+        },
+        { runners },
+      );
+      expect(sibling.decision).toBe("deny");
+      expect(sibling.reason).toContain(wtB);
+      expect(sibling.reason).toContain(wtA);
+
+      // Part B: symlink into shared main checkout denied
+      const mainEdit = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-writes",
+        {
+          cwd: home,
+          toolCall: { id: "fw3", name: "edit_file", args: { Path: symlinkToMain } },
+        },
+        { runners },
+      );
+      expect(mainEdit.decision).toBe("deny");
+      expect(mainEdit.reason).toContain(mainRepo);
+      expect(mainEdit.reason).toContain("allow-once");
+
+      // Part C: unignored secret in linked worktree denied via write_to_file
+      const secretWrite = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-writes",
+        {
+          cwd: wtA,
+          toolCall: { id: "fw4", name: "write_to_file", args: { TargetFile: join(wtA, "private.key") } },
+        },
+        { runners },
+      );
+      expect(secretWrite.decision).toBe("deny");
+      expect(secretWrite.reason).toContain(".gitignore");
+
+      // Allowed: gitignored token, .env.example, and normal write inside own worktree
+      expect(
+        runAdaptedHook(
+          "pre-tool-use",
+          "guard-file-writes",
+          {
+            cwd: wtA,
+            toolCall: { id: "fw5", name: "write_file", args: { Path: join(wtA, "agent-desktop", "token") } },
+          },
+          { runners },
+        ),
+      ).toEqual({ decision: "allow" });
+      expect(
+        runAdaptedHook(
+          "pre-tool-use",
+          "guard-file-writes",
+          {
+            cwd: wtA,
+            toolCall: { id: "fw6", name: "write_file", args: { Path: join(wtA, ".env.example") } },
+          },
+          { runners },
+        ),
+      ).toEqual({ decision: "allow" });
+
+      // Subprocess CLI check including AGY_RUN_ACTIVE=1 (PreToolUse guard stays enforced)
+      const script = join(import.meta.dir, "run-hook.js");
+      const cliDeny = spawnSync(process.execPath, [script, "pre-tool-use", "guard-file-writes"], {
+        input: JSON.stringify({
+          cwd: wtA,
+          toolCall: { id: "fw7", name: "write_file", args: { Path: join(wtA, ".env.local") } },
+        }),
+        encoding: "utf8",
+        env: { ...gitEnv, HOME: home, TMPDIR: isolatedTmp, AGY_RUN_ACTIVE: "1" },
+      });
+      expect(cliDeny.status).toBe(0);
+      const parsedDeny = JSON.parse(cliDeny.stdout);
+      expect(parsedDeny.decision).toBe("deny");
+      expect(parsedDeny.reason).toContain(".gitignore");
+
+      const cliAllow = spawnSync(process.execPath, [script, "pre-tool-use", "guard-file-writes"], {
+        input: JSON.stringify({
+          cwd: wtA,
+          toolCall: { id: "fw8", name: "write_file", args: { Path: join(wtA, "src", "clean.ts") } },
+        }),
+        encoding: "utf8",
+        env: { ...gitEnv, HOME: home, TMPDIR: isolatedTmp, AGY_RUN_ACTIVE: "1" },
+      });
+      expect(cliAllow.status).toBe(0);
+      expect(JSON.parse(cliAllow.stdout)).toEqual({ decision: "allow" });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
