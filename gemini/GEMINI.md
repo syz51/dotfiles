@@ -2,7 +2,7 @@
 
 ## Working preferences
 
-- Python: `uv run` only (no bare python/`pip`/`pytest`). JS/TS: `bun`/`bunx`/`vp` (installs/queries: `bun` only); no `node`/`npm`/`npx`/`pnpm`/`yarn`/`corepack` (`node` only in `~/.config/claude/hooks/node-repos.json` repos as `node` or `BUN_OPTIONS= bun run`). Installs: `bun install`, keep `bun.lock`, drop old lockfiles, say so; if CI needs another PM, ask (`Reason: design`). Keep other project runtimes.
+- Python: `uv run` only (no bare python/`pip`/`pytest`). JS/TS: `bun`/`bunx`/`vp` (installs/queries: `bun` only); no `node`/`npm`/`npx`/`pnpm`/`yarn`/`corepack` (`node` only in `~/.config/agents/hooks/node-repos.json` repos as `node` or `BUN_OPTIONS= bun run`). Installs: `bun install`, keep `bun.lock`, drop old lockfiles, say so; if CI needs another PM, ask (`Reason: design`). Keep other project runtimes.
 - Gemini 4 Neon via Antigravity only (`~/.local/bin/agy-run` headless). No Claude/Codex plan: never run `claude`/`codex` CLI, call Anthropic/OpenAI/`gpt-*`, or delegate to `claudeAgent`/`codex` (past sessions ok).
 - Reuse conventions; justify deps/abstractions; inline single-use logic. Validate unknown inputs at boundaries, pass typed values inward. Propagate errors unless recovering/adding context; narrow `try`/`catch`; never swallow.
 
@@ -23,7 +23,7 @@
 ## Autonomy
 
 - Standing auth (user repos/machines/services): commit, push, open/merge PRs after checks, deploy, restart, rerun CI, edit settings/vars, ff-pull clean checkouts, drop merged branches/unused worktrees, install dev tools, spend in budget.
-- Ask (`ask_user`/chat) only for reasons in `~/.config/claude/hooks/ask-policy.json` (user-only):
+- Ask (`ask_user`/chat) only for reasons in `~/.config/agents/hooks/ask-policy.json` (user-only):
   - `design`: product/UI/arch taste unsettled by docs/board/memory.
   - `cost`: new spend past budget.
   - `irreversible`: unbacked data loss or rewriting pushed history.
@@ -42,7 +42,7 @@
 
 ## Review
 
-- **Interactive / human-driven sessions:** Before push/merge (skip if all match `~/.config/claude/factory/scoring/review-scope.toml`), commit & run 1 bg read-only `diff-review` (`~/.gemini/config/skills/diff-review/SKILL.md`) on `origin/<base>...<SHA>`. Verify findings, fix in-scope+re-check (no 2nd review), file out-of-scope, report false positives (`delegation-and-t3.md`).
+- **Interactive / human-driven sessions:** Before push/merge (skip if all match `~/.config/agents/factory/scoring/review-scope.toml`), commit & run 1 bg read-only `diff-review` (`~/.gemini/config/skills/diff-review/SKILL.md`) on `origin/<base>...<SHA>`. Verify findings, fix in-scope+re-check (no 2nd review), file out-of-scope, report false positives (`delegation-and-t3.md`).
 - **Daemon-dispatched managed workers (exempt):** workers are exempt from spawning an internal `diff-review` subagent; PRs get an independent managed `Review` judge (1/PR).
 
 ## Work board

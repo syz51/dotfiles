@@ -10,9 +10,10 @@ paths = ['''^mpv/scripts/uosc/main\.lua$''']
 regexTarget = "secret"
 regexes = ['''^b0rd16N0bp7DETMpO4pYZwIqmQkZbYQr$''']
 
-# A placeholder key hash, the hex digits in order, in the claude-api planner tests.
+# Placeholder key hash (the hex digits in order) in historical commits of the retired claude-api tests
+# (scanned by CI's `gitleaks git --log-opts="--all"`).
 [[allowlists]]
-description = "Placeholder key hash in claude-api tests"
+description = "Placeholder key hash in historical claude-api tests"
 condition = "AND"
 paths = ['''^claude/tests/claude-api\.test\.js$''']
 regexTarget = "secret"

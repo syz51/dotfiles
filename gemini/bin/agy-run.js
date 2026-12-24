@@ -7,7 +7,7 @@
  * copies OAuth tokens from T3 Code or any other application, and never wraps `agy acp`.
  *
  * Provides Claude-CLI-compatible flags and stream-json output for:
- *   - claude/factory (friction capture, scoring, proposals, weekly reviews, ui-climb judges)
+ *   - agents/factory (friction capture, scoring, proposals, weekly reviews, ui-climb judges)
  *   - agent-skills (extract, verify, correct, weekly maintainer review)
  *   - ad-hoc headless prompts
  */

@@ -29,31 +29,7 @@ uv
 !/codex/config.example.toml
 !/codex/hooks.json
 !/codex/keybindings.json
-/claude/*
-!/claude/CLAUDE.md
-!/claude/frontend-avoid.md
-!/claude/settings.json
-!/claude/keybindings.json
-!/claude/agents/
-!/claude/commands/
-!/claude/hooks/
-!/claude/output-styles/
-!/claude/reference/
-!/claude/docs/
-!/claude/rules/
-!/claude/skills/
-!/claude/tests/
-!/claude/bin/
-!/claude/factory/
-!/claude/marketplace/
-/claude/skills/*
-!/claude/skills/headless-browser/
-!/claude/skills/work-stages/
-/claude/skills/headless-browser/node_modules/
-!/claude/skills/ui-climb/
-!/claude/skills/cheat-sheets/
-!/claude/skills/diff-review/
-!/claude/skills/full-stop/
+/agents/skills/headless-browser/node_modules/
 /memory-system/oauth/openai-codex.json
 /nvim.bak
 /tanstack
@@ -103,7 +79,7 @@ __pycache__/
 /local
 
 # Local Climb Observatory hub sync target config.
-/claude/factory/climb-hub.json
+/agents/factory/climb-hub.json
 
 # Local CLI runtime state and credentials.
 /colab-cli/

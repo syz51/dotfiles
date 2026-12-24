@@ -6,10 +6,7 @@
     },
     "desktop": {
       "command": "/bin/sh",
-      "args": [
-        "-c",
-        "if [ -f \"$HOME/.local/bin/desktop\" ] && [ -x \"$HOME/.local/bin/desktop\" ]; then exec \"$HOME/.local/bin/desktop\" mcp; else exec \"$HOME/.bun/bin/bun\" \"$HOME/.config/claude/marketplace/computer-use/server/desktop.js\"; fi"
-      ]
+      "args": ["-c", "exec \"$HOME/.local/bin/desktop\" mcp"]
     }
   }
 }

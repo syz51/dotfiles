@@ -6,37 +6,32 @@ A LaunchAgent runs `check` every 30 minutes. It fetches origin/main and fast-for
 It never stashes, resets or merges: a checkout that is off its default branch, has tracked
 changes, has diverged or fails to fast-forward is left as it is and reported. Untracked files
 are left alone; one that a fast-forward would overwrite makes the pull fail, which is
-reported too. One change it undoes in ~/.config: a Claude Code plugin install, update or
-enable rewrites claude/settings.json in its own key order and layout. When that file is the
-only tracked change, unstaged, on main, and parses to the same JSON as HEAD, it gets its
-committed text back, so the reformat does not block the pull.
+reported too.
 
-After every check of ~/.config it also verifies the links that install the instructions and
-CLI launchers from this checkout (`~/.claude`, on a Mac with Claude Code, `~/.gemini/config`
-when present, Codex's AGENTS.md, on a Mac with Codex, and `~/.local/bin/tailscale`, on a Mac
-with Tailscale.app); a copy or wrong target instead of a link stops pulls from reaching the
-agents. One exception under `~/.gemini/config`: `~/.gemini/config/mcp_config.json` may be
-either a symlink to `~/.config/gemini/mcp_config.json` or a `0600` regular JSON file (such as
-when T3 Code / Antigravity replaces the symlink to add a host-local `t3-code` relay entry).
+After every check of ~/.config it also verifies the links that install the instructions,
+skills, and CLI launchers from this checkout (`~/.gemini/config` when present, Codex's
+AGENTS.md on a Mac with Codex, and `~/.local/bin/tailscale` on a Mac with Tailscale.app);
+a copy or wrong target instead of a link stops pulls from reaching the agents. One
+exception under `~/.gemini/config`: `~/.gemini/config/mcp_config.json` may be either a
+symlink to `~/.config/gemini/mcp_config.json` or a `0600` regular JSON file (such as when
+T3 Code / Antigravity replaces the symlink to add a host-local `t3-code` relay entry).
 When it is a regular file and `~/.config` is clean on main, `config-sync` reconciles tracked
 `mcpServers` additions, updates, and removals (tracking synced server names in `state.json`
 and bootstrapping from `gemini/mcp_config.json`'s Git history on first run) while preserving
 host-local entries without committing them or reporting link drift. When ~/.config is clean on
-main and the fetch succeeded, it also checks whether `claude/skills/headless-browser`'s
+main and the fetch succeeded, it also checks whether `agents/skills/headless-browser`'s
 installed Playwright package and `chromium-headless-shell` binary match `package.json` and
-runs `claude/skills/headless-browser/scripts/setup.sh` when they drifted or are missing.
+runs `agents/skills/headless-browser/scripts/setup.sh` when they drifted or are missing.
 
 A host-local list at `~/.local/state/config-sync/repos.txt` (outside this public repository;
 one path per line, `#` comments and blank lines ignored; missing means none) names additional
 main checkouts to keep current on each host. Each listed checkout is fetched and fast-forwarded
 on its own default branch (`origin/HEAD`, falling back to `ls-remote --symref origin HEAD` and
 `main`/`master`) with the same safety rules and problem reporting, without the
-`claude/settings.json` restore or instruction-link checks.
+instruction-link checks.
 
-A live suite run (`RUN_CLAUDE_LIVE=1 bun test claude/tests`) fails when ~/.claude changes
-under it, so each suite holds a lock: a file in `~/.local/state/config-sync/locks/` holding
-its PID. While a lock's process is alive, a check skips everything (the pull, the
-settings.json restore, which rewrites a file the run guards, the link checks, and extra
+An active run can hold a lock file in `~/.local/state/config-sync/locks/` containing its PID.
+While a lock's process is alive, a check skips everything (the pull, link checks, and extra
 checkouts) and logs the skip; it looks again after the fetch, which can take minutes. A lock
 that cannot be read, whose text is not a PID, whose PID is dead, or older than MAX_HOLD (a
 reused PID) is stale and removed, so a killed run does not stop pulls.
@@ -48,7 +43,7 @@ notification when the board cannot be reached. A fetch that keeps failing (the M
 offline, say) is reported only after 24 hours.
 
 State lives in `~/.local/state/config-sync/state.json` and each check that pulled,
-restored, reported or skipped adds a line to `events.jsonl` there. `status` prints the state,
+reported or skipped adds a line to `events.jsonl` there. `status` prints the state,
 `install` writes and loads the LaunchAgent.
 """
 
@@ -80,9 +75,8 @@ REPOS_FILE = "repos.txt"
 LAUNCH_AGENTS = HOME / "Library" / "LaunchAgents"
 REMOTE = "origin"
 BRANCH = "main"
-SETTINGS = "claude/settings.json"
 GEMINI_MCP_CONFIG = "gemini/mcp_config.json"
-HEADLESS_BROWSER_DIR = "claude/skills/headless-browser"
+HEADLESS_BROWSER_DIR = "agents/skills/headless-browser"
 HEADLESS_BROWSER_SETUP = f"{HEADLESS_BROWSER_DIR}/scripts/setup.sh"
 EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 LOCKS = "locks"
@@ -109,26 +103,24 @@ def run_command(args: list) -> subprocess.CompletedProcess:
 
 
 def links(repo: Path) -> list:
-    """(link, what it must resolve to): the paths that install instructions and CLI launchers
-    from the checkout.
+    """(link, what it must resolve to): the paths that install instructions, skills, and CLI
+    launchers from the checkout.
 
-    A Mac with neither ~/.claude nor the `claude` command, such as the Pro, where no Claude
-    model runs, needs no ~/.claude link; likewise a Mac with neither $CODEX_HOME (~/.codex) nor
-    the `codex` command needs no AGENTS.md link. An existing ~/.claude or $CODEX_HOME is checked
-    even when the command is missing, so a moved or updating install does not hide a copy. When
-    ~/.gemini/config exists, its GEMINI.md, SKILLS_CATALOG.md, hooks.json, dotfiles skill links,
-    and ~/.local/bin/gnotebook* launchers are checked as symlinks (mcp_config.json is reconciled
-    separately so host-local entries like t3-code are preserved). When Tailscale.app is installed,
-    ~/.local/bin/tailscale is checked against shell/bin/tailscale."""
-    claude_home = HOME / ".claude"
-    has_claude = os.path.lexists(claude_home) or shutil.which("claude", path=SEARCH_PATH)
-    claude = [(claude_home, repo / "claude")] if has_claude else []
+    A Mac with neither $CODEX_HOME (~/.codex) nor the `codex` command needs no Codex AGENTS.md
+    link. An existing $CODEX_HOME is checked even when the command is missing, so a moved or
+    updating install does not hide a copy. When ~/.gemini/config exists, its GEMINI.md,
+    SKILLS_CATALOG.md, hooks.json, dotfiles skill links (under agents/skills/), and active
+    ~/.local/bin launchers (agy-run, gnotebook, gnotebook-monitor, deck-view, no-session-env)
+    are checked as symlinks (mcp_config.json is reconciled separately so host-local entries
+    like t3-code are preserved). When Tailscale.app is installed, ~/.local/bin/tailscale is
+    checked against shell/bin/tailscale."""
     gemini_config = HOME / ".gemini" / "config"
     dotfiles_skills = ("cheat-sheets", "diff-review", "full-stop", "headless-browser", "ui-climb", "work-stages")
     gemini = (
         [(gemini_config / name, repo / "gemini" / name) for name in ("GEMINI.md", "SKILLS_CATALOG.md", "hooks.json")]
-        + [(gemini_config / "skills" / name, repo / "claude" / "skills" / name) for name in dotfiles_skills]
-        + [(HOME / ".local" / "bin" / name, repo / "gemini" / "bin" / name) for name in ("gnotebook", "gnotebook-monitor")]
+        + [(gemini_config / "skills" / name, repo / "agents" / "skills" / name) for name in dotfiles_skills]
+        + [(HOME / ".local" / "bin" / name, repo / "gemini" / "bin" / name) for name in ("agy-run", "gnotebook", "gnotebook-monitor")]
+        + [(HOME / ".local" / "bin" / name, repo / "agents" / "bin" / name) for name in ("deck-view", "no-session-env")]
         if os.path.lexists(gemini_config)
         else []
     )
@@ -141,7 +133,7 @@ def links(repo: Path) -> list:
     )
     has_tailscale_app = any(os.path.lexists(app) for app in tailscale_apps)
     tailscale = [(HOME / ".local" / "bin" / "tailscale", repo / "shell" / "bin" / "tailscale")] if has_tailscale_app else []
-    return claude + gemini + codex + tailscale
+    return gemini + codex + tailscale
 
 
 @dataclass
@@ -217,7 +209,6 @@ class Outcome:
     pulled: Optional[tuple] = None  # (old head, new head)
     fetch_failed: bool = False
     head: Optional[str] = None
-    restored: list = field(default_factory=list)  # tracked paths put back to their committed text
     held: list = field(default_factory=list)  # live locks found after the fetch; nothing else ran
     branch: str = BRANCH
     headless_browser_synced: Optional[str] = None  # reason setup.sh ran and succeeded
@@ -253,7 +244,7 @@ def playwright_cache_dir(skill_dir: Path) -> Path:
 
 
 def headless_browser_needs_setup(repo: Path, cache_dir: Optional[Path] = None) -> Optional[str]:
-    """Return why `claude/skills/headless-browser` needs `setup.sh`, or None when synced or absent."""
+    """Return why `agents/skills/headless-browser` needs `setup.sh`, or None when synced or absent."""
     skill_dir = repo / HEADLESS_BROWSER_DIR
     setup_script = repo / HEADLESS_BROWSER_SETUP
     pkg_path = skill_dir / "package.json"
@@ -344,27 +335,6 @@ def canonical(value):
     if isinstance(value, bool):
         return ("bool", value)
     return value
-
-
-def restore_reformat(path: Path, committed: str) -> bool:
-    """Write the committed text back when the file parses to the same JSON; False when it does not."""
-    text = path.read_text()
-    try:
-        if canonical(json.loads(text)) != canonical(json.loads(committed)):
-            return False
-    except ValueError:  # unparsable JSON is a real change
-        return False
-    temp = path.with_name(f".{path.name}.config-sync")
-    try:
-        temp.write_text(committed)
-        shutil.copymode(path, temp)
-        # A session may have written the file since it was read: keep that write.
-        if path.read_text() != text:
-            return False
-        temp.replace(path)
-        return True
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 def _parse_mcp_config(text: str, path: Path, *, require_servers: bool) -> tuple[Optional[dict], Optional[str]]:
@@ -562,7 +532,6 @@ def sync(
     held: Callable[[], list] = list,
     *,
     branch: Optional[str] = BRANCH,
-    restore_settings: bool = True,
     check_links: bool = True,
     sync_headless_browser: bool = True,
     sync_gemini_mcp: bool = True,
@@ -581,24 +550,7 @@ def sync(
     current = git("symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
     head = git("rev-parse", "HEAD").stdout.strip()
     target = git("rev-parse", f"{REMOTE}/{target_branch}").stdout.strip()
-    changed = [line for line in git("status", "--porcelain", "--untracked-files=no").stdout.splitlines() if line.strip()]
-    restored = []
-    # Claude Code rewrites claude/settings.json in its own key order and layout on a plugin
-    # install, update or enable. When that unstaged rewrite is the only change and the parsed
-    # JSON matches HEAD, put the committed text back so it does not stop pulls. Any other
-    # change stays and is reported. Only this file: key order matters in others (package.json).
-    if restore_settings and current == target_branch and changed == [f" M {SETTINGS}"]:
-        committed = git("show", f"HEAD:{SETTINGS}")
-        if committed.returncode != 0:
-            problems.append(("restore-failed", f"git show HEAD:{SETTINGS} failed: {committed.stderr.strip()[:300]}"))
-        else:
-            try:
-                if restore_reformat(repo / SETTINGS, committed.stdout):
-                    restored.append(SETTINGS)
-                    changed = []
-            except OSError as error:
-                problems.append(("restore-failed", f"could not restore the committed text of {SETTINGS}: {error}"))
-    changed = [line[3:] for line in changed]
+    changed = [line[3:] for line in git("status", "--porcelain", "--untracked-files=no").stdout.splitlines() if line.strip()]
     if current != target_branch:
         off_kind = "off-main" if target_branch == BRANCH else "off-branch"
         problems.append((off_kind, f"the checkout is on {current or 'a detached HEAD'}, not {target_branch}"))
@@ -668,7 +620,6 @@ def sync(
         pulled,
         fetch_failed,
         head,
-        restored,
         branch=target_branch,
         headless_browser_synced=headless_browser_synced,
         gemini_mcp_synced=mcp_result.synced,
@@ -689,7 +640,6 @@ def sync_extra(repo: Path, run: Runner) -> Outcome:
         repo,
         run,
         branch=None,
-        restore_settings=False,
         check_links=False,
         sync_headless_browser=False,
         sync_gemini_mcp=False,
@@ -700,15 +650,12 @@ def report_text(
     host: str,
     repo: Path,
     problems: list,
-    restored: list,
     headless_browser_synced: Optional[str] = None,
     gemini_mcp_synced: Optional[str] = None,
 ) -> str:
     lines = [f"config-sync on {host}: {short(repo)} is not kept current"]
     lines += [f"- {kind}: {detail}" for kind, detail in problems]
     done_parts = []
-    if restored:
-        done_parts.append(f"the committed text of {', '.join(restored)} (same JSON) was restored")
     if headless_browser_synced:
         done_parts.append("headless-browser was synced")
     if gemini_mcp_synced:
@@ -764,8 +711,6 @@ def record_outcome(
         event["repo"] = short(repo)
     if outcome.pulled:
         event["pulled"] = list(outcome.pulled)
-    if outcome.restored:
-        event["restored"] = outcome.restored
     if outcome.headless_browser_synced:
         event["headless_browser_synced"] = outcome.headless_browser_synced
     if outcome.gemini_mcp_synced:
@@ -781,7 +726,6 @@ def record_outcome(
                 host,
                 repo,
                 problems,
-                outcome.restored,
                 outcome.headless_browser_synced,
                 outcome.gemini_mcp_synced,
             ),
@@ -790,13 +734,11 @@ def record_outcome(
         event["problems"] = signature
     entry["reported"] = signature
     entry["head"] = outcome.head
-    if outcome.pulled or outcome.restored or outcome.headless_browser_synced or outcome.gemini_mcp_synced or "reported" in event:
+    if outcome.pulled or outcome.headless_browser_synced or outcome.gemini_mcp_synced or "reported" in event:
         append_event(state_dir, event)
     prefix = "" if primary else f"{short(repo)}: "
     for kind, detail in problems:
         print(f"{prefix}{kind}: {detail}", file=sys.stderr)
-    for path in outcome.restored:
-        print(f"{prefix}restored the committed text of {path} (same JSON)")
     if outcome.headless_browser_synced:
         print(f"{prefix}synced headless-browser ({outcome.headless_browser_synced})")
     if outcome.gemini_mcp_synced:

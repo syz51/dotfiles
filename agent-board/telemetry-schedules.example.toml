@@ -29,8 +29,8 @@ launchd_exclude = [
 ]
 
 [schedules.categories]
-"claude-factory.friction" = "agent_ops"
-"claude-factory.weekly" = "agent_ops"
+"factory.friction" = "agent_ops"
+"factory.weekly" = "agent_ops"
 "config-sync" = "sync"
 "disk-space" = "monitoring"
 "fleet-profiler" = "monitoring"

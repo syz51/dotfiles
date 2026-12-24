@@ -5,6 +5,6 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: bun
-    directory: /claude/skills/headless-browser
+    directory: /agents/skills/headless-browser
     schedule:
       interval: weekly

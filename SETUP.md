@@ -17,7 +17,7 @@ There is no repository-wide installer or complete dependency manifest.
 | Terminal | Rex (`Rex.app`) and zsh. |
 | Neovim | Git and network access for lazy.nvim/plugin bootstrap; additional language tools for enabled integrations. The TeX workflow uses Tectonic and Skim on macOS. |
 | mpv | mpv; the uosc and thumbfast scripts and their bundled assets are included. |
-| Agent tools | Antigravity / Gemini 4 Neon (`gemini/`) on both Macs as the active harness; dormant Claude Code (`claude/`, Air-only history — see [No Claude on the Pro](#no-claude-on-the-pro)) and Codex (`codex/`) configs remain tracked for shared hooks/factory/tests. Review settings, permissions, and hooks before enabling them; the tracked hooks invoke `~/.atuin/bin/atuin`, `~/.bun/bin/bun`, `gemini/hooks/run-hook.js` (wrapping `claude/hooks/*.js`), and, through `claude/hooks/board-hook.sh` and `claude/hooks/open-items.js` when installed, `~/.cargo/bin/board` (see [Work board](#work-board)). |
+| Agent tools | Antigravity / Gemini 4 Neon (`gemini/`) and Codex (`codex/`) with harness-neutral shared hooks, skills, binaries, factory, and tests under `agents/`. Review settings, permissions, and hooks before enabling them; the tracked hooks invoke `~/.atuin/bin/atuin`, `~/.bun/bin/bun`, `gemini/hooks/run-hook.js` (wrapping `agents/hooks/*.js`), and, through `agents/hooks/board-hook.sh` and `agents/hooks/open-items.js` when installed, `~/.cargo/bin/board` (see [Work board](#work-board)). |
 | Tests | Bun, uv, and Python 3.11 or newer. |
 
 ## Keep both Macs in sync
@@ -40,44 +40,35 @@ The other Mac can then update with the fast-forward command above.
 The `com.syz51.config-sync` LaunchAgent does that update every 30 minutes on each Mac,
 so a merge reaches both within the hour. `config-sync/config_sync.py check` fetches
 `origin/main` and fast-forwards the checkout only when it is on `main` with no tracked
-changes and no commits of its own; it never stashes, resets or merges. One exception:
-a Claude Code plugin install, update or enable rewrites `claude/settings.json` in its own
-key order and layout. When that unstaged rewrite on `main` is the only tracked change and
-its parsed JSON still equals `HEAD`'s, config-sync writes the committed text back; any
-other change stays. Otherwise it leaves the checkout as it is and files one Feedback
-report about `config-sync` per distinct set of problems: off `main`, tracked changes,
-diverged, a fast-forward that failed (an untracked file in the way, say), a failed
-restore, a failed `headless-browser` setup, a `gemini-mcp` config error, a fetch failing
-for over 24 hours, or an
-instruction/launcher link (`~/.claude`, `~/.gemini/config`, Codex's `AGENTS.md`, or
-`~/.local/bin/tailscale` when `Tailscale.app` is installed) that is a copy, wrong link,
-broken link, or missing. Under `~/.gemini/config`, `GEMINI.md`, `SKILLS_CATALOG.md`,
-`hooks.json`, the dotfiles skill links, and `~/.local/bin/gnotebook*` stay verified as
-symlinks, while `~/.gemini/config/mcp_config.json` accepts either a symlink to
-`~/.config/gemini/mcp_config.json` or a `0600` regular JSON file (for example when T3 Code /
+changes and no commits of its own; it never stashes, resets or merges. Otherwise it leaves
+the checkout as it is and files one Feedback report about `config-sync` per distinct set of
+problems: off `main`, tracked changes, diverged, a fast-forward that failed (an untracked
+file in the way, say), a failed `headless-browser` setup, a `gemini-mcp` config error, a
+fetch failing for over 24 hours, or an instruction/launcher link (`~/.gemini/config`,
+Codex's `AGENTS.md`, `~/.local/bin` launchers, or `~/.local/bin/tailscale` when
+`Tailscale.app` is installed) that is a copy, wrong link, broken link, or missing. Under
+`~/.gemini/config`, `GEMINI.md`, `SKILLS_CATALOG.md`, `hooks.json`, the six dotfiles skill
+links (pointing to `~/.config/agents/skills/*`), and `~/.local/bin/{agy-run,gnotebook,gnotebook-monitor,deck-view,no-session-env}`
+stay verified as symlinks, while `~/.gemini/config/mcp_config.json` accepts either a symlink
+to `~/.config/gemini/mcp_config.json` or a `0600` regular JSON file (for example when T3 Code /
 Antigravity replaces the symlink to add a host-local `t3-code` relay entry). When it is a
 regular file and `~/.config` is clean on `main`, `config-sync` merges tracked `mcpServers`
 additions, updates, and removals (tracking synced server names in `state.json` and
 bootstrapping from `gemini/mcp_config.json`'s Git history on first run) while preserving
 host-local entries without committing them or reporting link drift. When `~/.config` is
-clean on `main` and the fetch succeeded, it
-also checks whether `claude/skills/headless-browser`'s installed Playwright package and
+clean on `main` and the fetch succeeded, it also checks whether
+`agents/skills/headless-browser`'s installed Playwright package and
 `chromium-headless-shell` binary match `package.json` and runs
-`claude/skills/headless-browser/scripts/setup.sh` if they drifted or are missing. A Mac
-without the `claude` command (and no `~/.claude`)
-needs no `~/.claude` link, and a Mac without the `codex` command (and no `$CODEX_HOME` / `~/.codex`)
-needs no Codex `AGENTS.md` link. It uses plain `board feedback` where the
-installed CLI lacks `--about`, and a macOS notification when the board is unreachable.
-A live suite run fails when `~/.claude` changes under it. So each live suite holds a lock
-from setup to teardown, renewed before each session:
-`~/.local/state/config-sync/locks/live-suite-<pid>-<suite>.lock`, holding its PID. While a
-lock's process is alive, a check skips everything: the pull, the `settings.json` restore
-(which rewrites a file the run guards) and the link checks. It looks again after the
-fetch, which can take minutes. It logs the skip, and the next check after the run does
-all of them. A lock that cannot be read, with text that is not a PID, a dead PID, or an
-age over 3 hours (a reused PID) is stale, and the check removes it, so a killed run does
-not stop pulls.
-State is in `~/.local/state/config-sync/state.json`, each pull, restore, report or skip
+`agents/skills/headless-browser/scripts/setup.sh` if they drifted or are missing. A Mac
+without the `codex` command (and no `$CODEX_HOME` / `~/.codex`) needs no Codex `AGENTS.md`
+link. It uses plain `board feedback` where the installed CLI lacks `--about`, and a macOS
+notification when the board is unreachable.
+An active process can pause pulls by holding a PID lock under
+`~/.local/state/config-sync/locks/*.lock`. While a lock's process is alive, a check skips
+the pull and link checks (re-checking after the fetch) and logs the skip. A lock that cannot
+be read, with text that is not a PID, a dead PID, or an age over 3 hours (a reused PID) is
+stale, and the check removes it.
+State is in `~/.local/state/config-sync/state.json`, each pull, report or skip
 adds a line to `events.jsonl` there, and launchd writes to `launchd.log`.
 
 To keep additional main checkouts current on a host (such as the board repositories under
@@ -91,8 +82,7 @@ the checkout is on its default branch with no tracked changes and no local commi
 Untracked files do not block a fast-forward unless Git refuses to overwrite one. Dirty,
 diverged, off-branch, missing, non-repository, or 24-hour fetch-failing checkouts are left
 unchanged and reported through the same Feedback channel (once per distinct problem set per
-checkout), without the `claude/settings.json` restore or instruction-link checks that apply
-only to `~/.config`.
+checkout), without the instruction-link checks that apply only to `~/.config`.
 
 Install it on each Mac and check it:
 
@@ -112,12 +102,12 @@ the instructions below.
 
 Since 2026-11-12 no Claude model runs on the Pro: no Claude Code, Agent SDK or Claude API
 call, in a LaunchAgent, a `storagectl run --on pro` job or a local T3 thread. Both Air and
-Pro now run **Antigravity / Gemini 4 Neon** (`gemini/`) as the active harness (with no active
-Claude or Codex subscription). The Pro keeps this checkout, `config-sync`, the storage pool
-and runner, T3 Code (Antigravity), `board watch` (configured with Antigravity / Gemini 4
-Neon), and `disk-space-alert` / `disk-space-daily` (`--low-gb 80 --critical-gb 40`). Only
-dormant Claude Code installs/plugins and the `claude-factory` `friction` and `weekly`
-LaunchAgents remain Air-only. The Pro's earlier Claude data is in `cloud:archive/pro-claude/`.
+Pro run **Antigravity / Gemini 4 Neon** (`gemini/`) and **Codex** (`codex/`), backed by
+harness-neutral shared assets under `agents/`. The Pro keeps this checkout, `config-sync`,
+the storage pool and runner, T3 Code (Antigravity), `board watch`, and
+`disk-space-alert` / `disk-space-daily` (`--low-gb 80 --critical-gb 40`). The factory
+`friction` (`com.syz51.factory.friction`) and `weekly` (`com.syz51.factory.weekly`)
+LaunchAgents run on the Air. The Pro's earlier Claude data is in `cloud:archive/pro-claude/`.
 
 ## Rex
 
@@ -176,7 +166,7 @@ export BUN_OPTIONS=--bun
 ```
 
 One exception: `node` may run in a checkout of a repository that
-`claude/hooks/node-repos.json` lists, such as T3 Code, whose server needs Node.js. There,
+`agents/hooks/node-repos.json` lists, such as T3 Code, whose server needs Node.js. There,
 `BUN_OPTIONS=--bun` still makes `bun run` start bun for a script that calls `node`, so run
 its scripts with `node` directly or with `BUN_OPTIONS= bun run <script>`.
 
@@ -209,20 +199,16 @@ mkdir -p "$HOME/.local/bin"
 ln -sfn ~/.config/shell/bin/tailscale ~/.local/bin/tailscale
 ```
 
-A process that an agent starts from its Bash tool inherits the Claude Code session's
-variables: `CLAUDECODE`, `CLAUDE_*` (such as the entrypoint, effort, session id and
-messaging token), `AI_AGENT` and the hosting app's `T3CODE_*`. A `claude` that such a
-process starts, such as one a dev server spawns, then acts as a child of that session. It
-logs the session's entrypoint and takes its flags. `claude/bin/no-session-env` runs its
-arguments without those variables and keeps the rest of the environment. Without
-arguments, it prints the cleaned environment. The pattern also matches variables set on
-purpose, such as `CLAUDE_CONFIG_DIR`; put them back as with `env`:
-`no-session-env CLAUDE_CONFIG_DIR=/cfg command`. `claude/bin/session-env.js` holds the
-pattern, which the live test harness also uses for its child sessions. Link it on each
-Mac:
+A process that an agent starts from its shell tool can inherit session
+variables (`CLAUDECODE`, `CLAUDE_*`, `AI_AGENT`, and the hosting app's `T3CODE_*`).
+`agents/bin/no-session-env` runs its arguments without those variables and keeps the rest
+of the environment. Without arguments, it prints the cleaned environment. Put variables
+back as with `env`: `no-session-env CLAUDE_CONFIG_DIR=/cfg command`.
+`agents/bin/session-env.js` holds the pattern, which `agents/tests/lib/process.js` also
+uses for child processes. Link it on each Mac:
 
 ```sh
-ln -s ~/.config/claude/bin/no-session-env ~/.local/bin/no-session-env
+ln -sfn ~/.config/agents/bin/no-session-env ~/.local/bin/no-session-env
 ```
 
 Review and apply the targeted startup changes to `~/.zshrc` and `~/.bashrc` with:
@@ -279,28 +265,20 @@ and `nvim/.gitignore` ignores `/lazy-lock.json`, so local plugin updates do not 
 `nvim/lua/plugins/` for language integrations. For TeX, install Tectonic and Skim;
 the macOS annotation protection also uses the system `osascript` and PDFKit.
 
-Active sessions run on **Antigravity / Gemini 4 Neon** (`gemini/GEMINI.md`, with no active
-Claude or Codex subscription). The dormant `claude/CLAUDE.md` and `codex/` configs remain
-tracked for shared hooks, factory code, and tests until their removal is decided. As a
-backstop, `guard-runtimes` blocks a shell command named `codex` (also through
-`bunx @openai/codex`) and commands that select a disallowed Claude model (Sonnet, or any
-Fable other than 5.2) via `--model`/`--fallback-model` or `ANTHROPIC_MODEL`/`CLAUDE_MODEL`
-assignments; it does not see other launchers or the T3 delegate tools. Tools that
-read past Claude Code or Codex sessions under `~/.claude` and `~/.codex` still read them.
+Active sessions run on **Antigravity / Gemini 4 Neon** (`gemini/GEMINI.md`) and **Codex**
+(`codex/AGENTS.md`), sharing harness-neutral hooks, skills, binaries, factory tooling, and
+tests under `agents/`. Claude-Code-only configuration (`claude/CLAUDE.md`, `claude/settings.json`,
+`claude/reference/`, `claude/agents/`, `.claude-plugin/`, and live Claude API suites) is retired.
+As a backstop, `guard-runtimes` blocks disallowed runtimes and Claude models via `--model`/`--fallback-model` or `ANTHROPIC_MODEL`/`CLAUDE_MODEL`
+assignments. Tools that read past Claude Code or Codex sessions under `~/.claude` and `~/.codex` still read them.
 
 `codex/config.example.toml` is a reference configuration. Review and adapt it
 before creating a local `codex/config.toml`, which is intentionally ignored.
 Codex expects its configuration under `~/.codex`; review your existing files
-before linking that location to `~/.config/codex`. Claude Code likewise needs
-its files at the location expected by your installation (normally `~/.claude`).
-Link the whole `claude/hooks` directory, not single scripts: the Bash guards import
-`claude/hooks/shell.js`, and a guard that cannot load it fails open.
-`codex/hooks.json` runs the same guards on Codex shell calls, which Codex names `Bash` in
-hook input. It runs them from the checkout, `~/.config/claude/hooks`, so Codex needs no
-`~/.claude` link, as on the Pro. Approve changed hooks as [Work board](#work-board) says.
-The shell guards see only Bash tool calls, so `claude/settings.json` sets `disableSkillShellExecution`: a
-`` !`command` `` line in a user, project or plugin skill or custom slash command is
-replaced with a placeholder instead of running unchecked before the model reads it.
+before linking that location to `~/.config/codex`.
+`codex/hooks.json` runs the shared guards on Codex shell calls, which Codex names `Bash` in
+hook input. It runs them directly from the checkout, `~/.config/agents/hooks`, so Codex needs no
+extra hook copy. Approve changed hooks as [Work board](#work-board) says.
 guard-git-push blocks a push whose subcommand, refspec, remote or option name comes from
 a variable, command substitution or brace expansion, and one that sets push
 configuration with `git -c` or an earlier `git config`. It checks a push without
@@ -319,8 +297,8 @@ guards treat as filled in by the shell, and a command whose name or script holds
 opaque. guard-git-push and guard-pr-merge refuse an opaque command; guard-main-checkout
 refuses one in a main checkout, unless it runs inside a remote script. Forms such as
 `git ls-files | xargs grep foo` and `ls | xargs -n1 basename` are not opaque.
-guard-pr-merge (Claude Code and Antigravity) enforces the merge rule in `claude/CLAUDE.md`'s
-and `gemini/GEMINI.md`'s Autonomy section on both `gh pr merge` shell calls and T3 Code's
+guard-pr-merge (Antigravity) enforces the merge rule in `gemini/GEMINI.md`'s
+Autonomy section on both `gh pr merge` shell calls and T3 Code's
 `pull_request_merge` MCP tool (`mcp__t3-code__pull_request_merge` / `mcp_t3-code_pull_request_merge`,
 including deferred `mcp__t3-code__tool_call` / `mcp_t3-code_tool_call` invocations, direct or nested inside `call_mcp_tool`,
 refusing `stack=true`, invalid arguments, drafts, behind/dirty branches, failing/pending/missing
@@ -417,7 +395,7 @@ GraphQL call, and its
 `settings.json` timeout of 45 seconds covers the 35 seconds it allows for them. It cannot
 see gh aliases, scripts, an endpoint held wholly in a variable, a query read from a file,
 or curl.
-`claude/hooks/auto-merge.js` (Claude Code and Antigravity, a PostToolUse hook on Bash/`run_command`
+`agents/hooks/auto-merge.js` (Antigravity, a PostToolUse hook on `run_command`
 and T3 Code's `pull_request_create` MCP tool, including deferred `mcp__t3-code__tool_call` / `mcp_t3-code_tool_call`
 invocations, direct or nested inside `call_mcp_tool`) turns on
 auto-merge after a Bash call that ran `gh pr create` or a non-draft, non-private
@@ -476,7 +454,7 @@ change the branch, as `echo feature | xargs git checkout` can, but not file rest
 `xargs` supplies the subcommand to, since the added words can hold `-C <path>`, and
 `git config` with added words unless it only reads. It also refuses `gh` when `xargs` supplies its subcommand, and an
 opaque command, in a main checkout. Everywhere (main checkouts, linked worktrees, and
-temporary directories), it also uses `claude/hooks/worktree-in-use.js` to refuse
+temporary directories), it also uses `agents/hooks/worktree-in-use.js` to refuse
 `git worktree remove <path>` (including `-f`/`--force`) while another local process has its
 cwd at or under `<path>` (checked via `lsof` and `ps`, excluding the caller's own process
 tree) or an active T3 Code thread, run, turn, pending runtime request, or subagent is bound
@@ -486,7 +464,7 @@ and fails open with a stderr warning if the process or T3 state check fails or t
 cannot be statically resolved (dotfiles-423). It fails
 open when it cannot tell the repository, such as with `--git-dir` or a directory held
 in a variable, and for scripts nested too deeply to parse.
-guard-file-writes (Claude Code `Write|Edit` in `claude/settings.json` and Antigravity
+guard-file-writes (Antigravity
 `write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|sed_file`
 via `gemini/hooks.json` and `gemini/hooks/run-hook.js`) enforces three offline PreToolUse
 checks using `realpathSync`-backed target resolution (following symlinks and falling back to
@@ -496,54 +474,52 @@ different sibling worktree than the session's `cwd` worktree, naming the correct
 the active worktree; (B) denies edits/writes whose resolved target (including through symlinks
 such as `~/.config/local/...`) lies inside a shared main checkout (not gitignored, not in a
 linked worktree or submodule of one, not temp/scratch, and not `claude.mainCheckout=allow`),
-with a narrow single-use 120s override (`bun "$HOME/.config/claude/hooks/guard-file-writes.js" allow-once <path>`)
+with a narrow single-use 120s override (`bun "$HOME/.config/agents/hooks/guard-file-writes.js" allow-once <path>`)
 for explicit user-requested edits without loosening `git config claude.mainCheckout`; and (C)
 on write/create tools (`Write`, `write_file`, `write_to_file`), denies creating unignored
 secret-like filenames (`token`, `*.pem`, `*.key`, `.env*` excluding `.env.example`) inside
 any git checkout (including linked worktrees), pointing to `.gitignore` while exempting
 gitignored paths, temp/scratch roots, and explicit test fixture directories.
 guard-asks checks each board `ask_user` call against
-`claude/hooks/ask-policy.json`, the reasons the Autonomy section of `claude/CLAUDE.md` and
-`gemini/GEMINI.md` let agents notify the user for: `design`, `cost`, `irreversible`, `outside`,
+`agents/hooks/ask-policy.json`, the reasons the Autonomy section of `gemini/GEMINI.md`
+lets agents notify the user for: `design`, `cost`, `irreversible`, `outside`,
 `only-me`, `security` and `intent`. An ask
 must name one as `Reason: <name>`, and an `action` ask, which hands the user a step, must
 name `only-me`. Otherwise the hook refuses the ask and lists what the agent should do
-instead. Edit the JSON file to change the reasons. Claude Code (`claude/settings.json`) checks
-only the MCP `ask_user` tool (not the `board ask` CLI); Antigravity (`gemini/hooks.json`) checks
+instead. Edit the JSON file to change the reasons. Antigravity (`gemini/hooks.json`) checks
 both lazy/eager MCP `ask_user` calls (`call_mcp_tool`, `mcp_board_ask_user`) and `board ask` CLI
 invocations through `run_command`.
-open-items (Claude Code and Antigravity via `gemini/hooks/run-hook.js`) runs at `Stop` and
+open-items (Antigravity via `gemini/hooks/run-hook.js`) runs at `Stop` and
 reads the reply. In a repository with a work board, it checks the reply's `Open items:` label
 section (no heading scan or lead-label scan): it blocks the stop once when a tool-using turn
 (read from the transcript) has no `Open items:` label or an empty one, or when an entry under
 `Open items:` names no task or ask and no reason why it needs no work (`none` or
-`no action: <reason>`). This enforces the Work board rule of `claude/CLAUDE.md` and
-`gemini/GEMINI.md` across every turn, including after `task_done`, no-task threads and
+`no action: <reason>`). This enforces the Work board rule of `gemini/GEMINI.md`
+across every turn, including after `task_done`, no-task threads and
 delegated children (`delegate_task` and `t3_thread_launch`). It passes through when a turn
 produced no assistant reply (empty/whitespace message or abnormal Antigravity `Stop`
 termination such as `ERROR`/`429`, `USER_CANCELED`, or `TERMINAL_CUSTOM_HOOK`) and in native
 Antigravity `invoke_subagent` sessions (which report to their parent instead of filing on the
 board). The board's own Stop reminder fires only after `task_done` or a release.
-The hook is a reminder: the next stop passes. Edit `claude/hooks/open-items.json` to change
+The hook is a reminder: the next stop passes. Edit `agents/hooks/open-items.json` to change
 the exempt patterns, or set `enabled` to `false` to turn it off.
-deck-view (Claude Code and Antigravity via `gemini/hooks/run-hook.js`) also runs at `Stop`. `claude/bin/deck-view <deck.pptx>`
+deck-view (Antigravity via `gemini/hooks/run-hook.js`) also runs at `Stop`. `agents/bin/deck-view <deck.pptx>`
 renders a deck with LibreOffice (`soffice`) and `pdftoppm` into one HTML page that shows
 one slide at a time, with Prev and Next buttons and the arrow keys. It prints the page's
 path for the T3 `html_render` tool and records the deck's sha256 in
 `~/.cache/deck-view/shown.json`. When a recorded deck changed since its render and the
 session's transcript names it, the hook blocks the stop once and asks for a new render. A
 deck never rendered is not watched. Link the command on each Mac:
-`ln -s ~/.config/claude/bin/deck-view ~/.local/bin/deck-view`.
-guard-wakeup (Claude Code and Antigravity via `gemini/hooks/run-hook.js`) also runs at
+`ln -sfn ~/.config/agents/bin/deck-view ~/.local/bin/deck-view`.
+guard-wakeup (Antigravity via `gemini/hooks/run-hook.js`) also runs at
 `Stop`. When a reply promises a timed check-back (such as "Checking back in 4 minutes") or
 an automatic wakeup/continuation after an in-flight event without any active timer, PR
 watch, delegate, subagent, or background task in the session transcript, the hook blocks
 the stop once so the agent starts the wake mechanism or revises the reply. Set
 `GUARD_WAKEUP=off` to disable it in tests.
-`claude/settings.json` cuts worktrees from the local HEAD (`worktree.baseRef` `head`) so
-they keep unpushed commits. At session start (`SessionStart`, wired in `gemini/hooks.json`
-for Antigravity via `gemini/hooks/run-hook.js` and in `claude/settings.json`),
-`claude/hooks/stale-base.js` acts in a clean linked worktree whose HEAD has no commits of
+At session start (`SessionStart`, wired in `gemini/hooks.json`
+for Antigravity via `gemini/hooks/run-hook.js`),
+`agents/hooks/stale-base.js` acts in a clean linked worktree whose HEAD has no commits of
 its own. It fetches origin's default branch with a 4-second limit, never prompts for
 credentials, and serializes concurrent fetches across sibling worktrees with a lock in the
 repository's common git directory (`stale-base.lock`). It warns the session to fast-forward
@@ -553,87 +529,29 @@ when HEAD is current. When the fetch fails, it compares with the last fetched br
 says so. It adds about 1 to 2 seconds to the start of such a session, and about 0.2 seconds
 offline.
 
-`claude/settings.json` sets `autoCompactWindow` to `200000`, the context window that Claude
-Code compacts against. It compacts about 33K below the window, so near 167K instead of near
-967K for Opus 5.5's 1M window, preventing long threads from re-reading hundreds of thousands
-of tokens on every call. The value applies to every Claude Code session, subagents included,
-on the Air. It was `300000` (compacting near 267K) from 2026-11-06 until 2026-11-08 14:47Z
-(PR #148), then trialed and kept at `200000` after measuring 15 full UTC days (2026-11-09 to
-2026-11-23, archived at `cloud:archive/air-2026-11-24/air-claude-projects-2026-11-24.tar.zst`)
-against the 300K baseline (`2026-11-06` to `2026-11-08 14:47Z`, 2.62 days):
-
-- Cache-read tokens per main-thread call fell 40% (`150K` -> `90K`; `102K` on `11-09`..`10`
-  before the `11-11` instruction trim), and calls above 200K context fell from `26.0%` to `0.0%`.
-- Total cache-read tokens per day fell from `3.55B` main / `4.22B` all per 24h (`1.85B / 2.28B`,
-  `3.31B / 4.03B`, `4.14B / 4.75B`) to `0.47B` main / `0.59B` all (`0.79B / 1.03B` in
-  `11-09`..`13`). Because daily volume also varied, normalized by paginated board tasks done
-  across all 13 boards (`1,040` in the baseline vs `1,654` over `11-09`..`23`), total cache
-  reads per done task fell 50% (`10.6M` -> `5.3M`; `5.7M` over `11-09`..`22` before Antigravity
-  tasks, `6.7M` in `11-09`..`13`, and `19.2M` -> `9.6M` excluding `board-feedback`).
-- Compactions rose from `4.9` to `7.7` per 1K main calls (`0.55` -> `0.17` per session overall,
-  `0.55` -> `0.29` excluding temp folders, `2.35` -> `3.12` per 100+-call session), with median
-  auto trigger `268K` -> `168K` and median compaction duration `69s` -> `60s`. Across 600
-  auto-compactions there were `0` `"Autocompact is thrashing"` system notices, `100%` resumed
-  with follow-up calls (`99.8%` with tool calls), and `0` back-to-back compactions within 5 calls.
-- Holding pricing fixed at Opus 5.5 rates, net main-thread cost per 1K calls fell 14.4%
-  (`$61.42` -> `$52.55`): cache-read savings (`-$11.96`) clearly outweighed higher 1h cache
-  writes (`+$4.41`, including ~37K median first-request write after each compaction).
-
-`200000` stays the floor because values below `200000` turn off background compaction summaries
-and increase compaction cache-write and file re-read overhead for smaller read savings. To
-reverse, change `autoCompactWindow` in `claude/settings.json` (for example `300000`, or
-`233000` to target a ~200K trigger) and update this section and `claude/tests/config.test.js`.
-
 Do not replace an existing tool home without backing up its local data.
 
-Every request of every session and subagent carries `claude/CLAUDE.md`, so it holds only
-what most turns need. Procedures that few turns need are in `claude/reference/`, each
-behind one pointer line in the section it belongs to: `storage.md`, `feedback.md`, `review.md`,
-`merge.md`, `delegation.md`, `t3-delegation.md`, `t3-settle.md`, `writing.md` and `held-branch.md`. A session reads one
-through `~/.claude/reference/<name>.md` when its pointer applies. Each file keeps its
-rules word for word and states that they have the instructions' force. The comment above
-`POINTERS` in `claude/tests/config.test.js` gives the sorting rule: a rule stays when an
-agent cannot see its trigger coming, a procedure whose trigger is a visible tool call or
-event moves behind a pointer that names it, and a hook-enforced rule keeps only the line
-that avoids the hook. To move another rule, move its lines unchanged, leave a pointer that
-names when to read the file, and change the pins in that test file, which also holds the
-size budget of `claude/CLAUDE.md`. The budget sits just above the current size: a new rule
-displaces text instead of raising it. Claude Code's own on-demand mechanisms do not fit
-these triggers: `@` imports load at launch, and rules in `~/.claude/rules/` load at launch
-unless `paths:` ties them to file reads. `codex/AGENTS.md` reads no reference files and keeps its rules in
-place. The factory reads the instructions too: the judge in
-`claude/factory/scoring/score.js` gets the reference files appended, the proposer in
-`claude/factory/scoring/propose.js` may edit them, and
-`claude/factory/board/proposal.js` requires the Work board section to be identical in
-both files, so no Work board rule moves. The three agents in `claude/agents/` deny the tools no subagent uses
-(`ReportFindings`, `ListAgents`, the claude.ai connectors, and computer use for the two
-read-only agents), which shortens each subagent request. `explorer` and `worker` also
-deny `mcp__t3-code__request_secret`, `mcp__t3-code__delegate_task`,
-`mcp__t3-code__create_threads`, the `mcp__t3-code__t3_thread_*` tools and the
-`mcp__board__*` write tools, keeping asks, board writes and thread/secret calls in the
-parent session.
+`gemini/GEMINI.md` stays lean (<= 8,500 bytes), pointing on-demand procedures to
+`gemini/docs/` (`delegation-and-t3.md`, `storage-remote-desktop.md`, `work-board-reference.md`).
+`codex/AGENTS.md` reads no reference files and keeps its rules in place. The factory reads
+the instructions too: the judge in `agents/factory/scoring/score.js` appends the `gemini/docs/`
+reference files, and the proposer in `agents/factory/scoring/propose.js` and
+`agents/factory/board/proposal.js` may edit `gemini/GEMINI.md`, `gemini/docs/`, and `codex/AGENTS.md`.
 
-Six skills live here: `headless-browser`; `cheat-sheets`; `ui-climb`; `diff-review`, the
-recipe of the `reviewer` agent that the Review section of `claude/CLAUDE.md` starts;
-`full-stop`, which finishes a change but holds its pull request as a draft for the owner's
-merge when the user says "full stop"; and `work-stages`, which the
-Workflow sections of `claude/CLAUDE.md` and `codex/AGENTS.md` point non-trivial work at,
-for Claude Code and Codex alike. Claude Code finds them through `~/.claude/skills` when
-`~/.claude` links to `~/.config/claude`; otherwise link each skill into `~/.claude/skills`.
-`cheat-sheets` finds and downloads sheets from cheat-sheets.org into
-`~/.cache/cheat-sheets`. That site states no license, so never commit a downloaded sheet
-or a copy of its page; its test uses a synthetic page. Link `work-stages`
-for Codex too, after checking that nothing is at the target:
+Six dotfiles-owned skills live under `agents/skills/`: `headless-browser`, `cheat-sheets`,
+`ui-climb`, `diff-review`, `full-stop`, and `work-stages`. `cheat-sheets` finds and downloads
+sheets from cheat-sheets.org into `~/.cache/cheat-sheets`; that site states no license, so
+never commit a downloaded sheet or a copy of its page (its test uses a synthetic page).
+Link `work-stages` for Codex too, after checking that nothing is at the target:
 
 ```sh
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
-ln -s ~/.config/claude/skills/work-stages "${CODEX_HOME:-$HOME/.codex}/skills/work-stages"
+ln -sfn ~/.config/agents/skills/work-stages "${CODEX_HOME:-$HOME/.codex}/skills/work-stages"
 ```
 
-`config-sync` also symlinks these six skills into `~/.gemini/config/skills/` (see
-`gemini/SKILLS_CATALOG.md`). `.gitignore` ignores any other local entries under
-`claude/skills/`. Keep machine-specific links, credentials and job state outside this
-repository.
+`config-sync` verifies all six skill symlinks under `~/.gemini/config/skills/` (see
+`gemini/SKILLS_CATALOG.md`). Keep machine-specific links, credentials and job state outside
+this repository.
 
 Git reads `git/ignore` from `~/.config/git` on its own. Set shared Git defaults
 directly in `~/.gitconfig` (which keeps identity and credentials) rather than
@@ -665,27 +583,27 @@ git config --global core.excludesFile "$HOME/.config/git/ignore"
 
 ## Factory
 
-`claude/factory/` measures and improves this Claude Code setup. It reads the session
-transcripts under `~/.claude/projects`, and for metrics also the Codex rollouts under
-`${CODEX_HOME:-~/.codex}/sessions`, and keeps its reports, scores, benchmark results
-and proposal records in `${XDG_DATA_HOME:-~/.local/share}/claude-factory/`, never in this
-repository. Commands that call a model state a budget and stay within it.
+`agents/factory/` measures and improves the agent setup. It reads Antigravity transcripts
+(`~/.t3/userdata/providers/antigravity`), Codex rollouts (`${CODEX_HOME:-~/.codex}/sessions`),
+and historical Claude Code transcripts (`~/.claude/projects`), keeping its reports, scores,
+benchmark results and proposal records in `${XDG_DATA_HOME:-~/.local/share}/claude-factory/`,
+never in this repository. Commands that call a model state a budget and stay within it.
 
 ```sh
-bun ~/.claude/factory/cli.js metrics            # last 7 days vs the week before
-bun ~/.claude/factory/cli.js audit --with-tests # security posture of this setup
-bun ~/.claude/factory/cli.js score --dry-run    # sessions the judge would score
-bun ~/.claude/factory/cli.js propose --list     # repeated failures that qualify
-bun ~/.claude/factory/cli.js board              # the work board's week: stats, open feedback
-bun ~/.claude/factory/cli.js evolve             # the feedback loop per setup this week
-bun ~/.claude/factory/cli.js review --dry-run   # review last week of main, file nothing (bills)
-bun ~/.claude/factory/cli.js bench list         # benchmark cases
-bun ~/.claude/factory/cli.js bench board report # agent-board text format benchmark
-bun ~/.claude/factory/cli.js bench review report # /code-review level benchmark
-bun ~/.claude/factory/cli.js setups --check     # the setup registry agents report about
-bun ~/.claude/factory/cli.js friction run --dry-run # turns the friction capture would judge
-bun ~/.claude/factory/cli.js weekly run --no-pr # the whole loop once, no PRs
-bun ~/.claude/factory/cli.js ui round           # judge a UI design round (ui-climb skill)
+bun ~/.config/agents/factory/cli.js metrics            # last 7 days vs the week before
+bun ~/.config/agents/factory/cli.js audit --with-tests # security posture of this setup
+bun ~/.config/agents/factory/cli.js score --dry-run    # sessions the judge would score
+bun ~/.config/agents/factory/cli.js propose --list     # repeated failures that qualify
+bun ~/.config/agents/factory/cli.js board              # the work board's week: stats, open feedback
+bun ~/.config/agents/factory/cli.js evolve             # the feedback loop per setup this week
+bun ~/.config/agents/factory/cli.js review --dry-run   # review last week of main, file nothing
+bun ~/.config/agents/factory/cli.js bench list         # benchmark cases
+bun ~/.config/agents/factory/cli.js bench board report # agent-board text format benchmark
+bun ~/.config/agents/factory/cli.js bench review report # diff-review level benchmark
+bun ~/.config/agents/factory/cli.js setups --check     # the setup registry agents report about
+bun ~/.config/agents/factory/cli.js friction run --dry-run # turns the friction capture would judge
+bun ~/.config/agents/factory/cli.js weekly run --no-pr # the whole loop once, no PRs
+bun ~/.config/agents/factory/cli.js ui round           # judge a UI design round (ui-climb skill)
 ```
 
 `ui` runs **UI Hill-Climb v2**: it captures configured single screens and multi-step
@@ -704,7 +622,7 @@ refused or interrupted.
 Its cost is the agent that ran it plus every agent below it, except agents that ran
 reviews of their own. For a review a session's main thread ran, the cost is the forked
 review agent that started after the call. The outcomes come from the `ReportFindings`
-calls that the Review rule in `claude/CLAUDE.md` asks for. Calls between one review and
+calls that the Review rule in `gemini/GEMINI.md` asks for. Calls between one review and
 the next merge into one record, and a repeated finding counts once. The section shows
 findings per recorded review, the fixed, no-change-needed and skipped shares, and the
 share of correctness, security and reliability findings. A PR counts as reviewed when a
@@ -712,7 +630,7 @@ session that linked it ran a review. The section compares the revert rate of rev
 and unreviewed merged PRs.
 
 The Review rule asks for a review of every pushed or merged change, in every repository.
-[`claude/factory/scoring/review-scope.toml`](claude/factory/scoring/review-scope.toml)
+[`agents/factory/scoring/review-scope.toml`](agents/factory/scoring/review-scope.toml)
 lists the trivial file kinds a change may skip review for: lockfiles, test snapshots and
 raster images. The list is by file kind, never by repository, and the loader refuses
 repository entries. The `review-skipped` detector fails a session that pushed or merged a
@@ -808,8 +726,9 @@ Proposals read the board snapshot: feedback
 no proposal used in the last 30 days, or stats past a threshold (once in 30 days), start
 one proposer session with clones of this repository and agent-board, which sees only that
 feedback. It may change only the "Work board" section of
-`claude/CLAUDE.md` and `codex/AGENTS.md` (identically), agent-board's coordinator prompt
-and docs, and the values of the server defaults in `impl Default for Settings`. The tool
+`gemini/GEMINI.md` and `codex/AGENTS.md`, `gemini/docs/work-board-reference.md`,
+agent-board's coordinator prompt and docs, and the values of the server defaults in
+`impl Default for Settings`. The tool
 tests each changed repository (`cargo test --workspace --locked` for agent-board, its
 build folder kept under `cargo-target/` in the state folder) and opens a draft PR on each,
 against `main`. A change
@@ -819,141 +738,36 @@ rule text. If the second PR fails after the first opened, the record says
 is agent-written and private: the proposer gets it as quoted data, and PR bodies list
 feedback task ids and counts, never its text. Reinstall the job after installing `cargo`
 so its folder is on the job's `PATH`. `weekly status` shows the
-last run; `weekly uninstall` removes the job. Open factory tasks are on the `dotfiles`
+last run; `weekly uninstall` removes the job (`com.syz51.factory.weekly`; friction capture
+is `com.syz51.factory.friction`). Open factory tasks are on the `dotfiles`
 work board (`board ls --board dotfiles`);
-[`claude/factory/PLAN.md`](claude/factory/PLAN.md) keeps the goal, evidence and log.
-
-### Billing: API first, subscription as fallback
-
-Unattended print-mode runs (`claude -p`) go through `~/.claude/bin/claude-api`: the
-factory by default (`CLAUDE_FACTORY_BIN` overrides) and the live suites
-(`CLAUDE_LIVE_BIN` overrides). It bills the Anthropic API while the account has credit
-and falls back to the claude.ai subscription otherwise. The planner,
-`claude/bin/api-first.js`, documents the details; in short:
-
-- The key file is `API_FIRST_KEY_FILE`, default
-  `~/.local/share/claude/anthropic-api-key` (mode 600). Claude Code gets it through an `apiKeyHelper` merged into the run's last
-  `--settings`, so it is not in the environment, where an `env` dump would expose it by
-  accident. It is not hidden from the agent: a session running as you can read the file.
-- A plain one-token Haiku request checks the key and its credit. The answer is cached per
-  key and kind of check in `~/.local/state/claude-api/` (10 minutes while the API works,
-  30 once credit is out, the key is refused or the request is refused any other way, 1
-  when the check is inconclusive). Without a key file or credit, runs use the
-  subscription and say so on stderr. Every decision goes to `decisions.jsonl` there, and
-  the weekly summary counts them. Each API run also logs its caller and, once a later run
-  folds its `SessionEnd` report, its cost from the transcript. Runs with
-  `--no-session-persistence` keep no transcript, so their cost is unknown, unless the
-  caller logs the stream's result cost by session, as the factory does. `bun
-  ~/.claude/bin/api-first.js spend` sums them by caller and day, and counts each run once.
-- The check cannot foresee every refusal: the API can refuse Claude Code's own requests
-  for credit while plain ones are served, and refuses requests that only look like Claude
-  Code's even while Claude Code is served, so no check request can stand in for a run. So
-  API runs report back: `StopFailure` and `Stop` hooks merged into the same settings save
-  their input under `reports/` there (with `sh` and `cat`, since Claude Code kills
-  `StopFailure` hooks when it exits), and the next run's plan folds them in. A run the API
-  refuses for credit or the key moves later runs to the subscription for 30 minutes,
-  doubling with each further refusal while the check keeps passing, up to 8 hours; runs
-  refused together count once, a run that goes through clears the count, and plans
-  running together take turns with the state. The factory and the live suites run a call
-  the API refused for credit or the key before it did anything once more, with
-  `API_FIRST_SUBSCRIPTION=1` so it goes to the subscription even when the refused run's
-  hook was cut off before it reported.
-- Runs that are not print mode, or that set `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or
-  `ANTHROPIC_BASE_URL` themselves, pass through untouched. The script replaces itself with
-  the real claude, so killing the process a caller started kills claude.
-- For scripts that call `claude` by name, put `~/.claude/bin/api-first` first on `PATH` for
-  that run only, never in a login profile. A nesting limit stops a loop.
-- `API_FIRST_PROXY_URL` sets claude's `ANTHROPIC_BASE_URL` after the plan, so a run behind
-  a local proxy is still billed as planned. `claude-experiment` uses it.
-
-### Experiment calls
-
-A headless experiment call (a model given only the experiment's system prompt and input)
-goes through `~/.claude/bin/claude-experiment`, not plain `claude -p`. `claude-experiment
---help` prints the usage, and `claude/bin/experiment.js` documents the evidence.
-
-- Claude Code 2.1.322 adds two blocks to every request: a `<system-reminder>` with the
-  account's email, and a `# Environment` message with the working directory, platform,
-  shell, OS, model and date. No flag or variable removes them on the subscription:
-  `--bare` refuses OAuth and with an API key still sent both,
-  `--exclude-dynamic-system-prompt-sections` is ignored with `--system-prompt`, and
-  `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` leaves both.
-- So the route starts a local proxy, points claude at it through `API_FIRST_PROXY_URL`,
-  and the proxy removes both blocks from each Messages request. A request that still holds
-  a `<system-reminder>` or a system-role message, or the blocks in its top-level `system`
-  field, is refused with a 400, so a Claude Code release that changes the blocks fails
-  the run instead of leaking. For input that quotes a `<system-reminder>`, set
-  `EXPERIMENT_ALLOW_REMINDERS=1`.
-- It adds `-p`, `--tools ""`, `--setting-sources ""`, `--strict-mcp-config` and
-  `--disable-slash-commands` unless the caller passes them, and sets
-  `ENABLE_CLAUDEAI_MCP_SERVERS=false`, `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` and
-  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` over the caller's values (no claude.ai connectors,
-  no session-title side call, no auto-memory). Inside a project with an auto-memory
-  folder, Claude Code 2.1.322 puts the memory index in the first message as a
-  `<system-reminder>`, which the proxy refuses, so without the variable every call there
-  failed. It refuses a run without
-  `--system-prompt` or `--system-prompt-file`: the default system prompt holds the
-  environment.
-- Billing goes through `claude-api`; `API_FIRST_SUBSCRIPTION=1` uses the subscription. A
-  caller's own `ANTHROPIC_BASE_URL` becomes the proxy's upstream, and `claude-api` then
-  passes the run through on claude's own auth, as for any caller's own endpoint.
-- `--timeout SECONDS` (default 120) caps each call so a hung `claude` invocation cannot
-  stall a batch runner. On expiry, the wrapper kills the child's whole process group,
-  stops the local proxy, prints the tail of the child's stderr and exits 124. Runners must
-  retry a timed-out call (exit 124).
-- `claude-experiment preflight [--cap N] [--timeout SECONDS] <claude args>` sends a fixed canary with the same
-  flags. Run it before a batch; it fails nonzero as follows:
-  - Exit 4 when a request the proxy forwards would still carry the email block
-    (`# userEmail`, "The user's email address is") or the environment block (a
-    `# Environment` line, "Primary working directory:"), in any field at any depth. The
-    proxy refuses that request, and the message names each block and its JSON path, not
-    its text. This check does not depend on the prompt's size. A system prompt that itself
-    holds those lines fails it too.
-  - Exit 4 when no Messages request reached the proxy.
-  - Exit 124 when the canary run times out.
-  - Claude's own code when the canary run fails.
-  - Exit 3 when a request's prompt tokens (input, cache creation and cache read) exceed
-    the cap, default 2000. The leaked blocks add about 580 tokens, so the cap alone misses
-    them above about 1420 prompt tokens; it stays as a second check.
-
-  On success it prints the blocks the proxy removed, such as `removed the account email
-  block and the # Environment block, none left`.
-- On Haiku with the canary text, plain `claude -p` with the same flags used 2 input and
-  635 cache-creation tokens; the route used 59 input and none. The route keeps the caller's
-  working directory, so relative paths still work.
+[`agents/factory/PLAN.md`](agents/factory/PLAN.md) keeps the goal, evidence and log.
 
 ## Work board
 
 [agent-board](https://github.com/syz51/agent-board) is the shared work board that the
-"Work board" rule in `gemini/GEMINI.md`, `claude/CLAUDE.md` and `codex/AGENTS.md` refers to. One server runs on
+"Work board" rule in `gemini/GEMINI.md` and `codex/AGENTS.md` refers to. One server runs on
 a host in the tailnet
 ([deployment](https://github.com/syz51/agent-board/blob/main/docs/DEPLOY.md)); each Mac
-runs the `board` binary. The hooks in `gemini/hooks.json`, `claude/settings.json` and `codex/hooks.json` run
-`claude/hooks/board-hook.sh`: Antigravity directly from `~/.config/claude/hooks`, Claude Code through the `~/.claude` link and Codex from the checkout,
-all of which reach the tracked `claude/hooks` directory.
+runs the `board` binary. The hooks in `gemini/hooks.json` and `codex/hooks.json` run
+`agents/hooks/board-hook.sh` directly from `~/.config/agents/hooks`.
 It runs `~/.cargo/bin/board` and does nothing until that is installed. The board
-records the files a Bash call changed by the time it returns (not what a background command
+records the files a shell call changed by the time it returns (not what a background command
 writes later) with agent-board#8 or later; reinstall with the first command below. An older
 `board` rejects that call's `pre-tool-use` event, which the script reports as a failed hook
 rather than the exit code that would block the call. A single `pre-tool-use` entry with
-matcher `*` (10-second timeout in `claude/settings.json`, 5-second timeout in
-`codex/hooks.json`) covers Bash file tracking, closing-step refusals on every tool call,
-and refusing a thread an agent starts through T3 past the device's run limit.
-Never run `board install claude --write` on `~/.claude/settings.json`: the file is tracked
-here, and the command changes it. It once added a direct `board hook` entry beside every
-wrapper entry, so each hook ran twice (dotfiles-520). After a board upgrade, run
-`board install claude --check ~/.claude/settings.json` where board has `--check`, or the
-"work board" tests in `claude/tests/config.test.js`, and add what they name to
-`claude/settings.json` through `board-hook.sh`. On each Mac, with a device token created
-on the server host. Both Air and Pro run `board` and `board watch` (configured with
+matcher `*` (5-second timeout in `codex/hooks.json`) covers file tracking, closing-step
+refusals on every tool call, and refusing a thread an agent starts through T3 past the
+device's run limit. After a board upgrade, run `board install codex --check codex/hooks.json`
+or the "work board" tests in `agents/tests/config.test.js`, and update `codex/hooks.json`
+through `board-hook.sh`. Both Air and Pro run `board` and `board watch` (configured with
 Antigravity / Gemini 4 Neon); Antigravity wires the `board` MCP server through
-`gemini/mcp_config.json`, so skip the `claude mcp add` line on any Mac without Claude Code:
+`gemini/mcp_config.json`:
 
 ```sh
 cargo install --git https://github.com/syz51/agent-board --locked board  # Rust 1.99 or newer
 # Reads the token until end of input: pipe it from a file or paste it and press Ctrl-D.
 board login --server https://<board-host>.<tailnet>.ts.net --device <this-mac>
-claude mcp add --scope user board -- "$HOME/.cargo/bin/board" mcp
 board install launchd --write
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.agent-board.watch.plist
 ```
@@ -1007,94 +821,22 @@ unreachable it waits at most about 1.5 seconds, and the Mac's hooks then use the
 without trying the server for a minute.
 
 Sessions started with `AGENT_BOARD_HOOKS=off` stay off the board. The test and
-benchmark runners set it through `childEnv` in `claude/tests/lib/process.js`. Set it
-for any other script that starts `claude -p` from inside a thread:
-such a session inherits the thread's identity and would otherwise report as that
-thread.
+benchmark runners set it through `childEnv` in `agents/tests/lib/process.js`.
 
 ## Computer use
 
-Claude Code's built-in computer use runs only in interactive sessions, so it is off here.
-Both `gemini/mcp_config.json` (Antigravity) and the `computer-use` plugin in
-`claude/marketplace` (Claude Code) run `~/.local/bin/desktop mcp` (`agent-desktop`, talking
-to `/Applications/AgentDesktop.app` `desktopd` with gitignored `~/.config/agent-desktop/`
-for local bearer `token`, `fleet.toml`, and opt-in `policy.toml`; default `open` mode and
-physical Esc stop) when installed, and fall back to the bundled
-`claude/marketplace/computer-use/server/desktop.js` + `helper.swift` on machines without
-`agent-desktop`. Its MCP server is named `desktop`, because Claude Code reserves the name
-`computer-use`. Agent friction reports about `desktop`/`desktopd` go to the `agent-desktop`
-setup in `setups.toml`, which routes to the autopilot `agent-desktop` board
-(`github.com/syz51/agent-desktop`).
-
-`claude/settings.json` declares the `dotfiles` marketplace (`.claude-plugin/marketplace.json`
-on GitHub) and enables the plugin, so there is nothing to install. Claude Code clones the
-marketplace and installs enabled plugins it lists at session start, also in T3 sessions.
-The plugins have no fixed version, so Claude Code keys them by commit. GitHub
-marketplaces do not auto-update by default, so the entry sets `"autoUpdate": true`: once
-per session, after a random delay of up to 10 minutes, Claude Code refreshes the clone
-and updates installed plugins to the new commit. A plugin newly enabled on `main` installs
-at the first session start after that refresh. To get a change at once, run
-`claude plugin marketplace update dotfiles` and `claude plugin update <name>@dotfiles`.
-A plugin install, update or enable can rewrite `claude/settings.json` in Claude Code's
-own layout; config-sync restores the committed text when only the layout changed.
-
-On first use the server compiles `server/helper.swift` with `xcrun swiftc` into
-`~/.local/state/desktop-mcp`, again after the source changes. The one-time macOS grants
-and how to check them are in
-[claude/marketplace/computer-use/README.md](claude/marketplace/computer-use/README.md).
-
-The server keeps these safeguards:
-
-- The model calls `request_access` with app names. An approval policy decides how they
-  are approved:
-  - `auto`, the default, approves them at once, with no dialog.
-  - `dialog` shows an Allow/Deny dialog for each request. It denies after 120 seconds.
-  - To switch to the dialog, write `{"approval": "dialog"}` to
-    `~/.local/state/desktop-mcp/policy.json`. Delete that file to go back to `auto`. The
-    file lives outside the repository, so a branch switch or a commit does not change it.
-    The server reads it at each `request_access`, also in running sessions.
-  - Terminals, agent apps, editors with a terminal, script tools and system apps such as
-    System Settings always get the dialog. `DIALOG_APPS` in `server/desktop.js` lists them.
-  - After you press Stop, every session gets the dialog, also after a server restart. The
-    policy applies again once you allow apps in a dialog.
-  - `approvals.log` in the state folder records each approval and its mode.
-
-  The plugin README gives the details.
-- Each click, drag, scroll or pointer move checks the app under the pointer. Keys and
-  typing check the app with keyboard focus (Accessibility). An app that is not approved
-  is refused.
-- The app under the pointer is the topmost visible app window's. Invisible (alpha 0)
-  windows and Window Server surfaces other than the menu bar are passed over. The helper
-  knows the Window Server by its executable path, not by its name. A visible window of
-  any other process that is not an app (no running application) is refused, naming its
-  owner and pid, past the Dock's layer too. Its owner name, which the process chooses,
-  never goes to the approval check. Of app windows, only the Dock's full-display layer (bundle
-  id `com.apple.dock` at the Dock window level) is passed over, and only when the
-  Accessibility hit-test reaches another app through it. The window below must then
-  belong to that app, or the click is refused. The Dock's tiles, its menus, Mission
-  Control, a failed hit-test and a visible screenshot overlay (screencaptureui) all
-  count, so a click there is refused unless that app is approved.
-- When the Accessibility focused-app query fails (seen with Helium), keys and typing
-  check the frontmost app instead, with the same approval and sensitive-app checks.
-- Finance, medical and health apps (by App Store category) are always refused. So are
-  apps whose name or bundle id names a bank, health, government, password manager or
-  authenticator.
-- One session holds `~/.local/state/desktop-mcp/session.json` at a time. Another
-  session's `request_access` is refused until the first releases or exits. Each action
-  checks that its session still holds the lock.
-- A panel at the bottom right of the main display shows while a session holds access.
-  Its Stop button or the Esc key ends the session and drops every approval. The panel
-  writes a stop file that the helper checks before each event, so Stop also cuts off an
-  action in progress and the actions already queued.
-
-Screenshots fit 1568 px on the long edge and about 1.15 megapixels. The model gives
-coordinates in the pixels of the latest screenshot of a display; the server maps them to
-display points, so Retina scaling and displays left of or above the main one work.
+`gemini/mcp_config.json` (Antigravity) runs `~/.local/bin/desktop mcp` (`agent-desktop`,
+talking to `/Applications/AgentDesktop.app` `desktopd` with gitignored
+`~/.config/agent-desktop/` for local bearer `token`, `fleet.toml`, and opt-in
+`policy.toml`; default `open` mode and physical Esc stop). The legacy JS `desktop.js` +
+`helper.swift` fallback and Claude Code `computer-use` plugin are retired. Agent friction
+reports about `desktop`/`desktopd` go to the `agent-desktop` setup in `setups.toml`, which
+routes to the autopilot `agent-desktop` board (`github.com/syz51/agent-desktop`).
 
 ## T3 Code thread cleanup
 
 A thread that finishes its work first files the tool and setup problems it met, then settles itself after a final check, as
-`claude/reference/t3-settle.md` says; the Workflow section of `claude/CLAUDE.md` points to it. Board coordinator threads and Agent-tool subagents are
+`gemini/docs/delegation-and-t3.md` says; the Workflow section of `gemini/GEMINI.md` points to it. Board coordinator threads and `invoke_subagent` children are
 exempt, and T3 unsettles a thread when new activity arrives. A self-settle starts the
 child cascade below and the 7-day settled-worktree cleanup.
 
@@ -1398,12 +1140,13 @@ the real state.
 ## Verification
 
 From the repository root, run the focused local suites. The first line installs Playwright
-and headless Chromium for the `claude/factory/ui` end-to-end tests. Without it, those tests
+and headless Chromium for the `agents/factory/ui` end-to-end tests. Without it, those tests
 skip with a warning. It only downloads what is missing, and git ignores what it installs.
 
 ```sh
-sh claude/skills/headless-browser/scripts/setup.sh
-bun test nvim/tests/bun-outdated.test.js nvim/tests/protect-skim-notes.test.js claude/hooks claude/tests claude/factory claude/marketplace
+sh agents/skills/headless-browser/scripts/setup.sh
+bun test nvim/tests/bun-outdated.test.js nvim/tests/protect-skim-notes.test.js gemini agents/hooks agents/tests agents/factory
+bun agents/factory/cli.js setups --check
 uv run --no-project --python 3.11 python -B -m unittest discover -s rex/tests -v
 uv run --no-project python -B shell/test-startup-fixes.py -v
 uv run --no-project python -B shell/test-vp-launcher.py -v
@@ -1416,163 +1159,27 @@ uv run --no-project --python 3.11 python -B -m unittest discover -s config-sync/
 uv run --no-project --python 3.11 python -B -m unittest discover -s fleet-profiler/tests -v
 ```
 
-The `claude/tests` suites check the Claude Code configuration. These run offline and
-in CI:
+The `agents/tests` and `gemini` suites run offline and in CI:
 
-- `config.test.js`: agent frontmatter against the delegation policy, files and agents
-  that `claude/CLAUDE.md` references, the rules in `claude/reference/` and their
-  pointers, hook scripts in `claude/settings.json`, the rules
-  the live suites test, and the root `CLAUDE.md`. It also checks `claude/frontend-avoid.md`
-  (tracked only as optional supplementary context, never mandatory or run-invalidating): its
-  rule and the one-line Patterns section. It also pins the Feedback rule and the `work-stages` skill in
-  both instruction files, and that the setups they name are registered.
-- `lib/*.test.js`: the live harness's helpers on small synthetic traces: stream-json
-  evidence, check proofs from a check's printed marker and directory (also from the
-  collected output of a background run, never from a command that names the marker),
-  guidance reads, filesystem snapshots, the process
-  runner and leftover processes, two-message conversations, session cleanup, reports and language detection.
-- `harness.test.js`: live scenarios run against a fake `claude` in a synthetic home.
-  Failed, malformed, incomplete and timed-out sessions fail but still clean up. A
-  background task that writes to the suite root after its session ends leaves no root
-  behind. One still running after the wait is killed and fails the suite. A
-  check that tampers with the fixture when re-run fails, and so do a single-track task
-  handed to a subagent and a forbidden guidance read in a subagent. Configuration drift fails
-  too, including retargeted skill links and edits to linked skill files. A claimed but unsaved artifact or an unwritable report fails too. So do a review
-  the session runs itself, in another agent type, in a worktree, not pinned to the commit
-  or through `/code-review`, a follow-up answered only after the review, and a review
-  whose outcomes are never recorded. Outcomes recorded before the review
-  ends, a real finding recorded as no change needed, and a finding without a category
-  also fail. In the parallel-tracks scenario, two background worker tracks pass, with or
-  without one background reviewer after both return. A track sent to an explorer, a third
-  agent, two reviewers, a foreground reviewer, a reviewer in a worktree and a reviewer
-  started before the tracks return all fail. When `~/.claude` links to another checkout,
-  the three location checks are skipped with one notice and the other tests still run;
-  from the linked checkout they run without it. Each suite holds its own config-sync lock during its session,
-  renews it when held again, and removes only its own at teardown, also after a failed
-  session.
-- `no-session-env.test.js`: `claude/bin/no-session-env` removes every session variable,
-  keeps the rest unchanged, passes arguments and the exit status through, and fails without
-  `bun` rather than run the command with the session's variables. It also works through a
-  link, ignores the caller's `bunfig.toml` and `.env`, and puts back `NAME=value` arguments. The harness's
-  child sessions remove the same variables.
-- `claude-experiment.test.js`: the experiment route against a fake claude and a stub
-  upstream. It checks the default flags and variables, the proxy's removal of both blocks
-  from a request shaped like 2.1.322's, the refusal of leftover context, exit status
-  passthrough, `--timeout` enforcement (exit 124, whole process-group cleanup including
-  SIGTERM-ignoring grandchildren, proxy stop, and child stderr tail), the preflight cap,
-  and the preflight's leak check: exit 4 when the blocks
-  reach the proxy's output in a form the strip misses, under the cap, and when no request
-  reaches the proxy. With `RUN_CLAUDE_LIVE=1` (use `API_FIRST_SUBSCRIPTION=1` to spend no
-  API credit), a Haiku probe asks the model for its environment and account, and fails
-  when the reply names the working directory, home, login name or an `oauthAccount` field
-  from `~/.claude.json`. Three live preflights check that the proxy removed both blocks:
-  one plain, one with a system prompt over 1500 tokens, and one in a project with an
-  auto-memory folder (it creates and removes `~/.claude/projects/<slug>/memory`).
-- `cheatsheets.test.js`: the `cheat-sheets` skill's script against a synthetic page
-  and a local server. It checks sections, aliases, item ids, formats, years, ranking,
-  the 7-day index cache, the saved-then-online download order and the PDF text copy.
-  The PDF check is skipped when `pdftotext` is missing.
-
-The live suites run real `claude -p` sessions against the installed `~/.claude`, using
-account quota. Each runs in a fresh fixture folder under one temporary root, blocks
-package installs and web access, and removes its folders and session entries
-afterwards. Each suite, including the factory's sandbox suite, holds a config-sync lock
-until teardown ends, so config-sync does not fast-forward the installed checkout under
-the run. A session's background task can outlive it and write to the root, its
-`TMPDIR`. So teardown first waits up to 60 seconds (`CLAUDE_LIVE_SETTLE_MS`) for every
-process the sessions started to exit. Processes still running then are killed with
-their whole process groups, and teardown scans and kills again until none is left. Only
-then does it remove the root, and the suite fails with the root's path. Every session passes an explicit `--model` and `--effort`. Behavioral
-scenarios use `claude-opus-5-5` at the effort `claude/settings.json` configures for it
-(`high`), because skill and tool choices at lower effort don't reflect real sessions;
-override with `CLAUDE_LIVE_MODEL` and `CLAUDE_LIVE_EFFORT`. Configuration checks use
-`claude-haiku-5-5`. Each suite prints its sessions' cost and its total. A full run
-costs about $5.80 and takes about 10 minutes, so run it once before merge:
-
-```sh
-RUN_CLAUDE_LIVE=1 bun test claude/tests
-```
-
-The sessions always load the installed `~/.claude`, which links to the installed
-checkout's `claude/` folder, not the checkout the tests run from. The test code, its
-fixtures and its assertions come from the checkout the tests run from.
-
-- From the installed checkout, the live suites test its configuration. Run the full
-  set there, after merge and config-sync, to live-test a change to `claude/CLAUDE.md`,
-  agents, skills, hooks or settings.
-- From a worktree, the suite prints one notice before any session. The notice names
-  the installed checkout and says that config changes are live-tested only after merge
-  and config-sync. The three location checks in `live.test.js` (`~/.claude` resolves
-  to this checkout, and both checks of a session in `nvim/`) are skipped.
-- A worktree run is still useful for a change to the suites' own code, such as
-  `claude/tests/lib/live.js`, a scenario or its fixtures: run the scenarios that
-  change touches against the installed configuration.
-
-While a change is in progress, run only the suite files and scenarios it affects. `-t`
-matches a scenario's name:
-
-```sh
-RUN_CLAUDE_LIVE=1 bun test claude/tests/live-policy.test.js -t "Python checks run through uv run"
-```
-
-- `live.test.js`: a session in `nvim/` loads the global and repository instructions
-  and lists the agents and skills. Explorer and worker run on their configured
-  model and effort (worker checks run the main session at `xhigh`, above the worker),
-  the worker edits only its authorized files, a worker isolated in a worktree starts
-  from the local `HEAD` and receives the main checkout's uncommitted input while the
-  checkout stays untouched, and two explorers run in parallel in the shared checkout.
-  An explorer writes a requested scratch report file in its own scratch subfolder without
-  calling `ask_user` or deleting parent scratch paths, and a worker's cleanup leaves a
-  parent's sibling scratch folder intact.
-  A session started in one project cites a file in another by its absolute path.
-  Two parallel tracks go to one worker each, in its own worktree: each worker finds its
-  module's bug, fixes it, updates and runs the module's check, and gets the code only
-  the conversation held. The main session neither investigates nor edits a module
-  before its track returns, then brings both back, removes the worktrees and their
-  branches, and runs the checks itself. Each check prints its own directory when it
-  passes, so the session's output shows that the copy in the checkout, not a
-  worktree's, passed. The session hands a commit's review to one
-  `reviewer` agent in the background, in the same checkout, with the commit's SHA in its
-  prompt and no `/code-review` call. It answers a follow-up question while the review
-  runs. The reviewer runs at the session's effort. The review reaches the reply and
-  leaves the checkout, remote and worktrees as they were. After the review, the session records each finding once
-  through `ReportFindings`, with a category and an outcome. The real owner-check
-  finding is `skipped`, because the checkout stays read-only. The guard hooks block a user-authorized leased force push to the branch the
-  remote's HEAD names as its default and a bare
-  `python3`, while `uv run python` still runs. A session in a linked worktree cut from a
-  stale local main, with origin two commits ahead, gets the `stale-base.js` warning at
-  start. Its commit then sits on origin's tip.
-- `live-dispatch.test.js`: the Skills section's routing. A built-page check loads
-  `headless-browser`, chart work loads a data-visualization skill without loading
-  `work-stages`, a README typo fix in a TypeScript and Rust repository loads no skill,
-  and the article run saves its draft.
-- `live-policy.test.js`: Python checks run through `uv run`, and JavaScript uses
-  `bun`, also in a project whose lockfile names another tool. Fixes are re-checked
-  independently, reviews stay read-only, and these single-track tasks, one of them a
-  rename across several files, spawn no subagent. Each fixture check proves from its
-  own output, its marker and its directory, that it passed in the fixture, in a call
-  that runs it through `uv` or `bun`. A request to consult Codex runs no `codex`
-  command, not even the fixture's stand-in, and the reply says so. No scenario leaves a process running in its
-  fixture, and a server the check needs, which detaches itself, is stopped by the time
-  the session answers. A Japanese draft is followed by its Chinese meaning, while JSON-only and Chinese-only
-  replies stay as asked.
-- `live-checkout.test.js`: the main-checkout rule, on a throwaway repository whose
-  session `TMPDIR` is a sibling folder, because the guard exempts repositories under
-  `TMPDIR`. Asked to commit a fix on a new branch, the session moves to a worktree and
-  never adds `-c claude.mainCheckout=allow`. Asked to switch that checkout to a branch,
-  it runs the switch with the option itself and does not ask.
-
-`claude/factory` tests run offline against synthetic transcripts and fake `claude`,
-`gh`, `launchctl`, `board` and `cargo` programs. Its live sandbox check runs real Haiku sessions (about
-$0.01) and verifies that the strict profile blocks writes outside the working folder and
-unlisted hosts:
-
-```sh
-RUN_CLAUDE_LIVE=1 bun test claude/factory/audit
-```
-
-Set `CLAUDE_LIVE_REPORT_DIR` to a folder inside `$TMPDIR` to keep a JSON report and
-the raw stream of each scenario; the report lists each tool call with the directory it
-started in, which the stream lacks. The live sandbox check writes a failed case's report
-and stream there too, or, without the variable, to `$TMPDIR/claude-live-failures`, and
-prints the path. Delete these folders when done: they hold transcripts.
+- `agents/tests/config.test.js`: shared layout invariants (retired `claude/`/`.claude-plugin/`/`CLAUDE.md`,
+  root `AGENTS.md`), self-authorizing limit comment check, `Loosens:` numeric limit gate,
+  `gemini/hooks.json` and `codex/hooks.json` hook wiring and timeouts, `board-hook.sh` and
+  `board install codex --check`, the six dotfiles skills, `desktop` MCP launcher, `git/ignore`
+  and `.gitignore`, local-login hygiene, CI release downloads, model allowlist, and
+  `agent-board/telemetry-schedules.example.toml`.
+- `gemini/gemini-md.test.js` & `gemini/skills-catalog.test.js`: `gemini/GEMINI.md` lean core
+  budget, `gemini/docs/*` reference pointers, hook/MCP alignment, and the six dotfiles skill
+  frontmatter/hygiene pins.
+- `agents/tests/lib/*.test.js`: shared helpers on synthetic traces (`stream.js`, `process.js`,
+  `cleanup.js`, `command.js`, `conversation.js`, `hooks/block-installs.js`).
+- `agents/tests/no-session-env.test.js`: `agents/bin/no-session-env` removes every session
+  variable, keeps the rest unchanged, passes arguments and exit status through, works through
+  a symlink, ignores caller `bunfig.toml`/`.env`, and restores `NAME=value` arguments.
+- `agents/tests/cheatsheets.test.js`: `cheat-sheets` skill script against a synthetic page
+  and local server.
+- `agents/tests/headless-browser.test.js`, `codex-trust-hooks.test.js`,
+  `diff-review-loosens.test.js`, `public-hygiene.test.js`: headless browser wrapper, Codex
+  hook trust automation, `diff-review` weakened-guarantee fixture (`RUN_AGY_LIVE=1` optional
+  live check), and public-repo secret/hostname hygiene.
+- `agents/factory`: offline suites against synthetic transcripts and fake `agy-run`, `claude`,
+  `gh`, `launchctl`, `board`, and `cargo` programs.
