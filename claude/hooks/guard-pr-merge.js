@@ -915,9 +915,9 @@ function isReadOnlyGitTag(args, appended) {
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--") break;
-    // Before a read-only mode flag is seen, any shell expansion could expand to `-m`, `--format`,
-    // or `--` and swallow a later `-l`/`-v`/`-h` flag.
-    if (!hasReadOnlyMode && expands(arg)) return false;
+    // Before a read-only mode flag is seen, any shell expansion or glob could expand to `-m`,
+    // `--format`, or `--` and swallow a later `-l`/`-v`/`-h` flag.
+    if (!hasReadOnlyMode && unsure(arg)) return false;
     if (arg.startsWith("--")) {
       const equals = arg.indexOf("=");
       const name = equals === -1 ? arg : arg.slice(0, equals);
@@ -927,7 +927,7 @@ function isReadOnlyGitTag(args, appended) {
       } else if (GIT_TAG_READ_ONLY_VALUE_FLAGS.has(name)) {
         if (equals === -1) {
           i += 1;
-          if (!hasReadOnlyMode && i < args.length && expands(args[i])) return false;
+          if (!hasReadOnlyMode && i < args.length && unsure(args[i])) return false;
         }
       } else if (GIT_TAG_READ_ONLY_INLINE_VALUE_FLAGS.has(name)) {
         // `--column[=<style>]` and `--color[=<when>]` accept an optional `=` value and never consume the next word.
@@ -966,7 +966,13 @@ function mayMoveHead(words, appended) {
   if (expands(words[0])) return true;
   if (runs(words[0], "git")) {
     let i = 1;
-    while (i < words.length && words[i].startsWith("-")) i += GIT_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
+    while (i < words.length && words[i].startsWith("-")) {
+      if (words[i] === "--" || unsure(words[i])) return true;
+      if (GIT_VALUE_OPTIONS.has(words[i])) {
+        if (words[i + 1] === undefined || unsure(words[i + 1])) return true;
+        i += 2;
+      } else i += 1;
+    }
     // xargs may add the subcommand itself.
     if (words[i] === undefined) return appended;
     if (words[i] === "tag") return !isReadOnlyGitTag(words.slice(i + 1), appended);
