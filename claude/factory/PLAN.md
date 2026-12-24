@@ -785,3 +785,11 @@ coordination). This file keeps the goal, evidence, decisions and log.
   pins a raw 40-char SHA, and raise viewport max bounds from `2000×2000` to `3840×2160`
   (QHD/4K); `ui/checks.js` flags hard-clipped `overflow-x: hidden|clip` lacking effective
   ellipsis (including `flex`/`inline-flex`/`grid` and elements with `title`).
+- 2026-12-24: Skip feedback-triage turns in friction capture (`dotfiles-97`).
+  `friction/turns.js` adds `resolvedFeedback(turn)` for successful `feedback_resolve` MCP
+  calls (Claude Code `mcp__board__feedback_resolve`, Codex `board.feedback_resolve`,
+  Antigravity `mcp_board_feedback_resolve` and lazy `call_mcp_tool`) and `board resolve`
+  shell calls; `friction/cli.js` `completedTurns` skips matching turns (counted under
+  `skipped.triage`) the same way it skips `filedFeedback` turns, preventing triage sessions
+  from re-filing quoted feedback reports they read. Documented the whole-turn skip in
+  `SETUP.md` and added Claude Code, Codex, and Antigravity triage-turn regression tests.
