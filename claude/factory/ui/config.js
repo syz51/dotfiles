@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { splitFillArg } from "../../skills/headless-browser/scripts/browse.ts";
 
 // Steps a screen or journey step runs via headless-browser flags.
 export const STEP_FLAGS = {
@@ -95,7 +96,7 @@ function actions(file, value, where) {
     const arg = step[kind];
     if (NUMERIC_STEPS.has(kind) ? !(Number.isFinite(arg) && arg >= 0) : !(typeof arg === "string" && arg))
       fail(file, `${where}[${index}].${kind} must be ${NUMERIC_STEPS.has(kind) ? "a number of at least 0" : "a non-empty string"}`);
-    if (kind === "fill" && !arg.includes("=")) fail(file, `${where}[${index}].fill must be SELECTOR=TEXT`);
+    if (kind === "fill" && !splitFillArg(arg)) fail(file, `${where}[${index}].fill must be SELECTOR=TEXT`);
     return { kind, arg: String(arg) };
   });
 }
