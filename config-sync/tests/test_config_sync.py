@@ -32,14 +32,17 @@ def git(cwd, *args):
 class Runner:
     """Runs git for real and records board and osascript calls, failing the ones asked to fail."""
 
-    def __init__(self, fail=()):
+    def __init__(self, fail=(), *, no_register=False):
         self.calls = []
         self.fail = set(fail)
+        self.no_register = no_register
 
     def __call__(self, args):
         if args[0] == "git":
             return sync.run_command(args)
         self.calls.append(args)
+        if args[0] == "board" and self.no_register and "--register" in args:
+            return subprocess.CompletedProcess(args, 2, "", "error: unexpected argument '--register' found\n")
         kind = ("full" if "--about" in args else "plain") if args[0] == "board" else args[0]
         return subprocess.CompletedProcess(args, 1 if kind in self.fail else 0, "", "")
 
@@ -163,10 +166,10 @@ class BlockedTests(Sandbox):
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
         call = reports[0]
-        self.assertEqual(call[:9], ["board", "--agent", "claude:config-sync", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
-        self.assertEqual(call[9:11], [f"config-sync:{kind}", "--"])
-        self.assertIn(f"- {kind}:", call[11])
-        self.assertTrue(call[11].startswith("config-sync on mac: "))
+        self.assertEqual(call[:10], ["board", "--agent", "claude:config-sync", "--register", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
+        self.assertEqual(call[10:12], [f"config-sync:{kind}", "--"])
+        self.assertIn(f"- {kind}:", call[12])
+        self.assertTrue(call[12].startswith("config-sync on mac: "))
 
     def test_tracked_changes_are_reported_and_kept(self):
         before = self.head()
@@ -176,7 +179,7 @@ class BlockedTests(Sandbox):
         self.check(runner)
         self.assert_reported_untouched(runner, before, "dirty")
         self.assertEqual((self.repo / "gemini" / "GEMINI.md").read_text(), "hand-copied\n")
-        self.assertIn("gemini/GEMINI.md", runner.reports()[0][11])
+        self.assertIn("gemini/GEMINI.md", runner.reports()[0][12])
 
     def test_another_branch_is_reported_and_kept(self):
         git(self.repo, "checkout", "-q", "-b", "work")
@@ -196,7 +199,7 @@ class BlockedTests(Sandbox):
         runner = Runner()
         self.check(runner)
         self.assert_reported_untouched(runner, before, "diverged")
-        self.assertIn("1 local commit(s)", runner.reports()[0][11])
+        self.assertIn("1 local commit(s)", runner.reports()[0][12])
 
     def test_an_untracked_file_in_the_way_is_reported_as_a_failed_pull(self):
         before = self.head()
@@ -225,7 +228,7 @@ class BlockedTests(Sandbox):
         runner = Runner()
         self.check(runner)
         self.assertEqual(self.head(), target)
-        text = runner.reports()[0][11]
+        text = runner.reports()[0][12]
         self.assertIn("- link: ", text)
         self.assertIn("AGENTS.md is a copy, not a link to ", text)
 
@@ -237,12 +240,12 @@ class BlockedTests(Sandbox):
         link.symlink_to(other)
         runner = Runner()
         self.check(runner)
-        self.assertIn("AGENTS.md is a wrong link, not a link to ", runner.reports()[0][11])
+        self.assertIn("AGENTS.md is a wrong link, not a link to ", runner.reports()[0][12])
 
         other.unlink()
         runner2 = Runner()
         self.check(runner2)
-        self.assertIn("AGENTS.md is a broken link, not a link to ", runner2.reports()[0][11])
+        self.assertIn("AGENTS.md is a broken link, not a link to ", runner2.reports()[0][12])
 
     def test_a_circular_symlink_is_reported_as_a_broken_link_without_crashing(self):
         link = self.home / ".codex" / "AGENTS.md"
@@ -250,7 +253,7 @@ class BlockedTests(Sandbox):
         link.symlink_to(link)
         runner = Runner()
         self.assertEqual(self.check(runner), 0)
-        self.assertIn("AGENTS.md is a broken link, not a link to ", runner.reports()[0][11])
+        self.assertIn("AGENTS.md is a broken link, not a link to ", runner.reports()[0][12])
 
 
 class ReportTests(Sandbox):
@@ -283,15 +286,40 @@ class ReportTests(Sandbox):
         runner = Runner(fail={"full"})
         self.check(runner)
         plain = runner.reports()[1]
-        self.assertEqual(plain[:5], ["board", "--agent", "claude:config-sync", "feedback", "--"])
-        self.assertTrue(plain[5].startswith("[config-sync] config-sync on mac: "))
+        self.assertEqual(plain[:6], ["board", "--agent", "claude:config-sync", "--register", "feedback", "--"])
+        self.assertTrue(plain[6].startswith("[config-sync] config-sync on mac: "))
+        self.assertEqual(json.loads((self.state / "events.jsonl").read_text())["reported"], "feedback-plain")
+
+    def test_an_older_board_cli_without_register_falls_back_cleanly_for_full_feedback(self):
+        self.make_dirty()
+        runner = Runner(no_register=True)
+        self.check(runner)
+        reports = runner.reports()
+        self.assertEqual(len(reports), 2)
+        self.assertEqual(reports[0][:5], ["board", "--agent", "claude:config-sync", "--register", "feedback"])
+        self.assertEqual(reports[1][:9], ["board", "--agent", "claude:config-sync", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
+        self.assertNotIn("--register", reports[1])
+        self.assertEqual(json.loads((self.state / "events.jsonl").read_text())["reported"], "feedback")
+
+    def test_an_older_board_cli_without_register_or_about_falls_back_to_plain_without_register(self):
+        self.make_dirty()
+        runner = Runner(fail={"full"}, no_register=True)
+        self.check(runner)
+        reports = runner.reports()
+        self.assertEqual(len(reports), 3)
+        self.assertEqual(reports[0][:5], ["board", "--agent", "claude:config-sync", "--register", "feedback"])
+        self.assertEqual(reports[1][:5], ["board", "--agent", "claude:config-sync", "feedback", "--about"])
+        self.assertEqual(reports[2][:5], ["board", "--agent", "claude:config-sync", "feedback", "--"])
+        self.assertNotIn("--register", reports[2])
         self.assertEqual(json.loads((self.state / "events.jsonl").read_text())["reported"], "feedback-plain")
 
     def test_an_unreachable_board_falls_back_to_a_notification(self):
         self.make_dirty()
         runner = Runner(fail={"full", "plain"})
         self.check(runner)
-        self.assertEqual(runner.reports()[-1][0], "/usr/bin/osascript")
+        reports = runner.reports()
+        self.assertEqual([call[0] for call in reports], ["board", "board", "/usr/bin/osascript"])
+        self.assertTrue(all("--register" in call for call in reports[:2]))
         self.assertEqual(json.loads((self.state / "events.jsonl").read_text())["reported"], "notification")
 
     def test_no_board_cli_notifies(self):
@@ -314,7 +342,7 @@ class FetchTests(Sandbox):
         self.assertEqual(self.state_json()["fetch_failing_since"], NOW.isoformat())
         self.check(runner, NOW + timedelta(hours=24))
         self.assertEqual(len(runner.reports()), 1)
-        self.assertIn("fetch-failed", runner.reports()[0][9])
+        self.assertIn("fetch-failed", runner.reports()[0][10])
 
     def test_a_working_fetch_clears_the_failure(self):
         url = git(self.repo, "remote", "get-url", "origin")
@@ -617,8 +645,8 @@ class ExtraReposTests(Sandbox):
         self.assertEqual((rf["checkout"] / "clash.txt").read_text(), "mine")
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][9], "config-sync:research-factory:pull-failed")
-        self.assertIn("- pull-failed:", reports[0][11])
+        self.assertEqual(reports[0][10], "config-sync:research-factory:pull-failed")
+        self.assertIn("- pull-failed:", reports[0][12])
 
     def test_dirty_extra_checkout_is_left_unchanged_and_reported(self):
         # Dirty tracked JSON files in extra repos are left untouched and reported as dirty.
@@ -641,10 +669,10 @@ class ExtraReposTests(Sandbox):
         self.assertEqual((extra["checkout"] / "claude" / "settings.json").read_text(), '{"b": 2,\n  "a": 1}\n')
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][9], "config-sync:guwen:dirty")
-        self.assertIn("- dirty:", reports[0][11])
-        self.assertIn("claude/settings.json", reports[0][11])
-        self.assertIn("Nothing was changed;", reports[0][11])
+        self.assertEqual(reports[0][10], "config-sync:guwen:dirty")
+        self.assertIn("- dirty:", reports[0][12])
+        self.assertIn("claude/settings.json", reports[0][12])
+        self.assertIn("Nothing was changed;", reports[0][12])
 
     def test_staged_change_in_extra_checkout_is_reported_as_dirty(self):
         extra = self.make_extra("prov")
@@ -658,7 +686,7 @@ class ExtraReposTests(Sandbox):
         self.assertEqual(self.extra_head(extra), before)
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][9], "config-sync:prov:dirty")
+        self.assertEqual(reports[0][10], "config-sync:prov:dirty")
 
     def test_local_commits_and_diverged_extra_checkout_are_reported_and_kept(self):
         ahead_only = self.make_extra("claimcheck")
@@ -677,10 +705,10 @@ class ExtraReposTests(Sandbox):
         self.assertEqual(self.extra_head(diverged), before_diverged)
         reports = runner.reports()
         self.assertEqual(len(reports), 2)
-        self.assertEqual(reports[0][9], "config-sync:claimcheck:diverged")
-        self.assertIn("1 local commit(s) are not on origin/main", reports[0][11])
-        self.assertEqual(reports[1][9], "config-sync:ireval:diverged")
-        self.assertIn("1 local commit(s) are not on origin/main", reports[1][11])
+        self.assertEqual(reports[0][10], "config-sync:claimcheck:diverged")
+        self.assertIn("1 local commit(s) are not on origin/main", reports[0][12])
+        self.assertEqual(reports[1][10], "config-sync:ireval:diverged")
+        self.assertIn("1 local commit(s) are not on origin/main", reports[1][12])
 
     def test_off_branch_and_non_main_default_branch_extra_checkouts(self):
         on_main = self.make_extra("papers", branch="main")
@@ -702,10 +730,10 @@ class ExtraReposTests(Sandbox):
         self.assertEqual(self.extra_head(detached), before_detached)
         reports = runner.reports()
         self.assertEqual(len(reports), 2)
-        self.assertEqual(reports[0][9], "config-sync:papers:off-main")
-        self.assertIn("on feature, not main", reports[0][11])
-        self.assertEqual(reports[1][9], "config-sync:agentprof:off-main")
-        self.assertIn("on a detached HEAD, not main", reports[1][11])
+        self.assertEqual(reports[0][10], "config-sync:papers:off-main")
+        self.assertIn("on feature, not main", reports[0][12])
+        self.assertEqual(reports[1][10], "config-sync:agentprof:off-main")
+        self.assertIn("on a detached HEAD, not main", reports[1][12])
         # Moving t3code off its `fork` default branch reports `off-branch`.
         git(on_fork["checkout"], "checkout", "-q", "-b", "main")
         before_fork = self.extra_head(on_fork)
@@ -714,8 +742,8 @@ class ExtraReposTests(Sandbox):
         self.check(runner2)
         self.assertEqual(self.extra_head(on_fork), before_fork)
         self.assertEqual(len(runner2.reports()), 1)
-        self.assertEqual(runner2.reports()[0][9], "config-sync:t3code:off-branch")
-        self.assertIn("on main, not fork", runner2.reports()[0][11])
+        self.assertEqual(runner2.reports()[0][10], "config-sync:t3code:off-branch")
+        self.assertIn("on main, not fork", runner2.reports()[0][12])
 
     def test_extra_checkout_without_origin_head_resolves_default_branch_via_ls_remote(self):
         extra = self.make_extra("t3code", branch="fork")
@@ -753,7 +781,7 @@ class ExtraReposTests(Sandbox):
         runner = Runner()
         self.check(runner)
         self.assertEqual(self.extra_head(valid), target)
-        sigs = [call[9] for call in runner.reports()]
+        sigs = [call[10] for call in runner.reports()]
         self.assertEqual(sigs, ["config-sync:gone-repo:missing", "config-sync:plain-dir:not-a-repo"])
         # Repeat check deduplicates; removing from repos.txt prunes state.
         self.check(runner, NOW + timedelta(hours=1))
@@ -775,7 +803,7 @@ class ExtraReposTests(Sandbox):
         self.assertEqual(self.state_json()["repos"][sync.short(extra["checkout"])]["fetch_failing_since"], NOW.isoformat())
         self.check(runner, NOW + timedelta(hours=24))
         self.assertEqual(len(runner.reports()), 1)
-        self.assertEqual(runner.reports()[0][9], "config-sync:papers:fetch-failed")
+        self.assertEqual(runner.reports()[0][10], "config-sync:papers:fetch-failed")
         # Recovery clears fetch_failing_since and reported state.
         git(extra["checkout"], "remote", "set-url", "origin", url)
         self.check(runner, NOW + timedelta(hours=25))
@@ -815,7 +843,7 @@ class ExtraReposTests(Sandbox):
         self.check(runner)
         self.assertEqual(self.head(), target)
         self.assertEqual(len(runner.reports()), 1)
-        self.assertEqual(runner.reports()[0][9], "config-sync:repos-file")
+        self.assertEqual(runner.reports()[0][10], "config-sync:repos-file")
         # Previous extra repo state is preserved across transient read errors.
         self.assertIn(sync.short(extra["checkout"]), self.state_json()["repos"])
 
@@ -926,8 +954,8 @@ class HeadlessBrowserSyncTests(Sandbox):
         self.check(runner, NOW + timedelta(minutes=30))
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][9], "config-sync:headless-browser-setup")
-        self.assertIn("exited 0 but still needs setup", reports[0][11])
+        self.assertEqual(reports[0][10], "config-sync:headless-browser-setup")
+        self.assertIn("exited 0 but still needs setup", reports[0][12])
 
     def test_failed_setup_sh_deduplicates_varying_output_and_clears_on_recovery(self):
         self.commit_skill("1.66.1")
@@ -936,8 +964,8 @@ class HeadlessBrowserSyncTests(Sandbox):
         self.check(failing, NOW + timedelta(minutes=30))
         reports = failing.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][9], "config-sync:headless-browser-setup")
-        self.assertIn("agents/skills/headless-browser/scripts/setup.sh failed (playwright 1.65.2 != 1.66.1, exit 1)", reports[0][11])
+        self.assertEqual(reports[0][10], "config-sync:headless-browser-setup")
+        self.assertIn("agents/skills/headless-browser/scripts/setup.sh failed (playwright 1.65.2 != 1.66.1, exit 1)", reports[0][12])
 
         recovering = self.syncing_runner(version="1.66.1", revision="1260")
         self.check(recovering, NOW + timedelta(hours=1))
@@ -1194,8 +1222,8 @@ class GeminiMcpSyncTests(Sandbox):
         # Missing
         runner = Runner()
         self.check(runner)
-        self.assertEqual(runner.reports()[0][9], "config-sync:gemini-mcp")
-        self.assertIn("mcp_config.json is missing", runner.reports()[0][11])
+        self.assertEqual(runner.reports()[0][10], "config-sync:gemini-mcp")
+        self.assertIn("mcp_config.json is missing", runner.reports()[0][12])
 
         # Wrong link
         other = self.home / "other.json"
@@ -1203,13 +1231,13 @@ class GeminiMcpSyncTests(Sandbox):
         self.live_mcp.symlink_to(other)
         runner2 = Runner()
         self.check(runner2)
-        self.assertIn("mcp_config.json is a wrong link", runner2.reports()[0][11])
+        self.assertIn("mcp_config.json is a wrong link", runner2.reports()[0][12])
 
         # Broken link
         other.unlink()
         runner3 = Runner()
         self.check(runner3)
-        self.assertIn("mcp_config.json is a broken link", runner3.reports()[0][11])
+        self.assertIn("mcp_config.json is a broken link", runner3.reports()[0][12])
 
         # Reset reported state before checking circular link (which produces the same broken-link signature).
         self.live_mcp.unlink()
@@ -1222,14 +1250,14 @@ class GeminiMcpSyncTests(Sandbox):
         self.live_mcp.symlink_to(self.live_mcp)
         runner4 = Runner()
         self.assertEqual(self.check(runner4), 0)
-        self.assertIn("mcp_config.json is a broken link", runner4.reports()[0][11])
+        self.assertIn("mcp_config.json is a broken link", runner4.reports()[0][12])
 
         # Directory instead of file
         self.live_mcp.unlink()
         self.live_mcp.mkdir()
         runner5 = Runner()
         self.check(runner5)
-        self.assertIn("mcp_config.json is not a file or link", runner5.reports()[0][11])
+        self.assertIn("mcp_config.json is not a file or link", runner5.reports()[0][12])
 
     def test_invalid_live_json_or_non_object_mcp_servers_is_reported_without_clobbering(self):
         self.commit_mcp({"board": self.BOARD})
@@ -1238,15 +1266,15 @@ class GeminiMcpSyncTests(Sandbox):
         self.write_live("{broken json")
         runner = Runner()
         self.check(runner)
-        self.assertEqual(runner.reports()[0][9], "config-sync:gemini-mcp")
-        self.assertIn("is not valid JSON", runner.reports()[0][11])
+        self.assertEqual(runner.reports()[0][10], "config-sync:gemini-mcp")
+        self.assertIn("is not valid JSON", runner.reports()[0][12])
         self.assertEqual(self.live_mcp.read_text(), "{broken json")
         self.assertIsNone(self.state_json()["gemini_mcp_servers"])
 
         self.write_live('{"mcpServers": ["bad"]}\n')
         runner2 = Runner()
         self.check(runner2)
-        self.assertIn("non-object mcpServers", runner2.reports()[0][11])
+        self.assertIn("non-object mcpServers", runner2.reports()[0][12])
         self.assertEqual(self.live_mcp.read_text(), '{"mcpServers": ["bad"]}\n')
 
     def test_dirty_or_off_main_repo_skips_reconciling_without_false_link_drift(self):
@@ -1259,8 +1287,8 @@ class GeminiMcpSyncTests(Sandbox):
         (self.repo / "gemini" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"dirty-srv": {"command": "x"}}}) + "\n")
         runner = Runner()
         self.check(runner)
-        self.assertEqual(runner.reports()[0][9], "config-sync:dirty")
-        self.assertNotIn("mcp_config.json is a copy", runner.reports()[0][11])
+        self.assertEqual(runner.reports()[0][10], "config-sync:dirty")
+        self.assertNotIn("mcp_config.json is a copy", runner.reports()[0][12])
         self.assertEqual(json.loads(self.live_mcp.read_text())["mcpServers"], {"board": self.BOARD, "t3-code": self.T3_CODE})
         self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board"])
 
@@ -1268,8 +1296,8 @@ class GeminiMcpSyncTests(Sandbox):
         git(self.repo, "checkout", "-q", "-b", "feature")
         runner2 = Runner()
         self.check(runner2)
-        self.assertEqual(runner2.reports()[0][9], "config-sync:off-main")
-        self.assertNotIn("gemini-mcp", runner2.reports()[0][9])
+        self.assertEqual(runner2.reports()[0][10], "config-sync:off-main")
+        self.assertNotIn("gemini-mcp", runner2.reports()[0][10])
 
     def test_concurrent_write_during_reconcile_is_preserved_and_retries_next_check(self):
         self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
@@ -1367,9 +1395,9 @@ class GeminiMcpSyncTests(Sandbox):
         self.check(runner, NOW + timedelta(minutes=30))
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][9], "config-sync:gemini-mcp")
-        self.assertIn("could not update ~/.gemini/config/mcp_config.json:", reports[0][11])
-        self.assertNotIn(".config-sync.", reports[0][11])
+        self.assertEqual(reports[0][10], "config-sync:gemini-mcp")
+        self.assertIn("could not update ~/.gemini/config/mcp_config.json:", reports[0][12])
+        self.assertNotIn(".config-sync.", reports[0][12])
         self.assertIsNone(self.state_json()["gemini_mcp_servers"])
 
     def test_transient_git_history_failure_retries_bootstrap_on_next_check(self):

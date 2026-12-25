@@ -75,8 +75,9 @@ if (args[0] === "ls") {
   console.log(JSON.stringify(list.slice(0, limit)));
 }
 if (args[0] === "add") {
+  if (process.env.FAKE_BOARD_NO_REGISTER === "1" && args.includes("--register")) { console.error("error: unexpected argument '--register' found"); process.exit(2); }
   if (process.env.FAKE_BOARD_ADD_FAIL === "1") { console.error("board unreachable"); process.exit(1); }
-  const count = fs.readFileSync(process.env.FAKE_BOARD_LOG, "utf8").trim().split("\\n").filter((line) => line.startsWith('["add"')).length;
+  const count = fs.readFileSync(process.env.FAKE_BOARD_LOG, "utf8").trim().split("\\n").filter((line) => line.startsWith('["add"') && !(process.env.FAKE_BOARD_NO_REGISTER === "1" && line.includes('"--register"'))).length;
   console.log(JSON.stringify({ id: "dotfiles-" + (500 + count), title: args[1] }));
 }
 `);
@@ -127,7 +128,7 @@ beforeEach(() => {
     CLAUDE_FACTORY_STATE: join(scratch, "state"), FAKE_CLAUDE_MODE: "script", FAKE_CLAUDE_SCRIPT: SCRIPT,
     CLAUDE_FACTORY_BOARD: fakeBoard(), FAKE_BOARD_LOG: join(scratch, "board.jsonl"), FAKE_BOARD_LS_FILE: undefined, CLAUDE_FACTORY_REVIEW_REMOTE: remotes,
     FAKE_REVIEW_LOG: join(scratch, "sessions.jsonl"), FAKE_REVIEW_TEXT: DEFAULT_REVIEW_JSON,
-    FAKE_REVIEW_FAIL: undefined, FAKE_REVIEW_EMPTY: undefined, FAKE_VERIFY_NONE: undefined, FAKE_BOARD_ADD_FAIL: undefined,
+    FAKE_REVIEW_FAIL: undefined, FAKE_REVIEW_EMPTY: undefined, FAKE_VERIFY_NONE: undefined, FAKE_BOARD_ADD_FAIL: undefined, FAKE_BOARD_NO_REGISTER: undefined,
   });
 }, HOOK_TIMEOUT);
 afterEach(() => {
@@ -223,6 +224,7 @@ describe("reviewRepo", () => {
     expect(title).toBe("Fix lock race REAL");
     const option = (name) => rest[rest.indexOf(name) + 1];
     expect([option("--board"), option("--auto"), option("--agent"), option("--priority")]).toEqual(["dotfiles", "false", AGENT, "p2"]);
+    expect(rest.slice(rest.indexOf("--agent"), rest.indexOf("--agent") + 3)).toEqual(["--agent", AGENT, "--register"]);
     expect(option("--body")).toMatch(/^Proposal: lock race REAL\n\nEvidence: the weekly review \(diff-review high\) of github.com\/o\/dotfiles main [0-9a-f]{8}\.\.[0-9a-f]{8} reported it at a\.js:1\. A verify pass on [0-9a-f]{8} confirmed it: reason 1\n\nChange: Change it\.\n\nSize: S\n\nFound by the factory's weekly review of main on \d{4}-\d{2}-\d{2}\.$/);
     expect(record.confirmed.map((finding) => [finding.title, finding.task])).toEqual([["Fix lock race REAL", "dotfiles-501"]]);
     expect(record.rejected.map((finding) => [finding.summary, finding.reason])).toEqual([["naming", "reason 2"]]);
@@ -278,6 +280,18 @@ describe("reviewRepo", () => {
     expect(verify.stdin).not.toContain("Closed task");
   }, REVIEW_TIMEOUT);
 
+  test("falls back cleanly without --register only when an older board binary lacks the flag", async () => {
+    setEnv({ FAKE_BOARD_NO_REGISTER: "1" });
+    const record = await reviewRepo(target, config(), { now: NOW });
+    expect(record.error).toBeNull();
+    expect(record.confirmed.map((finding) => [finding.title, finding.task])).toEqual([["Fix lock race REAL", "dotfiles-501"]]);
+    const adds = boardCalls().filter(([command]) => command === "add");
+    expect(adds.length).toBe(2);
+    expect(adds[0].slice(adds[0].indexOf("--agent"), adds[0].indexOf("--agent") + 3)).toEqual(["--agent", AGENT, "--register"]);
+    expect(adds[1].slice(adds[1].indexOf("--agent"), adds[1].indexOf("--agent") + 2)).toEqual(["--agent", AGENT]);
+    expect(adds[1]).not.toContain("--register");
+  }, REVIEW_TIMEOUT);
+
   test("a dry run verifies but files nothing", async () => {
     const record = await reviewRepo(target, config(), { now: NOW, file: false });
     expect(record.confirmed.map((finding) => finding.task)).toEqual([null]);
@@ -318,6 +332,9 @@ describe("reviewRepo", () => {
     record = await reviewRepo(target, config(), { now: NOW });
     expect(record.error).toMatch(/^board add on dotfiles exited 1: board unreachable/);
     expect(record.rejected.length).toBe(1);
+    const failedAdds = boardCalls().filter(([command]) => command === "add");
+    expect(failedAdds.length).toBe(1);
+    expect(failedAdds[0]).toContain("--register");
   }, 45_000);
 });
 
