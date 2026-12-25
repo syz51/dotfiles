@@ -1,5 +1,6 @@
-// `audit`: report the security posture of this Claude Code setup. Exits 1 when a finding
-// at or above --fail-on is not accepted in the baseline, 2 on a usage error.
+// `audit`: report the security posture of this agent setup (Antigravity, Codex, and
+// Claude Code). Exits 1 when a finding at or above --fail-on is not accepted in the
+// baseline, 2 on a usage error.
 import { parseArgs } from "node:util";
 import { join } from "node:path";
 import { readJson, stateDir, writeJsonAtomic } from "../lib/state.js";
@@ -7,8 +8,10 @@ import { SEVERITIES, audit, auditPaths, rank } from "./audit.js";
 
 const USAGE = `Usage: bun ~/.config/agents/factory/cli.js audit [options]
 
-Reads ~/.claude (or CLAUDE_CONFIG_DIR) settings, hooks, agents and MCP servers in .claude.json
-(names and types only), and reports findings by severity.
+Reads Antigravity (~/.gemini/config/hooks.json and mcp_config.json), Codex
+(~/.codex/hooks.json or $CODEX_HOME/hooks.json), and Claude Code (~/.claude or
+$CLAUDE_CONFIG_DIR settings, hooks, agents, and .claude.json) when present, and
+reports findings by severity (MCP configs emit names and transport types only).
 
 Options:
   --json                 Print findings as JSON
