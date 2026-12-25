@@ -113,10 +113,15 @@ test("statusline renders mode, git hunks, file flags, and diagnostics", function
 end)
 
 -- 3. Native UI (ui2 + diagnostics)
-test("ui module loads cleanly on Neovim 0.12 with msg target", function()
+test("ui module loads cleanly on Neovim 0.12+ with msg target", function()
   require("config.ui")
   local ui2 = require("vim._core.ui2")
-  assert_eq(ui2.cfg.msg.target, "msg", "ui2 routes messages to ephemeral msg window for cmdheight=0")
+  if vim.fn.has("nvim-0.13") == 1 then
+    assert_eq(ui2.cfg.msg.targets.default, "msg", "ui2 routes messages to ephemeral msg window for cmdheight=0")
+    assert_eq(vim.opt.messagesopt:get().timeout, "4000", "messagesopt sets timeout:4000 on 0.13+")
+  else
+    assert_eq(ui2.cfg.msg.target, "msg", "ui2 routes messages to ephemeral msg window for cmdheight=0")
+  end
   local cfg = vim.diagnostic.config()
   assert_eq(cfg.severity_sort, true, "severity_sort")
   assert_eq(cfg.update_in_insert, false, "update_in_insert")
