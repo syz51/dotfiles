@@ -39,7 +39,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { parseMerge } from "./guard-pr-merge.js";
-import { expands, ghSubcommands, gitAlias, gitGlobalOptions, visitCommands } from "./shell.js";
+import { expands, ghSubcommands, gitAlias, gitGlobalOptions, GLOB, globMatches, visitCommands } from "./shell.js";
 import { canonicalPath, createWorktreeInUseChecker, parseWorktreeRemoveTargets, resolveWorktreeTarget } from "./worktree-in-use.js";
 
 const OVERRIDE_KEY = "claude.maincheckout"; // git config keys ignore case
@@ -593,8 +593,7 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
   return { reason: blockReason(top, HINTS[subcommand] ?? "", USER_ASKED_ROUTE) };
 }
 
-const MERGE_GLOB = /[*?[]/;
-const isDynamic = (word) => expands(word) || MERGE_GLOB.test(word);
+const isDynamic = (word) => expands(word) || GLOB.test(word);
 const isValidRepoValue = (repo) => typeof repo === "string" && repo.length > 0 && !repo.startsWith("-") && repo !== "=" && !isDynamic(repo);
 
 /**
@@ -655,8 +654,10 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
   const violation = visitCommands(command, cwd, (words, dir, { appended, opaque, remote, dirs, repeating }) => {
     // A command over ssh changes a repository on another host, not a checkout here.
     if (remote) return undefined;
-    // macOS volumes ignore case, so GIT and Git run git too.
+    // macOS volumes ignore case, so GIT and Git run git too, and a glob such as [g]it or [g]h can name them.
     const name = basename(words[0]).toLowerCase();
+    const isGit = name === "git" || (GLOB.test(name) && globMatches(name, "git"));
+    const isGh = name === "gh" || (GLOB.test(name) && globMatches(name, "gh"));
     // When a cd inside eval, source or a non-last piped compound command left the directory
     // uncertain, judge every candidate directory (checking known paths before `undefined` so a
     // known main checkout gets the specific message) and fail closed on unknown local dirs.
@@ -675,7 +676,7 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
       }
       return undefined;
     }
-    if (name === "git") {
+    if (isGit) {
       const seen = new Set();
       let droppedHere = false;
       let mutatedHere = false;
@@ -690,9 +691,9 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
       }
       if (droppedHere) stashDrops.push({ words, repeating });
       else if (mutatedHere) stashMutator ??= words;
-      return undefined;
+      if (!isGh) return undefined;
     }
-    if (name === "gh") {
+    if (isGh) {
       // gh reads options anywhere, and one before the subcommand may take the next word as its
       // value, so with such an option any checkout or merge word counts.
       const { path: [group, subcommand], next, repo, other } = ghSubcommands(words, 2);
@@ -752,8 +753,9 @@ export function defaultTempRoots() {
 if (import.meta.main) {
   const input = JSON.parse(readFileSync(0, "utf8"));
   const command = input?.tool_input?.command;
-  // A cheap prefilter on the text with line continuations, quotes and backslashes removed, so g"i"t is seen.
-  if (typeof command === "string" && /\b(?:git|gh)\b/i.test(command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, ""))) {
+  // A cheap prefilter on the text with line continuations, quotes and backslashes removed, so g"i"t is seen;
+  // * ? [ pass glob command names such as [g]it or [g]h through, and xargs may supply git or gh.
+  if (typeof command === "string" && /\b(?:git|gh)\b|xargs|[*?[]/i.test(command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, ""))) {
     const violation = findMainCheckoutViolation(
       command,
       typeof input.cwd === "string" ? input.cwd : process.cwd(),

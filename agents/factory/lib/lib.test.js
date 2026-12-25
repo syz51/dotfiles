@@ -12,7 +12,8 @@ import { hostId, sanitizeHost } from "./host.js";
 import { fromLitellm, litellmFetchedAt, LITELLM_FILE, LITELLM_URL, MAX_AGE_MS, refreshLitellm } from "./litellm.js";
 import { normalizeUsage, priceSource, requestCost } from "./pricing.js";
 import { appendJsonl, readJsonl, readJson, stateDir, statePath, writeJsonAtomic } from "./state.js";
-import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns, extractAntigravityBranch, extractAntigravityCwd, isAntigravityToolError, loadAntigravitySessions } from "./antigravity.js";
+import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns, extractAntigravityBranch, extractAntigravityCwd, extractAntigravityPrLinks, isAntigravityToolError, loadAntigravitySessions } from "./antigravity.js";
+import { sessionPrs } from "../metrics/prs.js";
 import { Transcript, usage, writeProjects } from "./testing/transcripts.js";
 import * as transcripts from "./transcripts.js";
 import { isAgentBrief, isAutomation, isHostPrompt, loadSessions, loadSessionsParallel, parseSession, readRecords, sessionFiles } from "./transcripts.js";
@@ -1326,6 +1327,155 @@ describe("antigravity brain roots and deduplication", () => {
     // Native string content in transcript_full.jsonl stays a string, not JSON.parse'd into an object.
     expect(session.toolCalls[0].input).toEqual({ Path: "/repo/settings.json", Content: '{"fastMode": true}' });
     expect(antigravityTurns(join(logs, "transcript.jsonl")).turns[0].prompt).toBe("Full untruncated prompt");
+  });
+
+  test("loadAntigravitySessions extracts non-unlink link_pull_request and link_pull_requests calls into session.prLinks", () => {
+    const brain = join(scratch, "brain-pr-links");
+    const logs = join(brain, "conv-pr", ".system_generated", "logs");
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, "transcript.jsonl"), [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-25T09:00:00Z", content: "<user_request>Link PRs</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-25T09:01:00Z",
+        model: "gemini-4-neon-high",
+        tool_calls: [
+          // 1. Deferred T3 proxy: link_pull_request with url in input and output.
+          {
+            name: "mcp_t3-code_tool_call",
+            args: {
+              name: JSON.stringify("link_pull_request"),
+              arguments: JSON.stringify({ url: "https://github.com/syz51/dotfiles/pull/470" }),
+            },
+          },
+          // 2. Deferred T3 proxy: link_pull_request by repository + number (URL only in long output > OUTPUT_EXCERPT).
+          {
+            name: "mcp_t3-code_tool_call",
+            args: {
+              name: JSON.stringify("link_pull_request"),
+              arguments: JSON.stringify({ repository: "syz51/dotfiles", number: 471 }),
+            },
+          },
+          // 3. Lazy call_mcp_tool nested tool_call: link_pull_requests (plural; output has repo+numbers, input has urls).
+          {
+            name: "call_mcp_tool",
+            args: {
+              ServerName: JSON.stringify("t3-code"),
+              ToolName: JSON.stringify("tool_call"),
+              Arguments: JSON.stringify({
+                name: "link_pull_requests",
+                arguments: {
+                  urls: [
+                    "https://github.com/o/r-a/pull/38",
+                    "https://github.com/o/r-b/pull/7",
+                  ],
+                },
+              }),
+            },
+          },
+          // 4. Lazy call_mcp_tool direct ToolName: link_pull_request (JSON-stringified Arguments).
+          {
+            name: "call_mcp_tool",
+            args: {
+              ServerName: JSON.stringify("t3-code"),
+              ToolName: JSON.stringify("link_pull_request"),
+              Arguments: JSON.stringify(JSON.stringify({ url: "https://github.com/o/r-c/pull/9" })),
+            },
+          },
+          // 5. Direct MCP tool name: link_pull_request and prefixed link_pull_requests.
+          {
+            name: "link_pull_request",
+            args: { url: JSON.stringify("https://github.com/o/r-d/pull/10") },
+          },
+          {
+            name: "mcp_t3-code_link_pull_requests",
+            args: { urls: JSON.stringify(["https://github.com/O/R-D/pull/10", "https://github.com/o/r-d/pull/11"]) },
+          },
+          // 6. Unlink calls (direct, proxy, call_mcp_tool) must be ignored.
+          {
+            name: "unlink_pull_request",
+            args: { url: JSON.stringify("https://github.com/o/r/pull/91") },
+          },
+          {
+            name: "mcp_t3-code_tool_call",
+            args: {
+              name: JSON.stringify("unlink_pull_request"),
+              arguments: JSON.stringify({ url: "https://github.com/o/r/pull/92" }),
+            },
+          },
+          {
+            name: "call_mcp_tool",
+            args: {
+              ServerName: JSON.stringify("t3-code"),
+              ToolName: JSON.stringify("tool_call"),
+              Arguments: JSON.stringify({ name: "unlink_pull_requests", arguments: { urls: ["https://github.com/o/r/pull/93"] } }),
+            },
+          },
+          // 7. Non-link tools mentioning link_pull_request or PR URLs must be ignored.
+          {
+            name: "mcp_t3-code_tool_search",
+            args: { query: JSON.stringify("link_pull_request") },
+          },
+          {
+            name: "run_command",
+            args: { CommandLine: JSON.stringify("echo link_pull_request https://github.com/o/r/pull/94") },
+          },
+          {
+            name: "mcp_t3-code_tool_call",
+            args: {
+              name: JSON.stringify("watch_pull_request"),
+              arguments: JSON.stringify({ url: "https://github.com/o/r/pull/95" }),
+            },
+          },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:01Z", content: 'Created At: ...\n{"host":"github.com","repository":"syz51/dotfiles","number":470,"url":"https://github.com/syz51/dotfiles/pull/470","alreadyLinked":true}' },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:02Z", content: `${"a".repeat(1200)}{"host":"github.com","repository":"syz51/dotfiles","number":471,"url":"https://github.com/syz51/dotfiles/pull/471","alreadyLinked":false}${"b".repeat(1200)}` },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:03Z", content: 'Created At: ...\n{"linked":[],"alreadyLinked":[{"host":"github.com","repository":"o/r-a","numbers":[38]},{"host":"github.com","repository":"o/r-b","numbers":[7]}],"linkedCount":2}' },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:04Z", content: "Encountered error in step execution: MCP tool call timed out" },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:05Z", content: "{}" },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:06Z", content: "{}" },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:07Z", content: '{"url":"https://github.com/o/r/pull/91"}' },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:08Z", content: '{"url":"https://github.com/o/r/pull/92"}' },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:09Z", content: '{"url":"https://github.com/o/r/pull/93"}' },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:10Z", content: '{"tools":[{"name":"link_pull_request"}],"example":"https://github.com/o/r/pull/96"}' },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:11Z", content: "https://github.com/o/r/pull/94" },
+      { type: "GENERIC", created_at: "2026-12-25T09:01:12Z", content: '{"url":"https://github.com/o/r/pull/95"}' },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    const [session] = loadAntigravitySessions({ roots: [brain] });
+    expect(session.prLinks).toEqual([
+      { url: "https://github.com/syz51/dotfiles/pull/470", number: 470, repository: "syz51/dotfiles", at: "2026-12-25T09:01:00Z" },
+      { url: "https://github.com/syz51/dotfiles/pull/471", number: 471, repository: "syz51/dotfiles", at: "2026-12-25T09:01:00Z" },
+      { url: "https://github.com/o/r-a/pull/38", number: 38, repository: "o/r-a", at: "2026-12-25T09:01:00Z" },
+      { url: "https://github.com/o/r-b/pull/7", number: 7, repository: "o/r-b", at: "2026-12-25T09:01:00Z" },
+      { url: "https://github.com/o/r-c/pull/9", number: 9, repository: "o/r-c", at: "2026-12-25T09:01:00Z" },
+      { url: "https://github.com/o/r-d/pull/10", number: 10, repository: "o/r-d", at: "2026-12-25T09:01:00Z" },
+      { url: "https://github.com/o/r-d/pull/11", number: 11, repository: "o/r-d", at: "2026-12-25T09:01:00Z" },
+    ]);
+    // Long tool output is still excerpted on session.toolCalls after prLinks extraction.
+    expect(session.toolCalls[1].output).toContain("characters omitted");
+    // Downstream sessionPrs() picks up every extracted prLink without duplicates.
+    expect(sessionPrs(session).map((pr) => pr.key)).toEqual([
+      "syz51/dotfiles#470",
+      "syz51/dotfiles#471",
+      "o/r-a#38",
+      "o/r-b#7",
+      "o/r-c#9",
+      "o/r-d#10",
+      "o/r-d#11",
+    ]);
+
+    // Direct helper handles long output (> OUTPUT_EXCERPT) and double-underscore proxy names.
+    const longOutput = `${"x".repeat(1500)}https://github.com/o/r/pull/500${"y".repeat(1500)}`;
+    expect(extractAntigravityPrLinks([
+      { name: "mcp__t3-code__tool_call", input: { name: "link_pull_request", arguments: { repository: "o/r", number: 500 } }, output: longOutput, at: "2026-12-25T09:02:00Z" },
+      { name: "mcp__t3-code__link_pull_request", input: { url: "https://github.com/O/R/pull/500" }, output: "", at: "2026-12-25T09:03:00Z" },
+      { name: "call_mcp_tool", input: { ToolName: "link_pull_requests", Arguments: '{"urls":["https:\\/\\/github.com\\/o\\/r\\/pull\\/501"]}' }, output: "", at: "2026-12-25T09:04:00Z" },
+    ])).toEqual([
+      { url: "https://github.com/o/r/pull/500", number: 500, repository: "o/r", at: "2026-12-25T09:02:00Z" },
+      { url: "https://github.com/o/r/pull/501", number: 501, repository: "o/r", at: "2026-12-25T09:04:00Z" },
+    ]);
   });
 });
 

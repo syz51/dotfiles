@@ -16,7 +16,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { expands, gitAlias, gitGlobalOptions, visitCommands } from "./shell.js";
+import { expands, gitAlias, gitGlobalOptions, GLOB, globMatches, visitCommands } from "./shell.js";
 
 const DEFAULT_BRANCHES = ["main", "master"];
 const TOO_DEEP = "it nests shell commands too deeply to check.";
@@ -245,7 +245,8 @@ function gitPush(words, dir, git, state, { appended, remote }) {
  * stdout, undefined when git reports that the ref, upstream, or branch does not exist, and throws
  * when git could not answer. A script nested too deeply to check is blocked. A command whose name
  * the shell fills in, as in `$GIT push`, is checked as git when a later word is `push`. The name
- * matches git in any case, as macOS volumes ignore case.
+ * matches git in any case, as macOS volumes ignore case, and glob command names such as `[g]it`
+ * or `/usr/bin/g?t` that can match `git`.
  */
 export function findViolation(command, cwd, git) {
   const state = { configChanged: false };
@@ -254,7 +255,9 @@ export function findViolation(command, cwd, git) {
       return `\`${words.join(" ")}\`: xargs runs the words it reads as a command or script the guard cannot see, so it may push. `
         + 'Write the command out literally, pass each item as an argument (`xargs -I{} sh -c \'… "$1" …\' _ {}`), or loop with `while read`.';
     }
-    return basename(words[0]).toLowerCase() === "git" || (expands(words[0]) && words.includes("push")) ? gitPush(words, dir, git, state, flags) : undefined;
+    const name = basename(words[0]).toLowerCase();
+    const isGit = name === "git" || (GLOB.test(name) && globMatches(name, "git"));
+    return isGit || (expands(words[0]) && words.includes("push")) ? gitPush(words, dir, git, state, flags) : undefined;
   }, TOO_DEEP);
 }
 
@@ -270,11 +273,12 @@ if (import.meta.main) {
   const input = JSON.parse(readFileSync(0, "utf8"));
   const command = input?.tool_input?.command;
   // A cheap prefilter on the text without line continuations, quotes and backslashes, as the shell
-  // removes them (g"i"t, g\it), and any case, as macOS volumes run GIT as git. An alias that the
-  // command line sets may push without the word, and xargs may supply or extend a command without
-  // naming git or push.
+  // removes them (g"i"t, g\it), and any case, as macOS volumes run GIT as git. Glob characters
+  // (* ? [) let glob command names such as [g]it or /usr/bin/g?t through, an alias that the
+  // command line sets may push without the word, shell expansions may fill in the name or
+  // subcommand, and xargs may supply or extend a command without naming git or push.
   const text = typeof command === "string" ? command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, "") : "";
-  if ((/\bgit\b/i.test(text) && /\bpush\b|alias\./i.test(text)) || /xargs/i.test(text)) {
+  if ((/git|[*?[]/i.test(text) && /push|alias\.|[$`{]/i.test(text)) || (/[$`{]/.test(text) && /push/i.test(text)) || /xargs/i.test(text)) {
     const cwd = typeof input.cwd === "string" ? input.cwd : process.cwd();
     const violation = findViolation(command, cwd, runGit);
     if (violation) {
