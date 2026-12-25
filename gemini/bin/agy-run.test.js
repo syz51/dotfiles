@@ -2267,3 +2267,75 @@ describe("extractJsonFromText", () => {
     }
   });
 });
+
+describe("agy-run lossless conversation_id and transcript_path JSON output", () => {
+  test("--output-format json reports conversation_id and prefers transcript_full.jsonl over transcript.jsonl", () => {
+    const home = createTestHome("transcript-home");
+    const work = join(scratch, "work-transcript-ok");
+    mkdirSync(work, { recursive: true });
+
+    const convId = "conv-json-lossless-01";
+    const logsDir = join(home, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs");
+    mkdirSync(logsDir, { recursive: true });
+    const compactPath = join(logsDir, "transcript.jsonl");
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+    writeFileSync(compactPath, JSON.stringify({ type: "USER_INPUT", content: "hi" }) + "\n");
+    writeFileSync(fullPath, JSON.stringify({ type: "USER_INPUT", content: "hi full" }) + "\n");
+
+    const { bin } = createFakeAgyCli({
+      conversationId: convId,
+      reply: "done",
+    });
+
+    const run = spawnSync(
+      process.execPath,
+      [AGY_RUN, "--cwd", work, "--full-access", "--output-format", "json"],
+      {
+        input: "hello",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+    const out = JSON.parse(run.stdout.trim());
+    expect(out.is_error).toBe(false);
+    expect(out.session_id).toBe(convId);
+    expect(out.conversation_id).toBe(convId);
+    expect(out.transcript_path).toBe(fullPath);
+    expect(out.transcript_full_path).toBe(fullPath);
+    expect(out.transcript_compact_path).toBe(compactPath);
+  });
+
+  test("--output-format json preserves conversation_id in stderr on error after init without polluting stdout", () => {
+    const home = createTestHome("transcript-err-home");
+    const work = join(scratch, "work-transcript-err");
+    mkdirSync(work, { recursive: true });
+
+    const convId = "conv-json-fail-02";
+    const logsDir = join(home, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs");
+    mkdirSync(logsDir, { recursive: true });
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+    writeFileSync(fullPath, JSON.stringify({ type: "USER_INPUT", content: "failing prompt" }) + "\n");
+
+    const { bin } = createFakeAgyCli({
+      conversationId: convId,
+      status: "FAILED",
+      error: "model crashed",
+      exitCode: 0,
+    });
+
+    const run = spawnSync(
+      process.execPath,
+      [AGY_RUN, "--cwd", work, "--full-access", "--output-format", "json"],
+      {
+        input: "hello",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+      },
+    );
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe("");
+    expect(run.stderr).toContain("model crashed");
+    expect(run.stderr).toContain(`(conversation_id=${convId})`);
+  });
+});

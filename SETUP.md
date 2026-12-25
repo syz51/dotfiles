@@ -1141,12 +1141,14 @@ the work board (`board ask`, which delivers immediately to Telegram), withdrawin
 open ask automatically when disk space or memory recovers (`--no-board` skips board/Telegram
 alerts). When `board` fails outright, each check retries without repeating the macOS
 notification; a timeout or response without an ask id is recorded and not retried so asks
-are never duplicated. Legacy T3 Code scratch-thread delivery is off by default (`--no-t3`);
-pass `--t3-notify` to opt in. When enabled, the first alert of an episode starts a thread
-in T3's "No project" (`~/.t3/scratch`), asking for a read-only summary of where the space
-went and what could be cleaned, without deleting anything, and later alerts go to that
-thread. Getting back above 32 GB posts one "recovered" notification, withdraws any open
-board ask, and ends the episode. The state is in
+are never duplicated. Optional interactive cockpit delivery is off by default
+(`--no-interactive`); pass `--interactive-notify` (or deprecated alias `--t3-notify`) to
+opt in. When enabled, the first alert of an episode calls `board host launch` (with
+`--worktree none`) to open a read-only disk-investigation chat in whichever Layer-3
+interactive host is configured on the device, persisting `host_session_id` and
+`host_kind` in `state.json`; later alerts in the same episode reuse that session via
+`board host send`. Getting back above 32 GB posts one "recovered" notification, withdraws
+any open board ask, clears the episode session, and ends the episode. The state is in
 `~/.local/state/disk-space-alert/state.json`, each alert adds a line to
 `events.jsonl` there, and launchd writes errors to `launchd.log`.
 

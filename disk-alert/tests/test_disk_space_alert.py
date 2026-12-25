@@ -49,15 +49,41 @@ THREAD = "mcp:11111111-2222-3333-4444-555555555555"
 
 
 class FakeRunner:
-    """Records commands and answers t3 and osascript calls."""
+    """Records commands and answers `board host` and `osascript` calls."""
 
     def __init__(self, start_code=0, send_code=0, notify_code=0, start_stdout=None,
+                 send_stdout=None, info_code=0, info_stdout=None, host_kind="t3",
+                 start_stderr=None, send_stderr=None,
                  ps="/sbin/launchd\n", lsof="p1\nn/\n", ps_code=0):
         self.calls = []
         self.start_code = start_code
         self.send_code = send_code
         self.notify_code = notify_code
-        self.start_stdout = start_stdout or json.dumps({"threadId": THREAD})
+        self.info_code = info_code
+        self.host_kind = host_kind
+        self.start_stdout = start_stdout if start_stdout is not None else json.dumps(
+            {"session_id": THREAD, "host_kind": host_kind, "status": "starting"}, indent=2
+        )
+        self.send_stdout = send_stdout if send_stdout is not None else json.dumps(
+            {"session_id": THREAD, "host_kind": host_kind, "delivered": True, "status": "queued"},
+            indent=2,
+        )
+        self.info_stdout = info_stdout if info_stdout is not None else json.dumps(
+            {
+                "kind": host_kind,
+                "device": "test-host",
+                "available": True,
+                "capabilities": {
+                    "supports_steer": True,
+                    "supports_interrupt": True,
+                    "supports_pr_link": True,
+                    "supports_worktree_create": True,
+                },
+            },
+            indent=2,
+        )
+        self.start_stderr = start_stderr
+        self.send_stderr = send_stderr
         self.ps, self.lsof, self.ps_code = ps, lsof, ps_code
 
     def __call__(self, args, input_text):
@@ -66,21 +92,34 @@ class FakeRunner:
             return subprocess.CompletedProcess(args, self.ps_code, self.ps, "")
         if args[0] == "lsof":
             return subprocess.CompletedProcess(args, 1, self.lsof, "lsof: WARNING")
-        if args[1:3] == ["thread", "start"]:
-            out = self.start_stdout if self.start_code == 0 else ""
+        if args[1:3] == ["host", "info"]:
+            out = self.info_stdout if self.info_code == 0 else (self.info_stdout or "")
+            err = "" if self.info_code == 0 else "host info failed"
+            return subprocess.CompletedProcess(args, self.info_code, out, err)
+        if args[1:3] == ["host", "launch"]:
+            out = self.start_stdout if self.start_code == 0 else (self.start_stdout if self.start_stdout.startswith('{"error"') else "")
             err = (
-                f"timed out after {alert.COMMAND_TIMEOUT_SECONDS} seconds"
-                if self.start_code == alert.TIMEOUT_EXIT
-                else "server unreachable"
+                self.start_stderr
+                if self.start_stderr is not None
+                else (
+                    f"timed out after {alert.COMMAND_TIMEOUT_SECONDS} seconds"
+                    if self.start_code == alert.TIMEOUT_EXIT
+                    else "server unreachable"
+                )
             )
             return subprocess.CompletedProcess(args, self.start_code, out, err)
-        if args[1:3] == ["thread", "send"]:
+        if args[1:3] == ["host", "send"]:
+            out = self.send_stdout if self.send_code == 0 else (self.send_stdout if self.send_stdout.startswith('{"error"') else "{}")
             err = (
-                f"timed out after {alert.COMMAND_TIMEOUT_SECONDS} seconds"
-                if self.send_code == alert.TIMEOUT_EXIT
-                else "Thread was not found."
+                self.send_stderr
+                if self.send_stderr is not None
+                else (
+                    f"timed out after {alert.COMMAND_TIMEOUT_SECONDS} seconds"
+                    if self.send_code == alert.TIMEOUT_EXIT
+                    else "session_not_found: Session was not found."
+                )
             )
-            return subprocess.CompletedProcess(args, self.send_code, "{}", err)
+            return subprocess.CompletedProcess(args, self.send_code, out, err)
         return subprocess.CompletedProcess(args, self.notify_code, "", "notification refused")
 
     def kinds(self):
@@ -88,16 +127,23 @@ class FakeRunner:
         for args, _ in self.calls:
             if args[0] in ("ps", "lsof"):
                 kinds.append(args[0])
-            elif args[1:3] == ["thread", "start"]:
-                kinds.append("start")
-            elif args[1:3] == ["thread", "send"]:
+            elif args[1:3] == ["host", "info"]:
+                kinds.append("info")
+            elif args[1:3] == ["host", "launch"]:
+                kinds.append("launch")
+            elif args[1:3] == ["host", "send"]:
                 kinds.append("send")
             else:
                 kinds.append("notify")
         return kinds
 
 
-CONFIG = alert.Config(t3="t3", osascript="osascript", t3_project="/scratch")
+CONFIG = alert.Config(
+    interactive_notify=True,
+    interactive_board="board",
+    interactive_project="/scratch",
+    osascript="osascript",
+)
 
 
 class ClassifyTest(unittest.TestCase):
@@ -146,149 +192,190 @@ class PlanTest(unittest.TestCase):
 
 
 class CheckTest(unittest.TestCase):
-    def test_first_alert_starts_thread_and_notifies(self):
-        run = FakeRunner()
+    def test_first_alert_launches_interactive_session_and_notifies(self):
+        run = FakeRunner(host_kind="orca")
         state, record = alert.check(25.0, alert.State(), NOW, CONFIG, run)
-        self.assertEqual(run.kinds(), ["start", "notify"])
-        start_args, message = run.calls[0]
+        self.assertEqual(run.kinds(), ["launch", "notify"])
+        launch_args, stdin_text = run.calls[0]
+        self.assertIsNone(stdin_text)
         self.assertEqual(
-            start_args,
-            ["t3", "thread", "start", "--json", "--title", "Low disk space: 25.0 GB free", "/scratch", "-"],
+            launch_args[:8],
+            ["board", "host", "launch", "--json", "--project", "/scratch", "--worktree", "none"],
         )
-        self.assertIn("25.0 GB", message)
-        self.assertIn("Do not delete, move or change anything", message)
-        self.assertIn("Details in T3 Code.", run.calls[1][0][-1])
-        self.assertEqual(state, alert.State("low", THREAD, NOW.isoformat(timespec="seconds"), False))
+        self.assertEqual(launch_args[8], "--title=Low disk space: 25.0 GB free")
+        self.assertTrue(launch_args[9].startswith("--prompt="))
+        self.assertIn("25.0 GB", launch_args[9])
+        self.assertIn("Do not delete, move or change anything", launch_args[9])
+        self.assertIn("Details in interactive host (orca).", run.calls[1][0][-1])
+        self.assertEqual(
+            state,
+            alert.State("low", THREAD, "orca", NOW.isoformat(timespec="seconds"), False),
+        )
         self.assertEqual(record["event"], "escalated")
-        self.assertIsNone(record["t3_error"])
+        self.assertEqual(record["host_session_id"], THREAD)
+        self.assertEqual(record["host_kind"], "orca")
+        self.assertIsNone(record["host_error"])
 
-    def test_later_alert_goes_to_same_thread(self):
-        run = FakeRunner()
-        previous = alert.State("low", THREAD, (NOW - timedelta(hours=1)).isoformat(), False)
+    def test_later_alert_reuses_same_interactive_session(self):
+        run = FakeRunner(host_kind="herdr")
+        previous = alert.State("low", THREAD, "herdr", (NOW - timedelta(hours=1)).isoformat(), False)
         state, record = alert.check(15.0, previous, NOW, CONFIG, run)
         self.assertEqual(run.kinds(), ["send", "notify"])
-        self.assertEqual(run.calls[0][0], ["t3", "thread", "send", "--json", THREAD, "-"])
-        self.assertIn("15.0 GB", run.calls[0][1])
+        send_args, stdin_text = run.calls[0]
+        self.assertIsNone(stdin_text)
+        self.assertEqual(send_args[:5], ["board", "host", "send", "--json", THREAD])
+        self.assertTrue(send_args[5].startswith("--message="))
+        self.assertIn("15.0 GB", send_args[5])
         self.assertIn("critical", run.calls[1][0][-2].lower())
         self.assertEqual(state.level, "critical")
-        self.assertEqual(state.thread_id, THREAD)
+        self.assertEqual(state.host_session_id, THREAD)
+        self.assertEqual(state.host_kind, "herdr")
 
-    def test_missing_thread_falls_back_to_new_thread(self):
-        run = FakeRunner(send_code=1)
-        previous = alert.State("low", "mcp:gone", (NOW - timedelta(days=2)).isoformat(), False)
+    def test_missing_session_or_delivered_false_falls_back_to_launch(self):
+        run = FakeRunner(send_code=1, host_kind="t3")
+        previous = alert.State("low", "sess:gone", "t3", (NOW - timedelta(days=2)).isoformat(), False)
         state, record = alert.check(25.0, previous, NOW, CONFIG, run)
-        self.assertEqual(run.kinds(), ["send", "start", "notify"])
-        self.assertEqual(state.thread_id, THREAD)
+        self.assertEqual(run.kinds(), ["send", "launch", "notify"])
+        self.assertEqual(state.host_session_id, THREAD)
+        self.assertEqual(state.host_kind, "t3")
         self.assertFalse(state.pending)
         self.assertEqual(record["event"], "reminder")
-        self.assertEqual(record["thread_id"], THREAD)
-        self.assertIn("send exit 1: Thread was not found.", record["t3_error"])
-        self.assertIn("Details in T3 Code.", run.calls[-1][0][-1])
+        self.assertEqual(record["host_session_id"], THREAD)
+        self.assertIn("send exit 1: session_not_found: Session was not found.", record["host_error"])
+        self.assertIn("Details in interactive host (t3).", run.calls[-1][0][-1])
 
-    def test_send_timeout_starts_no_thread_keeps_thread_id_and_records_error(self):
+        # delivered: false on send also falls back to launch
+        run2 = FakeRunner(
+            send_code=0,
+            send_stdout=json.dumps({"session_id": "sess:stale", "delivered": False}),
+            host_kind="orca",
+        )
+        state2, record2 = alert.check(25.0, previous, NOW, CONFIG, run2)
+        self.assertEqual(run2.kinds(), ["send", "launch", "notify"])
+        self.assertEqual(state2.host_session_id, THREAD)
+        self.assertEqual(state2.host_kind, "orca")
+        self.assertIn("delivered=false", record2["host_error"])
+
+    def test_send_timeout_launches_no_session_keeps_session_id_and_records_error(self):
         run = FakeRunner(send_code=alert.TIMEOUT_EXIT)
-        previous = alert.State("low", THREAD, (NOW - timedelta(hours=1)).isoformat(), False)
+        previous = alert.State("low", THREAD, "t3", (NOW - timedelta(hours=1)).isoformat(), False)
         state, record = alert.check(15.0, previous, NOW, CONFIG, run)
         self.assertEqual(run.kinds(), ["send", "notify"])
         self.assertEqual(state.level, "critical")
-        self.assertEqual(state.thread_id, THREAD)
+        self.assertEqual(state.host_session_id, THREAD)
+        self.assertEqual(state.host_kind, "t3")
         self.assertFalse(state.pending)
-        self.assertEqual(record["thread_id"], THREAD)
-        self.assertIn("send timed out", record["t3_error"])
-        self.assertIn("not starting a new thread or retrying", record["t3_error"])
+        self.assertEqual(record["host_session_id"], THREAD)
+        self.assertIn("send timed out", record["host_error"])
+        self.assertIn("not launching a new session or retrying", record["host_error"])
         self.assertIn("may not have received it", run.calls[-1][0][-1])
         later, later_record = alert.check(15.0, state, NOW + timedelta(minutes=10), CONFIG, run)
         self.assertEqual(run.kinds(), ["send", "notify"])
-        self.assertEqual(later.thread_id, THREAD)
+        self.assertEqual(later.host_session_id, THREAD)
         self.assertFalse(later.pending)
         self.assertIsNone(later_record)
 
-    def test_retry_send_timeout_starts_no_thread_and_clears_pending(self):
+    def test_retry_send_timeout_launches_no_session_and_clears_pending(self):
         run = FakeRunner(send_code=alert.TIMEOUT_EXIT)
-        pending = alert.State("low", THREAD, NOW.isoformat(), True)
+        pending = alert.State("low", THREAD, "t3", NOW.isoformat(), True)
         state, record = alert.check(25.0, pending, NOW + timedelta(minutes=10), CONFIG, run)
         self.assertEqual(run.kinds(), ["send"])
-        self.assertEqual(state.thread_id, THREAD)
+        self.assertEqual(state.host_session_id, THREAD)
         self.assertFalse(state.pending)
-        self.assertEqual(record["thread_id"], THREAD)
-        self.assertIn("send timed out", record["t3_error"])
+        self.assertEqual(record["host_session_id"], THREAD)
+        self.assertIn("send timed out", record["host_error"])
 
-    def test_unreachable_t3_marks_pending_and_says_so(self):
+    def test_unreachable_host_marks_pending_and_says_so(self):
         run = FakeRunner(start_code=1)
         state, record = alert.check(25.0, alert.State(), NOW, CONFIG, run)
         self.assertTrue(state.pending)
-        self.assertIsNone(state.thread_id)
-        self.assertIn("start exit 1", record["t3_error"])
+        self.assertIsNone(state.host_session_id)
+        self.assertIn("launch exit 1", record["host_error"])
         self.assertIn("could not be reached; retrying", run.calls[-1][0][-1])
         self.assertEqual(state.last_alert_at, NOW.isoformat(timespec="seconds"))
 
-    def test_failed_send_and_start_keeps_thread_and_retries(self):
+    def test_no_interactive_host_is_not_retried(self):
+        err_json = json.dumps(
+            {"error": {"code": "no_interactive_host", "message": "kind=none", "next": "configure [interactive_host]"}}
+        )
+        run = FakeRunner(start_code=1, start_stdout=err_json)
+        state, record = alert.check(25.0, alert.State(), NOW, CONFIG, run)
+        self.assertFalse(state.pending)
+        self.assertIn("no_interactive_host: kind=none", record["host_error"])
+        self.assertIn("configure [interactive_host]", record["host_error"])
+
+    def test_failed_send_and_launch_keeps_session_and_retries(self):
         run = FakeRunner(send_code=1, start_code=1)
-        previous = alert.State("low", THREAD, (NOW - timedelta(days=2)).isoformat(), False)
+        previous = alert.State("low", THREAD, "t3", (NOW - timedelta(days=2)).isoformat(), False)
         state, record = alert.check(25.0, previous, NOW, CONFIG, run)
         self.assertTrue(state.pending)
-        self.assertEqual(state.thread_id, THREAD)
-        self.assertIn("send exit 1", record["t3_error"])
-        self.assertIn("start exit 1", record["t3_error"])
+        self.assertEqual(state.host_session_id, THREAD)
+        self.assertEqual(state.host_kind, "t3")
+        self.assertIn("send exit 1", record["host_error"])
+        self.assertIn("launch exit 1", record["host_error"])
 
     def test_retry_delivers_without_notifying_again(self):
-        run = FakeRunner()
-        pending = alert.State("low", None, NOW.isoformat(), True)
+        run = FakeRunner(host_kind="orca")
+        pending = alert.State("low", None, None, NOW.isoformat(), True)
         state, record = alert.check(25.0, pending, NOW + timedelta(minutes=10), CONFIG, run)
-        self.assertEqual(run.kinds(), ["start"])
+        self.assertEqual(run.kinds(), ["launch"])
         self.assertFalse(state.pending)
-        self.assertEqual(state.thread_id, THREAD)
+        self.assertEqual(state.host_session_id, THREAD)
+        self.assertEqual(state.host_kind, "orca")
         self.assertEqual(state.last_alert_at, NOW.isoformat())
 
     def test_failed_retry_stays_pending_quietly(self):
         run = FakeRunner(start_code=1)
-        pending = alert.State("low", None, NOW.isoformat(), True)
+        pending = alert.State("low", None, None, NOW.isoformat(), True)
         state, _ = alert.check(25.0, pending, NOW + timedelta(minutes=10), CONFIG, run)
-        self.assertEqual(run.kinds(), ["start"])
+        self.assertEqual(run.kinds(), ["launch"])
         self.assertTrue(state.pending)
 
-    def test_start_without_thread_id_is_not_retried(self):
+    def test_launch_without_session_id_is_not_retried(self):
         run = FakeRunner(start_stdout="not json")
         state, record = alert.check(25.0, alert.State(), NOW, CONFIG, run)
         self.assertFalse(state.pending)
-        self.assertIsNone(state.thread_id)
-        self.assertIn("no thread id, not retrying", record["t3_error"])
+        self.assertIsNone(state.host_session_id)
+        self.assertIn("no session id, not retrying", record["host_error"])
         self.assertIn("may not have received it", run.calls[-1][0][-1])
         later, _ = alert.check(25.0, state, NOW + timedelta(minutes=10), CONFIG, run)
-        self.assertEqual(run.kinds(), ["start", "notify"])
+        self.assertEqual(run.kinds(), ["launch", "notify"])
         self.assertFalse(later.pending)
 
-    def test_start_timeout_is_not_retried(self):
+    def test_launch_timeout_is_not_retried(self):
         run = FakeRunner(start_code=alert.TIMEOUT_EXIT)
         state, record = alert.check(25.0, alert.State(), NOW, CONFIG, run)
         self.assertFalse(state.pending)
-        self.assertIn("not retrying in case it went through", record["t3_error"])
+        self.assertIn("not retrying in case it went through", record["host_error"])
 
-    def test_thread_id_is_read_from_last_json_line(self):
-        stdout = 'warning: update available\n{"threadId": "mcp:abc", "runId": "r"}\n'
-        self.assertEqual(alert.started_thread_id(stdout), "mcp:abc")
-        self.assertIsNone(alert.started_thread_id('["mcp:abc"]\n{"threadId": 5}\n'))
+    def test_parse_json_object_handles_pretty_printed_and_prefixed_json(self):
+        stdout = 'warning: update available\n{\n  "session_id": "sess-abc",\n  "host_kind": "orca"\n}\n'
+        parsed = alert.parse_json_object(stdout)
+        self.assertEqual(parsed, {"session_id": "sess-abc", "host_kind": "orca"})
+        self.assertIsNone(alert.parse_json_object('["not-a-dict"]\n'))
 
-    def test_recovery_notifies_once_and_resets(self):
+    def test_recovery_notifies_once_and_clears_host_session_and_kind(self):
         run = FakeRunner()
-        previous = alert.State("critical", THREAD, NOW.isoformat(), False)
+        previous = alert.State("critical", THREAD, "t3", NOW.isoformat(), False)
         state, record = alert.check(40.0, previous, NOW, CONFIG, run)
         self.assertEqual(run.kinds(), ["notify"])
         self.assertEqual(run.calls[0][0][-2], "Disk space recovered")
         self.assertEqual(state, alert.State())
+        self.assertIsNone(state.host_session_id)
+        self.assertIsNone(state.host_kind)
         self.assertEqual(record["event"], "recovered")
 
     def test_quiet_check_only_updates_level(self):
         run = FakeRunner()
-        previous = alert.State("critical", THREAD, NOW.isoformat(), False)
+        previous = alert.State("critical", THREAD, "t3", NOW.isoformat(), False)
         state, record = alert.check(25.0, previous, NOW, CONFIG, run)
         self.assertEqual(run.calls, [])
         self.assertIsNone(record)
-        self.assertEqual(state, alert.State("low", THREAD, NOW.isoformat(), False))
+        self.assertEqual(state, alert.State("low", THREAD, "t3", NOW.isoformat(), False))
 
     def test_channels_can_be_disabled(self):
         run = FakeRunner()
-        config = alert.Config(t3=None, osascript=None)
+        config = alert.Config(interactive_notify=False, osascript=None)
         state, record = alert.check(15.0, alert.State(), NOW, config, run)
         self.assertEqual(run.calls, [])
         self.assertFalse(state.pending)
@@ -502,7 +589,7 @@ class SweepTest(unittest.TestCase):
             code = alert.run_check(self.config, runner, self.readings(25.0), self.now)
         self.assertEqual(code, 0)
         self.assertFalse(folder.exists())
-        self.assertEqual(runner.kinds(), ["start", "notify", "ps", "lsof", "notify"])
+        self.assertEqual(runner.kinds(), ["launch", "notify", "ps", "lsof", "notify"])
         self.assertEqual(runner.calls[4][0][-2], "Disk space: idle build output removed")
         self.assertIn("removed 1 idle Claude Code session scratch folder (about 20 MB)", runner.calls[4][0][-1])
         events = self.events()
@@ -524,7 +611,7 @@ class SweepTest(unittest.TestCase):
 
         with mock.patch.object(alert, "sweep", side_effect=sweep), contextlib.redirect_stdout(io.StringIO()):
             alert.run_check(self.config, runner, self.readings(5.0), self.now)
-        self.assertEqual(seen, [(["start", "notify"], ["escalated"], "critical")])
+        self.assertEqual(seen, [(["launch", "notify"], ["escalated"], "critical")])
         self.assertIn("Critical disk space", runner.calls[1][0][-2])
 
     def test_sweep_stops_at_its_time_limit_and_the_run_ends(self):
@@ -566,7 +653,7 @@ class SweepTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             code = alert.run_check(self.config, runner, self.readings(25.0), self.now)
         self.assertEqual(code, 1)
-        self.assertEqual(runner.kinds(), ["start", "notify"])
+        self.assertEqual(runner.kinds(), ["launch", "notify"])
         self.assertEqual([event["event"] for event in self.events()], ["escalated", "sweep_failed"])
 
     def test_ok_space_or_no_sweep_leaves_sessions(self):
@@ -609,7 +696,8 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(config.claude_projects, alert.DEFAULT_CLAUDE_PROJECTS)
         self.assertEqual(config.claude_sessions, alert.DEFAULT_CLAUDE_SESSIONS)
         self.assertTrue(str(config.claude_projects).startswith(SANDBOX.name))
-        self.assertIsNone(config.t3)
+        self.assertFalse(config.interactive_notify)
+        self.assertIsNone(config.interactive_board)
         self.assertIsNone(config.board)
         self.assertIsNone(config.worktrees)
         self.assertIsNone(config.board_worktrees)
@@ -866,9 +954,18 @@ class StateFileTest(unittest.TestCase):
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "nested" / "state.json"
-            state = alert.State("low", THREAD, NOW.isoformat(), True)
+            state = alert.State("low", THREAD, "orca", NOW.isoformat(), True, 42, False)
             alert.save_state(path, state)
             self.assertEqual(alert.load_state(path), state)
+
+    def test_legacy_thread_id_migrates_to_host_session_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text(json.dumps({"level": "low", "thread_id": THREAD, "pending": False}))
+            loaded = alert.load_state(path)
+            self.assertEqual(loaded.level, "low")
+            self.assertEqual(loaded.host_session_id, THREAD)
+            self.assertIsNone(loaded.host_kind)
 
     def test_missing_file_is_fresh_state(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -877,7 +974,7 @@ class StateFileTest(unittest.TestCase):
     def test_corrupt_or_invalid_file_is_fresh_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"
-            for content in ("{not json", "[]", '{"level": "full"}', '{"last_alert_at": "soon"}'):
+            for content in ("{not json", "[]", '{"level": "full"}', '{"last_alert_at": "soon"}', '{"host_kind": 123}'):
                 path.write_text(content)
                 with contextlib.redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(alert.load_state(path), alert.State())
@@ -936,20 +1033,36 @@ class LaunchAgentTest(unittest.TestCase):
 
 
 class CommandLineTest(unittest.TestCase):
-    """Runs the real command runner against fake t3 and osascript programs."""
+    """Runs the real command runner against fake `board` (`board host` + `board ask`) and `osascript`."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.log = self.root / "calls.log"
-        self.t3 = self.fake_program(
-            "t3",
+        self.board = self.fake_program(
+            "board",
             f"""
-            printf '%s\\n' "$*" >> '{self.log}'
-            cat >> '{self.log}'
-            printf '\\n' >> '{self.log}'
-            [ -f '{self.root}/t3-down' ] && {{ echo 'connection refused' >&2; exit 1; }}
-            echo '{{"threadId":"{THREAD}"}}'
+            printf 'board %s\\n' "$*" >> '{self.log}'
+            case " $* " in
+              *" host info "*)
+                [ -f '{self.root}/host-down' ] && {{ echo '{{"error":{{"code":"host_offline","message":"connection refused"}}}}'; echo 'connection refused' >&2; exit 1; }}
+                echo '{{"kind":"t3","device":"test-mac","available":true,"capabilities":{{"supports_steer":true}}}}'
+                ;;
+              *" host launch "*)
+                [ -f '{self.root}/host-down' ] && {{ echo 'connection refused' >&2; exit 1; }}
+                echo '{{"session_id":"{THREAD}","host_kind":"t3","status":"starting"}}'
+                ;;
+              *" host send "*)
+                [ -f '{self.root}/host-down' ] && {{ echo 'connection refused' >&2; exit 1; }}
+                echo '{{"session_id":"{THREAD}","host_kind":"t3","delivered":true,"status":"queued"}}'
+                ;;
+              *" ask "*)
+                echo '{{"id": 77, "status": "open"}}'
+                ;;
+              *" withdraw "*)
+                echo '{{"id": 77, "status": "withdrawn"}}'
+                ;;
+            esac
             """,
         )
         self.osascript = self.fake_program(
@@ -971,7 +1084,8 @@ class CommandLineTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             code = alert.main(
                 ["check", "--free-gb", str(free), "--state-dir", str(self.state_dir),
-                 "--t3-notify", "--t3", self.t3, "--t3-project", "/scratch",
+                 "--interactive-notify", "--no-board", "--board", self.board,
+                 "--interactive-project", "dotfiles",
                  "--osascript", self.osascript, *extra]
             )
         return code, out.getvalue()
@@ -982,94 +1096,129 @@ class CommandLineTest(unittest.TestCase):
 
         code, out = self.check(25)
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["event"], "escalated")
+        rec1 = json.loads(out)
+        self.assertEqual(rec1["event"], "escalated")
+        self.assertEqual(rec1["host_session_id"], THREAD)
+        self.assertEqual(rec1["host_kind"], "t3")
         log = self.log.read_text()
-        self.assertIn("thread start --json --title Low disk space: 25.0 GB free /scratch -", log)
+        self.assertIn("board host launch --json --project dotfiles --worktree none --title=Low disk space: 25.0 GB free", log)
         self.assertIn("read-only check", log)
         self.assertIn("notify -e on run argv", log)
+        state1 = json.loads((self.state_dir / "state.json").read_text())
+        self.assertEqual(state1["host_session_id"], THREAD)
+        self.assertEqual(state1["host_kind"], "t3")
 
         self.assertEqual(self.check(24), (0, ""))
 
         code, out = self.check(15)
         self.assertEqual(json.loads(out)["event"], "escalated")
-        self.assertIn(f"thread send --json {THREAD} -", self.log.read_text())
+        self.assertIn(f"board host send --json {THREAD} --message=", self.log.read_text())
 
         code, out = self.check(45)
         self.assertEqual(json.loads(out)["event"], "recovered")
         state = json.loads((self.state_dir / "state.json").read_text())
         self.assertEqual(state["level"], "ok")
-        self.assertIsNone(state["thread_id"])
+        self.assertIsNone(state["host_session_id"])
+        self.assertIsNone(state["host_kind"])
         events = (self.state_dir / "events.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(e)["event"] for e in events], ["escalated", "escalated", "recovered"])
 
-    def test_t3_outage_is_retried(self):
-        (self.root / "t3-down").touch()
+    def test_interactive_host_outage_is_retried(self):
+        (self.root / "host-down").touch()
         code, out = self.check(25)
         self.assertEqual(code, 1)
-        self.assertIn("connection refused", json.loads(out)["t3_error"])
+        self.assertIn("connection refused", json.loads(out)["host_error"])
         self.assertIn("retrying", self.log.read_text())
 
-        (self.root / "t3-down").unlink()
+        (self.root / "host-down").unlink()
         code, out = self.check(25)
         self.assertEqual(code, 0)
         record = json.loads(out)
         self.assertEqual(record["event"], "retry")
-        self.assertEqual(record["thread_id"], THREAD)
+        self.assertEqual(record["host_session_id"], THREAD)
+        self.assertEqual(record["host_kind"], "t3")
         self.assertEqual(self.log.read_text().count("notify "), 1)
 
-    def test_missing_t3_program_is_reported(self):
+    def test_missing_board_program_is_reported(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = alert.main(
                 ["check", "--free-gb", "25", "--state-dir", str(self.state_dir),
-                 "--t3-notify", "--t3", str(self.root / "absent"), "--osascript", self.osascript]
+                 "--interactive-notify", "--no-board", "--board", str(self.root / "absent"),
+                 "--osascript", self.osascript]
             )
         self.assertEqual(code, 1)
-        self.assertIn("start exit 127", json.loads(out.getvalue())["t3_error"])
+        self.assertIn("launch exit 127", json.loads(out.getvalue())["host_error"])
 
-    def test_default_check_skips_t3_and_uses_native_notify_and_board(self):
-        board_bin = self.fake_program(
-            "board",
-            f"""
-            printf 'board %s\\n' "$*" >> '{self.log}'
-            case " $* " in
-              *" ask "*) echo '{{"id": 77, "status": "open"}}' ;;
-              *" withdraw "*) echo '{{"id": 77, "status": "withdrawn"}}' ;;
-            esac
-            """,
-        )
+    def test_deprecated_t3_notify_alias_routes_through_board_host_and_warns(self):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = alert.main(
+                ["check", "--free-gb", "25", "--state-dir", str(self.state_dir),
+                 "--t3-notify", "--no-board", "--board", self.board,
+                 "--t3-project", "/scratch", "--osascript", self.osascript]
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("--t3-notify is deprecated", err.getvalue())
+        rec = json.loads(out.getvalue())
+        self.assertEqual(rec["host_session_id"], THREAD)
+        self.assertEqual(rec["host_kind"], "t3")
+        self.assertIn("board host launch --json --project /scratch --worktree none", self.log.read_text())
+
+    def test_dry_run_with_interactive_notify_probes_board_host_info_read_only(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = alert.main(
+                ["check", "--dry-run", "--free-gb", "25", "--state-dir", str(self.state_dir),
+                 "--interactive-notify", "--board", self.board, "--osascript", self.osascript]
+            )
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["channels"], {"notify": True, "board": True, "interactive": True})
+        self.assertEqual(payload["interactive_host"]["kind"], "t3")
+        self.assertTrue(payload["interactive_host"]["available"])
+        self.assertEqual(payload["interactive_host"]["action"], "launch")
+        log_text = self.log.read_text()
+        self.assertIn("board host info --json", log_text)
+        self.assertNotIn("host launch", log_text)
+        self.assertNotIn("ask", log_text)
+        self.assertFalse((self.state_dir / "state.json").exists())
+
+    def test_default_check_skips_interactive_host_and_uses_native_notify_and_board(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = alert.main(
                 ["check", "--free-gb", "25", "--state-dir", str(self.state_dir),
-                 "--t3", str(self.root / "absent-t3"),
-                 "--board", board_bin, "--board-slug", "dotfiles",
+                 "--board", self.board, "--board-slug", "dotfiles",
                  "--osascript", self.osascript]
             )
         self.assertEqual(code, 0)
         record = json.loads(out.getvalue())
         self.assertEqual(record["event"], "escalated")
-        self.assertIsNone(record["t3_error"])
-        self.assertIsNone(record["thread_id"])
+        self.assertIsNone(record["host_error"])
+        self.assertIsNone(record["host_session_id"])
+        self.assertIsNone(record["host_kind"])
         self.assertEqual(record["ask_id"], 77)
         self.assertIsNone(record["board_error"])
         log_text = self.log.read_text()
-        self.assertNotIn("thread start", log_text)
+        self.assertNotIn("host launch", log_text)
         self.assertIn("board --agent script:disk-alert-", log_text)
         self.assertIn("--register ask --board dotfiles --kind action --option Acknowledge --json --", log_text)
         self.assertIn("Sent to board/Telegram.", log_text)
 
-        # --no-t3 overrides --t3-notify.
+        # --no-interactive and --no-t3 both override --interactive-notify / --t3-notify.
         out2 = io.StringIO()
-        with contextlib.redirect_stdout(out2):
+        with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(io.StringIO()):
             code2 = alert.main(
                 ["check", "--free-gb", "15", "--state-dir", str(self.state_dir),
-                 "--t3-notify", "--no-t3", "--t3", str(self.root / "absent-t3"),
-                 "--board", board_bin, "--osascript", self.osascript]
+                 "--interactive-notify", "--no-interactive", "--board", self.board,
+                 "--osascript", self.osascript]
             )
         self.assertEqual(code2, 0)
         rec2 = json.loads(out2.getvalue())
-        self.assertIsNone(rec2["t3_error"])
+        self.assertIsNone(rec2["host_error"])
+        self.assertIsNone(rec2["host_session_id"])
         self.assertEqual(rec2["ask_id"], 77)
 
         # Recovery withdraws the open board ask and resets state.
@@ -1077,7 +1226,7 @@ class CommandLineTest(unittest.TestCase):
         with contextlib.redirect_stdout(out3):
             code3 = alert.main(
                 ["check", "--free-gb", "45", "--state-dir", str(self.state_dir),
-                 "--board", board_bin, "--osascript", self.osascript]
+                 "--board", self.board, "--osascript", self.osascript]
             )
         self.assertEqual(code3, 0)
         rec3 = json.loads(out3.getvalue())
@@ -1140,7 +1289,7 @@ class CommandLineTest(unittest.TestCase):
         later = datetime.now(timezone.utc) + timedelta(days=2)
         with contextlib.redirect_stdout(io.StringIO()):
             alert.main(
-                ["check", "--free-gb", "15", "--state-dir", str(self.state_dir), "--t3", self.t3,
+                ["check", "--free-gb", "15", "--state-dir", str(self.state_dir), "--board", self.board,
                  "--osascript", self.osascript, *self.sweep_args(claude_tmp)],
                 now=later,
             )
@@ -2576,7 +2725,7 @@ class MemorySwapAlertTest(unittest.TestCase):
 
     def test_check_memory_notifies_with_top_three_processes_and_skips_top_when_quiet(self):
         mem_cfg = alert.MemoryConfig(6.0, 1.0, 4, 24.0, 3)
-        config = alert.Config(t3="t3", osascript="osascript", memory=mem_cfg)
+        config = alert.Config(interactive_notify=True, interactive_board="board", osascript="osascript", memory=mem_cfg)
         # Process 303 missing from lsof (e.g. another user's daemon) should display unknown.
         partial_lsof = "p101\nfcwd\nn/tmp/masters\np202\nfcwd\nn/\n"
         runner, calls = self.make_memory_runner(lsof_out=partial_lsof)
@@ -2632,7 +2781,7 @@ class MemorySwapAlertTest(unittest.TestCase):
             state_dir = Path(tmp) / "state"
             mem_state_path = state_dir / "memory-state.json"
             mem_cfg = alert.MemoryConfig(6.0, 1.0, 4, 24.0, 3)
-            config = alert.Config(state_dir=state_dir, t3=None, osascript="osascript", memory=mem_cfg)
+            config = alert.Config(state_dir=state_dir, osascript="osascript", memory=mem_cfg)
 
             def run_once(reading, when, notify_code):
                 runner, calls = self.make_memory_runner(notify_code=notify_code)
@@ -2873,7 +3022,6 @@ class MemorySwapAlertTest(unittest.TestCase):
             runner, calls = self.make_memory_runner(sysctl_code=1)
             config = alert.Config(
                 state_dir=state_dir,
-                t3=None,
                 osascript="osascript",
                 memory=alert.MemoryConfig(6.0, 1.0, 4, 24.0, 3),
             )
@@ -2889,7 +3037,7 @@ class MemorySwapAlertTest(unittest.TestCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = alert.run_check(
-                    alert.Config(state_dir=Path(tmp) / "state2", t3=None, osascript="osascript"),
+                    alert.Config(state_dir=Path(tmp) / "state2", osascript="osascript"),
                     runner,
                     lambda: 15.0,
                     NOW,
@@ -3118,7 +3266,6 @@ class BoardAlertTest(unittest.TestCase):
     def test_board_multiline_ask_json_tracks_id_and_withdraws_on_recovery(self):
         runner, calls = self.make_board_runner(pretty_ask_json=True)
         config = alert.Config(
-            t3=None,
             board="board",
             board_slug="dotfiles",
             board_host="sunmacbook-air",
@@ -3165,19 +3312,18 @@ class BoardAlertTest(unittest.TestCase):
     def test_board_disk_escalation_replaces_ask_and_recovery_withdraws(self):
         runner, calls = self.make_board_runner()
         config = alert.Config(
-            t3=None,
             board="board",
             board_slug="dotfiles",
             board_host="pro-host",
             osascript="osascript",
         )
-        # First alert (ok -> low): board ask + macOS notification, zero t3 calls.
+        # First alert (ok -> low): board ask + macOS notification, zero interactive host calls.
         state, rec = alert.check(25.0, alert.State(), NOW, config, runner)
         self.assertEqual(state.level, "low")
         self.assertEqual(state.ask_id, 101)
         self.assertFalse(state.board_pending)
         self.assertIsNone(rec["board_error"])
-        self.assertIsNone(rec["t3_error"])
+        self.assertIsNone(rec["host_error"])
         self.assertEqual([c[0][0] for c in calls], ["board", "osascript"])
         self.assertIn("Sent to board/Telegram.", calls[-1][0][-1])
         self.assertNotIn("T3 Code", calls[-1][0][-1])
@@ -3204,12 +3350,18 @@ class BoardAlertTest(unittest.TestCase):
 
         # Already-answered ask on recovery produces no error.
         closed_runner, _ = self.make_board_runner(withdraw_code=1, withdraw_stderr="ask 102 is already answered")
-        _, rec_closed = alert.check(40.0, alert.State("low", None, NOW.isoformat(), False, 102, False), NOW, config, closed_runner)
+        _, rec_closed = alert.check(
+            40.0,
+            alert.State(level="low", last_alert_at=NOW.isoformat(), ask_id=102),
+            NOW,
+            config,
+            closed_runner,
+        )
         self.assertIsNone(rec_closed["board_error"])
 
     def test_board_outage_retries_quietly_and_timeout_or_no_id_does_not_retry(self):
         runner, calls = self.make_board_runner(ask_codes=[1, 0])
-        config = alert.Config(t3=None, board="board", board_host="pro-host", osascript="osascript")
+        config = alert.Config(board="board", board_host="pro-host", osascript="osascript")
         state, rec = alert.check(25.0, alert.State(), NOW, config, runner)
         self.assertTrue(state.board_pending)
         self.assertIsNone(state.ask_id)
@@ -3240,7 +3392,7 @@ class BoardAlertTest(unittest.TestCase):
 
     def test_memory_alert_uses_board_with_retry_and_recovery_and_no_spam_on_notify_fail(self):
         mem_cfg = alert.MemoryConfig(6.0, 1.0, 4, 24.0, 3)
-        config = alert.Config(t3=None, board="board", board_host="air-host", osascript="osascript", memory=mem_cfg)
+        config = alert.Config(board="board", board_host="air-host", osascript="osascript", memory=mem_cfg)
 
         # Outright board failure sets board_pending and retries quietly on next check.
         runner, calls = self.make_board_runner(ask_codes=[1, 0])
@@ -3289,22 +3441,54 @@ class BoardAlertTest(unittest.TestCase):
             state_dir = Path(tmp) / "state"
             runner, calls = self.make_board_runner()
 
-            # `test` uses board + osascript by default, never t3.
+            # `test` uses board + osascript by default, never `board host`.
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = alert.main(
                     ["test", "--volume", "/", "--state-dir", str(state_dir),
-                     "--board", "board", "--osascript", "osascript", "--t3", "/nonexistent/t3"],
+                     "--board", "board", "--osascript", "osascript"],
                     run=runner,
                     now=NOW,
                 )
             self.assertEqual(code, 0)
             rec = json.loads(out.getvalue())
             self.assertEqual(rec["ask_id"], 101)
-            self.assertIsNone(rec["t3_error"])
+            self.assertIsNone(rec["host_error"])
+            self.assertIsNone(rec["host_session_id"])
             self.assertEqual([c[0][0] for c in calls], ["board", "osascript"])
 
-            # `check --dry-run` and `status` report channels with t3=False by default.
+            # `test --interactive-notify` calls both `board ask` and `board host launch`.
+            test_calls = []
+
+            def interactive_test_runner(args, input_text):
+                test_calls.append(list(args))
+                if args[0] == "board" and args[1:3] == ["host", "launch"]:
+                    return subprocess.CompletedProcess(
+                        args, 0, json.dumps({"session_id": "sess-test-1", "host_kind": "orca"}), ""
+                    )
+                if args[0] == "board" and "ask" in args:
+                    return subprocess.CompletedProcess(args, 0, '{"id": 202}\n', "")
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            out_int = io.StringIO()
+            with contextlib.redirect_stdout(out_int):
+                code_int = alert.main(
+                    ["test", "--volume", "/", "--state-dir", str(state_dir),
+                     "--interactive-notify", "--interactive-project", "dotfiles",
+                     "--board", "board", "--osascript", "osascript"],
+                    run=interactive_test_runner,
+                    now=NOW,
+                )
+            self.assertEqual(code_int, 0)
+            rec_int = json.loads(out_int.getvalue())
+            self.assertEqual(rec_int["ask_id"], 202)
+            self.assertEqual(rec_int["host_session_id"], "sess-test-1")
+            self.assertEqual(rec_int["host_kind"], "orca")
+            self.assertIsNone(rec_int["host_error"])
+            self.assertTrue(any(c[1:3] == ["host", "launch"] for c in test_calls))
+            self.assertIn("interactive host (orca)", test_calls[-1][-1])
+
+            # `check --dry-run` and `status` report channels with interactive=False by default.
             calls.clear()
             out_dry = io.StringIO()
             with contextlib.redirect_stdout(out_dry):
@@ -3316,7 +3500,7 @@ class BoardAlertTest(unittest.TestCase):
                 )
             self.assertEqual(rc_dry, 0)
             dry_payload = json.loads(out_dry.getvalue())
-            self.assertEqual(dry_payload["channels"], {"notify": True, "board": True, "t3": False})
+            self.assertEqual(dry_payload["channels"], {"notify": True, "board": True, "interactive": False})
             self.assertEqual(calls, [])
 
             out_status = io.StringIO()
@@ -3328,23 +3512,41 @@ class BoardAlertTest(unittest.TestCase):
                 )
             self.assertEqual(rc_status, 0)
             status_payload = json.loads(out_status.getvalue())
-            self.assertEqual(status_payload["channels"], {"notify": True, "board": True, "t3": False})
+            self.assertEqual(status_payload["channels"], {"notify": True, "board": True, "interactive": False})
 
-            # `install --dry-run` defaults to no --t3-notify and includes ~/.cargo/bin in PATH.
+            # `install --dry-run` defaults to no --interactive-notify and includes ~/.cargo/bin in PATH.
             out_plist = io.StringIO()
             with contextlib.redirect_stdout(out_plist):
                 rc_inst = alert.main(["install", "--dry-run"], run=runner)
             self.assertEqual(rc_inst, 0)
             plist = plistlib.loads(out_plist.getvalue().encode())
+            self.assertNotIn("--interactive-notify", plist["ProgramArguments"])
             self.assertNotIn("--t3-notify", plist["ProgramArguments"])
             self.assertIn(".cargo/bin", plist["EnvironmentVariables"]["PATH"])
 
+            # `install --dry-run --interactive-notify` writes canonical --interactive-notify flag.
+            out_plist_int = io.StringIO()
+            with contextlib.redirect_stdout(out_plist_int):
+                rc_inst_int = alert.main(
+                    ["install", "--dry-run", "--interactive-notify", "--interactive-project", "dotfiles"],
+                    run=runner,
+                )
+            self.assertEqual(rc_inst_int, 0)
+            plist_int = plistlib.loads(out_plist_int.getvalue().encode())
+            self.assertIn("--interactive-notify", plist_int["ProgramArguments"])
+            self.assertIn("--interactive-project", plist_int["ProgramArguments"])
+            self.assertIn("dotfiles", plist_int["ProgramArguments"])
+
+            # Deprecated `install --dry-run --t3-notify` emits canonical --interactive-notify and warns.
             out_plist_t3 = io.StringIO()
-            with contextlib.redirect_stdout(out_plist_t3):
+            err_plist_t3 = io.StringIO()
+            with contextlib.redirect_stdout(out_plist_t3), contextlib.redirect_stderr(err_plist_t3):
                 rc_inst_t3 = alert.main(["install", "--dry-run", "--t3-notify"], run=runner)
             self.assertEqual(rc_inst_t3, 0)
+            self.assertIn("--t3-notify is deprecated", err_plist_t3.getvalue())
             plist_t3 = plistlib.loads(out_plist_t3.getvalue().encode())
-            self.assertIn("--t3-notify", plist_t3["ProgramArguments"])
+            self.assertIn("--interactive-notify", plist_t3["ProgramArguments"])
+            self.assertNotIn("--t3-notify", plist_t3["ProgramArguments"])
 
 
 class BoardWorktreeSweepTest(unittest.TestCase):

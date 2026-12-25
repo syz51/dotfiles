@@ -10,6 +10,7 @@
 #   ~/.config/gemini/bin/agent-schedule install
 #   ~/.config/gemini/bin/agent-schedule status
 #   ~/.config/gemini/bin/agent-schedule run <job-id>
+#   ~/.config/gemini/bin/agent-schedule inspect <job-id> [--run <id>]
 
 [defaults]
 label_prefix = "com.syz51.agent-schedule"
