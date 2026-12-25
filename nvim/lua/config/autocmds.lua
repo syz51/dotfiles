@@ -67,8 +67,12 @@ vim.api.nvim_create_autocmd("FileType", {
       return
     end
     if pcall(vim.treesitter.start, event.buf) then
-      vim.wo[0][0].foldmethod = "expr"
-      vim.wo[0][0].foldexpr = "v:lua.vim.treesitter.foldexpr()"
+      for _, win in ipairs(vim.fn.win_findbuf(event.buf)) do
+        if not vim.wo[win].diff then
+          vim.wo[win][0].foldmethod = "expr"
+          vim.wo[win][0].foldexpr = "v:lua.vim.treesitter.foldexpr()"
+        end
+      end
     end
   end,
 })
