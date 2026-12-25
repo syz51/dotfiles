@@ -172,8 +172,15 @@ def git(repo: Path, *args: str, check: bool = True, timeout: float | None = None
         capture_output=True, text=True, check=check, timeout=timeout, stdin=subprocess.DEVNULL,
         # A remote that asks for credentials, a passphrase or a host key confirmation
         # fails instead of waiting: no terminal prompts, no controlling terminal for ssh
-        # to open, and no askpass program.
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "SSH_ASKPASS_REQUIRE": "never"},
+        # to open, and no askpass program. Force the C locale so localized git messages
+        # do not break stderr matching or error reporting.
+        env={
+            **os.environ,
+            "GIT_TERMINAL_PROMPT": "0",
+            "SSH_ASKPASS_REQUIRE": "never",
+            "LC_ALL": "C",
+            "LANGUAGE": "C",
+        },
         start_new_session=True,
     )
 
