@@ -132,22 +132,72 @@ test("tabline renders listed buffers, duplicate names, modified dot, count, and 
     return buf
   end
 
+  local main_win = vim.api.nvim_get_current_win()
+  local float_win = nil
+  local float_buf = nil
   local ok, err = pcall(function()
     local a = make_buf("/tmp/alpha/shared.lua", { "dirty" })
     local b = make_buf("/tmp/beta/shared.lua")
     local c = make_buf("/tmp/100%file.lua")
+    local d = make_buf("/tmp/trailing-dir/")
+    local e = make_buf("/")
     vim.api.nvim_set_current_buf(a)
 
-    local rendered = tabline.render()
+    local rendered = tabline.render(200)
     assert_true(rendered:find("%#TabLineSel#%" .. a .. "@v:lua.ConfigTablineClick@ alpha/shared.lua ● %X", 1, true) ~= nil, "active modified disambiguated tab")
     assert_true(rendered:find("%#TabLine#%" .. b .. "@v:lua.ConfigTablineClick@ beta/shared.lua %X", 1, true) ~= nil, "inactive disambiguated tab")
     assert_true(rendered:find("100%%file.lua", 1, true) ~= nil, "escapes % in tab label")
+    assert_true(rendered:find(" trailing-dir ", 1, true) ~= nil, "normalizes trailing slash in tab label")
+    assert_true(rendered:find(" / ", 1, true) ~= nil, "keeps root slash label non-empty")
     local listed = #vim.fn.getbufinfo({ buflisted = 1 })
     assert_true(rendered:find(string.format(" %d bufs ", listed), 1, true) ~= nil, "renders open buffer count")
 
-    tabline.click(b)
-    assert_eq(vim.api.nvim_get_current_buf(), b, "click switches current buffer")
+    -- Narrow width keeps the active tab visible instead of clipping it off-screen.
+    local narrow = tabline.render(40)
+    assert_true(narrow:find("%#TabLineSel#%" .. a .. "@v:lua.ConfigTablineClick@ alpha/shared.lua ● %X", 1, true) ~= nil, "narrow render keeps active tab visible")
+    assert_true(narrow:find(" ›", 1, true) ~= nil, "narrow render marks right overflow")
+
+    -- Non-left click is ignored; left click switches buffers.
+    tabline.click(b, 1, "r")
+    assert_eq(vim.api.nvim_get_current_buf(), a, "right click does not switch buffer")
+    tabline.click(b, 1, "l")
+    assert_eq(vim.api.nvim_get_current_buf(), b, "left click switches current buffer")
+
+    -- Clicking while focused in a floating window switches the underlying editable window, not the float.
+    float_buf = vim.api.nvim_create_buf(false, true)
+    float_win = vim.api.nvim_open_win(float_buf, true, {
+      relative = "editor",
+      row = 1,
+      col = 1,
+      width = 10,
+      height = 3,
+    })
+    tabline.click(c, 1, "l")
+    assert_eq(vim.api.nvim_get_current_win(), main_win, "click from float targets editable window")
+    assert_eq(vim.api.nvim_get_current_buf(), c, "click from float switches editable window buffer")
+    assert_eq(vim.api.nvim_win_get_buf(float_win), float_buf, "float buffer stays untouched")
+    vim.api.nvim_win_close(float_win, true)
+    float_win = nil
+    vim.api.nvim_buf_delete(float_buf, { force = true })
+    float_buf = nil
+
+    -- Clicking while focused in a winfixbuf window does not throw E1513.
+    vim.wo[main_win].winfixbuf = true
+    tabline.click(d, 1, "l")
+    assert_eq(vim.api.nvim_get_current_buf(), c, "winfixbuf window stays unchanged without error")
+    vim.wo[main_win].winfixbuf = false
+    assert_true(e ~= nil, "root slash buffer tested")
   end)
+
+  if vim.api.nvim_win_is_valid(main_win) then
+    pcall(function() vim.wo[main_win].winfixbuf = false end)
+  end
+  if float_win and vim.api.nvim_win_is_valid(float_win) then
+    pcall(vim.api.nvim_win_close, float_win, true)
+  end
+  if float_buf and vim.api.nvim_buf_is_valid(float_buf) then
+    pcall(vim.api.nvim_buf_delete, float_buf, { force = true })
+  end
 
   for _, buf in ipairs(created) do
     if vim.api.nvim_buf_is_valid(buf) then
