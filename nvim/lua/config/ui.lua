@@ -1,20 +1,6 @@
--- Native Neovim 0.12+ message/cmdline UI (replaces noice.nvim + nui.nvim).
--- Route messages to the ephemeral "msg" window so cmdheight = 0 stays unobtrusive.
-local ok_ui2, ui2 = pcall(require, "vim._core.ui2")
-if ok_ui2 and type(ui2.enable) == "function" then
-  local msg_opts = { targets = "msg" }
-  if vim.fn.has("nvim-0.13") == 1 then
-    vim.opt.messagesopt:append("timeout:4000")
-  else
-    msg_opts.msg = { timeout = 4000 }
-  end
-  ui2.enable({
-    enable = true,
-    msg = msg_opts,
-  })
-end
-
 -- Clean, unobtrusive diagnostics tailored for code reading and quick edits.
+-- Floating cmdline and ephemeral mini messages are handled by minimal noice.nvim
+-- (lua/plugins/ui.lua), so native vim._core.ui2 stays off to avoid conflicts.
 vim.diagnostic.config({
   underline = true,
   update_in_insert = false,

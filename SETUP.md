@@ -267,7 +267,7 @@ instead of at every startup. Open a new shell after applying.
 
 The `nvim/` configuration targets Neovim 0.12+ as a fast terminal code reader and
 quick editor using standalone `lazy.nvim` (no LazyVim), native `vim.lsp.config` /
-`vim.lsp.enable`, native `vim._core.ui2`, and a lightweight native Lua statusline.
+`vim.lsp.enable`, minimal `noice.nvim` (floating top command bar + mini messages), and a lightweight native Lua statusline.
 `nvim/lua/config/lazy.lua` stores the per-host `lazy-lock.json` under
 `vim.fn.stdpath("state")` (`~/.local/state/nvim/lazy-lock.json`), and
 `nvim/.gitignore` ignores `/lazy-lock.json` so plugin updates never dirty `~/.config`

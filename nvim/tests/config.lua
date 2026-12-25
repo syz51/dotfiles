@@ -112,16 +112,11 @@ test("statusline renders mode, git hunks, file flags, and diagnostics", function
   vim.api.nvim_buf_delete(pct_buf, { force = true })
 end)
 
--- 3. Native UI (ui2 + diagnostics)
-test("ui module loads cleanly on Neovim 0.12+ with msg target", function()
+-- 3. Diagnostics UI (cmdline/messages handled by minimal noice.nvim)
+test("ui module configures diagnostics without enabling conflicting ui2", function()
+  package.loaded["vim._core.ui2"] = nil
   require("config.ui")
-  local ui2 = require("vim._core.ui2")
-  if vim.fn.has("nvim-0.13") == 1 then
-    assert_eq(ui2.cfg.msg.targets.default, "msg", "ui2 routes messages to ephemeral msg window for cmdheight=0")
-    assert_eq(vim.opt.messagesopt:get().timeout, "4000", "messagesopt sets timeout:4000 on 0.13+")
-  else
-    assert_eq(ui2.cfg.msg.target, "msg", "ui2 routes messages to ephemeral msg window for cmdheight=0")
-  end
+  assert_eq(package.loaded["vim._core.ui2"], nil, "config.ui must not load/enable vim._core.ui2 alongside noice.nvim")
   local cfg = vim.diagnostic.config()
   assert_eq(cfg.severity_sort, true, "severity_sort")
   assert_eq(cfg.update_in_insert, false, "update_in_insert")
@@ -217,6 +212,7 @@ test("plugin specs are valid tables with expected architecture invariants", func
     "stevearc/conform.nvim",
     "lewis6991/gitsigns.nvim",
     "folke/which-key.nvim",
+    "folke/noice.nvim",
     "MeanderingProgrammer/render-markdown.nvim",
   }) do
     assert_true(plugins[required] ~= nil, "missing required plugin: " .. required)
@@ -225,7 +221,6 @@ test("plugin specs are valid tables with expected architecture invariants", func
   -- Excluded legacy / bloated plugins
   for _, excluded in ipairs({
     "LazyVim/LazyVim",
-    "folke/noice.nvim",
     "akinsho/bufferline.nvim",
     "nvim-lualine/lualine.nvim",
     "mfussenegger/nvim-lint",
@@ -241,6 +236,10 @@ test("plugin specs are valid tables with expected architecture invariants", func
   assert_eq(plugins["stevearc/conform.nvim"].opts.format_on_save, nil, "conform must stay format-on-demand")
   assert_eq(plugins["folke/snacks.nvim"].opts.dashboard.enabled, false, "snacks dashboard disabled")
   assert_eq(plugins["folke/snacks.nvim"].opts.notifier.enabled, false, "snacks notifier disabled")
+  assert_eq(plugins["folke/noice.nvim"].opts.cmdline.view, "cmdline_popup", "noice uses floating cmdline_popup")
+  assert_eq(plugins["folke/noice.nvim"].opts.presets.command_palette, true, "noice uses top command_palette preset")
+  assert_eq(plugins["folke/noice.nvim"].opts.lsp.hover.enabled, false, "noice keeps LSP hover native")
+  assert_eq(plugins["folke/noice.nvim"].opts.routes[1].filter.max_height, 19, "noice 0.12+ route preserves long_message_to_split")
   assert_eq(plugins["nvim-mini/mini.ai"].enabled, false, "mini.ai disabled")
 end)
 
