@@ -395,21 +395,10 @@ test.each([
   },
 );
 
-// lazy.nvim updates plugin commits per host (dotfiles-936). Keep nvim/lazy-lock.json untracked
-// and gitignored while pointing lazy.nvim's lockfile at stdpath("state").
-test("nvim/lazy-lock.json is untracked, ignored, and moved to Neovim's state directory", () => {
+// Legacy LazyVim config under nvim/ was removed for a from-scratch overhaul (dotfiles-1047).
+test("legacy LazyVim nvim/ config is removed", () => {
+  expect(tracked("nvim")).toBe(false);
   expect(tracked("nvim/lazy-lock.json")).toBe(false);
-  const ignored = spawnSync(
-    "git",
-    ["-c", "core.excludesFile=/dev/null", "check-ignore", "-v", "--", "nvim/lazy-lock.json"],
-    { cwd: REPO, encoding: "utf8" },
-  );
-  if (ignored.error) throw ignored.error;
-  expect(ignored.status, ignored.stderr).toBe(0);
-  expect(ignored.stdout).toMatch(/^nvim\/\.gitignore:\d+:\/lazy-lock\.json\t/);
-  expect(read("nvim/lua/config/lazy.lua")).toMatch(
-    /lockfile\s*=\s*vim\.fn\.stdpath\("state"\)\s*\.\.\s*"\/lazy-lock\.json"/,
-  );
 });
 
 // The work board (github.com/syz51/agent-board) hooks into Antigravity and Codex sessions
