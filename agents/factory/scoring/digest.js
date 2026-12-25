@@ -6,7 +6,7 @@
 // start and prompt hooks added shows as [hook <event>, <time>]. Over the size limit
 // it keeps prompts and host notices first, then other events from the start and the
 // end, and says what it left out.
-import { parseAntigravityArg, unwrapUserRequest } from "../lib/antigravity.js";
+import { genericOutput, isAntigravityToolError, parseAntigravityArg, unwrapUserRequest } from "../lib/antigravity.js";
 import { INTERRUPT, isHostPrompt, readRecords, textOf } from "../lib/transcripts.js";
 
 export const DIGEST_CHARS = 60_000;
@@ -137,7 +137,6 @@ function collectEvents(session, records) {
 // as the same labeled digest events used for Claude Code sessions. GENERIC records carry
 // tool results in the order the preceding PLANNER_RESPONSE listed its tool_calls.
 const AGY_HOOK_INJECTION = /injected by a (SessionStart|UserPromptSubmit) hook:/i;
-const AGY_TOOL_ERROR = /Command exited with code [1-9]|Encountered error in tool execution/i;
 
 function collectAntigravityEvents(records) {
   const events = [];
@@ -163,10 +162,11 @@ function collectAntigravityEvents(records) {
         events.push(event);
         pendingTools.push(event);
       }
-    } else if (record.type === "GENERIC" && typeof record.content === "string" && pendingTools.length) {
+    } else if (record.type === "GENERIC" && pendingTools.length) {
       const tool = pendingTools.shift();
-      tool.status = AGY_TOOL_ERROR.test(record.content) ? "ERROR" : "ok";
-      tool.output = record.content.trim() ? ` → ${ends(flat(record.content.trim()), OUTPUT_CHARS)}` : "";
+      tool.status = isAntigravityToolError(record) ? "ERROR" : "ok";
+      const text = genericOutput(record).trim() || (record.error ? String(record.error).trim() : "");
+      tool.output = text ? ` → ${ends(flat(text), OUTPUT_CHARS)}` : "";
     } else if (record.type === "SYSTEM_MESSAGE" && typeof record.content === "string") {
       const match = AGY_HOOK_INJECTION.exec(record.content);
       if (match) {

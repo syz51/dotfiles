@@ -284,3 +284,58 @@ test("antigravity digest resets pending tools on PLANNER_RESPONSE and USER_INPUT
     "[T5] read_file (ok) /repo/c.js → contents of c",
   ]);
 });
+
+test("antigravity digest uses shared error detection, falls back to record.error without desyncing, and avoids read_file false positives", () => {
+  const s = antigravitySession([
+    { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-26T10:00:00Z", content: "<user_request>Inspect errors</user_request>" },
+    {
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-11-26T10:00:05Z",
+      model: "gemini-4-neon-high",
+      tool_calls: [
+        { name: "run_command", args: { CommandLine: JSON.stringify("git push --force") } },
+        { name: "read_file", args: { Path: JSON.stringify("/repo/missing.js") } },
+        { name: "read_file", args: { Path: JSON.stringify("/repo/status-only.js") } },
+        { name: "run_command", args: { CommandLine: JSON.stringify("false") } },
+        { name: "run_command", args: { CommandLine: JSON.stringify("check-err") } },
+        { name: "read_file", args: { Path: JSON.stringify("/repo/antigravity.js") } },
+        { name: "read_file", args: { Path: JSON.stringify("/repo/after.js") } },
+      ],
+    },
+    // 1. Error-field only (no content): must still shift pendingTools and render record.error.
+    { type: "GENERIC", created_at: "2026-11-26T10:00:06Z", status: "ERROR", error: "PreToolUse hook denied" },
+    // 2. Step-execution error in multiline content (live Antigravity missing-file format).
+    {
+      type: "GENERIC",
+      created_at: "2026-11-26T10:00:07Z",
+      content: "Created At: 2026-11-26T10:00:06Z\nCompleted At: 2026-11-26T10:00:07Z\nEncountered error in step execution: ENOENT",
+    },
+    // 3. status: "ERROR" with plain text content.
+    { type: "GENERIC", created_at: "2026-11-26T10:00:08Z", status: "ERROR", content: "failed to open" },
+    // 4. Non-zero exit_code with empty content.
+    { type: "GENERIC", created_at: "2026-11-26T10:00:09Z", status: "DONE", exit_code: 1, content: "" },
+    // 5. error field set with whitespace-only content (no status: "ERROR").
+    { type: "GENERIC", created_at: "2026-11-26T10:00:10Z", content: "   ", error: "permission denied" },
+    // 6. read_file numbered lines quoting error phrases must stay (ok).
+    {
+      type: "GENERIC",
+      created_at: "2026-11-26T10:00:11Z",
+      content: "1: const re = /Command exited with code 1/;\n2: // Encountered error in tool execution",
+    },
+    // 7. Subsequent tool stays aligned after error-only record T1.
+    { type: "GENERIC", created_at: "2026-11-26T10:00:12Z", content: "ok after" },
+    { type: "PLANNER_RESPONSE", created_at: "2026-11-26T10:00:15Z", model: "gemini-4-neon-high", content: "Inspected." },
+  ]);
+  const digest = buildDigest(s);
+  expect(digest).toContain("tool calls: 7 (5 errors)");
+  const toolLines = digest.split("\n").filter((line) => line.startsWith("[T"));
+  expect(toolLines).toEqual([
+    "[T1] run_command (ERROR) git push --force → PreToolUse hook denied",
+    "[T2] read_file (ERROR) /repo/missing.js → Created At: 2026-11-26T10:00:06Z ⏎ Completed At: 2026-11-26T10:00:07Z ⏎ Encountered error in step execution: ENOENT",
+    "[T3] read_file (ERROR) /repo/status-only.js → failed to open",
+    "[T4] run_command (ERROR) false",
+    "[T5] run_command (ERROR) check-err → permission denied",
+    "[T6] read_file (ok) /repo/antigravity.js → 1: const re = /Command exited with code 1/; ⏎ 2: // Encountered error in tool execution",
+    "[T7] read_file (ok) /repo/after.js → ok after",
+  ]);
+});
