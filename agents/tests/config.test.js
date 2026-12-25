@@ -291,6 +291,12 @@ describe("shared hooks and timeouts", () => {
     const staleBase = geminiHooks["board-integration"].SessionStart.find((h) => h.command.includes("stale-base"));
     expect(staleBase).toBeDefined();
     expect(staleBase.timeout).toBeLessThanOrEqual(10);
+
+    const boardIntegrationHooks = Object.values(geminiHooks["board-integration"]).flatMap((entries) =>
+      entries.flatMap((entry) => (Array.isArray(entry.hooks) ? entry.hooks : [entry])),
+    ).filter((h) => h.command.includes("board-hook.sh"));
+    expect(boardIntegrationHooks).toHaveLength(5);
+    for (const h of boardIntegrationHooks) expect(h.timeout).toBeGreaterThanOrEqual(15);
   });
 
   test("node-repos.json and guard-main-checkout/guard-runtimes keep their active rules", () => {
@@ -547,6 +553,110 @@ describe("work board", () => {
       expect(run(["pre-tool-use", "antigravity"])).toMatchObject({ status: 0, stdout: '{"decision":"allow"}\n' });
       expect(run(["stop", "antigravity"])).toMatchObject({ status: 0, stdout: '{"decision":"allow"}\n' });
       expect(run(["session-start", "antigravity"])).toMatchObject({ status: 0, stdout: "{}\n" });
+    });
+  });
+
+  test("board-hook.sh drains >64KB stdin on fallback paths, avoids out=$(...) capture, and cleans up temp files (dotfiles-968)", () => {
+    const scriptSource = read("agents/hooks/board-hook.sh");
+    expect(scriptSource).not.toContain("out=$(");
+
+    withHome((home) => {
+      const work = mkdtempSync(join(tmpdir(), "board-hook-large-"));
+      const isolatedTmp = join(work, "tmp");
+      mkdirSync(isolatedTmp, { recursive: true });
+      const payloadFile = join(work, "payload.json");
+      const statusFile = join(work, "producer.status");
+      writeFileSync(
+        payloadFile,
+        JSON.stringify({ cwd: work, toolCall: { name: "run_command", args: { CommandLine: `echo ${"x".repeat(256 * 1024)}` } } }),
+      );
+
+      const runPiped = (args, extraEnv = {}) => {
+        const res = spawnSync(
+          "/bin/sh",
+          ["-c", `( cat "$PAYLOAD_FILE" 2>/dev/null; printf "%s" "$?" > "$STATUS_FILE" ) | /bin/sh "$BOARD_HOOK_SCRIPT" "$1" "$2"`, "_", ...args],
+          {
+            encoding: "utf8",
+            env: {
+              PATH: process.env.PATH,
+              HOME: home,
+              TMPDIR: isolatedTmp,
+              PAYLOAD_FILE: payloadFile,
+              STATUS_FILE: statusFile,
+              BOARD_HOOK_SCRIPT: SCRIPT,
+              ...extraEnv,
+            },
+          },
+        );
+        const producerStatus = Number(readFileSync(statusFile, "utf8").trim());
+        return { status: res.status, producerStatus, stdout: res.stdout, stderr: res.stderr };
+      };
+
+      try {
+        // 1. Missing board binary drains >64KB stdin
+        expect(runPiped(["pre-tool-use", "antigravity"])).toMatchObject({
+          status: 0,
+          producerStatus: 0,
+          stdout: '{"decision":"allow"}\n',
+        });
+        expect(runPiped(["post-tool-use", "antigravity"])).toMatchObject({
+          status: 0,
+          producerStatus: 0,
+          stdout: "{}\n",
+        });
+
+        // 2. AGENT_BOARD_HOOKS=off drains >64KB stdin
+        fakeBoard(home, 'printf \'{"decision":"allow"}\'\n');
+        expect(runPiped(["pre-tool-use", "antigravity"], { AGENT_BOARD_HOOKS: "off" })).toMatchObject({
+          status: 0,
+          producerStatus: 0,
+          stdout: '{"decision":"allow"}\n',
+        });
+        expect(runPiped(["stop", "codex"], { AGENT_BOARD_HOOKS: "off" })).toMatchObject({
+          status: 0,
+          producerStatus: 0,
+          stdout: "{}\n",
+        });
+
+        // 3. Failing board that exits 2 WITHOUT reading stdin still drains >64KB stdin
+        const fake = join(home, ".cargo/bin/board");
+        writeFileSync(fake, '#!/bin/sh\necho "unsupported" >&2\nexit 2\n');
+        chmodSync(fake, 0o755);
+        expect(runPiped(["pre-tool-use", "antigravity"])).toMatchObject({
+          status: 0,
+          producerStatus: 0,
+          stdout: '{"decision":"allow"}\n',
+        });
+        expect(runPiped(["pre-tool-use", "codex"])).toMatchObject({
+          status: 1,
+          producerStatus: 0,
+        });
+
+        // 4. Whitespace-only board stdout falls back cleanly for antigravity
+        writeFileSync(fake, '#!/bin/sh\ncat >/dev/null\nprintf "   \\n\\t\\n"\n');
+        chmodSync(fake, 0o755);
+        expect(runPiped(["pre-tool-use", "antigravity"])).toMatchObject({
+          status: 0,
+          producerStatus: 0,
+          stdout: '{"decision":"allow"}\n',
+        });
+
+        // 5. Normal board JSON output passes through without subshell capture and leaves no temp files
+        const decisionJson = JSON.stringify({ decision: "deny", reason: `blocked: ${"r".repeat(128 * 1024)}` });
+        const respFile = join(work, "resp.json");
+        writeFileSync(respFile, decisionJson);
+        writeFileSync(fake, `#!/bin/sh\ncat >/dev/null\ncat "${respFile}"\n`);
+        chmodSync(fake, 0o755);
+        const passthrough = runPiped(["pre-tool-use", "antigravity"]);
+        expect(passthrough.status).toBe(0);
+        expect(passthrough.producerStatus).toBe(0);
+        expect(passthrough.stdout).toBe(decisionJson);
+
+        // No leaked temp files left behind
+        expect(readdirSync(isolatedTmp)).toEqual([]);
+      } finally {
+        rmSync(work, { recursive: true, force: true });
+      }
     });
   });
 

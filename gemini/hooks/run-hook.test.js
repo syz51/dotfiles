@@ -2768,6 +2768,7 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
     expect(policyEntry?.matcher).toBe("*");
     expect(policyEntry?.hooks?.[0]?.command).toContain("AGY_RUN_POLICY_FILE");
     expect(policyEntry?.hooks?.[0]?.command).toContain("agy-run-policy.js");
+    expect(policyEntry?.hooks?.[0]?.command).not.toMatch(/^\/bin\/sh\s+-c\b/);
 
     // Fast-path when AGY_RUN_POLICY_FILE is unset returns allow immediately
     const fastPath = spawnSync("/bin/sh", ["-c", policyEntry.hooks[0].command], {
@@ -2789,6 +2790,91 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
       expect(JSON.parse(failClosed.stdout.trim()).decision).toBe("deny");
     } finally {
       rmSync(brokenHome, { recursive: true, force: true });
+    }
+  });
+
+  test("gemini/hooks.json agy-run-policy drains >64KB heredoc payloads without EPIPE and raises board-integration timeouts (dotfiles-968)", () => {
+    const hooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "hooks.json"), "utf8"));
+    const policyCmd = hooksJson["agy-run-policy"]?.PreToolUse?.[0]?.hooks?.[0]?.command ?? "";
+    expect(policyCmd).not.toMatch(/^\/bin\/sh\s+-c\b/);
+
+    // Verify all board-integration board-hook.sh entries have raised timeout >= 15s
+    const boardHooks = Object.values(hooksJson["board-integration"]).flatMap((entries) =>
+      entries.flatMap((entry) => (Array.isArray(entry.hooks) ? entry.hooks : [entry])),
+    ).filter((h) => h.command.includes("board-hook.sh"));
+    expect(boardHooks.length).toBe(5);
+    for (const h of boardHooks) {
+      expect(h.timeout).toBeGreaterThanOrEqual(15);
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), "agy-large-heredoc-"));
+    const brokenHome = join(dir, "broken-home");
+    mkdirSync(brokenHome, { recursive: true });
+    const payloadFile = join(dir, "payload.json");
+    const statusFile = join(dir, "producer.status");
+    const policyFile = join(dir, "policy.json");
+    const bigHeredoc = `uv run python3 - <<'EOF'\n# ${"a".repeat(256 * 1024)}\nprint("ok")\nEOF\n`;
+    writeFileSync(
+      payloadFile,
+      JSON.stringify({ cwd: dir, toolCall: { name: "run_command", args: { CommandLine: bigHeredoc } } }),
+    );
+    writeFileSync(
+      policyFile,
+      JSON.stringify({ cwd: dir, home: dir, restricted: true, allowedAgyTools: ["read_file"] }),
+    );
+    const localPolicyScript = join(import.meta.dir, "..", "bin", "agy-run-policy.js");
+    const localPolicyCmd = policyCmd
+      .replaceAll('"$HOME/.bun/bin/bun"', `"${process.execPath}"`)
+      .replaceAll('"$HOME/.config/gemini/bin/agy-run-policy.js"', `"${localPolicyScript}"`);
+
+    const runPiped = (cmd, env) => {
+      const res = spawnSync(
+        "/bin/sh",
+        ["-c", `( cat "$PAYLOAD_FILE" 2>/dev/null; printf "%s" "$?" > "$STATUS_FILE" ) | /bin/sh -c "$HOOK_CMD"`],
+        {
+          encoding: "utf8",
+          env: { ...env, PAYLOAD_FILE: payloadFile, STATUS_FILE: statusFile, HOOK_CMD: cmd },
+        },
+      );
+      const producerStatus = Number(readFileSync(statusFile, "utf8").trim());
+      return { status: res.status, producerStatus, output: JSON.parse(res.stdout.trim()) };
+    };
+
+    try {
+      // 1. Unset AGY_RUN_POLICY_FILE drains >64KB stdin and allows
+      const unset = runPiped(policyCmd, { ...process.env, AGY_RUN_POLICY_FILE: "" });
+      expect(unset).toEqual({ status: 0, producerStatus: 0, output: { decision: "allow" } });
+
+      // 2. Missing bun with AGY_RUN_POLICY_FILE set drains >64KB stdin and fails closed
+      const missingBun = runPiped(policyCmd, {
+        ...process.env,
+        HOME: brokenHome,
+        AGY_RUN_POLICY_FILE: policyFile,
+      });
+      expect(missingBun.status).toBe(0);
+      expect(missingBun.producerStatus).toBe(0);
+      expect(missingBun.output.decision).toBe("deny");
+
+      // 3. Missing policy file with real bun/script drains >64KB stdin and fails closed
+      const missingPolicy = runPiped(localPolicyCmd, {
+        ...process.env,
+        AGY_RUN_POLICY_FILE: join(dir, "missing.json"),
+      });
+      expect(missingPolicy.status).toBe(0);
+      expect(missingPolicy.producerStatus).toBe(0);
+      expect(missingPolicy.output.decision).toBe("deny");
+
+      // 4. Active restrictive policy drains >64KB stdin and enforces deny on run_command
+      const denied = runPiped(localPolicyCmd, {
+        ...process.env,
+        AGY_RUN_POLICY_FILE: policyFile,
+      });
+      expect(denied.status).toBe(0);
+      expect(denied.producerStatus).toBe(0);
+      expect(denied.output.decision).toBe("deny");
+      expect(denied.output.reason).toContain('Tool "run_command" is not permitted');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

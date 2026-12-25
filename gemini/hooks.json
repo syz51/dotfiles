@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/bin/sh -c '[ -n \"${AGY_RUN_POLICY_FILE:-}\" ] || { printf \"{\\\"decision\\\":\\\"allow\\\"}\\n\"; exit 0; }; \"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/bin/agy-run-policy.js\" --policy \"$AGY_RUN_POLICY_FILE\" || printf \"{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"agy-run-policy hook execution failed\\\"}\\n\"'",
+            "command": "if [ -n \"${AGY_RUN_POLICY_FILE:-}\" ]; then \"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/bin/agy-run-policy.js\" --policy \"$AGY_RUN_POLICY_FILE\" || { [ -t 0 ] || cat >/dev/null 2>&1; printf '{\"decision\":\"deny\",\"reason\":\"agy-run-policy hook execution failed\"}\\n'; }; else [ -t 0 ] || cat >/dev/null 2>&1; printf '{\"decision\":\"allow\"}\\n'; fi",
             "timeout": 45
           }
         ]
@@ -81,7 +81,7 @@
       {
         "type": "command",
         "command": "/bin/sh \"$HOME/.config/agents/hooks/board-hook.sh\" session-start antigravity",
-        "timeout": 5
+        "timeout": 15
       },
       {
         "type": "command",
@@ -93,7 +93,7 @@
       {
         "type": "command",
         "command": "/bin/sh \"$HOME/.config/agents/hooks/board-hook.sh\" user-prompt-submit antigravity",
-        "timeout": 5
+        "timeout": 15
       }
     ],
     "PreToolUse": [
@@ -103,7 +103,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"$HOME/.config/agents/hooks/board-hook.sh\" pre-tool-use antigravity",
-            "timeout": 5
+            "timeout": 15
           }
         ]
       }
@@ -115,7 +115,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"$HOME/.config/agents/hooks/board-hook.sh\" post-tool-use antigravity",
-            "timeout": 5
+            "timeout": 15
           }
         ]
       }
@@ -124,7 +124,7 @@
       {
         "type": "command",
         "command": "/bin/sh \"$HOME/.config/agents/hooks/board-hook.sh\" stop antigravity",
-        "timeout": 5
+        "timeout": 15
       }
     ]
   }
