@@ -2081,6 +2081,44 @@ describe("chained commands with a pinned or top-level merge (dotfiles-756)", () 
     expect(violation).toContain(reason);
     expect(calls).toHaveLength(0);
   });
+
+  test("returns a targeted refusal when gh pr ready is chained before gh pr merge (dotfiles-1069)", () => {
+    const targetedCases = [
+      `gh pr ready 12 && gh pr merge 12 --squash --match-head-commit ${HEAD}`,
+      "gh pr ready 12 && gh pr merge 12 --auto --squash",
+      `gh pr ready 12 && gh pr merge 12 --auto --squash --match-head-commit ${HEAD}`,
+      "gh pr ready && gh pr merge --auto --squash",
+      `gh -R o/r pr ready 12 && gh pr merge 12 -R o/r --squash --match-head-commit ${HEAD}`,
+      `git push && gh pr ready 12 && gh pr merge 12 --squash --match-head-commit ${HEAD}`,
+    ];
+    for (const command of targetedCases) {
+      const calls = [];
+      const violation = verdict(command, { calls });
+      expect(violation, command).toBeString();
+      expect(violation, command).toContain("checks PR state before the command runs (refusing drafts)");
+      expect(violation, command).toContain("ready_for_review");
+      expect(violation, command).toContain("--match-head-commit");
+      expect(violation, command).toContain("Run `gh pr ready` in its own shell call first, confirm checks pass, then merge in a separate call.");
+      expect(violation, command).not.toContain("may push a new head or change which pull request gh merges");
+      expect(calls, command).toHaveLength(0);
+    }
+
+    // Other non-allowlisted pre-merge movers (including `gh pr ready --undo`) stay on the generic mover message.
+    const genericCases = [
+      `gh pr edit 12 --base develop && gh pr merge 12 --squash --match-head-commit ${HEAD}`,
+      `gh repo edit --allow-squash-merge && gh pr merge 12 --squash --match-head-commit ${HEAD}`,
+      "gh pr create --title x --body y && gh pr merge --auto",
+      `gh pr ready 12 --undo && gh pr merge 12 --squash --match-head-commit ${HEAD}`,
+    ];
+    for (const command of genericCases) {
+      const calls = [];
+      const violation = verdict(command, { calls });
+      expect(violation, command).toBeString();
+      expect(violation, command).toContain("may push a new head or change which pull request gh merges");
+      expect(violation, command).not.toContain("ready_for_review");
+      expect(calls, command).toHaveLength(0);
+    }
+  });
 });
 
 describe("read-only git tag and post-merge pipelines (dotfiles-959)", () => {

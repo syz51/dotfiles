@@ -17,7 +17,7 @@ options
   --reduced-motion   emulate prefers-reduced-motion: reduce
   --timeout MS       timeout for navigation and each step (default 15000)
   --strict           exit 1 when the page threw or logged an error
-  --dir DIR          folder for screenshots without a PATH (default $TMPDIR/headless-browser)
+  --dir DIR          base folder for numbered and relative-PATH screenshots (default $TMPDIR/headless-browser)
 
 steps, run in the order given
   --click SEL        click an element (CSS or Playwright selector)
@@ -34,7 +34,8 @@ steps, run in the order given
   --element SEL[=PATH]  screenshot one element
 
 With no --shot, --full or --element step, one viewport screenshot is taken at
-the end. PATH defaults to a numbered PNG in the --dir folder.`;
+the end. Omitting PATH writes a numbered PNG in --dir; a relative PATH is
+resolved under --dir, and an absolute PATH is written as given.`;
 
 type Step = { kind: string; arg?: string };
 
@@ -105,6 +106,10 @@ export function parseElementArg(arg: string): { selector: string; path?: string 
   return hasPath
     ? { selector: arg.slice(0, at), path: arg.slice(at + 1) }
     : { selector: arg };
+}
+
+export function resolveShotPath(dir: string, pathArg: string | undefined, fallbackName: string): string {
+  return pathArg ? resolve(dir, pathArg) : resolve(dir, fallbackName);
 }
 
 export type SetupResult = { ok: boolean; exitCode: number | null; detail: string };
@@ -328,7 +333,7 @@ async function main(): Promise<void> {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '').replace('T', '-');
   let shotCount = 0;
   const shotPath = (p?: string) => {
-    const out = p ? resolve(p) : join(opts.dir, `${stamp}-${++shotCount}.png`);
+    const out = resolveShotPath(opts.dir, p, `${stamp}-${++shotCount}.png`);
     mkdirSync(dirname(out), { recursive: true });
     return out;
   };
