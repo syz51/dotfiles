@@ -38,16 +38,5 @@ after formatting and whitespace normalization; it is not byte-identical. It
 retains its MPL-2.0 source notice, with the complete
 [license text](mpv/LICENSES/thumbfast-MPL-2.0.txt) included.
 
-## Neovim configuration
-
-The bootstrap and default configuration are adapted from the
-[LazyVim starter](https://github.com/LazyVim/starter). The initial local
-`nvim/lua/config/lazy.lua` matches the
-[starter file at `cb6349c`](https://github.com/LazyVim/starter/blob/cb6349c8ae922d1c5745574f4d17b44f2731d451/lua/config/lazy.lua)
-except for a commented-out `tutor` entry; the current file has later customizations.
-The starter and [lazy.nvim](https://github.com/folke/lazy.nvim) share the
-[Apache-2.0 license text](LICENSES/Apache-2.0.txt), included once. Downloaded
-Neovim plugins retain their own licenses and are not vendored here.
-
 Matching revisions identify upstream content, not necessarily the exact commit
 used when copying it: the same file can be present in multiple repository commits.

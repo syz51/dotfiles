@@ -15,7 +15,6 @@ There is no repository-wide installer or complete dependency manifest.
 | Component | Prerequisites |
 | --- | --- |
 | Terminal | Rex (`Rex.app`) and zsh. |
-| Neovim | Git and network access for lazy.nvim/plugin bootstrap; additional language tools for enabled integrations. The TeX workflow uses Tectonic and Skim on macOS. |
 | mpv | mpv; the uosc and thumbfast scripts and their bundled assets are included. |
 | Agent tools | Antigravity / Gemini 4 Neon (`gemini/`) and Codex (`codex/`) with harness-neutral shared hooks, skills, binaries, factory, and tests under `agents/`. Review settings, permissions, and hooks before enabling them; the tracked hooks invoke `~/.atuin/bin/atuin`, `~/.bun/bin/bun`, `gemini/hooks/run-hook.js` (wrapping `agents/hooks/*.js`), and, through `agents/hooks/board-hook.sh` and `agents/hooks/open-items.js` when installed, `~/.cargo/bin/board` (see [Work board](#work-board)). |
 | Tests | Bun, uv, and Python 3.11 or newer. |
@@ -261,15 +260,7 @@ cache falls back to live generation; an empty or truncated entry is regenerated.
 from that cache, so zsh reads their large definitions on the first completion
 instead of at every startup. Open a new shell after applying.
 
-## Neovim and optional tools
-
-Neovim bootstraps lazy.nvim and installs configured plugins on first launch,
-requiring Git and network access. `nvim/lua/config/lazy.lua` stores the per-host
-`lazy-lock.json` under `vim.fn.stdpath("state")` (`~/.local/state/nvim/lazy-lock.json`),
-and `nvim/.gitignore` ignores `/lazy-lock.json`, so local plugin updates do not dirty
-`~/.config` or stall `config-sync`. Inspect `nvim/lazyvim.json` and
-`nvim/lua/plugins/` for language integrations. For TeX, install Tectonic and Skim;
-the macOS annotation protection also uses the system `osascript` and PDFKit.
+## Agent tools and optional configuration
 
 Active sessions run on **Antigravity / Gemini 4 Neon** (`gemini/GEMINI.md`) and **Codex**
 (`codex/AGENTS.md`), sharing harness-neutral hooks, skills, binaries, factory tooling, and
@@ -1165,7 +1156,7 @@ skip with a warning. It only downloads what is missing, and git ignores what it 
 
 ```sh
 sh agents/skills/headless-browser/scripts/setup.sh
-bun test nvim/tests/bun-outdated.test.js nvim/tests/protect-skim-notes.test.js gemini agents/hooks agents/tests agents/factory
+bun test gemini agents/hooks agents/tests agents/factory
 bun agents/factory/cli.js setups --check
 uv run --no-project --python 3.11 python -B -m unittest discover -s rex/tests -v
 uv run --no-project python -B shell/test-startup-fixes.py -v
