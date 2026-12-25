@@ -99,7 +99,8 @@ const versionProbe = (words) => words.length === 2 && (
   (PROBE_INTERPRETER.test(basename(words[0])) && (words[1] === "--version" || words[1] === "-V"))
   || (NODE.test(basename(words[0])) && ["--version", "-V", "-v"].includes(words[1])));
 // A cheap prefilter: commands that never name a runtime, launcher, or disallowed model,
-// even split by quotes or backslashes ("no"de, n\ode), are not parsed.
+// even split by line continuations, quotes, or backslashes ("no"de, n\ode, py\<LF>thon3),
+// are not parsed.
 const MENTION = /python|pip|pypy|py\.?test|node|np[mx]|pnp|yarn|corepack|vp|vite-plus|codex|sonnet|fable/i;
 // Options of bun and `bun x` that take the next word as their value.
 const BUN_VALUE_OPTIONS = new Set(["--cwd", "--env-file", "--registry", "--ca", "--cafile", "--minimum-release-age",

@@ -1,12 +1,13 @@
-// Claude Code PreToolUse hook for the Bash tool. Enforces the Workflow rule in
-// ~/.claude/CLAUDE.md: a repository's main checkout is shared by every thread that starts
-// in it, so a session moves into its own worktree before it changes branches there. In a
-// main checkout (its git dir is the common git dir) it blocks commands that switch, move or
-// reset the checked-out branch or set work aside: git switch, checkout of a branch, a
-// discarding checkout -f, reset to another commit or with --hard/--keep/--merge/--soft,
-// merge, rebase, pull, stash, bisect, gh pr checkout, and gh pr merge without an explicit
-// -R/--repo flag. Their read-only, continue and abort
-// forms, file restores, fast-forward-only merges and pulls (see fastForwardOnly), a switch to
+// PreToolUse hook for shell commands (Antigravity via gemini/hooks/run-hook.js). Enforces the
+// Workflow rule in gemini/GEMINI.md: a repository's main checkout is shared by every thread that
+// starts in it, so a session moves into its own worktree before it changes or commits to branches
+// there. In a main checkout (its git dir is the common git dir) it blocks commands that switch,
+// move, commit to or reset the checked-out branch or set work aside: git switch, checkout of a
+// branch, a discarding checkout -f, reset to another commit or with --hard/--keep/--merge/--soft,
+// commit, cherry-pick, revert, am, merge, rebase, pull, stash, bisect, gh pr checkout, and gh pr
+// merge without an explicit -R/--repo flag. Their read-only and ending forms (--abort, --quit,
+// commit --dry-run, am/rebase --show-current-patch, merge/rebase --continue, stash/bisect reads),
+// file restores, fast-forward-only merges and pulls (see fastForwardOnly), a switch to
 // the default branch with no tracked changes, every command in a linked worktree and every
 // repository in a temporary directory or Antigravity/T3 conversation `scratch/` folder still
 // run, as does every command over `ssh`, which
@@ -51,7 +52,30 @@ const USER_ASKED_ROUTE = "If the user's own message asked for this change in thi
 const SAFE_FORMS = {
   merge: ["--abort", "--quit", "--continue"],
   rebase: ["--abort", "--quit", "--continue", "--skip", "--edit-todo", "--show-current-patch"],
+  "cherry-pick": ["--abort", "--quit"],
+  revert: ["--abort", "--quit"],
+  am: ["--abort", "--quit", "--show-current-patch"],
 };
+const SAFE_FORM_VALUE_OPTIONS = {
+  "cherry-pick": {
+    short: new Set(["m", "X"]),
+    long: ["--cleanup", "--mainline", "--strategy", "--strategy-option", "--empty"],
+  },
+  revert: {
+    short: new Set(["m", "X"]),
+    long: ["--cleanup", "--mainline", "--strategy", "--strategy-option"],
+  },
+  am: {
+    short: new Set(["C", "p"]),
+    long: ["--quoted-cr", "--whitespace", "--directory", "--exclude", "--include", "--patch-format", "--resolvemsg", "--empty"],
+  },
+};
+const COMMIT_VALUE_LONG = [
+  "--file", "--author", "--date", "--message", "--reedit-message", "--reuse-message",
+  "--fixup", "--squash", "--trailer", "--template", "--cleanup", "--unified",
+  "--inter-hunk-context", "--pathspec-from-file",
+];
+const COMMIT_VALUE_SHORT = new Set(["F", "m", "c", "C", "t", "U"]);
 const SAFE_SUBCOMMANDS = {
   stash: ["list", "show"],
   bisect: ["log", "view", "visualize", "reset", "terms", "help"],
@@ -163,7 +187,70 @@ function resetChanges(args) {
   return positional.length === 1 && !["HEAD", "@"].includes(positional[0]);
 }
 
-/** Whether git `subcommand` with `args` switches, moves or resets the branch, or sets work aside. */
+/** Whether `git commit args` creates or amends a commit (everything except `--dry-run`). */
+function commitChanges(args) {
+  const dash = args.indexOf("--");
+  const options = dash < 0 ? args : args.slice(0, dash);
+  let dryRun = false;
+  for (let i = 0; i < options.length; i++) {
+    const arg = options[i];
+    if (arg.startsWith("--")) {
+      if (!arg.includes("=")) {
+        if (isLong(arg, "--dry-run")) {
+          dryRun = true;
+          continue;
+        }
+        if (isLong(arg, "--no-dry-run")) {
+          dryRun = false;
+          continue;
+        }
+        if (COMMIT_VALUE_LONG.some((name) => isLong(arg, name))) {
+          i++;
+        }
+      }
+    } else if (shortLetters(arg)) {
+      const letters = shortLetters(arg);
+      for (let j = 0; j < letters.length; j++) {
+        if (COMMIT_VALUE_SHORT.has(letters[j])) {
+          if (j === letters.length - 1) i++;
+          break;
+        }
+      }
+    }
+  }
+  return !dryRun;
+}
+
+/** Whether `git <subcommand> args` carries one of its safe non-starting flags before `--`. */
+function hasSafeForm(subcommand, args) {
+  const safeForms = SAFE_FORMS[subcommand];
+  if (!safeForms) return false;
+  const dash = args.indexOf("--");
+  const options = dash < 0 ? args : args.slice(0, dash);
+  const valueOpts = SAFE_FORM_VALUE_OPTIONS[subcommand];
+  for (let i = 0; i < options.length; i++) {
+    const arg = options[i];
+    if (arg.startsWith("--")) {
+      if (safeForms.some((name) => (name === "--show-current-patch" || !arg.includes("=")) && isLong(arg, name))) {
+        return true;
+      }
+      if (valueOpts && !arg.includes("=") && valueOpts.long.some((name) => isLong(arg, name))) {
+        i++;
+      }
+    } else if (valueOpts && shortLetters(arg)) {
+      const letters = shortLetters(arg);
+      for (let j = 0; j < letters.length; j++) {
+        if (valueOpts.short.has(letters[j])) {
+          if (j === letters.length - 1) i++;
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** Whether git `subcommand` with `args` switches, moves, commits to or resets the branch, or sets work aside. */
 export function changesBranch(subcommand, args) {
   switch (subcommand) {
     case "switch":
@@ -172,9 +259,14 @@ export function changesBranch(subcommand, args) {
     case "pull":
       return !fastForwardOnly(args);
     case "merge":
-      return !fastForwardOnly(args) && !args.some((arg) => SAFE_FORMS.merge.some((name) => isLong(arg, name)));
+      return !fastForwardOnly(args) && !hasSafeForm("merge", args);
     case "rebase":
-      return !args.some((arg) => SAFE_FORMS.rebase.some((name) => isLong(arg, name)));
+    case "cherry-pick":
+    case "revert":
+    case "am":
+      return !hasSafeForm(subcommand, args);
+    case "commit":
+      return commitChanges(args);
     case "stash":
     case "bisect":
       // `git stash -- <paths>` is a push.
@@ -190,12 +282,13 @@ export function changesBranch(subcommand, args) {
 
 /**
  * Whether git `subcommand` with `args` stays a form the guard lets run whatever words xargs adds
- * after them: paths after `--`, an abort or continue, a stash or bisect read, or a subcommand
+ * after them: paths after `--`, an abort/quit/continue, a stash or bisect read, or a subcommand
  * that never changes the branch.
  */
 function keepsForm(subcommand, args) {
   if (subcommand === "checkout" || subcommand === "reset") return args.includes("--");
-  if (subcommand === "merge" || subcommand === "rebase") return args.some((arg) => SAFE_FORMS[subcommand].some((name) => isLong(arg, name)));
+  if (subcommand === "commit") return !commitChanges(args) && args.includes("--");
+  if (SAFE_FORMS[subcommand]) return hasSafeForm(subcommand, args);
   if (subcommand === "stash" || subcommand === "bisect") return SAFE_SUBCOMMANDS[subcommand].includes(args[0] ?? "");
   return subcommand !== undefined && !["switch", "pull"].includes(subcommand);
 }
