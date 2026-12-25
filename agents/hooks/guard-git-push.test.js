@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findViolation } from "./guard-git-push.js";
+import { branchOf, findViolation } from "./guard-git-push.js";
 
 const HOOK = join(import.meta.dir, "guard-git-push.js");
 
@@ -553,5 +553,58 @@ describe("heredocs inside $(...) substitutions (dotfiles-958)", () => {
   test("allows PR body heredoc prose mentioning git push --force inside backticks", () => {
     const command = `gh pr create --body "$(cat <<'EOF'\n1) Guard's note (never run \`git push --force origin main\`)\nEOF\n)"`;
     expect(verdict(command)).toBeUndefined();
+  });
+});
+
+describe("DWIM ref prefixes in branchOf and push destinations (dotfiles-155)", () => {
+  const current = () => ({ name: "feature" });
+  const pushTarget = () => ({ name: "pushed" });
+
+  test.each([
+    ["heads/main", { name: "main" }],
+    ["heads/feature/topic", { name: "feature/topic" }],
+    ["refs/heads/main", { name: "main" }],
+    ["refs/heads/heads/main", { name: "heads/main" }],
+    ["heads/*", { all: true }],
+    ["refs/heads/*", { all: true }],
+    ["tags/v1", { other: true }],
+    ["tags/main", { other: true }],
+    ["tags/*", { other: true }],
+    ["remotes/origin/main", { other: true }],
+    ["remotes/*", { other: true }],
+    ["refs/tags/v1", { other: true }],
+    ["refs/tags/*", { other: true }],
+  ])("branchOf(%s) -> %o", (target, expected) => {
+    expect(branchOf(target, current, pushTarget)).toEqual(expected);
+  });
+
+  test.each([
+    ["git push origin :heads/main", "deletes main, a default branch"],
+    ["git push --delete origin heads/main", "deletes main, a default branch"],
+    ["git push -d origin heads/master", "deletes master, a default branch"],
+    ["git push --force-with-lease=heads/main:abc123 origin HEAD:heads/main", "force-pushes main, a default branch"],
+    ["git push --force-with-lease=heads/main:abc123 origin heads/main", "force-pushes main, a default branch"],
+    ["git push --force-with-lease=heads/develop:abc123 origin HEAD:heads/develop", "force-pushes develop, a default branch", { remoteHead: "origin/develop" }],
+    ["git push --delete origin heads/*", "every branch, including the default branch"],
+    ["git push --force-with-lease=x:abc123 origin refs/heads/*:heads/*", "every branch, including the default branch"],
+    ["git push --force origin tags/v1", "plain force push"],
+  ])("blocks %s", (command, reason, repo = {}) => {
+    expect(verdict(command, repo)).toContain(reason);
+  });
+
+  test.each([
+    ["git push origin :heads/old-feature"],
+    ["git push --delete origin heads/old-feature"],
+    ["git push --force-with-lease=heads/feature:abc123 origin HEAD:heads/feature"],
+    ["git push --force-with-lease=x:abc123 origin HEAD:refs/heads/heads/main"],
+    ["git push origin :tags/v1"],
+    ["git push --delete origin tags/v1"],
+    ["git push origin :tags/main"],
+    ["git push --delete origin tags/main"],
+    ["git push --force-with-lease=tags/v1:abc123 origin refs/tags/*:tags/*"],
+    ["git push --delete origin remotes/origin/main"],
+    ["git push --force-with-lease=x:abc123 origin refs/remotes/*:remotes/*"],
+  ])("allows %s", (command, repo = {}) => {
+    expect(verdict(command, repo)).toBeUndefined();
   });
 });

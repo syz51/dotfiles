@@ -1,6 +1,6 @@
 # Delegation, PR Merging, Diff Review & T3 Settle Reference
 
-These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, Workflow, Autonomy, Delegation, and Review sections) and have the same force. Read this file before spawning subagents/delegates, making large `call_mcp_tool` calls (such as `t3_thread_launch`, `pull_request_create`, or long `board.*` payloads) or recovering from mid-stream HTTP 400 `INVALID_ARGUMENT`, running a restricted-session diff review, merging a PR (`gh pr merge`), or settling a T3 thread.
+These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, Workflow, Autonomy, Delegation, and Review sections) and have the same force. Read this file before spawning subagents/delegates, making large `call_mcp_tool` calls (such as `t3_thread_launch`, `pull_request_create`, or long `board.*` payloads) or recovering from mid-stream HTTP 400 `INVALID_ARGUMENT`, running a restricted-session diff review, merging a PR (`gh pr merge`), investigating unexpected errors/state, verifying newly wired tools, running a close-out sweep, or settling a T3 thread.
 
 ## Antigravity Orchestration & Subagents
 
@@ -36,6 +36,21 @@ These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, W
 - Before acting on a PR watch notice, compare its commit with `gh pr view <number> --json headRefOid,state` (notices can be for an old head or an already-merged PR).
 - When a PR is `BEHIND` a base branch that requires checks, run `gh pr update-branch`, then as a separate command `gh pr merge --auto` with a merge-method flag, and watch with `watch_pull_request`. Auto-merge can lag a minute or two after checks pass; if the PR still sits `CLEAN`, merge directly.
 - After `gh pr create`, the `auto-merge` hook enables auto-merge on eligible `syz51` repositories (non-draft PRs whose base branch requires checks or reviews). It skips PRs that can merge immediately — merge those yourself once checks pass — and reports any failure so you can enable auto-merge yourself.
+
+## Workflow Reliability Standards
+
+- **Anomaly Root-Cause Standard:** Never dismiss an unexpected error, failing check, missing binary/file, or surprising state as "transient", "flaky", or "environment noise" and route around it without investigating first:
+  1. Reproduce or inspect the failing command, exit code, stderr, logs, or live state directly before retrying or switching approaches.
+  2. Identify the concrete mechanism from observed evidence (stale symlink, `PATH`/env mismatch, sandbox boundary, hook refusal, race, or code defect).
+  3. Fix in-scope causes directly; for out-of-scope causes, file a `Proposal:` (or `feedback` for setup friction) citing the command, error, and evidence before applying a temporary workaround. Only treat an error as transient when evidence shows a genuine external/network flake with healthy local state.
+- **New-Tool Dogfooding & Wiring Gate:** Adding or changing a CLI, hook, launcher, LaunchAgent, MCP tool/server, or skill is not done at unit tests or static edits alone:
+  1. **Dogfood end-to-end:** invoke the real command, hook runner, or MCP tool with realistic input (not only mocked helpers) and verify exit code, stdout/stderr, and side effects.
+  2. **Verify live wiring:** check every registration layer that activates the tool — `PATH`/symlinks (`~/.local/bin/*`, `~/.gemini/config/*`), `hooks.json` matchers and timeouts, `mcp_config.json`, `config-sync` checks, LaunchAgent plists, or `setups.toml` — so the live runtime actually invokes the changed code.
+  3. **Verify boundary/refusal paths:** confirm dry-run, invalid-input, or refusal paths fail cleanly without leaving stray state or processes.
+- **Mandatory Close-Out Sweep:** Before calling `task_done`, parking a task in `review`, settling a T3 thread, or reporting work complete, run one explicit sweep:
+  1. **Acceptance & notes:** re-read every acceptance criterion, finding, and decision note on the task and verify each has passing command or state evidence after the final edit.
+  2. **Clean state:** check `git status --short` for stray untracked/debug files, remove temporary files you created in scratch/`$TMPDIR`, and verify no background processes or servers you started are still running.
+  3. **Board, decisions & `Open items:`:** file remaining scope (sub-tasks), out-of-scope discoveries (`Proposal:`), setup friction (`feedback`), and settled walkthrough/review decisions (see `~/.config/gemini/docs/work-board-reference.md`). Put every open item inside the reply's `Open items:` section — never only as trailing footnotes outside `Open items:`, which the `open-items` hook ignores.
 
 ## Settling a T3 Thread
 
