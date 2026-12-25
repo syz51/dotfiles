@@ -17,6 +17,7 @@ return {
         gitsigns = true,
         mini = { enabled = true },
         native_lsp = { enabled = true },
+        noice = true,
         render_markdown = true,
         snacks = { enabled = true },
         treesitter = true,

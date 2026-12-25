@@ -14,7 +14,7 @@ there is no repository-wide installer.
 | ------------------------ | -------------------------------------------------------------------------------- |
 | `shell/`                 | Zsh startup installer, cached init scripts and completions, with tests.          |
 | `rex/`                   | Rex Lua configuration starter, Catppuccin Frappe theme, and tests.               |
-| `nvim/`                  | Lean Neovim 0.12 configuration (standalone `lazy.nvim`, native LSP/ui2, Snacks, Blink, Conform) and tests. |
+| `nvim/`                  | Lean Neovim 0.12+ configuration (standalone `lazy.nvim`, native LSP, Snacks, Blink, Conform, minimal Noice) and tests. |
 | `mpv/`                   | Playback settings, uosc controls, thumbfast thumbnails, and bundled assets.      |
 | `gemini/`                | Antigravity / Gemini 4 Neon instructions, hooks adapter, MCP config, `agy-run` and `gnotebook`. |
 | `codex/`                 | Codex defaults (`AGENTS.md`), hooks, keybindings, and example configuration.     |
