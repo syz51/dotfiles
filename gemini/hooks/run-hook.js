@@ -1064,15 +1064,16 @@ function runInProcessGuardPrMerge(agyInput, command, cwd, runners = {}) {
   // Fail closed if the merge guard throws, matching agents/hooks/guard-pr-merge.js.
   let violation;
   try {
+    const mergeOptions = runners.board !== undefined ? { runBoard: runners.board } : undefined;
     const mcpMergeInput = extractMcpPrMergeInput(agyInput);
     if (mcpMergeInput !== null) {
       const { findMcpMergeViolation, runGh } = loadHookModule("guard-pr-merge");
-      violation = findMcpMergeViolation(mcpMergeInput, cwd, runners.gh ?? runGh);
+      violation = findMcpMergeViolation(mcpMergeInput, cwd, runners.gh ?? runGh, mergeOptions);
     } else if (command && isShellTool(agyInput)) {
       const unquoted = normalizeForPrefilter(command);
       if (/merge|gh|[$`*?[{]/i.test(unquoted)) {
         const { findMergeViolation, runGh } = loadHookModule("guard-pr-merge");
-        violation = findMergeViolation(command, cwd, runners.gh ?? runGh);
+        violation = findMergeViolation(command, cwd, runners.gh ?? runGh, mergeOptions);
       }
     }
   } catch (error) {

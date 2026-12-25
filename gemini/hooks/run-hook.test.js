@@ -3749,4 +3749,130 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
       expect(denied.reason, blockedRepo).toContain("guard-main-checkout");
     }
   });
+
+  test("PreToolUse guard-pr-merge enforces active main-merge sentinel lease via run-hook.js (in-process and CLI) (dotfiles-1070)", () => {
+    const HEAD = "abc123";
+    const ok = (value) => ({ code: 0, stdout: JSON.stringify(value), stderr: "" });
+    const vpsView = {
+      number: 286,
+      url: "https://github.com/syz51/vps/pull/286",
+      state: "OPEN",
+      isDraft: false,
+      mergeStateStatus: "CLEAN",
+      baseRefName: "main",
+      headRefOid: HEAD,
+      statusCheckRollup: [{ __typename: "CheckRun", workflowName: "Checks", name: "validate", status: "COMPLETED", conclusion: "SUCCESS" }],
+    };
+    const holderLease = {
+      id: 463,
+      agent: "t3:mcp:holder",
+      task: "vps-476",
+      repo: "github.com/syz51/vps",
+      glob: "main-merge",
+      created_at: "2026-12-25T07:10:00.000Z",
+      expires_at: "2026-12-25T08:15:00.000Z",
+    };
+    const makeGh = () => (_dir, args) => {
+      if (args[0] === "pr" && args[1] === "view") return ok(vpsView);
+      if (args[3] === "graphql") {
+        return ok({ data: { repository: { head: { oid: HEAD }, workflows: null, baseWorkflows: null, circleci: null } } });
+      }
+      throw new Error(`unexpected gh call: ${args.join(" ")}`);
+    };
+    const makeBoard = (mine) => (_dir, args) => ok(args.includes("--mine") ? mine : [holderLease]);
+
+    // In-process run_command: non-holder denied, holder allowed
+    const bashInput = {
+      cwd: "/repo",
+      toolCall: { id: "m-bash", name: "run_command", args: { CommandLine: `gh pr merge 286 --squash --match-head-commit ${HEAD}` } },
+    };
+    const bashDenied = runAdaptedHook("pre-tool-use", "guard-pr-merge", bashInput, {
+      runners: { gh: makeGh(), board: makeBoard([]) },
+    });
+    expect(bashDenied.decision).toBe("deny");
+    expect(bashDenied.reason).toContain("guard-pr-merge");
+    expect(bashDenied.reason).toContain("`main-merge` sentinel lease #463 for vps-476");
+
+    const bashAllowed = runAdaptedHook("pre-tool-use", "guard-pr-merge", bashInput, {
+      runners: { gh: makeGh(), board: makeBoard([holderLease]) },
+    });
+    expect(bashAllowed).toEqual({ decision: "allow" });
+
+    // In-process MCP pull_request_merge: non-holder denied, holder allowed
+    const mcpInput = {
+      cwd: "/repo",
+      toolCall: {
+        id: "m-mcp",
+        name: "mcp_t3-code_pull_request_merge",
+        args: { number: 286, repository: "syz51/vps", expectedHeadSha: HEAD },
+      },
+    };
+    const mcpDenied = runAdaptedHook("pre-tool-use", "guard-pr-merge", mcpInput, {
+      runners: { gh: makeGh(), board: makeBoard([]) },
+    });
+    expect(mcpDenied.decision).toBe("deny");
+    expect(mcpDenied.reason).toContain("`main-merge` sentinel lease #463 for vps-476");
+
+    const mcpAllowed = runAdaptedHook("pre-tool-use", "guard-pr-merge", mcpInput, {
+      runners: { gh: makeGh(), board: makeBoard([holderLease]) },
+    });
+    expect(mcpAllowed).toEqual({ decision: "allow" });
+
+    // End-to-end CLI subprocess with default runners={} (verifies live production wiring)
+    const tmp = mkdtempSync(join(tmpdir(), "run-hook-main-merge-"));
+    try {
+      const fakeBin = join(tmp, "bin");
+      mkdirSync(fakeBin, { recursive: true });
+      const ghReply = JSON.stringify({
+        ...vpsView,
+        data: { repository: { head: { oid: HEAD }, workflows: null, baseWorkflows: null, circleci: null } },
+      });
+      writeFileSync(join(fakeBin, "gh"), `#!/bin/sh\nprintf '%s\\n' '${ghReply}'\n`);
+      chmodSync(join(fakeBin, "gh"), 0o755);
+      const fakeBoard = join(tmp, "board");
+      writeFileSync(fakeBoard, [
+        "#!/bin/sh",
+        'if [ "$2" = "--mine" ]; then',
+        '  printf "%s\\n" "${FAKE_BOARD_MINE:-[]}"',
+        "else",
+        `  printf '%s\\n' '${JSON.stringify([holderLease])}'`,
+        "fi",
+        "",
+      ].join("\n"));
+      chmodSync(fakeBoard, 0o755);
+
+      const runHookScript = join(import.meta.dir, "run-hook.js");
+      const cliInput = JSON.stringify({
+        cwd: tmp,
+        toolCall: { id: "cli-mm", name: "run_command", args: { CommandLine: `gh pr merge 286 --squash --match-head-commit ${HEAD}` } },
+      });
+      const cliEnv = (mine) => ({
+        ...childEnv(process.env),
+        AGENT_BOARD_HOOKS: "",
+        BOARD_BIN: fakeBoard,
+        FAKE_BOARD_MINE: JSON.stringify(mine),
+        PATH: `${fakeBin}:${process.env.PATH}`,
+      });
+
+      const cliDeny = spawnSync(process.execPath, [runHookScript, "pre-tool-use", "guard-pr-merge"], {
+        input: cliInput,
+        encoding: "utf8",
+        env: cliEnv([]),
+      });
+      expect(cliDeny.status).toBe(0);
+      const denyOut = JSON.parse(cliDeny.stdout.trim());
+      expect(denyOut.decision).toBe("deny");
+      expect(denyOut.reason).toContain("`main-merge` sentinel lease #463 for vps-476");
+
+      const cliAllow = spawnSync(process.execPath, [runHookScript, "pre-tool-use", "guard-pr-merge"], {
+        input: cliInput,
+        encoding: "utf8",
+        env: cliEnv([holderLease]),
+      });
+      expect(cliAllow.status).toBe(0);
+      expect(JSON.parse(cliAllow.stdout.trim())).toEqual({ decision: "allow" });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

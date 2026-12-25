@@ -1,6 +1,9 @@
 // PreToolUse hook for shell and PR-merge tools. Enforces the merge rule in ~/.gemini/config/GEMINI.md's
 // Autonomy section: agents merge their pull requests only once the checks pass. Before a
 // `gh pr merge` runs, it reads the pull request with `gh pr view` and refuses --admin, a draft,
+// an active `main-merge` sentinel lease held by another task/owner on the target repo's work board
+// (allowing the senior lease holder or same task, and degrading safely when `board` is absent,
+// disabled via AGENT_BOARD_HOOKS=off, unreachable, or has no board/lease for the repo),
 // a branch that is BEHIND its base or DIRTY with conflicts, and a head commit with a pending or
 // failed check, or with no check yet from CI that runs on the pull request: an Actions workflow
 // whose pull_request trigger, at the head commit, or pull_request_target trigger, on the base
@@ -58,8 +61,9 @@
 // scripts, a merge endpoint held wholly in a variable, a mutation read from a file, or other
 // HTTP clients such as curl.
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { basename } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
 import { expands, ghSubcommands, GIT_VALUE_OPTIONS, visitCommands } from "./shell.js";
 
 const TOO_DEEP = "it nests shell commands too deeply to check.";
@@ -119,7 +123,9 @@ const MERGE_MUTATIONS = /\b(?:mergePullRequest|enablePullRequestAutoMerge)\b/;
 // Each gh call gets at most this long, and the hook stops querying once the budget is spent,
 // so it refuses before settings.json's 45-second timeout, which would let the command through.
 export const CALL_TIMEOUT_MS = 8000;
+export const BOARD_CALL_TIMEOUT_MS = 3000;
 export const BUDGET_MS = 35000;
+const MAIN_MERGE_LEASE = "main-merge";
 
 // zsh expands these glob characters in any word, the command name too.
 const GLOB = /[*?[]/;
@@ -805,10 +811,88 @@ function missingCi(query, dir, api, repo, owner, name, oid, base, rollup) {
 }
 
 /**
+ * Checks the target repo's work board for an active `main-merge` sentinel lease.
+ * Degrades safely (returns undefined) when `boardRunner` is unset, returns null (board missing or
+ * AGENT_BOARD_HOOKS=off), or fails/returns invalid JSON when listing repo leases. Once an active
+ * `main-merge` lease is found on `repoKey`, verifies via `board leases --mine --repo <repoKey>`
+ * whether the caller holds the senior lease (earliest `created_at`, tie-broken by lowest `id`) or
+ * shares its non-empty task; otherwise refuses the merge.
+ */
+export function checkMainMergeLease(boardRunner, dir, repoKey, pr, deadline) {
+  if (typeof boardRunner !== "function" || !repoKey) return undefined;
+  const left = deadline - Date.now();
+  if (left <= 0) return undefined;
+  let listResult;
+  try {
+    listResult = boardRunner(dir, ["leases", "--repo", repoKey, "--json"], Math.min(BOARD_CALL_TIMEOUT_MS, left));
+  } catch {
+    return undefined;
+  }
+  if (!listResult || listResult.code !== 0) return undefined;
+  let leases;
+  try {
+    leases = JSON.parse(listResult.stdout);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(leases)) return undefined;
+  const matchesRepo = (lease) =>
+    lease.repo === undefined || lease.repo === null || String(lease.repo).toLowerCase() === repoKey;
+  const active = leases.filter((lease) =>
+    lease !== null && typeof lease === "object" && lease.glob === MAIN_MERGE_LEASE && matchesRepo(lease));
+  if (active.length === 0) return undefined;
+
+  // Follow board lease seniority: earliest created_at wins, tie-broken by lowest integer id.
+  const [holder] = [...active].sort((a, b) => {
+    const ta = parseTime(a.created_at);
+    const tb = parseTime(b.created_at);
+    if (ta !== undefined && tb !== undefined && ta !== tb) return ta - tb;
+    if (Number.isInteger(a.id) && Number.isInteger(b.id) && a.id !== b.id) return a.id - b.id;
+    return 0;
+  });
+
+  let mine = [];
+  const mineLeft = deadline - Date.now();
+  if (mineLeft > 0) {
+    try {
+      const mineResult = boardRunner(dir, ["leases", "--mine", "--repo", repoKey, "--json"], Math.min(BOARD_CALL_TIMEOUT_MS, mineLeft));
+      if (mineResult && mineResult.code === 0) {
+        const parsed = JSON.parse(mineResult.stdout);
+        if (Array.isArray(parsed)) mine = parsed;
+      }
+    } catch {
+      // Active main-merge lease already confirmed; fail closed if ownership lookup fails.
+    }
+  }
+
+  const holderId = holder.id;
+  const holderAgent = typeof holder.agent === "string" && holder.agent !== "" ? holder.agent : undefined;
+  const holderTask = typeof holder.task === "string" && holder.task !== "" ? holder.task : undefined;
+  const isHolder = mine.some((lease) =>
+    lease !== null
+    && typeof lease === "object"
+    && matchesRepo(lease)
+    && (
+      (holderId !== undefined && lease.id === holderId)
+      || (holderAgent !== undefined && lease.agent === holderAgent)
+      || (holderTask !== undefined && lease.task === holderTask)
+    ));
+  if (isHolder) return undefined;
+
+  const leaseLabel = holderId !== undefined ? `lease #${holderId}` : "an active lease";
+  const taskPart = holderTask !== undefined ? ` for ${holderTask}` : "";
+  const agentPart = holderAgent !== undefined ? ` by ${holderAgent}` : "";
+  const expiresPart = typeof holder.expires_at === "string" && holder.expires_at !== "" ? ` (expires ${holder.expires_at})` : "";
+  return `cannot merge ${pr}: ${repoKey} has an active \`${MAIN_MERGE_LEASE}\` sentinel ${leaseLabel}${taskPart}${agentPart}${expiresPart}. `
+    + `Wait for the holder to finish and release \`${MAIN_MERGE_LEASE}\` (check with \`board leases --repo ${repoKey}\`), `
+    + "then update onto the new base branch if needed and rerun the merge.";
+}
+
+/**
  * Core GitHub verification shared by `gh pr merge` (Bash) and T3's `pull_request_merge` (MCP).
  * Returns why the merge must not run, or undefined.
  */
-function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead, formatShortPin, formatStalePin, formatMissingPin, formatBehind }, where, query) {
+function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead, formatShortPin, formatStalePin, formatMissingPin, formatBehind }, where, query, { boardRunner, deadline } = {}) {
   const view = query(where, ["pr", "view", ...(selector === undefined ? [] : [selector]),
     ...(repoFlag === undefined ? [] : ["--repo", repoFlag]), "--json", VIEW_FIELDS], "read the pull request");
   if (view.state !== "OPEN") return undefined; // gh refuses to merge a closed or merged pull request itself
@@ -826,6 +910,11 @@ function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead
     return formatStalePin(pr, head, view.url);
   }
   if (view.isDraft) return `${pr} is a draft. Mark it ready with \`gh pr ready\` only when the work is done and its checks pass.`;
+  if (boardRunner && url.host && owner && name) {
+    const repoKey = `${url.host}/${owner}/${name}`.toLowerCase();
+    const leaseViolation = checkMainMergeLease(boardRunner, where, repoKey, pr, deadline);
+    if (leaseViolation) return leaseViolation;
+  }
   let baseProtected;
   const baseRequiresChecks = () => (baseProtected ??= requiresChecks(query, where, api, repo, view.baseRefName));
   if (auto && !MERGEABLE_NOW.has(view.mergeStateStatus) && baseRequiresChecks()) return undefined;
@@ -922,7 +1011,7 @@ function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead
 }
 
 /** Why `gh pr merge` with `merge` run in `dir` must not run, or undefined. */
-function judgeMerge(merge, words, next, dir, query, { setsHost, setsRepo, setsGitDir, remote }) {
+function judgeMerge(merge, words, next, dir, query, { setsHost, setsRepo, setsGitDir, remote, boardRunner, deadline }) {
   if (merge.unresolved !== undefined) {
     return `the shell fills in \`${merge.unresolved}\`, so the guard cannot see which pull request it merges or how. Write the pull request, repository and options out literally. `
       + "The guard cannot see quotes, so for a body with `$`, backticks or braces, write it to a file and pass --body-file.";
@@ -968,6 +1057,7 @@ function judgeMerge(merge, words, next, dir, query, { setsHost, setsRepo, setsGi
     },
     where,
     query,
+    { boardRunner, deadline },
   );
 }
 
@@ -1374,12 +1464,14 @@ function ghCommand(words, dir, query, state, merges, context) {
  * timeoutMs)` runs gh in `dir` and returns { code, stdout, stderr }; it throws when gh cannot run
  * or times out. A script nested too deeply to check is refused.
  */
-export function findMergeViolation(command, cwd, run, { budgetMs = BUDGET_MS } = {}) {
-  const query = makeQuery(run, Date.now() + budgetMs);
+export function findMergeViolation(command, cwd, run, { budgetMs = BUDGET_MS, runBoard: boardRunner } = {}) {
+  const deadline = Date.now() + budgetMs;
+  const query = makeQuery(run, deadline);
+  const effectiveBoard = boardRunner !== undefined ? boardRunner : (run === runGh ? runBoard : undefined);
   // gh reads GH_REPO and GH_HOST from the environment; the guard does not track their values.
   // GIT_DIR and GIT_WORK_TREE change the repository and branch gh resolves a pull request from.
   const env = { source: command, setsHost: /\bGH_HOST\b/.test(command), setsRepo: /\bGH_REPO\b/.test(command),
-    setsGitDir: /\bGIT_(?:DIR|WORK_TREE)\b/.test(command) };
+    setsGitDir: /\bGIT_(?:DIR|WORK_TREE)\b/.test(command), boardRunner: effectiveBoard, deadline };
   const merges = [];
   const movers = [];
   const violation = visitCommands(command, cwd, (words, dir, { appended, xargsReplaceOnly, opaque, remote, topLevel, piped, background }) => {
@@ -1573,7 +1665,7 @@ function isMcpMergeOrProxyTool(toolName) {
  * undefined when it may. Reuses the exact same GitHub check, billing-skipped fallback,
  * missing-CI, draft, behind/dirty, and head-pin verification as `findMergeViolation`.
  */
-export function findMcpMergeViolation(toolInput, cwd, run, { budgetMs = BUDGET_MS } = {}) {
+export function findMcpMergeViolation(toolInput, cwd, run, { budgetMs = BUDGET_MS, runBoard: boardRunner } = {}) {
   const fail = (reason) => `pull_request_merge: ${reason}`;
   if (toolInput === null || typeof toolInput !== "object" || Array.isArray(toolInput)) {
     return fail("arguments are not an object, so the guard cannot check this merge.");
@@ -1618,7 +1710,9 @@ export function findMcpMergeViolation(toolInput, cwd, run, { budgetMs = BUDGET_M
     }
   }
   const where = typeof cwd === "string" && cwd ? cwd : process.cwd();
-  const query = makeQuery(run, Date.now() + budgetMs);
+  const deadline = Date.now() + budgetMs;
+  const query = makeQuery(run, deadline);
+  const effectiveBoard = boardRunner !== undefined ? boardRunner : (run === runGh ? runBoard : undefined);
   try {
     const reason = judgePullRequest(
       {
@@ -1645,12 +1739,29 @@ export function findMcpMergeViolation(toolInput, cwd, run, { budgetMs = BUDGET_M
       },
       where,
       query,
+      { boardRunner: effectiveBoard, deadline },
     );
     return reason && fail(reason);
   } catch (error) {
     if (error instanceof Refusal) return fail(`${error.message} The guard refuses a merge it cannot check; try again, and if gh keeps failing, report it.`);
     throw error;
   }
+}
+
+export function runBoard(dir, args, timeout = BOARD_CALL_TIMEOUT_MS, { boardBin, env = process.env } = {}) {
+  if (env.AGENT_BOARD_HOOKS === "off") return null;
+  const bin = boardBin ?? env.BOARD_BIN ?? join(homedir(), ".cargo/bin/board");
+  if (!bin || !existsSync(bin)) return null;
+  const result = spawnSync(bin, args, {
+    cwd: typeof dir === "string" && dir && existsSync(dir) ? dir : undefined,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout,
+    env: { ...env, NO_COLOR: "1" },
+  });
+  if (result.error) throw result.error;
+  if (result.signal) throw new Error(`board was stopped by ${result.signal}, after the ${timeout} ms limit`);
+  return { code: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
 export function runGh(dir, args, timeout) {
