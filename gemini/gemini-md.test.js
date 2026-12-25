@@ -242,7 +242,19 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(storageDoc).not.toContain("Pro→Air `read-only`");
     expect(storageDoc).toContain("`git -C ~/.config log -1`");
     expect(allGeminiInstructions).not.toContain("`vps-247`");
-    expect(allGeminiInstructions).not.toMatch(/`ssh [\w.-]+[\s`]/);
+    // Allow generic `-o Key=Value` or `<placeholder>` ssh examples while rejecting any literal host or user flag.
+    for (const [, args] of allGeminiInstructions.matchAll(/`ssh\s+([^`]+)`/g)) {
+      const tokens = args.trim().split(/\s+/);
+      let i = 0;
+      while (i < tokens.length && tokens[i] === "-o") {
+        expect(tokens[i + 1], `\`ssh ${args}\` missing -o Key=Value`).toMatch(/^[A-Za-z]+=[A-Za-z0-9]+$/);
+        i += 2;
+      }
+      const host = tokens[i];
+      if (host !== undefined) {
+        expect(host, `\`ssh ${args}\` must use a <placeholder>, not a literal host`).toMatch(/^<[^>]+>$/);
+      }
+    }
   });
 
   test("defaults to egress-free storage routing, packed .tar.zst archives, sai COS offload, and local-replica restic checks", () => {
@@ -468,5 +480,22 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
     expect(delegationDoc).toContain("Run `gh pr ready` in its own shell call before `gh pr merge`");
     expect(delegationDoc).toContain("ready_for_review");
+  });
+
+  test("instructs checking both ~/.ssh/config and ~/.ssh/config.d/ and probing with ssh -o BatchMode=yes before giving up on a peer Mac (dotfiles-265)", () => {
+    const storageDoc = docs["gemini/docs/storage-remote-desktop.md"];
+    expect(geminiMd).toContain("`~/.ssh/config`");
+    expect(geminiMd).toContain("`~/.ssh/config.d/`");
+    expect(geminiMd).toContain("`ssh -o BatchMode=yes`");
+    expect(storageDoc).toContain("`~/.ssh/config` or `~/.ssh/config.d/`");
+    expect(storageDoc).toContain("check both `~/.ssh/config` and `~/.ssh/config.d/`");
+    expect(storageDoc).toContain("`ssh -o BatchMode=yes <alias> true`");
+    expect(storageDoc).toContain("only for jobs outside the user's home");
+    // Every ~/.ssh/config.d/ mention in storage-remote-desktop.md should be paired with ~/.ssh/config
+    for (const line of storageDoc.split("\n")) {
+      if (line.includes("~/.ssh/config.d/")) {
+        expect(line, "pair ~/.ssh/config.d/ with ~/.ssh/config").toContain("~/.ssh/config`");
+      }
+    }
   });
 });

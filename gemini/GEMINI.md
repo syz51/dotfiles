@@ -55,9 +55,9 @@
 
 ## Storage, Remote Hosts, Vault & Desktop
 
-- Egress-free `storagectl`: `cloud:` (COS Tokyo) bills Mac public egress (¥0.46-0.75/GB); Tailscale (`pro:`, `sai:`, `svps:`) is ¥0/GB; `sai` uses free internal COS (`169.254.0.47`). Put Mac transfers/datasets/scratch/tmp on `pro:` (large) or `sai:` (12 GiB, always-on); never `tmp/` in versioned `cloud:` (30d noncurrent). Keep `air:` active-only.
-- `cloud:archive/<repo>/` (write-once): pack multi-file as `.tar.zst` + manifest; verify locally or offload COS reads/repacks via `storagectl run --on sai` (never pull GBs to Mac). Restic: `restic check --read-data` on Pro's replica (`~/Library/Application Support/Sai Storage/replicas/...`, ¥0/GB); metadata-only `restic check` on COS.
-- Ref: `~/.config/gemini/docs/storage-remote-desktop.md` (`~/.config/local/fleet-and-storage.md` if present) for `storagectl`, Pro/Air T3, SSH/Vault (`~/.ssh/config.d/`), `desktop` MCP.
+- Egress-free `storagectl`: `cloud:` (COS Tokyo) bills Mac egress (¥0.46-0.75/GB); Tailscale (`pro:`, `sai:`, `svps:`) is ¥0/GB; `sai` uses free internal COS (`169.254.0.47`). Cross-Mac/datasets/tmp: `pro:` (large) or `sai:` (12 GiB, always-on); never `tmp/` in versioned `cloud:` (30d noncurrent); `air:` active-only.
+- `cloud:archive/<repo>/` (write-once): pack multi-file as `.tar.zst` + manifest; verify locally or via `storagectl run --on sai` (no GB pulls to Mac). Restic: `restic check --read-data` on Pro's replica (`~/Library/Application Support/Sai Storage/replicas/...`, ¥0/GB); metadata-only `restic check` on COS.
+- Ref: `~/.config/gemini/docs/storage-remote-desktop.md` (`~/.config/local/fleet-and-storage.md` if present) for `storagectl`, Pro/Air T3, `desktop` MCP, SSH/Vault (check `~/.ssh/config` & `~/.ssh/config.d/`, probe `ssh -o BatchMode=yes`).
 
 ## Feedback
 
