@@ -806,8 +806,9 @@ function quote(words) {
 
 export function changeDirectory(dir, path) {
   if (path === undefined || path === "~") return homedir();
-  if (path === "-" || /[$`*?[]/.test(path)) return undefined; // the previous directory, variables, and globs are unknown here
+  if (path === "-" || expands(path) || /[*?[]/.test(path)) return undefined; // the previous directory, expansions, and globs are unknown here
   if (path.startsWith("~/")) return resolve(homedir(), path.slice(2));
+  if (path.startsWith("~")) return undefined; // ~-, ~user, ~+N, ~-N depend on shell state or other users
   if (path.startsWith("/")) return resolve(path);
   return dir === undefined ? undefined : resolve(dir, path);
 }
@@ -941,11 +942,19 @@ function splitString(value) {
   return words;
 }
 
-/** Known candidate directories for a state: `dirs` when uncertain, `[dir]` when known, `[]` when unknown. */
-const candidatesOf = (dir, dirs) => (dirs !== undefined ? dirs : dir !== undefined ? [dir] : []);
+/** Candidate directories for a state: `dirs` when uncertain, else `[dir]` (which may be `[undefined]` when unknown). */
+const candidatesOf = (dir, dirs) => (dirs !== undefined ? dirs : [dir]);
 
-/** Deduplicated known directories from `lists`. */
-const mergeCandidates = (...lists) => [...new Set(lists.flat().filter((path) => path !== undefined))];
+/** Deduplicated candidate directories from `lists` (preserving `undefined` to represent an unknown branch). */
+const mergeCandidates = (...lists) => [...new Set(lists.flat())];
+
+/** Collapses a candidate list into `{ dir, dirs }`: one entry stays `{ dir, dirs: undefined }`. */
+function simplifyCandidates(list) {
+  const unique = mergeCandidates(list);
+  if (unique.length === 0) return { dir: undefined, dirs: undefined };
+  if (unique.length === 1) return { dir: unique[0], dirs: undefined };
+  return { dir: undefined, dirs: unique };
+}
 
 /** Moves `(dir, dirs)` by `path`, keeping candidate dirs when uncertain, or clears both on a remote host. */
 function moveDir(dir, dirs, path, remote) {
@@ -954,8 +963,31 @@ function moveDir(dir, dirs, path, remote) {
   if (path === undefined || path === "~" || path.startsWith("~/") || path.startsWith("/")) {
     return { dir: changeDirectory(undefined, path), dirs: undefined };
   }
-  if (path === "-" || /[$`*?[]/.test(path)) return { dir: undefined, dirs: undefined };
-  return { dir: undefined, dirs: mergeCandidates(dirs.map((base) => changeDirectory(base, path))) };
+  if (path === "-" || path.startsWith("~") || expands(path) || /[*?[]/.test(path)) return { dir: undefined, dirs: undefined };
+  return simplifyCandidates(dirs.map((base) => changeDirectory(base, path)));
+}
+
+/**
+ * Parses known no-argument flags and positional operands for `cd`, `pushd`, or `popd`.
+ * Returns `{ unknown: true, args: [] }` when an unsupported option (such as `-n`) appears.
+ */
+function parseDirCommand(name, words) {
+  const knownFlags = name === "cd" ? /^-[LPe@qs]+$/ : name === "pushd" ? /^-[LPqs]+$/ : /^-q$/;
+  const args = [];
+  let afterDash = false;
+  for (let i = 1; i < words.length; i += 1) {
+    const word = words[i];
+    if (!afterDash && word === "--") {
+      afterDash = true;
+      continue;
+    }
+    if (!afterDash && word.startsWith("-") && word !== "-" && !/^-\d+$/.test(word)) {
+      if (knownFlags.test(word)) continue;
+      return { unknown: true, args: [] };
+    }
+    args.push({ word, afterDash });
+  }
+  return { unknown: false, args };
 }
 
 /** The file or substitution operand of `source` or `.`, or undefined for any other command. */
@@ -1410,6 +1442,8 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   if (depth > MAX_DEPTH) return tooDeep;
   state.cdCount ??= 0;
   state.cdTargets ??= [];
+  state.stackChanged ??= 0;
+  state.dirStack ??= [];
   // Whether this script runs on another host, over ssh.
   const here = state.remote === true;
   // Whether xargs adds words to the command that runs this script, such as `xargs ssh host
@@ -1422,21 +1456,32 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   const inRepeating = state.repeating === true;
   const { commands } = parseScript(source);
   const cmdMeta = analyzeCommands(commands, state.piped, state.background);
+  const cloneEntry = (entry) => ({ dir: entry.dir, dirs: entry.dirs ? [...entry.dirs] : undefined });
   const snapshot = () => ({
     dir: state.dir,
     dirs: state.dirs ? [...state.dirs] : undefined,
+    prevDir: state.prevDir,
+    prevDirs: state.prevDirs ? [...state.prevDirs] : undefined,
+    dirStack: state.dirStack.map(cloneEntry),
     cdCount: state.cdCount,
     cdLen: state.cdTargets.length,
+    stackChanged: state.stackChanged,
   });
   const restore = (snap) => {
     state.dir = snap.dir;
     state.dirs = snap.dirs ? [...snap.dirs] : undefined;
+    state.prevDir = snap.prevDir;
+    state.prevDirs = snap.prevDirs ? [...snap.prevDirs] : undefined;
+    state.dirStack = snap.dirStack.map(cloneEntry);
     state.cdCount = snap.cdCount;
     state.cdTargets.length = snap.cdLen;
+    state.stackChanged = snap.stackChanged;
   };
   const markUncertain = (beforeSnap, targets) => {
-    state.dir = undefined;
-    state.dirs = mergeCandidates(candidatesOf(beforeSnap.dir, beforeSnap.dirs), targets);
+    ({ dir: state.dir, dirs: state.dirs } = simplifyCandidates([
+      ...candidatesOf(beforeSnap.dir, beforeSnap.dirs),
+      ...targets,
+    ]));
   };
   // Text printed inside each open `{ …; }` group or `( … )` subshell, so a group piped into a
   // shell feeds it everything its commands print.
@@ -1479,6 +1524,12 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       const entry = compounds.pop();
       if (!here && ["|", "|&", "&"].includes(command.next) && state.cdCount > entry.before.cdCount) {
         markUncertain(entry.before, [...state.cdTargets.slice(entry.before.cdLen), ...candidatesOf(state.dir, state.dirs)]);
+        state.prevDir = undefined;
+        state.prevDirs = undefined;
+        if (state.stackChanged > entry.before.stackChanged || entry.before.dirStack.length > 0 || state.dirStack.length > 0) {
+          state.dirStack = [];
+          state.stackChanged += 1;
+        }
       }
     }
     const run = program(command.argv, state.dir, here, state.dirs);
@@ -1516,20 +1567,20 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       // run on the remote host; its local options' commands run here. The words xargs adds to
       // ssh or watch join the script they run.
       const scripts = [
-        ...substitutions.map((script) => ({ script, dir: before, dirs: beforeDirs, remote: here })),
-        ...processSubs.map((script) => ({ script, dir: before, dirs: beforeDirs, remote: here, piped: true, background: true })),
+        ...substitutions.map((script) => ({ script, dir: before, dirs: beforeDirs, remote: here, inheritShellState: true })),
+        ...processSubs.map((script) => ({ script, dir: before, dirs: beforeDirs, remote: here, piped: true, background: true, inheritShellState: true })),
         ...nested.map((script) => ({ script, dir, dirs, remote: here || Boolean(remote), appended, inXargs: appended, repeating: repeating === true })),
         ...(local ?? []).map((entry) => ({ ...entry, remote: here, inXargs: appended, repeating: repeating === true })),
       ];
       if (SHELLS.has(name)) scripts.push(...shellScripts(words).map((script) => ({ script, dir, dirs, remote: here, inXargs: appended, repeating: repeating === true })));
       if (name === "eval") {
         const evalWords = words[1] === "--" || words[1] === "-" ? words.slice(2) : words.slice(1);
-        scripts.push({ script: evalWords.join(" "), dir, dirs, remote: here, sameShell: lastInShell, inXargs: appended, repeating: repeating === true });
+        scripts.push({ script: evalWords.join(" "), dir, dirs, remote: here, sameShell: lastInShell, inheritShellState: true, inXargs: appended, repeating: repeating === true });
       }
       const sourced = sourceTarget(words);
       if (sourced !== undefined) {
         const inline = processSubScript(sourced);
-        if (inline !== undefined) scripts.push({ script: inline, dir, dirs, remote: here, sameShell: lastInShell, inXargs: appended, repeating: repeating === true });
+        if (inline !== undefined) scripts.push({ script: inline, dir, dirs, remote: here, sameShell: lastInShell, inheritShellState: true, inXargs: appended, repeating: repeating === true });
       }
       if (name === "find") scripts.push(...findScripts(words, dir, dirs).map((entry) => ({ ...entry, remote: here, inXargs: appended, repeating: true })));
       if (reader !== -1) {
@@ -1541,15 +1592,19 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           dirs: targetRun.dirs,
           remote: here || Boolean(targetRun.remote),
           sameShell: readerInShell,
+          inheritShellState: sourceTarget(targetRun.words) !== undefined,
           inXargs: targetRun.appended === true,
           repeating: targetRun.repeating === true,
         })));
       }
-      for (const { script, dir: where, dirs: whereDirs, remote: onRemote, appended: adds, inXargs: scriptInXargs, sameShell, piped: scriptPiped, background: scriptBg, repeating: scriptRepeating } of scripts) {
+      for (const { script, dir: where, dirs: whereDirs, remote: onRemote, appended: adds, inXargs: scriptInXargs, sameShell, inheritShellState, piped: scriptPiped, background: scriptBg, repeating: scriptRepeating } of scripts) {
         if (script === undefined) continue;
         const child = {
           dir: where,
           dirs: whereDirs ? [...whereDirs] : undefined,
+          prevDir: inheritShellState && !onRemote ? state.prevDir : undefined,
+          prevDirs: inheritShellState && !onRemote && state.prevDirs ? [...state.prevDirs] : undefined,
+          dirStack: inheritShellState && !onRemote ? state.dirStack.map(cloneEntry) : [],
           remote: onRemote,
           appended: added || adds === true,
           inXargs: inXargs || scriptInXargs === true,
@@ -1558,6 +1613,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           repeating: inRepeating || scriptRepeating === true,
           cdCount: 0,
           cdTargets: [],
+          stackChanged: 0,
         };
         const violation = inspect(script, child, visit, depth + 1, tooDeep, onAssignments);
         if (violation) return violation;
@@ -1566,6 +1622,12 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           state.cdCount += child.cdCount;
           state.cdTargets.push(...child.cdTargets);
           markUncertain(prev, [...child.cdTargets, ...candidatesOf(child.dir, child.dirs)]);
+          state.prevDir = undefined;
+          state.prevDirs = undefined;
+          if (child.stackChanged > 0 || state.dirStack.length > 0) {
+            state.dirStack = [];
+            state.stackChanged += 1;
+          }
         }
       }
       // Words xargs adds that make a command the guard cannot see: ssh and watch parse them
@@ -1591,16 +1653,105 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         if (here) {
           state.dir = undefined;
           state.dirs = undefined;
+          state.prevDir = undefined;
+          state.prevDirs = undefined;
+          state.dirStack = [];
         } else {
+          const currentEntry = { dir: before, dirs: beforeDirs };
+          const prevEntry = { dir: state.prevDir, dirs: state.prevDirs ? [...state.prevDirs] : undefined };
+          const parsed = parseDirCommand(name, words);
           state.cdCount += 1;
-          if (name === "popd") {
-            state.dir = undefined;
-            state.dirs = undefined;
+          if (name === "cd") {
+            // Under zsh AUTO_PUSHD, `cd` pushes onto the stack while bash/default zsh replaces top;
+            // clear any existing stack so a later `popd` fails closed instead of guessing wrong.
+            if (state.dirStack.length > 0) {
+              state.dirStack = [];
+              state.stackChanged += 1;
+            }
+            if (parsed.unknown || parsed.args.length > 1) {
+              state.dir = undefined;
+              state.dirs = undefined;
+            } else if (parsed.args.length === 0) {
+              ({ dir: state.dir, dirs: state.dirs } = moveDir(before, beforeDirs, undefined, false));
+            } else {
+              const { word, afterDash } = parsed.args[0];
+              if (!afterDash && (word === "-" || word === "~-")) {
+                state.dir = prevEntry.dir;
+                state.dirs = prevEntry.dirs;
+              } else if (!afterDash && /^[+-]\d+$/.test(word)) {
+                state.dir = undefined;
+                state.dirs = undefined;
+              } else {
+                ({ dir: state.dir, dirs: state.dirs } = moveDir(before, beforeDirs, word, false));
+              }
+            }
+          } else if (name === "pushd") {
+            state.stackChanged += 1;
+            if (parsed.unknown || parsed.args.length > 1) {
+              state.dirStack = [];
+              state.dir = undefined;
+              state.dirs = undefined;
+            } else if (parsed.args.length === 0) {
+              if (state.dirStack.length > 0) {
+                const top = state.dirStack.pop();
+                state.dirStack.push(currentEntry);
+                state.dir = top.dir;
+                state.dirs = top.dirs;
+              } else {
+                state.dir = undefined;
+                state.dirs = undefined;
+              }
+            } else {
+              const { word, afterDash } = parsed.args[0];
+              if (!afterDash && /^[+-]\d+$/.test(word)) {
+                state.dirStack = [];
+                state.dir = undefined;
+                state.dirs = undefined;
+              } else if (!afterDash && (word === "-" || word === "~-")) {
+                state.dir = prevEntry.dir;
+                state.dirs = prevEntry.dirs;
+                const hasUnknown = state.dir === undefined && (state.dirs === undefined || state.dirs.includes(undefined));
+                const pushed = hasUnknown
+                  ? simplifyCandidates([...candidatesOf(currentEntry.dir, currentEntry.dirs), undefined])
+                  : currentEntry;
+                state.dirStack.push(pushed);
+              } else {
+                ({ dir: state.dir, dirs: state.dirs } = moveDir(before, beforeDirs, word, false));
+                const hasUnknown = state.dir === undefined && (state.dirs === undefined || state.dirs.includes(undefined));
+                const pushed = hasUnknown
+                  ? simplifyCandidates([...candidatesOf(currentEntry.dir, currentEntry.dirs), undefined])
+                  : currentEntry;
+                state.dirStack.push(pushed);
+              }
+            }
           } else {
-            const arg = words.slice(1).find((word) => !/^-[LPe@]+$/.test(word));
-            ({ dir: state.dir, dirs: state.dirs } = moveDir(before, beforeDirs, arg, false));
-            state.cdTargets.push(...candidatesOf(state.dir, state.dirs));
+            state.stackChanged += 1;
+            if (parsed.unknown || parsed.args.length > 0) {
+              state.dirStack = [];
+              state.dir = undefined;
+              state.dirs = undefined;
+            } else if (state.dirStack.length > 0) {
+              const top = state.dirStack.pop();
+              state.dir = top.dir;
+              state.dirs = top.dirs;
+            } else {
+              state.dir = undefined;
+              state.dirs = undefined;
+            }
           }
+          // When any target directory branch is unknown, the cd/pushd/popd may also fail at runtime
+          // and leave OLDPWD unchanged, so keep both current and prior OLDPWD as candidates.
+          const hasUnknown = state.dir === undefined && (state.dirs === undefined || state.dirs.includes(undefined));
+          if (hasUnknown) {
+            ({ dir: state.prevDir, dirs: state.prevDirs } = simplifyCandidates([
+              ...candidatesOf(currentEntry.dir, currentEntry.dirs),
+              ...candidatesOf(prevEntry.dir, prevEntry.dirs),
+            ]));
+          } else {
+            state.prevDir = currentEntry.dir;
+            state.prevDirs = currentEntry.dirs;
+          }
+          state.cdTargets.push(...candidatesOf(state.dir, state.dirs));
         }
       } else if (words.length > 0) {
         const violation = visit(words, dir, { appended: added || appended, xargsReplaceOnly: !added && !inXargs && xargsReplaceOnly === true, opaque: false, remote: here, topLevel, piped, background: inBackground, repeating: isRepeating, assignments, ...(dirs !== undefined && { dirs }) });
@@ -1619,9 +1770,10 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
 /**
  * Calls `visit(words, dir, { appended, xargsReplaceOnly, opaque, remote, topLevel, piped, background, repeating, assignments, dirs })` for every command `source` would run,
  * after wrappers, through shells, substitutions, `eval`, `source`, `find -exec` and `ssh`; `dir` is its
- * directory when known, and always undefined for a command on another host or when a `cd` inside `eval`,
- * `source` or a non-last piped compound command leaves the directory uncertain (in which case `dirs` lists
- * the known candidate directories), `appended` says that xargs adds arguments the guard cannot see,
+ * directory when known (tracking `cd`, `cd -`, `pushd`, and `popd`), and always undefined for a command
+ * on another host or when a `cd` inside `eval`, `source` or a non-last piped compound command leaves the
+ * directory uncertain (in which case `dirs` lists the candidate directories, including `undefined` if an
+ * unknown target was reachable), `appended` says that xargs adds arguments the guard cannot see,
  * `xargsReplaceOnly` says that the only xargs wrapping this command uses replace-only single-word
  * substitution (`-I`, standalone `-i`, or `--replace[=<str>]` with a literal non-empty non-expanding
  * replace string, no `-J`/`-n`/`-L`/`--max-args`/`--max-lines` or unknown/expanding options, and not

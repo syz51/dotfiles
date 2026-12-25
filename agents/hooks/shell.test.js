@@ -449,7 +449,7 @@ test("a cd in eval, source or a non-last piped compound command marks the direct
   expect(lastMake("eval -- cd /other; make")).toEqual({ dir: undefined, dirs: ["/repo", "/other"] });
   expect(lastMake("eval - cd /other; make")).toEqual({ dir: undefined, dirs: ["/repo", "/other"] });
   expect(lastMake("eval \"eval 'cd /other'\"; make")).toEqual({ dir: undefined, dirs: ["/repo", "/other"] });
-  expect(lastMake("eval 'cd $X'; make")).toEqual({ dir: undefined, dirs: ["/repo"] });
+  expect(lastMake("eval 'cd $X'; make")).toStrictEqual({ dir: undefined, dirs: ["/repo", undefined] });
   expect(lastMake("eval 'echo hi'; make")).toEqual({ dir: "/repo", dirs: undefined });
   expect(lastMake("eval '(cd /other)'; make")).toEqual({ dir: "/repo", dirs: undefined });
   expect(lastMake("eval 'cd /other' | cat; make")).toEqual({ dir: "/repo", dirs: undefined });
@@ -922,4 +922,64 @@ test("visit distinguishes single replace-only xargs from appending, splicing, ne
 
   // Non-xargs commands have appended=false and xargsReplaceOnly=false
   expect(ghEntry("gh api repos/o/r/issues")).toMatchObject({ appended: false, xargsReplaceOnly: false, opaque: false });
+});
+
+test("pushd/popd stack and cd - track directory transitions and leave untracked targets unknown (dotfiles-292)", () => {
+  const lastMake = (source, cwd = "/repo") => {
+    let found;
+    visitCommands(source, cwd, (words, dir, { dirs }) => {
+      if (words[0] === "make") found = { dir, dirs };
+    });
+    return found;
+  };
+  // pushd/popd stack: single, nested, no-arg swap, pushd -, quiet flags
+  expect(commands("pushd /tmp; popd; make")).toEqual([["make", "/repo"]]);
+  expect(commands("cd /a; pushd /b; pushd /c; popd; make; popd; ls")).toEqual([["make", "/b"], ["ls", "/a"]]);
+  expect(commands("pushd /tmp; pushd; make; popd; ls")).toEqual([["make", "/repo"], ["ls", "/tmp"]]);
+  expect(commands("cd /a; cd /b; pushd -; make; popd; ls")).toEqual([["make", "/a"], ["ls", "/b"]]);
+  expect(commands("pushd -q /tmp; popd -q; make")).toEqual([["make", "/repo"]]);
+  expect(commands("ls | pushd /tmp; true | popd; make")).toEqual([["ls", "/repo"], ["true", "/tmp"], ["make", "/repo"]]);
+  // popping past what was pushed in this script leaves the directory unknown
+  expect(commands("pushd /tmp; popd; popd; make")).toEqual([["make", undefined]]);
+  expect(commands("pushd; make")).toEqual([["make", undefined]]);
+  // cd - and cd ~- swap with tracked OLDPWD, and fail unknown when no prior cd ran
+  expect(commands("cd /tmp; cd -; make; cd -; ls")).toEqual([["make", "/repo"], ["ls", "/tmp"]]);
+  expect(commands("cd /tmp; cd ~-; make")).toEqual([["make", "/repo"]]);
+  expect(commands("cd -L /tmp; cd -P -; make")).toEqual([["make", "/repo"]]);
+  expect(commands("cd -- /tmp; make")).toEqual([["make", "/tmp"]]);
+  expect(commands("cd -; make")).toEqual([["make", undefined]]);
+  expect(commands("cd ~-; make")).toEqual([["make", undefined]]);
+  expect(commands("cd -- -; make")).toEqual([["make", undefined]]);
+  // pushd and popd update OLDPWD just like zsh/bash
+  expect(commands("pushd /tmp; popd; cd -; make; cd -; ls")).toEqual([["make", "/tmp"], ["ls", "/repo"]]);
+  // subshells and piped brace groups isolate dirStack and OLDPWD
+  expect(commands("(pushd /tmp); popd; make")).toEqual([["make", undefined]]);
+  expect(commands("pushd /tmp; (cd /other; cd -); popd; make")).toEqual([["make", "/repo"]]);
+  expect(commands("{ pushd /tmp; } | cat; popd; make")).toEqual([["cat", "/repo"], ["make", undefined]]);
+  expect(commands("pushd /tmp; { popd; } | cat; popd; make")).toEqual([["cat", "/tmp"], ["make", "/repo"]]);
+  // cd while dirStack is non-empty invalidates the stack (bash vs zsh AUTO_PUSHD diverge)
+  expect(commands("pushd /tmp; cd /other; popd; make")).toEqual([["make", undefined]]);
+  // unknown-target cd/pushd preserves both prior and current OLDPWD/stack possibilities
+  expect(lastMake("cd /other; cd $X; cd -; make")).toStrictEqual({ dir: undefined, dirs: ["/other", "/repo"] });
+  expect(lastMake("cd $X; cd -; make")).toStrictEqual({ dir: undefined, dirs: ["/repo", undefined] });
+  expect(lastMake("pushd $X; popd; make")).toStrictEqual({ dir: undefined, dirs: ["/repo", undefined] });
+  // unsupported flags, numeric stack indices, 2-arg cd, tilde-user, and brace expansions stay unknown
+  for (const source of [
+    "cd +1; make", "cd -1; make", "cd a b; make", "cd -z /tmp; make",
+    "cd ~other/repo; make", "cd {/a,/b}; make", "pushd +1; make",
+    "pushd -n /tmp; popd; make", "popd +1; make", "popd -n; make",
+  ]) {
+    expect(commands(source), source).toEqual([["make", undefined]]);
+  }
+  // eval/source and command substitutions inherit prevDir/dirStack; child shells do not
+  expect(lastMake("cd /other; eval 'cd -'; make")).toStrictEqual({ dir: undefined, dirs: ["/other", "/repo"] });
+  expect(lastMake("pushd /other; eval 'popd'; make")).toStrictEqual({ dir: undefined, dirs: ["/other", "/repo"] });
+  expect(commands("pushd /other; echo \"$(popd; make)\"")[0]).toEqual(["make", "/repo"]);
+  expect(commands("pushd /other; sh -c 'popd; make'")[0]).toEqual(["make", undefined]);
+  // remote pushd/popd/cd - stay unknown and remote
+  const remoteVisits = [];
+  visitCommands("ssh host 'cd /a; pushd /b; popd; cd -; make'", "/repo", (words, dir, { remote }) => {
+    remoteVisits.push([words.join(" "), dir, remote]);
+  });
+  expect(remoteVisits).toEqual([["make", undefined, true]]);
 });
