@@ -49,11 +49,14 @@ through `install-daily` / `com.syz51.disk-space-daily`): it finishes trash, swee
 idle Claude Code session scratch (>=24 hours) and idle Cargo `target/` folders in
 agent worktrees (>=24 hours), removes clean merged T3 worktrees (>=48 hours idle,
 no open files, no active or recent T3 thread, tip reachable from a remote base
-ref), drops older duplicate Playwright browser revisions (>=24 hours idle), and
-runs safe tool cache cleanups (`uv cache prune`, `brew cleanup --prune=14 -s`,
-and `bun pm cache rm` when the Bun install cache exceeds its cap and no install
-is running). A non-blocking `sweep.lock` (recording the holder PID and recovering
-stale locks left by dead PIDs) keeps overlapping runs from colliding.
+ref), safely prunes merged local branches across managed repositories (`git branch -d`
+only, skipping current/worktree branches, default branches, and branches committed
+or updated within 24 hours), drops older duplicate Playwright browser revisions
+(>=24 hours idle), and runs safe tool cache cleanups (`uv cache prune`,
+`brew cleanup --prune=14 -s`, and `bun pm cache rm` when the Bun install cache
+exceeds its cap and no install is running). A non-blocking `sweep.lock` (recording
+the holder PID and recovering stale locks left by dead PIDs) keeps overlapping
+runs from colliding.
 """
 
 from __future__ import annotations
@@ -73,6 +76,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -102,6 +106,13 @@ DEFAULT_PLAYWRIGHT_CACHE = HOME / "Library" / "Caches" / "ms-playwright"
 DEFAULT_BREW_PRUNE_DAYS = 14
 DEFAULT_WORKTREE_IDLE_HOURS = 48.0
 DEFAULT_DAILY_TARGET_IDLE_HOURS = 24.0
+DEFAULT_CONFIG_REPO = HOME / ".config"
+DEFAULT_REPOS_FILE = HOME / ".local" / "state" / "config-sync" / "repos.txt"
+DEFAULT_BOARD_CONFIG = HOME / ".local" / "share" / "agent-board" / "config.toml"
+DEFAULT_BRANCH_MIN_AGE_HOURS = 24.0
+PROTECTED_BRANCHES = frozenset(("main", "master", "fork"))
+REFLOG_TIMESTAMP = re.compile(r">\s+(\d+)\s+[+-]\d{4}(?:\t|$)")
+REFLOG_GD_TIMESTAMP = re.compile(r"@\{(\d+)\}$")
 DEFAULT_OSASCRIPT = "/usr/bin/osascript"
 LAUNCH_AGENTS = HOME / "Library" / "LaunchAgents"
 COMMAND_TIMEOUT_SECONDS = 90
@@ -204,6 +215,12 @@ class Config:
     brew_prune_days: int = DEFAULT_BREW_PRUNE_DAYS
     worktree_idle_hours: float = DEFAULT_WORKTREE_IDLE_HOURS
     daily_target_idle_hours: float = DEFAULT_DAILY_TARGET_IDLE_HOURS
+    prune_branches: bool = False
+    config_repo: Optional[Path] = None
+    repos_file: Optional[Path] = None
+    board_config: Optional[Path] = None
+    branch_repos: tuple = ()
+    branch_min_age_hours: float = DEFAULT_BRANCH_MIN_AGE_HOURS
     search_path: str = DAILY_SEARCH_PATH
 
 
@@ -1236,6 +1253,355 @@ def sweep_merged_worktrees(
     return swept
 
 
+def _read_repos_file(path: Path) -> tuple[list[Path], Optional[str]]:
+    """Read newline-delimited repo paths (ignoring blanks and `#` comments)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return [], None
+    except (OSError, UnicodeDecodeError) as error:
+        return [], f"could not read {path}: {error}"
+    repos = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        repos.append(Path(line).expanduser())
+    return repos, None
+
+
+def _read_board_config_repos(path: Path) -> tuple[list[Path], Optional[str]]:
+    """Read repo checkout paths from agent-board's config.toml `[projects]` and `[board_projects]`."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return [], None
+    except OSError as error:
+        return [], f"could not read {path}: {error}"
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return [], f"could not parse {path}: {error}"
+    repos = []
+    for section in ("projects", "board_projects"):
+        table = data.get(section)
+        if not isinstance(table, dict):
+            continue
+        for value in table.values():
+            if isinstance(value, str) and value.strip():
+                repos.append(Path(value.strip()).expanduser())
+    return repos, None
+
+
+def discover_managed_repos(config: Config, run: Runner) -> tuple[list[tuple[Path, Path]], list[str]]:
+    """Collect deduplicated `(repo_path, git_common_dir)` pairs across configured managed repos."""
+    candidates: list[Path] = []
+    errors: list[str] = []
+    if config.config_repo is not None:
+        candidates.append(config.config_repo.expanduser())
+    if config.repos_file is not None:
+        listed, err = _read_repos_file(config.repos_file.expanduser())
+        candidates.extend(listed)
+        if err:
+            errors.append(err)
+    if config.board_config is not None:
+        listed, err = _read_board_config_repos(config.board_config.expanduser())
+        candidates.extend(listed)
+        if err:
+            errors.append(err)
+    for extra in config.branch_repos:
+        candidates.append(Path(extra).expanduser())
+
+    discovered: list[tuple[Path, Path]] = []
+    seen_common: set[str] = set()
+    seen_paths: set[str] = set()
+    for path in candidates:
+        if not path.is_dir():
+            continue
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            continue
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+        found = run(["git", "-C", resolved, "rev-parse", "--path-format=absolute", "--git-common-dir"], None)
+        if found.returncode != 0:
+            continue
+        common_text = found.stdout.strip()
+        if not common_text:
+            continue
+        try:
+            common_path = Path(common_text).resolve()
+        except OSError:
+            continue
+        common_key = str(common_path)
+        if common_key in seen_common:
+            continue
+        seen_common.add(common_key)
+        discovered.append((Path(resolved), common_path))
+    return discovered, errors
+
+
+def resolve_origin_default_ref(repo: Path, run: Runner) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Resolve `origin/<default>` locally without network calls.
+
+    Returns `(default_ref, default_branch, skip_reason)`.
+    """
+    prefix = "refs/remotes/origin/"
+
+    def verify(ref: str) -> bool:
+        return run(["git", "-C", str(repo), "rev-parse", "--quiet", "--verify", f"{ref}^{{commit}}"], None).returncode == 0
+
+    symref = run(["git", "-C", str(repo), "symbolic-ref", "--quiet", f"{prefix}HEAD"], None)
+    if symref.returncode == 0:
+        ref = symref.stdout.strip()
+        if ref.startswith(prefix):
+            if verify(ref):
+                return ref, ref[len(prefix):], None
+            return None, None, "invalid_origin_default"
+
+    upstream = run(["git", "-C", str(repo), "rev-parse", "--symbolic-full-name", "@{u}"], None)
+    if upstream.returncode == 0:
+        ref = upstream.stdout.strip()
+        if ref.startswith(prefix):
+            name = ref[len(prefix):]
+            if name in PROTECTED_BRANCHES and verify(ref):
+                return ref, name, None
+
+    matches = [name for name in ("main", "master", "fork") if verify(f"{prefix}{name}")]
+    if len(matches) == 1:
+        name = matches[0]
+        return f"{prefix}{name}", name, None
+    if len(matches) > 1:
+        return None, None, "ambiguous_default_branch"
+    return None, None, "no_origin_default"
+
+
+def _checked_out_worktree_branches(repo: Path, run: Runner) -> Optional[set[str]]:
+    """All local branches currently checked out by the main checkout or any linked worktree."""
+    listed = run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], None)
+    if listed.returncode != 0:
+        return None
+    branches: set[str] = set()
+    for line in listed.stdout.splitlines():
+        if line.startswith("branch refs/heads/"):
+            branches.add(line.removeprefix("branch refs/heads/"))
+    head = run(["git", "-C", str(repo), "symbolic-ref", "--quiet", "HEAD"], None)
+    if head.returncode == 0:
+        ref = head.stdout.strip()
+        if ref.startswith("refs/heads/"):
+            branches.add(ref.removeprefix("refs/heads/"))
+    return branches
+
+
+def _read_last_nonempty_line(path: Path) -> Optional[str]:
+    """Read the last non-empty line of a reflog file without loading large logs into memory."""
+    with open(path, "rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        if size == 0:
+            return ""
+        read_size = min(size, 8192)
+        handle.seek(size - read_size)
+        chunk = handle.read(read_size).decode("utf-8", errors="replace")
+    lines = [line for line in chunk.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _branch_last_touched_epoch(
+    repo: Path, common_dir: Path, branch: str, commit_epoch: int, run: Runner,
+) -> Optional[float]:
+    """Most recent epoch among the branch tip commit, its reflog update, and its loose ref file.
+
+    Returns None when ref metadata cannot be read cleanly (fail closed).
+    """
+    parts = Path(branch).parts
+    if not parts or ".." in parts or branch.startswith("/"):
+        return None
+    latest = float(commit_epoch)
+
+    loose_ref = common_dir / "refs" / "heads" / branch
+    try:
+        latest = max(latest, loose_ref.stat().st_mtime)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return None
+
+    reflog_file = common_dir / "logs" / "refs" / "heads" / branch
+    try:
+        reflog_stat = reflog_file.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        reflog_stat = None
+    except OSError:
+        return None
+
+    if reflog_stat is not None:
+        try:
+            last_line = _read_last_nonempty_line(reflog_file)
+        except OSError:
+            return None
+        if last_line:
+            match = REFLOG_TIMESTAMP.search(last_line)
+            if match:
+                latest = max(latest, float(int(match.group(1))))
+            else:
+                latest = max(latest, reflog_stat.st_mtime)
+    elif (common_dir / "reftable").is_dir():
+        reflog_res = run(
+            ["git", "-C", str(repo), "log", "-g", "-1", "--date=unix", "--format=%gd", f"refs/heads/{branch}"],
+            None,
+        )
+        if reflog_res.returncode == 0:
+            line = reflog_res.stdout.strip()
+            match = REFLOG_GD_TIMESTAMP.search(line)
+            if match:
+                latest = max(latest, float(int(match.group(1))))
+    return latest
+
+
+def _prune_repo_merged_branches(
+    repo: Path, common_dir: Path, cutoff: float, run: Runner,
+    dry_run: bool, limit: Limit,
+) -> dict:
+    """Safely prune merged local branches in one repository using `git branch -d` only."""
+    entry: dict = {
+        "repo": str(repo),
+        "default_ref": None,
+        "deleted": [],
+        "protected": [],
+        "skipped": None,
+        "error": None,
+    }
+    default_ref, default_branch, skip_reason = resolve_origin_default_ref(repo, run)
+    if default_ref is None or default_branch is None:
+        entry["skipped"] = skip_reason
+        return entry
+    entry["default_ref"] = default_ref
+
+    checked_out = _checked_out_worktree_branches(repo, run)
+    if checked_out is None:
+        entry["error"] = "git worktree list failed"
+        return entry
+
+    merged_res = run(
+        [
+            "git", "-C", str(repo), "branch", "--no-color", "--no-column",
+            "--merged", default_ref,
+            "--format=%(HEAD)\t%(worktreepath)\t%(committerdate:unix)\t%(objectname)\t%(refname)\t%(upstream)",
+        ],
+        None,
+    )
+    if merged_res.returncode != 0:
+        entry["error"] = (merged_res.stderr or merged_res.stdout).strip() or f"git branch --merged exit {merged_res.returncode}"
+        return entry
+
+    head_merged_res = run(
+        ["git", "-C", str(repo), "branch", "--no-color", "--no-column", "--merged", "HEAD", "--format=%(refname)"],
+        None,
+    )
+    merged_into_head = (
+        {line.strip() for line in head_merged_res.stdout.splitlines() if line.strip()}
+        if head_merged_res.returncode == 0
+        else set()
+    )
+
+    delete_errors: list[str] = []
+    for raw_line in merged_res.stdout.splitlines():
+        if not raw_line:
+            continue
+        fields = raw_line.split("\t")
+        if len(fields) < 6:
+            continue
+        head_marker, worktree_path, committer_unix, sha, refname, upstream = fields[:6]
+        if not refname.startswith("refs/heads/"):
+            continue
+        branch = refname.removeprefix("refs/heads/")
+
+        if head_marker.strip() in ("*", "+") or worktree_path.strip() or branch in checked_out:
+            entry["protected"].append({"branch": branch, "sha": sha, "reason": "checked_out"})
+            continue
+        if branch in PROTECTED_BRANCHES or branch == default_branch:
+            entry["protected"].append({"branch": branch, "sha": sha, "reason": "default_branch"})
+            continue
+        try:
+            commit_epoch = int(committer_unix)
+        except ValueError:
+            entry["protected"].append({"branch": branch, "sha": sha, "reason": "unreadable_timestamp"})
+            continue
+        touched = _branch_last_touched_epoch(repo, common_dir, branch, commit_epoch, run)
+        if touched is None:
+            entry["protected"].append({"branch": branch, "sha": sha, "reason": "unreadable_timestamp"})
+            continue
+        if touched > cutoff:
+            entry["protected"].append({"branch": branch, "sha": sha, "reason": "recent"})
+            continue
+
+        # Lowercase `git branch -d` deletes only when merged into HEAD or the branch's upstream.
+        safe_for_d = refname in merged_into_head
+        if not safe_for_d and upstream.strip():
+            up_ref = upstream.strip()
+            if (
+                run(["git", "-C", str(repo), "rev-parse", "--quiet", "--verify", f"{up_ref}^{{commit}}"], None).returncode == 0
+                and run(["git", "-C", str(repo), "merge-base", "--is-ancestor", sha, up_ref], None).returncode == 0
+            ):
+                safe_for_d = True
+        if not safe_for_d:
+            entry["protected"].append({"branch": branch, "sha": sha, "reason": "not_merged_into_head"})
+            continue
+
+        if limit.passed():
+            break
+
+        if dry_run:
+            entry["deleted"].append({"branch": branch, "sha": sha})
+            continue
+
+        # Re-verify tip before deleting so a concurrent commit cannot be dropped unexpectedly.
+        current_tip = run(["git", "-C", str(repo), "rev-parse", "--quiet", "--verify", f"refs/heads/{branch}^{{commit}}"], None)
+        if current_tip.returncode != 0 or current_tip.stdout.strip() != sha:
+            entry["protected"].append({"branch": branch, "sha": sha, "reason": "moved_since_check"})
+            continue
+
+        deleted = run(["git", "-C", str(repo), "branch", "-d", branch], None)
+        if deleted.returncode == 0:
+            entry["deleted"].append({"branch": branch, "sha": sha})
+            continue
+        detail = (deleted.stderr or deleted.stdout).strip()
+        lowered = detail.lower()
+        if "used by worktree" in lowered or "checked out at" in lowered:
+            entry["protected"].append({"branch": branch, "sha": sha, "reason": "in_use_by_worktree"})
+        elif "not fully merged" in lowered:
+            entry["protected"].append({"branch": branch, "sha": sha, "reason": "not_fully_merged"})
+        elif "not found" in lowered:
+            entry["protected"].append({"branch": branch, "sha": sha, "reason": "already_deleted"})
+        else:
+            delete_errors.append(f"{branch}: {detail or f'git branch -d exit {deleted.returncode}'}")
+
+    if delete_errors:
+        entry["error"] = "; ".join(delete_errors)
+    return entry
+
+
+def sweep_merged_branches(
+    config: Config, run: Runner, now: datetime, dry_run: bool = False,
+    limit: Optional[Limit] = None,
+) -> tuple[list[dict], list[str]]:
+    """Safely prune merged local branches across managed repositories using `git branch -d` only."""
+    limit = limit or Limit()
+    if not config.prune_branches or limit.passed():
+        return [], []
+    repos, config_errors = discover_managed_repos(config, run)
+    cutoff = (now - timedelta(hours=config.branch_min_age_hours)).timestamp()
+    results: list[dict] = []
+    for repo, common_dir in repos:
+        if limit.passed():
+            break
+        results.append(_prune_repo_merged_branches(repo, common_dir, cutoff, run, dry_run, limit))
+    return results, config_errors
+
+
 def playwright_running(processes: Processes) -> bool:
     for line in processes.commands.splitlines():
         lowered = line.lower()
@@ -1731,6 +2097,18 @@ def run_daily(
                     {"at": now.isoformat(timespec="seconds"), "event": "daily_failed", "step": name, "error": str(error)}
                 )
         caches = []
+        branches: list[dict] = []
+        if not limit.passed():
+            try:
+                branches, branch_config_errors = sweep_merged_branches(config, run, now, dry_run=dry_run, limit=limit)
+                for err in branch_config_errors:
+                    failures.append(
+                        {"at": now.isoformat(timespec="seconds"), "event": "daily_failed", "step": "branches", "error": err}
+                    )
+            except OSError as error:
+                failures.append(
+                    {"at": now.isoformat(timespec="seconds"), "event": "daily_failed", "step": "branches", "error": str(error)}
+                )
         if not limit.passed():
             try:
                 caches = sweep_tool_caches(config, run, dry_run=dry_run, limit=limit)
@@ -1744,9 +2122,10 @@ def run_daily(
     freed_bytes = sum(item.bytes for item in swept if item.error is None)
     freed_bytes += sum(entry.get("bytes", 0) for entry in caches if entry.get("ran") and entry.get("error") is None)
     item_errors = {item.path: item.error for item in swept if item.error}
+    branch_errors = {entry["repo"]: entry["error"] for entry in branches if entry.get("error")}
     cache_errors = {entry["tool"]: entry["error"] for entry in caches if entry.get("error")}
     cache_warnings = {entry["tool"]: entry["warning"] for entry in caches if entry.get("warning")}
-    had_error = bool(failures or item_errors or cache_errors)
+    had_error = bool(failures or item_errors or branch_errors or cache_errors)
     summary = {
         "at": now.isoformat(timespec="seconds"),
         "event": "daily",
@@ -1756,6 +2135,7 @@ def run_daily(
         "targets": [asdict(item) for item in swept if item.kind == "target"],
         "worktrees": [asdict(item) for item in swept if item.kind == "worktree"],
         "playwright": [asdict(item) for item in swept if item.kind == "playwright"],
+        "branches": branches,
         "caches": caches,
         "warnings": cache_warnings,
         "failures": failures,
@@ -1767,8 +2147,19 @@ def run_daily(
             "event": "daily",
             "freed_gb": summary["freed_gb"],
             "removed": [item.path for item in swept if item.error is None],
+            "branches_deleted": sum(len(entry["deleted"]) for entry in branches),
+            "branches": [
+                {
+                    "repo": entry["repo"],
+                    "default_ref": entry.get("default_ref"),
+                    "deleted": [item["branch"] for item in entry["deleted"]],
+                    **({"error": entry["error"]} if entry.get("error") else {}),
+                }
+                for entry in branches
+                if entry["deleted"] or entry.get("error")
+            ],
             "caches": caches,
-            "errors": {**item_errors, **cache_errors},
+            "errors": {**item_errors, **branch_errors, **cache_errors},
             "warnings": cache_warnings,
             "failures": failures,
             "stopped": summary["stopped"],
@@ -1781,6 +2172,23 @@ def run_daily(
                 "Disk space: daily cleanup had errors",
                 "Some daily cleanup steps failed; see ~/.local/state/disk-space-alert/events.jsonl.",
             )
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 1 if had_error else 0
+
+
+def run_prune_branches(config: Config, run: Runner, now: datetime, dry_run: bool = False) -> int:
+    """Run only the safe merged-branch sweep across managed repositories."""
+    branches, config_errors = sweep_merged_branches(config, run, now, dry_run=dry_run)
+    repo_errors = {entry["repo"]: entry["error"] for entry in branches if entry.get("error")}
+    had_error = bool(config_errors or repo_errors)
+    summary = {
+        "at": now.isoformat(timespec="seconds"),
+        "event": "prune_branches",
+        "dry_run": dry_run,
+        "deleted_count": sum(len(entry["deleted"]) for entry in branches),
+        "repos": branches,
+        "config_errors": config_errors,
+    }
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 1 if had_error else 0
 
@@ -2063,12 +2471,19 @@ def parse_args(argv: list) -> argparse.Namespace:
     add_sweep(sweep_command)
 
     daily_command = commands.add_parser(
-        "daily", help="run proactive daily cleanup of idle targets, sessions, merged worktrees and safe caches"
+        "daily", help="run proactive daily cleanup of idle targets, sessions, merged worktrees, merged branches and safe caches"
     )
     daily_command.add_argument("--dry-run", action="store_true", help="preview without removing")
     daily_command.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     daily_command.add_argument("--t3-db", type=Path, default=DEFAULT_T3_DB)
     daily_command.add_argument("--no-worktree-prune", action="store_true", help="skip removing merged T3 worktrees")
+    daily_command.add_argument("--no-branch-prune", action="store_true", help="skip pruning merged local branches")
+    daily_command.add_argument("--config-repo", type=Path, default=DEFAULT_CONFIG_REPO)
+    daily_command.add_argument("--no-default-repos", action="store_true", help="skip default ~/.config, repos.txt and board config repo discovery")
+    daily_command.add_argument("--repos-file", type=Path, default=DEFAULT_REPOS_FILE)
+    daily_command.add_argument("--board-config", type=Path, default=DEFAULT_BOARD_CONFIG)
+    daily_command.add_argument("--repo", dest="branch_repos", action="append", type=Path, default=[], help="extra repository to prune merged branches in (repeatable)")
+    daily_command.add_argument("--branch-min-age-hours", type=positive, default=DEFAULT_BRANCH_MIN_AGE_HOURS)
     daily_command.add_argument("--bun-cache", type=Path, default=DEFAULT_BUN_CACHE)
     daily_command.add_argument("--bun-cache-max-gb", type=non_negative, default=DEFAULT_BUN_CACHE_MAX_GB)
     daily_command.add_argument("--playwright-cache", type=Path, default=DEFAULT_PLAYWRIGHT_CACHE)
@@ -2078,6 +2493,18 @@ def parse_args(argv: list) -> argparse.Namespace:
     daily_command.add_argument("--osascript", default=DEFAULT_OSASCRIPT)
     daily_command.add_argument("--no-notify", action="store_true", help="skip macOS notifications")
     add_sweep(daily_command, DEFAULT_DAILY_SWEEP_MINUTES)
+
+    prune_branches_command = commands.add_parser(
+        "prune-branches",
+        help="safely prune merged local branches across managed repositories using git branch -d",
+    )
+    prune_branches_command.add_argument("--dry-run", action="store_true", help="preview without deleting branches")
+    prune_branches_command.add_argument("--config-repo", type=Path, default=DEFAULT_CONFIG_REPO)
+    prune_branches_command.add_argument("--no-default-repos", action="store_true", help="skip default ~/.config, repos.txt and board config repo discovery")
+    prune_branches_command.add_argument("--repos-file", type=Path, default=DEFAULT_REPOS_FILE)
+    prune_branches_command.add_argument("--board-config", type=Path, default=DEFAULT_BOARD_CONFIG)
+    prune_branches_command.add_argument("--repo", dest="branch_repos", action="append", type=Path, default=[], help="repository to prune merged branches in (repeatable)")
+    prune_branches_command.add_argument("--branch-min-age-hours", type=positive, default=DEFAULT_BRANCH_MIN_AGE_HOURS)
 
     args = parser.parse_args(argv)
     if args.command in ("check", "test", "status", "install") and args.critical_gb >= args.low_gb:
@@ -2099,6 +2526,16 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
         )
     if args.command == "uninstall-daily":
         return run_uninstall_daily(run)
+    if args.command == "prune-branches":
+        config = Config(
+            prune_branches=True,
+            config_repo=None if args.no_default_repos else args.config_repo,
+            repos_file=None if args.no_default_repos else args.repos_file,
+            board_config=None if args.no_default_repos else args.board_config,
+            branch_repos=tuple(args.branch_repos),
+            branch_min_age_hours=args.branch_min_age_hours,
+        )
+        return run_prune_branches(config, run, now, args.dry_run)
     # A simulated reading never sweeps: it must not touch real folders.
     simulated = getattr(args, "free_gb", None) is not None
     claude_tmp = None if args.no_sweep or simulated else args.claude_tmp
@@ -2127,6 +2564,12 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
             sweep_minutes=args.sweep_minutes,
             t3_db=None if args.no_worktree_prune else args.t3_db,
             prune_worktrees=not args.no_worktree_prune,
+            prune_branches=not args.no_branch_prune,
+            config_repo=None if args.no_default_repos else args.config_repo,
+            repos_file=None if args.no_default_repos else args.repos_file,
+            board_config=None if args.no_default_repos else args.board_config,
+            branch_repos=tuple(args.branch_repos),
+            branch_min_age_hours=args.branch_min_age_hours,
             bun_cache=args.bun_cache,
             bun_cache_max_gb=args.bun_cache_max_gb,
             playwright_cache=args.playwright_cache,

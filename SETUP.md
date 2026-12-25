@@ -1147,7 +1147,12 @@ leftover trash, sweeps idle Claude Code session scratch (>=24 hours) and idle Ca
 `target/` folders in agent worktrees (>=24 hours), removes clean merged T3 worktrees
 (>=48 hours idle, no open files or running processes, no active or recent T3 thread in
 `statev2.sqlite`, no secret `.env*` files, and `HEAD` reachable from `origin/HEAD` or the
-main checkout's upstream), drops older duplicate Playwright browser revisions in
+main checkout's upstream), safely prunes merged local branches across managed repositories
+(`~/.config`, `~/.local/state/config-sync/repos.txt`, and `~/.local/share/agent-board/config.toml`
+`[projects]` / `[board_projects]`) using lowercase `git branch -d` only (skipping current `*`
+and linked worktree `+` branches, default/protected branches `main`/`master`/`fork`/resolved
+`origin/HEAD`, and any branch committed or created/updated within 24 hours; run
+`disk-alert/disk_space_alert.py prune-branches --dry-run` to preview on demand), drops older duplicate Playwright browser revisions in
 `~/Library/Caches/ms-playwright` (>=24 hours idle when Playwright is not running), and
 runs safe tool cache cleanups (`uv cache prune` with a 300s timeout and lock pre-check,
 with both `com.syz51.disk-space-alert` and `com.syz51.disk-space-daily` launched via

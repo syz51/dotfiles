@@ -1711,5 +1711,412 @@ class DailyCacheAndLaunchAgentTest(unittest.TestCase):
             os.close(lock_fd)
 
 
+class DailyBranchPruneTest(unittest.TestCase):
+    """Real git repositories verifying safe merged-branch pruning guards (`git branch -d` only)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.now = datetime.now(timezone.utc)
+        self.old_dt = self.now - timedelta(days=5)
+        self.recent_dt = self.now - timedelta(hours=2)
+        self.old_ts = str(int(self.old_dt.timestamp()))
+        self.recent_ts = str(int(self.recent_dt.timestamp()))
+        self.base_env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        self.counter = 0
+        self.repo = self.make_repo("repo")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _git(self, cwd: Path, *args: str, ts: str | None = None) -> str:
+        env = dict(self.base_env)
+        if ts is not None:
+            env["GIT_AUTHOR_DATE"] = f"{ts} +0000"
+            env["GIT_COMMITTER_DATE"] = f"{ts} +0000"
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    def make_repo(self, name: str, default_branch: str = "main") -> Path:
+        origin = self.root / f"{name}-origin.git"
+        repo = self.root / name
+        self._git(self.root, "init", "-q", "--bare", "-b", default_branch, str(origin))
+        self._git(self.root, "init", "-q", "-b", default_branch, str(repo))
+        self._git(repo, "commit", "-q", "--allow-empty", "-m", "initial", ts=self.old_ts)
+        self._git(repo, "remote", "add", "origin", str(origin))
+        self._git(repo, "push", "-q", "-u", "origin", default_branch)
+        self._git(repo, "remote", "set-head", "origin", default_branch)
+        return repo
+
+    def _age_branch_refs(self, repo: Path, branch: str, when: datetime) -> None:
+        """Backdate loose ref and reflog timestamps so a test branch simulates an older ref."""
+        common = Path(self._git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        epoch = int(when.timestamp())
+        loose = common / "refs" / "heads" / branch
+        if loose.is_file():
+            os.utime(loose, (epoch, epoch))
+        reflog = common / "logs" / "refs" / "heads" / branch
+        if reflog.is_file():
+            rewritten = alert.REFLOG_TIMESTAMP.sub(f"> {epoch} +0000\t", reflog.read_text())
+            reflog.write_text(rewritten)
+            os.utime(reflog, (epoch, epoch))
+
+    def make_branch(
+        self,
+        repo: Path,
+        name: str,
+        *,
+        base: str = "main",
+        merged: bool = True,
+        commit_dt: datetime | None = None,
+        ref_dt: datetime | None = None,
+        zero_commits: bool = False,
+        push_default: bool = True,
+        fast_forward_local: bool = True,
+    ) -> str:
+        self.counter += 1
+        commit_dt = commit_dt or self.old_dt
+        ref_dt = ref_dt or commit_dt
+        ts = str(int(commit_dt.timestamp()))
+        self._git(repo, "branch", name, base)
+        if not zero_commits:
+            tree = self._git(repo, "rev-parse", f"{name}^{{tree}}")
+            commit = self._git(repo, "commit-tree", tree, "-p", name, "-m", f"work {self.counter}", ts=ts)
+            self._git(repo, "update-ref", "-m", "commit", f"refs/heads/{name}", commit)
+            if merged:
+                merge = self._git(
+                    repo, "commit-tree", tree, "-p", base, "-p", commit, "-m", f"merge {name}", ts=ts
+                )
+                if fast_forward_local:
+                    self._git(repo, "update-ref", f"refs/heads/{base}", merge)
+                    cur = subprocess.run(
+                        ["git", "-C", str(repo), "symbolic-ref", "--quiet", "--short", "HEAD"],
+                        capture_output=True, text=True,
+                    ).stdout.strip()
+                    if cur == base:
+                        self._git(repo, "reset", "-q", "--hard", base)
+                if push_default:
+                    self._git(repo, "push", "-q", "origin", f"{merge}:refs/heads/{base}")
+                    self._git(repo, "update-ref", f"refs/remotes/origin/{base}", merge)
+        self._age_branch_refs(repo, name, ref_dt)
+        return self._git(repo, "rev-parse", f"refs/heads/{name}")
+
+    def has_branch(self, repo: Path, name: str) -> bool:
+        return subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "-q", "--verify", f"refs/heads/{name}"],
+            capture_output=True,
+        ).returncode == 0
+
+    def config_for(self, *repos: Path, **kwargs) -> alert.Config:
+        return replace(
+            CONFIG,
+            state_dir=self.root / "state",
+            prune_branches=True,
+            branch_repos=tuple(repos),
+            search_path="",
+            **kwargs,
+        )
+
+    def test_prunes_old_merged_branches_with_lowercase_d_only_and_dry_run_preserves_them(self):
+        tip = self.make_branch(self.repo, "feat/old-merged")
+        self.make_branch(self.repo, "feat/unmerged", merged=False)
+        recorded = []
+
+        def spy_runner(args, input_text):
+            recorded.append(list(args))
+            return alert.run_command(args, input_text)
+
+        dry, errs = alert.sweep_merged_branches(self.config_for(self.repo), spy_runner, self.now, dry_run=True)
+        self.assertEqual(errs, [])
+        self.assertEqual(dry[0]["deleted"], [{"branch": "feat/old-merged", "sha": tip}])
+        self.assertTrue(self.has_branch(self.repo, "feat/old-merged"))
+        self.assertTrue(self.has_branch(self.repo, "feat/unmerged"))
+
+        res, errs2 = alert.sweep_merged_branches(self.config_for(self.repo), spy_runner, self.now, dry_run=False)
+        self.assertEqual(errs2, [])
+        self.assertIsNone(res[0]["error"])
+        self.assertEqual(res[0]["deleted"], [{"branch": "feat/old-merged", "sha": tip}])
+        self.assertFalse(self.has_branch(self.repo, "feat/old-merged"))
+        self.assertTrue(self.has_branch(self.repo, "feat/unmerged"))
+
+        # Verify lowercase `-d` was used and `-D` / `--force` / `-f` were never passed to `git branch`.
+        branch_cmds = [cmd for cmd in recorded if "branch" in cmd]
+        self.assertTrue(any("-d" in cmd and "feat/old-merged" in cmd for cmd in branch_cmds))
+        for cmd in branch_cmds:
+            self.assertNotIn("-D", cmd)
+            self.assertNotIn("--force", cmd)
+            self.assertNotIn("-f", cmd)
+
+    def test_preserves_current_worktree_and_rebasing_branches(self):
+        self.make_branch(self.repo, "feat/current")
+        self.make_branch(self.repo, "feat/worktree")
+        self.make_branch(self.repo, "feat/rebasing")
+        self.make_branch(self.repo, "feat/deletable")
+
+        self._git(self.repo, "switch", "-q", "feat/current")
+        wt = self.root / "wt-active"
+        self._git(self.repo, "worktree", "add", "-q", str(wt), "feat/worktree")
+        wt_rebase = self.root / "wt-rebase"
+        self._git(self.repo, "worktree", "add", "-q", str(wt_rebase), "feat/rebasing")
+        env = {**self.base_env, "GIT_SEQUENCE_EDITOR": "sed -i.bak s/^pick/edit/"}
+        subprocess.run(
+            ["git", "-C", str(wt_rebase), "rebase", "-q", "-i", "HEAD~1"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+
+        # Even from feat/current, HEAD must contain feat/deletable for `git branch -d`;
+        # switch back to main? No, test with main as another branch and checkout feat/current at main tip!
+        self._git(self.repo, "reset", "-q", "--hard", "main")
+        self._age_branch_refs(self.repo, "feat/current", self.old_dt)
+
+        res, errs = alert.sweep_merged_branches(self.config_for(self.repo), alert.run_command, self.now, dry_run=False)
+        self.assertEqual(errs, [])
+        self.assertIsNone(res[0]["error"])
+        self.assertEqual([d["branch"] for d in res[0]["deleted"]], ["feat/deletable"])
+        reasons = {p["branch"]: p["reason"] for p in res[0]["protected"]}
+        self.assertEqual(reasons["feat/current"], "checked_out")
+        self.assertEqual(reasons["feat/worktree"], "checked_out")
+        self.assertEqual(reasons["feat/rebasing"], "in_use_by_worktree")
+        self.assertEqual(reasons["main"], "default_branch")
+        for keep in ("main", "feat/current", "feat/worktree", "feat/rebasing"):
+            self.assertTrue(self.has_branch(self.repo, keep), keep)
+        self.assertFalse(self.has_branch(self.repo, "feat/deletable"))
+
+    def test_preserves_default_and_protected_branches_even_when_detached(self):
+        # Protect main, master, and fork even when HEAD is detached.
+        self.make_branch(self.repo, "master", zero_commits=True, ref_dt=self.old_dt)
+        self.make_branch(self.repo, "fork", zero_commits=True, ref_dt=self.old_dt)
+        self.make_branch(self.repo, "feat/old")
+        self._git(self.repo, "switch", "-q", "--detach", "main")
+
+        # Also test a repo whose origin/HEAD is `fork` (like t3code) and one with custom `develop`.
+        fork_repo = self.make_repo("fork-repo", default_branch="fork")
+        self.make_branch(fork_repo, "main", base="fork", zero_commits=True, ref_dt=self.old_dt)
+        self.make_branch(fork_repo, "feat/fork-old", base="fork")
+        self._git(fork_repo, "switch", "-q", "--detach", "fork")
+
+        dev_repo = self.make_repo("dev-repo", default_branch="develop")
+        self.make_branch(dev_repo, "feat/dev-old", base="develop")
+        self._git(dev_repo, "switch", "-q", "--detach", "develop")
+
+        res, errs = alert.sweep_merged_branches(
+            self.config_for(self.repo, fork_repo, dev_repo), alert.run_command, self.now, dry_run=False
+        )
+        self.assertEqual(errs, [])
+        by_repo = {r["repo"]: r for r in res}
+
+        self.assertEqual([d["branch"] for d in by_repo[str(self.repo)]["deleted"]], ["feat/old"])
+        for name in ("main", "master", "fork"):
+            self.assertTrue(self.has_branch(self.repo, name))
+
+        self.assertEqual([d["branch"] for d in by_repo[str(fork_repo)]["deleted"]], ["feat/fork-old"])
+        for name in ("fork", "main"):
+            self.assertTrue(self.has_branch(fork_repo, name))
+
+        self.assertEqual([d["branch"] for d in by_repo[str(dev_repo)]["deleted"]], ["feat/dev-old"])
+        self.assertTrue(self.has_branch(dev_repo, "develop"))
+
+    def test_preserves_recent_commits_and_brand_new_zero_commit_branches(self):
+        # 1. Recent commit (< 24h) merged into origin/main -> protected.
+        self.make_branch(self.repo, "feat/recent-commit", commit_dt=self.recent_dt, ref_dt=self.recent_dt)
+        # 2. Brand-new 0-commit branch created right now off an old commit on main -> protected via reflog/loose ref!
+        self.make_branch(
+            self.repo, "feat/brand-new-zero-commit", zero_commits=True, commit_dt=self.old_dt, ref_dt=self.now
+        )
+        # 3. Brand-new 0-commit branch with reflogs disabled -> protected via loose ref mtime!
+        self._git(self.repo, "config", "core.logAllRefUpdates", "false")
+        self.make_branch(
+            self.repo, "feat/brand-new-no-reflog", zero_commits=True, commit_dt=self.old_dt, ref_dt=self.now
+        )
+        self._git(self.repo, "config", "core.logAllRefUpdates", "true")
+        # 4. Old packed branch (old commit + old reflog, packed into packed-refs) -> deleted!
+        self.make_branch(self.repo, "feat/old-packed", commit_dt=self.old_dt, ref_dt=self.old_dt)
+        # 5. Packed branch with recent reflog update -> protected!
+        self.make_branch(self.repo, "feat/recent-packed", zero_commits=True, commit_dt=self.old_dt, ref_dt=self.recent_dt)
+        self._git(self.repo, "pack-refs", "--all")
+        # Recreate brand-new-no-reflog loose ref? pack-refs removes loose refs; re-create a fresh one after pack-refs.
+        self._git(self.repo, "config", "core.logAllRefUpdates", "false")
+        self.make_branch(
+            self.repo, "feat/brand-new-loose-no-reflog", zero_commits=True, commit_dt=self.old_dt, ref_dt=self.now
+        )
+        self._git(self.repo, "config", "core.logAllRefUpdates", "true")
+
+        res, errs = alert.sweep_merged_branches(self.config_for(self.repo), alert.run_command, self.now, dry_run=False)
+        self.assertEqual(errs, [])
+        self.assertEqual([d["branch"] for d in res[0]["deleted"]], ["feat/old-packed"])
+        reasons = {p["branch"]: p["reason"] for p in res[0]["protected"]}
+        for kept in (
+            "feat/recent-commit",
+            "feat/brand-new-zero-commit",
+            "feat/recent-packed",
+            "feat/brand-new-loose-no-reflog",
+        ):
+            self.assertEqual(reasons[kept], "recent", kept)
+            self.assertTrue(self.has_branch(self.repo, kept), kept)
+        self.assertFalse(self.has_branch(self.repo, "feat/old-packed"))
+
+    def test_handles_head_behind_origin_default_safely(self):
+        # Branch merged into both local main and origin/main -> deleted.
+        self.make_branch(self.repo, "feat/merged-both")
+        # Branch merged into origin/main ONLY (local main stays behind origin/main) -> skipped safely, no -D, no error.
+        self.make_branch(self.repo, "feat/merged-origin-only", fast_forward_local=False)
+
+        dry, _ = alert.sweep_merged_branches(self.config_for(self.repo), alert.run_command, self.now, dry_run=True)
+        self.assertEqual([d["branch"] for d in dry[0]["deleted"]], ["feat/merged-both"])
+        dry_reasons = {p["branch"]: p["reason"] for p in dry[0]["protected"]}
+        self.assertEqual(dry_reasons["feat/merged-origin-only"], "not_merged_into_head")
+
+        res, errs = alert.sweep_merged_branches(self.config_for(self.repo), alert.run_command, self.now, dry_run=False)
+        self.assertEqual(errs, [])
+        self.assertIsNone(res[0]["error"])
+        self.assertEqual([d["branch"] for d in res[0]["deleted"]], ["feat/merged-both"])
+        self.assertFalse(self.has_branch(self.repo, "feat/merged-both"))
+        self.assertTrue(self.has_branch(self.repo, "feat/merged-origin-only"))
+
+    def test_discovers_managed_repos_deduplicates_and_reports_corrupt_board_config(self):
+        cfg_repo = self.make_repo("cfg")
+        r1 = self.make_repo("r1")
+        r2 = self.make_repo("r2")
+        for r in (cfg_repo, r1, r2):
+            self.make_branch(r, "feat/stale")
+
+        wt_r1 = self.root / "wt-r1"
+        self._git(r1, "worktree", "add", "-q", "--detach", str(wt_r1), "main")
+        plain = self.root / "not-a-repo"
+        plain.mkdir()
+
+        repos_file = self.root / "repos.txt"
+        repos_file.write_text(f"# comment\n\n{r1}\n{r1}\n{plain}\n{self.root / 'missing'}\n")
+        board_cfg = self.root / "board.toml"
+        board_cfg.write_text(
+            f'[projects]\n"a" = "{r2}"\n"dup" = "{wt_r1}"\n\n[board_projects]\n"b" = "{cfg_repo}"\n'
+        )
+
+        config = replace(
+            CONFIG,
+            state_dir=self.root / "state",
+            prune_branches=True,
+            config_repo=cfg_repo,
+            repos_file=repos_file,
+            board_config=board_cfg,
+            search_path="",
+        )
+        res, errs = alert.sweep_merged_branches(config, alert.run_command, self.now, dry_run=False)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(res), 3)
+        self.assertEqual({r["repo"] for r in res}, {str(cfg_repo), str(r1), str(r2)})
+        for r in (cfg_repo, r1, r2):
+            self.assertFalse(self.has_branch(r, "feat/stale"))
+
+        # Corrupt board.toml reports a config error while still processing valid repos.txt entries.
+        bad_cfg = self.root / "bad.toml"
+        bad_cfg.write_text("not = [valid toml\n")
+        self.make_branch(r1, "feat/stale-2")
+        bad_config = replace(config, board_config=bad_cfg)
+        res2, errs2 = alert.sweep_merged_branches(bad_config, alert.run_command, self.now, dry_run=False)
+        self.assertEqual(len(errs2), 1)
+        self.assertIn("could not parse", errs2[0])
+        self.assertFalse(self.has_branch(r1, "feat/stale-2"))
+
+    def test_fallback_origin_default_and_ambiguous_or_missing_origin_skips_safely(self):
+        # 1. Missing origin/HEAD but unambiguous origin/main -> resolves and prunes.
+        unset = self.make_repo("unset")
+        self._git(unset, "remote", "set-head", "origin", "-d")
+        self.make_branch(unset, "feat/old")
+        self._git(unset, "switch", "-q", "--detach", "main")
+
+        # 2. Ambiguous: no origin/HEAD, no upstream, both origin/main and origin/fork exist -> skipped.
+        ambig = self.make_repo("ambig")
+        self._git(ambig, "remote", "set-head", "origin", "-d")
+        self._git(ambig, "update-ref", "refs/remotes/origin/fork", "main")
+        self._git(ambig, "switch", "-q", "--detach", "main")
+        self.make_branch(ambig, "feat/keep")
+
+        # 3. No origin remote -> skipped.
+        local_only = self.root / "local-only"
+        self._git(self.root, "init", "-q", "-b", "main", str(local_only))
+        self._git(local_only, "commit", "-q", "--allow-empty", "-m", "init", ts=self.old_ts)
+        self.make_branch(local_only, "feat/local", merged=False, push_default=False)
+
+        res, errs = alert.sweep_merged_branches(
+            self.config_for(unset, ambig, local_only), alert.run_command, self.now, dry_run=False
+        )
+        self.assertEqual(errs, [])
+        by_repo = {r["repo"]: r for r in res}
+        self.assertEqual([d["branch"] for d in by_repo[str(unset)]["deleted"]], ["feat/old"])
+        self.assertEqual(by_repo[str(ambig)]["skipped"], "ambiguous_default_branch")
+        self.assertTrue(self.has_branch(ambig, "feat/keep"))
+        self.assertEqual(by_repo[str(local_only)]["skipped"], "no_origin_default")
+        self.assertTrue(self.has_branch(local_only, "feat/local"))
+
+    def test_moved_since_check_and_daily_and_cli_integration(self):
+        self.make_branch(self.repo, "feat/racing")
+        self.make_branch(self.repo, "feat/clean")
+
+        # Simulate feat/racing moving between listing and deletion.
+        def racy_runner(args, input_text):
+            if args[:4] == ["git", "-C", str(self.repo), "rev-parse"] and "refs/heads/feat/racing^{commit}" in args:
+                return subprocess.CompletedProcess(args, 0, "0" * 40 + "\n", "")
+            return alert.run_command(args, input_text)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = alert.run_daily(self.config_for(self.repo), racy_runner, self.now, dry_run=False)
+        self.assertEqual(code, 0)
+        summary = json.loads(out.getvalue())
+        self.assertEqual([d["branch"] for d in summary["branches"][0]["deleted"]], ["feat/clean"])
+        reasons = {p["branch"]: p["reason"] for p in summary["branches"][0]["protected"]}
+        self.assertEqual(reasons["feat/racing"], "moved_since_check")
+        self.assertTrue(self.has_branch(self.repo, "feat/racing"))
+        self.assertFalse(self.has_branch(self.repo, "feat/clean"))
+        events = [json.loads(line) for line in (self.root / "state" / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(events[-1]["branches_deleted"], 1)
+        self.assertEqual(events[-1]["branches"][0]["deleted"], ["feat/clean"])
+
+        # CLI `prune-branches --dry-run` and real run via main().
+        # Both `feat/racing` (kept above only due to simulated move) and `feat/cli-old` are now eligible.
+        self.make_branch(self.repo, "feat/cli-old")
+        out_dry = io.StringIO()
+        with contextlib.redirect_stdout(out_dry):
+            rc_dry = alert.main(
+                ["prune-branches", "--dry-run", "--no-default-repos", "--repo", str(self.repo)],
+                run=alert.run_command,
+                now=self.now,
+            )
+        self.assertEqual(rc_dry, 0)
+        dry_payload = json.loads(out_dry.getvalue())
+        self.assertTrue(dry_payload["dry_run"])
+        self.assertEqual(dry_payload["deleted_count"], 2)
+        self.assertEqual(
+            {d["branch"] for d in dry_payload["repos"][0]["deleted"]},
+            {"feat/racing", "feat/cli-old"},
+        )
+        self.assertTrue(self.has_branch(self.repo, "feat/cli-old"))
+
+        out_real = io.StringIO()
+        with contextlib.redirect_stdout(out_real):
+            rc_real = alert.main(
+                ["prune-branches", "--no-default-repos", "--repo", str(self.repo)],
+                run=alert.run_command,
+                now=self.now,
+            )
+        self.assertEqual(rc_real, 0)
+        self.assertFalse(self.has_branch(self.repo, "feat/cli-old"))
+        self.assertFalse(self.has_branch(self.repo, "feat/racing"))
+
+
 if __name__ == "__main__":
     unittest.main()
