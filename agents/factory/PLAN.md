@@ -818,3 +818,17 @@ coordination). This file keeps the goal, evidence, decisions and log.
   now trigger non-blocking background sync, while `climb-publish` (`ui/hub-cli.js`) awaits
   foreground `syncHub` completion under the same lock. Added unit and integration tests in
   `agents/factory/ui/ui.test.js`.
+- 2026-12-25: Exempt inline prose `<button>` controls in Layer 1 mobile tap-target checks
+  and document the fixture-commit `--baseline <fixture-sha>` workflow (`dotfiles-992`).
+  `agents/factory/ui/checks.js` extends its WCAG 2.5.8 inline exception from inline `<a>`
+  links to inline-level `<button>` controls (`inline`/`inline-block`/`inline-flex`, since
+  Blink computes `<button style="display: inline">` as `inline-block`) inside an ancestor
+  `[data-ui-role="prose"]` whose enclosing inline formatting context contains visible
+  non-control prose text, while continuing to flag block/flex-item buttons, standalone
+  buttons inside prose without surrounding text, inline buttons outside prose, and
+  self-marked `button[data-ui-role="prose"]`. `agents/skills/ui-climb/SKILL.md` documents
+  the exemption and the workflow for PRs that add a new fixture route (e.g. `/landing`):
+  commit pure fixture harnesses first, keep `"baseline": "origin/main"` in tracked
+  `ui-climb.json` (never pinning a raw 40-char SHA), and pass `--baseline <fixture-sha>`
+  on the CLI to `ui capture` or `ui round`. Added Chromium E2E tests in
+  `agents/factory/ui/ui.test.js` and skill pins in `agents/tests/config.test.js`.

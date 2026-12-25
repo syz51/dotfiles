@@ -718,6 +718,9 @@ describe("full stop and ui-climb", () => {
     expect(climb).toContain("Hand over the **Champion**, never a regressed round");
     expect(climb).toContain("--only");
     expect(climb).toContain("--baseline");
+    expect(climb).toContain("--baseline <fixture-sha>");
+    expect(climb).toContain("commit the pure fixture harness first");
+    expect(climb).toContain("exempts inline `<a>` links and inline `<button>` controls inside `[data-ui-role=\"prose\"]`");
     expect(climb).toContain("--skip-baseline");
     expect(climb).toContain("--champions-only");
     expect(climb).toContain("WebP q=85");
