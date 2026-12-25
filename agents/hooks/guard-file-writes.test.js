@@ -7,6 +7,7 @@ import {
   ALLOW_ONCE_TTL_MS,
   classifyFileTool,
   consumeAllowOnce,
+  defaultBoardWorktreesRoot,
   extractFilePathArg,
   findFileWriteViolation,
   grantAllowOnce,
@@ -90,9 +91,22 @@ describe("guard-file-writes helpers", () => {
     }
   });
 
-  test("parses T3 and Claude Code worktree container paths including nested worktrees", () => {
+  test("defaultBoardWorktreesRoot respects BOARD_HOME and defaults to ~/.local/share/agent-board/worktrees", () => {
+    expect(defaultBoardWorktreesRoot({ home: "/Users/me", env: {} })).toBe(
+      "/Users/me/.local/share/agent-board/worktrees",
+    );
+    expect(defaultBoardWorktreesRoot({ home: "/Users/me", env: { BOARD_HOME: "   " } })).toBe(
+      "/Users/me/.local/share/agent-board/worktrees",
+    );
+    expect(defaultBoardWorktreesRoot({ home: "/Users/me", env: { BOARD_HOME: " /custom/board " } })).toBe(
+      "/custom/board/worktrees",
+    );
+  });
+
+  test("parses T3, agent-board, and Claude Code worktree container paths including nested worktrees", () => {
     const t3Root = "/Users/me/.t3/worktrees";
-    expect(parseWorktreePaths("/Users/me/.t3/worktrees/hilbert-polya/feat-wrong/src/a.py", t3Root)).toEqual([
+    const boardRoot = "/Users/me/.local/share/agent-board/worktrees";
+    expect(parseWorktreePaths("/Users/me/.t3/worktrees/hilbert-polya/feat-wrong/src/a.py", t3Root, boardRoot)).toEqual([
       {
         kind: "t3",
         containerRoot: "/Users/me/.t3/worktrees/hilbert-polya",
@@ -102,7 +116,33 @@ describe("guard-file-writes helpers", () => {
       },
     ]);
 
-    expect(parseWorktreePaths("/work/app/.claude/worktrees/agent-1/lib/x.ts", t3Root)).toEqual([
+    expect(
+      parseWorktreePaths(
+        "/Users/me/.local/share/agent-board/worktrees/github.com-syz51-dotfiles/run-abc123/agents/hooks/x.js",
+        t3Root,
+        boardRoot,
+      ),
+    ).toEqual([
+      {
+        kind: "board",
+        containerRoot: "/Users/me/.local/share/agent-board/worktrees/github.com-syz51-dotfiles",
+        worktreeDir: "/Users/me/.local/share/agent-board/worktrees/github.com-syz51-dotfiles/run-abc123",
+        worktreeName: "run-abc123",
+        relPath: "agents/hooks/x.js",
+      },
+    ]);
+
+    // Dot-prefixed internal directories under $BOARD_HOME/worktrees (e.g., .build-cache) are not repo containers
+    expect(
+      parseWorktreePaths("/Users/me/.local/share/agent-board/worktrees/.build-cache/cargo/file.txt", t3Root, boardRoot),
+    ).toEqual([]);
+
+    // Deduplicates if t3Root and boardRoot point to the same directory
+    expect(
+      parseWorktreePaths("/Users/me/.t3/worktrees/app/wt-1/a.ts", t3Root, t3Root),
+    ).toHaveLength(1);
+
+    expect(parseWorktreePaths("/work/app/.claude/worktrees/agent-1/lib/x.ts", t3Root, boardRoot)).toEqual([
       {
         kind: "claude",
         containerRoot: "/work/app/.claude/worktrees",
@@ -113,11 +153,26 @@ describe("guard-file-writes helpers", () => {
     ]);
 
     expect(
-      parseWorktreePaths("/Users/me/.t3/worktrees/app/wt-1/.claude/worktrees/phantom/file.ts", t3Root),
+      parseWorktreePaths("/Users/me/.t3/worktrees/app/wt-1/.claude/worktrees/phantom/file.ts", t3Root, boardRoot),
+    ).toHaveLength(2);
+
+    expect(
+      parseWorktreePaths(
+        "/Users/me/.local/share/agent-board/worktrees/github.com-syz51-dotfiles/run-1/.claude/worktrees/phantom/file.ts",
+        t3Root,
+        boardRoot,
+      ),
     ).toHaveLength(2);
 
     if (process.platform === "darwin") {
-      expect(parseWorktreePaths("/work/app/.Claude/Worktrees/phantom/file.ts", t3Root)).toHaveLength(1);
+      expect(parseWorktreePaths("/work/app/.Claude/Worktrees/phantom/file.ts", t3Root, boardRoot)).toHaveLength(1);
+      expect(
+        parseWorktreePaths(
+          "/Users/me/.local/share/Agent-Board/Worktrees/github.com-syz51-dotfiles/run-1/file.ts",
+          t3Root,
+          boardRoot,
+        ),
+      ).toHaveLength(1);
     }
   });
 });
@@ -128,8 +183,13 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
 
   const home = join(root, "home");
   const t3Root = join(home, ".t3", "worktrees");
+  const defaultBoardRoot = join(home, ".local", "share", "agent-board", "worktrees");
+  const customBoardHome = join(root, "custom-board-home");
+  const customBoardRoot = join(customBoardHome, "worktrees");
   const grantFile = join(root, "grants.json");
   mkdirSync(t3Root, { recursive: true });
+  mkdirSync(defaultBoardRoot, { recursive: true });
+  mkdirSync(customBoardRoot, { recursive: true });
 
   // Main checkout + linked worktrees (T3 layout + Claude layout)
   const devDir = join(root, "Developer");
@@ -163,6 +223,30 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
   const claudeWtB = join(claudeWtContainer, "agent-b");
   runGitChecked(mainRepo, "worktree", "add", "-q", claudeWtA, "-b", "claude-a");
   runGitChecked(mainRepo, "worktree", "add", "-q", claudeWtB, "-b", "claude-b");
+
+  // Two real daemon-managed board worktrees under default ~/.local/share/agent-board/worktrees/<repo-slug>/<id>
+  const boardRepoContainer = join(defaultBoardRoot, "github.com-syz51-vps");
+  mkdirSync(boardRepoContainer, { recursive: true });
+  const boardWtA = join(boardRepoContainer, "run-aaaa1111");
+  const boardWtB = join(boardRepoContainer, "run-bbbb2222");
+  runGitChecked(mainRepo, "worktree", "add", "-q", boardWtA, "-b", "board-a");
+  runGitChecked(mainRepo, "worktree", "add", "-q", boardWtB, "-b", "board-b");
+
+  // Pre-existing orphaned phantom directory under default board worktrees (no .git entry)
+  const existingBoardPhantom = join(boardRepoContainer, "run-orphaned-phantom");
+  mkdirSync(existingBoardPhantom, { recursive: true });
+
+  // Internal .build-cache directory under default board worktrees
+  const boardBuildCache = join(defaultBoardRoot, ".build-cache", "cargo");
+  mkdirSync(boardBuildCache, { recursive: true });
+
+  // Two real daemon-managed board worktrees under custom $BOARD_HOME/worktrees/<repo-slug>/<id>
+  const customBoardRepoContainer = join(customBoardRoot, "github.com-syz51-vps");
+  mkdirSync(customBoardRepoContainer, { recursive: true });
+  const customBoardWtA = join(customBoardRepoContainer, "run-custom-a");
+  const customBoardWtB = join(customBoardRepoContainer, "run-custom-b");
+  runGitChecked(mainRepo, "worktree", "add", "-q", customBoardWtA, "-b", "custom-board-a");
+  runGitChecked(mainRepo, "worktree", "add", "-q", customBoardWtB, "-b", "custom-board-b");
 
   // Separate config repo with symlink `~/.config/local -> ~/Developer/vps/docs/agent-ops`
   const configRepo = join(home, ".config");
@@ -201,9 +285,12 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
   symlinkSync(join(t3WtA, "token"), linkToWtToken);
   const linkToPhantom = join(externalDir, "link-to-phantom");
   symlinkSync(join(t3RepoContainer, "untruncated-phantom", "src", "x.py"), linkToPhantom);
+  const linkToBoardPhantom = join(externalDir, "link-to-board-phantom");
+  symlinkSync(join(boardRepoContainer, "run-phantom-symlink", "src", "y.ts"), linkToBoardPhantom);
 
   const opts = (extra = {}) => ({
     home,
+    env: {},
     t3WorktreesRoot: t3Root,
     tempRoots: [scratchRoot],
     grantFile,
@@ -301,6 +388,123 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
       expect(reason).toContain(join(t3WtA, "src", "x.py"));
     });
 
+    test("denies phantom and sibling paths under default ~/.local/share/agent-board/worktrees/<repo-slug>/<dir>", () => {
+      const attemptedPhantom = join(boardRepoContainer, "run-aaaa1111-truncated", "src", "foo.ts");
+      const reasonPhantom = findFileWriteViolation(
+        { toolName: "write_file", filePath: attemptedPhantom, cwd: boardWtA },
+        opts(),
+      );
+      expect(reasonPhantom).toBeDefined();
+      expect(reasonPhantom).toContain(attemptedPhantom);
+      expect(reasonPhantom).toContain("not an existing git worktree");
+      expect(reasonPhantom).toContain(boardWtA);
+      expect(reasonPhantom).toContain(join(boardWtA, "src", "foo.ts"));
+
+      const reasonExistingPhantom = findFileWriteViolation(
+        { toolName: "Write", filePath: join(existingBoardPhantom, "docs", "plan.md"), cwd: boardWtA },
+        opts(),
+      );
+      expect(reasonExistingPhantom).toContain(existingBoardPhantom);
+      expect(reasonExistingPhantom).toContain(join(boardWtA, "docs", "plan.md"));
+
+      const attemptedSibling = join(boardWtB, "README.md");
+      for (const toolName of ["edit_file", "write_file", "Edit", "Write"]) {
+        const reasonSibling = findFileWriteViolation(
+          { toolName, filePath: attemptedSibling, cwd: boardWtA },
+          opts(),
+        );
+        expect(reasonSibling, toolName).toBeDefined();
+        expect(reasonSibling).toContain(attemptedSibling);
+        expect(reasonSibling).toContain(boardWtB);
+        expect(reasonSibling).toContain(boardWtA);
+        expect(reasonSibling).toContain(join(boardWtA, "README.md"));
+      }
+
+      // Relative traversal out of active board worktree into phantom or sibling board worktree
+      const relPhantom = findFileWriteViolation(
+        { toolName: "write_file", filePath: "../run-phantom-rel/new.txt", cwd: boardWtA },
+        opts(),
+      );
+      expect(relPhantom).toContain("not an existing git worktree");
+      expect(relPhantom).toContain(join(boardWtA, "new.txt"));
+
+      const relSibling = findFileWriteViolation(
+        { toolName: "edit_file", filePath: "../run-bbbb2222/README.md", cwd: boardWtA },
+        opts(),
+      );
+      expect(relSibling).toContain("differs from your session's active worktree");
+      expect(relSibling).toContain(join(boardWtA, "README.md"));
+
+      // Symlink pointing into a phantom board worktree
+      const symlinkPhantom = findFileWriteViolation(
+        { toolName: "write_file", filePath: linkToBoardPhantom, cwd: boardWtA },
+        opts(),
+      );
+      expect(symlinkPhantom).toContain("not an existing git worktree");
+      expect(symlinkPhantom).toContain(join(boardWtA, "src", "y.ts"));
+
+      // Nested .claude/worktrees phantom inside a board worktree
+      const nestedPhantom = findFileWriteViolation(
+        {
+          toolName: "write_file",
+          filePath: join(boardWtA, ".claude", "worktrees", "phantom-sub", "a.ts"),
+          cwd: boardWtA,
+        },
+        opts(),
+      );
+      expect(nestedPhantom).toContain("not an existing git worktree");
+    });
+
+    test("respects custom $BOARD_HOME, tilde BOARD_HOME, and explicit boardWorktreesRoot overrides", () => {
+      const envOpts = opts({ env: { BOARD_HOME: customBoardHome } });
+      const customPhantom = join(customBoardRepoContainer, "run-phantom", "src", "a.ts");
+      const reasonPhantom = findFileWriteViolation(
+        { toolName: "write_file", filePath: customPhantom, cwd: customBoardWtA },
+        envOpts,
+      );
+      expect(reasonPhantom).toContain("not an existing git worktree");
+      expect(reasonPhantom).toContain(join(customBoardWtA, "src", "a.ts"));
+
+      const reasonSibling = findFileWriteViolation(
+        { toolName: "edit_file", filePath: join(customBoardWtB, "README.md"), cwd: customBoardWtA },
+        envOpts,
+      );
+      expect(reasonSibling).toContain(customBoardWtB);
+      expect(reasonSibling).toContain(join(customBoardWtA, "README.md"));
+
+      // Legitimate write inside own custom $BOARD_HOME worktree is allowed
+      expect(
+        findFileWriteViolation(
+          { toolName: "write_file", filePath: join(customBoardWtA, "new.ts"), cwd: customBoardWtA },
+          envOpts,
+        ),
+      ).toBeUndefined();
+
+      // Explicit boardWorktreesRoot overrides env.BOARD_HOME
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(customBoardWtB, "README.md"), cwd: customBoardWtA },
+          opts({ boardWorktreesRoot: customBoardRoot }),
+        ),
+      ).toContain(customBoardWtB);
+
+      // Explicit boardWorktreesRoot: null disables board worktree sibling/phantom check
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(boardWtB, "README.md"), cwd: boardWtA },
+          opts({ boardWorktreesRoot: null }),
+        ),
+      ).toBeUndefined();
+
+      // Tilde-prefixed BOARD_HOME expands against home
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(boardWtB, "README.md"), cwd: boardWtA },
+          opts({ env: { BOARD_HOME: "~/.local/share/agent-board" } }),
+        ),
+      ).toContain(boardWtB);
+    });
+
     test("allows legitimate writes/edits inside the session's own worktree and normal non-worktree paths", () => {
       expect(
         findFileWriteViolation({ toolName: "write_file", filePath: join(t3WtA, "new-sub", "file.ts"), cwd: t3WtA }, opts()),
@@ -312,14 +516,30 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
         ),
       ).toBeUndefined();
       expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: join(boardWtA, "new-sub", "file.ts"), cwd: boardWtA }, opts()),
+      ).toBeUndefined();
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(boardWtA, "README.md"), cwd: join(boardWtA, "docs") },
+          opts(),
+        ),
+      ).toBeUndefined();
+      expect(
         findFileWriteViolation({ toolName: "write_file", filePath: join(claudeWtA, "new.ts"), cwd: claudeWtA }, opts()),
       ).toBeUndefined();
       expect(
         findFileWriteViolation({ toolName: "write_file", filePath: join(externalDir, "plain.txt"), cwd: t3WtA }, opts()),
       ).toBeUndefined();
+      // Internal .build-cache directory under $BOARD_HOME/worktrees is not treated as a phantom worktree
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: join(boardBuildCache, "cache.txt"), cwd: boardWtA }, opts()),
+      ).toBeUndefined();
       // Writing to a real existing worktree when cwd is outside that worktrees root passes Part A and Part B
       expect(
         findFileWriteViolation({ toolName: "edit_file", filePath: join(t3WtA, "README.md"), cwd: externalDir }, opts()),
+      ).toBeUndefined();
+      expect(
+        findFileWriteViolation({ toolName: "edit_file", filePath: join(boardWtA, "README.md"), cwd: externalDir }, opts()),
       ).toBeUndefined();
     });
   });
@@ -607,6 +827,8 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
         ["write_file", join(t3WtA, "new-sub", "file.ts"), t3WtA],
         ["write_file", join(t3WtA, ".env.example"), t3WtA],
         ["write_file", join(t3WtA, "tests", "fixtures", "dummy.pem"), t3WtA],
+        ["edit_file", join(boardWtA, "README.md"), boardWtA],
+        ["write_file", join(boardWtA, "new-sub", "file.ts"), boardWtA],
         ["edit_file", join(claudeWtA, "README.md"), claudeWtA],
         ["write_file", join(claudeWtA, "new-file.ts"), claudeWtA],
       ]) {
@@ -799,15 +1021,18 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
   describe("CLI subprocess (Claude Code hook + allow-once subcommand)", () => {
     const isolatedTmp = join(root, "hook-tmpdir");
     mkdirSync(isolatedTmp, { recursive: true });
-    const runHook = (payload) =>
-      spawnSync(process.execPath, [HOOK], {
+    const runHook = (payload, extraEnv = {}) => {
+      const env = { ...GIT_ENV, HOME: home, TMPDIR: isolatedTmp, ...extraEnv };
+      if (!("BOARD_HOME" in extraEnv)) delete env.BOARD_HOME;
+      return spawnSync(process.execPath, [HOOK], {
         input: JSON.stringify(payload),
         encoding: "utf8",
-        env: { ...GIT_ENV, HOME: home, TMPDIR: isolatedTmp },
+        env,
       });
+    };
 
     test("blocks Part A, Part B, and Part C with exit 2 and allows legitimate writes with exit 0", () => {
-      // Part A: phantom sibling
+      // Part A: phantom sibling (T3)
       const partA = runHook({
         tool_name: "Write",
         tool_input: { file_path: join(t3RepoContainer, "phantom-cli", "a.ts") },
@@ -816,6 +1041,38 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
       expect(partA.status).toBe(2);
       expect(partA.stderr).toContain("Blocked by the guard-file-writes hook:");
       expect(partA.stderr).toContain("not an existing git worktree");
+
+      // Part A: phantom & sibling under default ~/.local/share/agent-board/worktrees and custom $BOARD_HOME
+      const partABoardDefault = runHook({
+        tool_name: "Write",
+        tool_input: { file_path: join(boardRepoContainer, "run-phantom-cli", "a.ts") },
+        cwd: boardWtA,
+      });
+      expect(partABoardDefault.status).toBe(2);
+      expect(partABoardDefault.stderr).toContain("not an existing git worktree");
+      expect(partABoardDefault.stderr).toContain(join(boardWtA, "a.ts"));
+
+      const partABoardCustom = runHook(
+        {
+          tool_name: "Edit",
+          tool_input: { file_path: join(customBoardWtB, "README.md") },
+          cwd: customBoardWtA,
+        },
+        { BOARD_HOME: customBoardHome },
+      );
+      expect(partABoardCustom.status).toBe(2);
+      expect(partABoardCustom.stderr).toContain(customBoardWtB);
+      expect(partABoardCustom.stderr).toContain(join(customBoardWtA, "README.md"));
+
+      const okBoardCustom = runHook(
+        {
+          tool_name: "Write",
+          tool_input: { file_path: join(customBoardWtA, "src", "ok.ts") },
+          cwd: customBoardWtA,
+        },
+        { BOARD_HOME: customBoardHome },
+      );
+      expect(okBoardCustom.status).toBe(0);
 
       // Part B: symlink into shared main checkout
       const partB = runHook({

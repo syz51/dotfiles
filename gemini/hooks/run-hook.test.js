@@ -3480,9 +3480,14 @@ esac
     try {
       const home = join(root, "home");
       const t3Root = join(home, ".t3", "worktrees");
+      const defaultBoardRoot = join(home, ".local", "share", "agent-board", "worktrees");
+      const customBoardHome = join(root, "custom-board");
+      const customBoardRoot = join(customBoardHome, "worktrees");
       const isolatedTmp = join(root, "hook-tmp");
       const grantFile = join(root, "grants.json");
       mkdirSync(join(t3Root, "app"), { recursive: true });
+      mkdirSync(join(defaultBoardRoot, "github.com-o-app"), { recursive: true });
+      mkdirSync(join(customBoardRoot, "github.com-o-app"), { recursive: true });
       mkdirSync(isolatedTmp, { recursive: true });
 
       const mainRepo = join(root, "app-main");
@@ -3497,10 +3502,20 @@ esac
       runGit(mainRepo, "worktree", "add", "-q", wtA, "-b", "feat-a");
       runGit(mainRepo, "worktree", "add", "-q", wtB, "-b", "feat-b");
 
+      const boardWtA = join(defaultBoardRoot, "github.com-o-app", "run-a111");
+      const boardWtB = join(defaultBoardRoot, "github.com-o-app", "run-b222");
+      runGit(mainRepo, "worktree", "add", "-q", boardWtA, "-b", "board-a");
+      runGit(mainRepo, "worktree", "add", "-q", boardWtB, "-b", "board-b");
+
+      const customBoardWtA = join(customBoardRoot, "github.com-o-app", "run-c333");
+      const customBoardWtB = join(customBoardRoot, "github.com-o-app", "run-d444");
+      runGit(mainRepo, "worktree", "add", "-q", customBoardWtA, "-b", "custom-board-a");
+      runGit(mainRepo, "worktree", "add", "-q", customBoardWtB, "-b", "custom-board-b");
+
       const symlinkToMain = join(home, "linked-index.ts");
       symlinkSync(join(mainRepo, "index.ts"), symlinkToMain);
 
-      const runners = { home, t3WorktreesRoot: t3Root, tempRoots: [isolatedTmp], grantFile };
+      const runners = { home, env: {}, t3WorktreesRoot: t3Root, tempRoots: [isolatedTmp], grantFile };
 
       // Part A: phantom sibling worktree denied with corrected path
       const phantom = runAdaptedHook(
@@ -3533,6 +3548,79 @@ esac
       expect(sibling.decision).toBe("deny");
       expect(sibling.reason).toContain(wtB);
       expect(sibling.reason).toContain(wtA);
+
+      // Part A: daemon-managed board worktrees (default ~/.local/share/agent-board/worktrees,
+      // runners.env.BOARD_HOME, and explicit runners.boardWorktreesRoot)
+      const boardPhantom = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-writes",
+        {
+          cwd: boardWtA,
+          toolCall: {
+            id: "fw2b",
+            name: "write_file",
+            args: { Path: join(defaultBoardRoot, "github.com-o-app", "run-phantom", "src", "new.ts") },
+          },
+        },
+        { runners },
+      );
+      expect(boardPhantom.decision).toBe("deny");
+      expect(boardPhantom.reason).toContain("not an existing git worktree");
+      expect(boardPhantom.reason).toContain(join(boardWtA, "src", "new.ts"));
+
+      const boardSibling = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-writes",
+        {
+          cwd: boardWtA,
+          toolCall: { id: "fw2c", name: "edit_file", args: { Path: join(boardWtB, "index.ts") } },
+        },
+        { runners },
+      );
+      expect(boardSibling.decision).toBe("deny");
+      expect(boardSibling.reason).toContain(boardWtB);
+      expect(boardSibling.reason).toContain(boardWtA);
+
+      const customEnvBoardSibling = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-writes",
+        {
+          cwd: customBoardWtA,
+          toolCall: { id: "fw2d", name: "edit_file", args: { Path: join(customBoardWtB, "index.ts") } },
+        },
+        { runners: { ...runners, env: { BOARD_HOME: customBoardHome } } },
+      );
+      expect(customEnvBoardSibling.decision).toBe("deny");
+      expect(customEnvBoardSibling.reason).toContain(customBoardWtB);
+      expect(customEnvBoardSibling.reason).toContain(join(customBoardWtA, "index.ts"));
+
+      const explicitBoardRootPhantom = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-writes",
+        {
+          cwd: customBoardWtA,
+          toolCall: {
+            id: "fw2e",
+            name: "write_file",
+            args: { Path: join(customBoardRoot, "github.com-o-app", "run-missing", "a.ts") },
+          },
+        },
+        { runners: { ...runners, boardWorktreesRoot: customBoardRoot } },
+      );
+      expect(explicitBoardRootPhantom.decision).toBe("deny");
+      expect(explicitBoardRootPhantom.reason).toContain(join(customBoardWtA, "a.ts"));
+
+      expect(
+        runAdaptedHook(
+          "pre-tool-use",
+          "guard-file-writes",
+          {
+            cwd: customBoardWtA,
+            toolCall: { id: "fw2f", name: "write_file", args: { Path: join(customBoardWtA, "src", "ok.ts") } },
+          },
+          { runners: { ...runners, env: { BOARD_HOME: customBoardHome } } },
+        ),
+      ).toEqual({ decision: "allow" });
 
       // Part B: symlink into shared main checkout denied
       const mainEdit = runAdaptedHook(
@@ -3610,6 +3698,36 @@ esac
       });
       expect(cliAllow.status).toBe(0);
       expect(JSON.parse(cliAllow.stdout)).toEqual({ decision: "allow" });
+
+      // Subprocess CLI check for custom $BOARD_HOME/worktrees sibling/phantom enforcement
+      const cliBoardDeny = spawnSync(process.execPath, [script, "pre-tool-use", "guard-file-writes"], {
+        input: JSON.stringify({
+          cwd: customBoardWtA,
+          toolCall: {
+            id: "fw9",
+            name: "write_file",
+            args: { Path: join(customBoardRoot, "github.com-o-app", "run-cli-phantom", "src", "x.ts") },
+          },
+        }),
+        encoding: "utf8",
+        env: { ...gitEnv, HOME: home, BOARD_HOME: customBoardHome, TMPDIR: isolatedTmp, AGY_RUN_ACTIVE: "1" },
+      });
+      expect(cliBoardDeny.status).toBe(0);
+      const parsedBoardDeny = JSON.parse(cliBoardDeny.stdout);
+      expect(parsedBoardDeny.decision).toBe("deny");
+      expect(parsedBoardDeny.reason).toContain("not an existing git worktree");
+      expect(parsedBoardDeny.reason).toContain(join(customBoardWtA, "src", "x.ts"));
+
+      const cliBoardAllow = spawnSync(process.execPath, [script, "pre-tool-use", "guard-file-writes"], {
+        input: JSON.stringify({
+          cwd: customBoardWtA,
+          toolCall: { id: "fw10", name: "write_file", args: { Path: join(customBoardWtA, "src", "clean.ts") } },
+        }),
+        encoding: "utf8",
+        env: { ...gitEnv, HOME: home, BOARD_HOME: customBoardHome, TMPDIR: isolatedTmp, AGY_RUN_ACTIVE: "1" },
+      });
+      expect(cliBoardAllow.status).toBe(0);
+      expect(JSON.parse(cliBoardAllow.stdout)).toEqual({ decision: "allow" });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

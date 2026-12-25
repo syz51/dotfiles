@@ -512,7 +512,9 @@ guard-file-writes (Antigravity
 via `gemini/hooks.json` and `gemini/hooks/run-hook.js`) enforces three offline PreToolUse
 checks using `realpathSync`-backed target resolution (following symlinks and falling back to
 the nearest existing ancestor for new files): (A) denies writes/edits to non-git phantom
-directories under `~/.t3/worktrees/<repo>/<dir>` or `<repo>/.claude/worktrees/<dir>` or to a
+directories under `~/.t3/worktrees/<repo>/<dir>`, `$BOARD_HOME/worktrees/<repo-slug>/<dir>`
+(default `~/.local/share/agent-board/worktrees/<repo-slug>/<dir>`), or
+`<repo>/.claude/worktrees/<dir>` or to a
 different sibling worktree than the session's `cwd` worktree, naming the corrected path in
 the active worktree; (B) denies edits/writes whose resolved target (including through symlinks
 such as `~/.config/local/...`) lies inside a shared main checkout (not gitignored, not in a
