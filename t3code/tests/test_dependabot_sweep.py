@@ -444,6 +444,98 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(result["checks"]["passedCount"], 1)
         self.assertEqual(result["checks"]["failed"], [])
 
+    def test_completed_unstarted_failure_sorts_behind_timestamped_passing_rerun(self):
+        repo = make_repo("syz51/demo")
+        passed = {
+            "__typename": "CheckRun",
+            "workflowName": "CI",
+            "name": "test",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-11-20T00:05:00Z",
+            "completedAt": "2026-11-20T00:06:00Z",
+            "detailsUrl": "https://github.com/syz51/demo/actions/runs/100/job/2",
+        }
+        for unstarted_failed in (
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "test",
+                "status": "COMPLETED",
+                "conclusion": "STARTUP_FAILURE",
+                "startedAt": None,
+                "completedAt": "2026-11-20T00:01:00Z",
+                "detailsUrl": "https://github.com/syz51/demo/actions/runs/100/job/1",
+            },
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "test",
+                "status": "COMPLETED",
+                "conclusion": "CANCELLED",
+                "startedAt": "0001-01-01T00:00:00Z",
+                "completedAt": "2026-11-20T00:02:00Z",
+                "detailsUrl": "https://github.com/syz51/demo/actions/runs/100/job/1",
+            },
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "test",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "0001-01-01T00:00:00Z",
+                "completedAt": "0001-01-01T00:00:00Z",
+                "detailsUrl": "https://github.com/syz51/demo/actions/runs/100/job/1",
+            },
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "test",
+                "status": "IN_PROGRESS",
+                "conclusion": "FAILURE",
+                "startedAt": None,
+                "completedAt": None,
+                "detailsUrl": "https://github.com/syz51/demo/actions/runs/100/job/1",
+            },
+        ):
+            for order in ([unstarted_failed, passed], [passed, unstarted_failed]):
+                with self.subTest(unstarted_failed=unstarted_failed, reversed=order[0] is passed):
+                    result = ds.classify_pr(make_pr(checks=order), repo)
+                    self.assertEqual(result["action"], "ready_to_merge")
+                    self.assertEqual(result["checks"]["passedCount"], 1)
+                    self.assertEqual(result["checks"]["failed"], [])
+
+    def test_completed_unstarted_rerun_uses_completed_at_fallback(self):
+        repo = make_repo("syz51/demo")
+        earlier_passed = {
+            "__typename": "CheckRun",
+            "workflowName": "CI",
+            "name": "test",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-11-20T00:01:00Z",
+            "completedAt": "2026-11-20T00:02:00Z",
+            "detailsUrl": "https://github.com/syz51/demo/actions/runs/100/job/1",
+        }
+        later_unstarted_cancelled = {
+            "__typename": "CheckRun",
+            "workflowName": "CI",
+            "name": "test",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+            "startedAt": "0001-01-01T00:00:00Z",
+            "completedAt": "2026-11-20T00:05:00Z",
+            "detailsUrl": "https://github.com/syz51/demo/actions/runs/100/job/2",
+        }
+        for order in ([earlier_passed, later_unstarted_cancelled], [later_unstarted_cancelled, earlier_passed]):
+            with self.subTest(reversed=order[0] is later_unstarted_cancelled):
+                result = ds.classify_pr(make_pr(checks=order), repo)
+                self.assertEqual(result["action"], "failing_checks")
+                self.assertEqual(result["checks"]["state"], "failed")
+                self.assertEqual(result["checks"]["passedCount"], 0)
+                self.assertEqual(len(result["checks"]["failed"]), 1)
+                self.assertEqual(result["checks"]["failed"][0]["verdict"], "CANCELLED")
+
     def test_update_branch_when_behind_and_green(self):
         repo = make_repo("syz51/demo")
         pr = make_pr(merge_state="BEHIND")
