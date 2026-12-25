@@ -35,7 +35,11 @@ create table orchestration_v2_projection_runtime_requests (
 
 
 def git(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True, text=True, check=True,
+        env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"},
+    ).stdout.strip()
 
 
 class Fixture:
@@ -976,6 +980,41 @@ class PruneTest(unittest.TestCase):
             ("t3/d", "remote lookup unavailable"), ("t3/e", "remote lookup unavailable"),
         ])
         self.assertEqual([f["error"] for f in result["failed"]], ["gh api graphql: gh: Bad credentials (HTTP 401)"])
+
+    def test_git_calls_force_c_locale_under_non_english_locale(self):
+        tip = self.fx.branch("t3/busy", merged=False)
+        worktree = self.fx.root / "wt"
+        git(self.fx.repo, "worktree", "add", "-q", str(worktree), "t3/busy")
+        archive = f"refs/t3-archive/t3/busy@{tip[:12]}"
+        plain = self.fx.root / "plain"
+        plain.mkdir()
+        self.fx.project("plain", plain)
+        self.fx.thread("plain", "t3/other")
+        self.fx.branch("t3/rebasing")
+        rebase_wt = self.fx.root / "wt-rebase"
+        git(self.fx.repo, "worktree", "add", "-q", str(rebase_wt), "t3/rebasing")
+        with mock.patch.dict(os.environ, {"GIT_SEQUENCE_EDITOR": "sed -i.bak s/^pick/edit/"}):
+            git(rebase_wt, "rebase", "-q", "-i", "HEAD~1")
+        self.fx.thread("p", "t3/rebasing")
+
+        locale_env = {"LANG": "zh_CN.UTF-8", "LC_ALL": "zh_CN.UTF-8", "LANGUAGE": "zh_CN"}
+        with mock.patch.dict(os.environ, locale_env), \
+                mock.patch.object(subprocess, "run", wraps=subprocess.run) as spy:
+            self.assertEqual(prune_branches.delete_branch(self.fx.repo, "t3/busy", tip, archive), "in use by a worktree")
+            self.assertEqual(git(self.fx.repo, "for-each-ref", "refs/t3-archive/"), "")
+            self.assertIn("rebase in progress", git(rebase_wt, "status"))
+            result = self.fx.prune()
+
+        self.assertEqual([(e["branch"], e["reason"]) for e in result["kept"]], [("t3/rebasing", "in use by a worktree")])
+        self.assertEqual(len(result["skipped"]), 1)
+        self.assertIn("not a git repository", result["skipped"][0]["reason"])
+        self.assertEqual(result["failed"], [])
+        git_calls = [call for call in spy.call_args_list if call.args and call.args[0][:1] == ["git"]]
+        self.assertTrue(git_calls)
+        for call in git_calls:
+            env = call.kwargs.get("env") or {}
+            self.assertEqual(env.get("LC_ALL"), "C", call.args[0])
+            self.assertEqual(env.get("LANGUAGE"), "C", call.args[0])
 
 
 class RoutinePromptTest(unittest.TestCase):
