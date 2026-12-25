@@ -240,6 +240,7 @@ test("plugin specs are valid tables with expected architecture invariants", func
   assert_eq(plugins["folke/noice.nvim"].opts.presets.command_palette, true, "noice uses top command_palette preset")
   assert_eq(plugins["folke/noice.nvim"].opts.lsp.hover.enabled, false, "noice keeps LSP hover native")
   assert_eq(plugins["folke/noice.nvim"].opts.routes[1].filter.max_height, 19, "noice 0.12+ route preserves long_message_to_split")
+  assert_eq(plugins["MeanderingProgrammer/render-markdown.nvim"].opts.latex.enabled, false, "render-markdown disables latex")
   assert_eq(plugins["nvim-mini/mini.ai"].enabled, false, "mini.ai disabled")
 end)
 

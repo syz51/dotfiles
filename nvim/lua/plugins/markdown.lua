@@ -10,6 +10,7 @@ return {
       file_types = { "markdown" },
       code = { sign = false, width = "block", right_pad = 1 },
       heading = { sign = false },
+      latex = { enabled = false },
     },
   },
 }
