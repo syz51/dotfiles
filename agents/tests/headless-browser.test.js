@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   ensurePlaywrightSynced,
   findSelectorDelimiter,
@@ -12,6 +12,7 @@ import {
   parseElementArg,
   parseFillArg,
   readPlaywrightVersionDrift,
+  resolveShotPath,
   runSetupScript,
   sanitizePlaywrightError,
   splitFillArg,
@@ -105,6 +106,18 @@ describe("browse.ts --element selector/path splitting", () => {
   test("findSelectorDelimiter skips Playwright engine prefixes and finds the delimiter", () => {
     expect(findSelectorDelimiter("css=div[a=1]=value")).toBe(12);
     expect(findSelectorDelimiter("data-testid=email=a=b")).toBe(17);
+  });
+});
+
+describe("browse.ts screenshot path resolution", () => {
+  test("resolves relative paths under --dir, keeps absolute paths, and falls back to numbered name", () => {
+    const dir = "/tmp/scratch/shots";
+    expect(resolveShotPath(dir, "nav.png", "20260101-000000-1.png")).toBe("/tmp/scratch/shots/nav.png");
+    expect(resolveShotPath(dir, "sub/nav.png", "20260101-000000-1.png")).toBe("/tmp/scratch/shots/sub/nav.png");
+    expect(resolveShotPath(dir, "./nav.png", "20260101-000000-1.png")).toBe("/tmp/scratch/shots/nav.png");
+    expect(resolveShotPath(dir, "/var/out/abs.png", "20260101-000000-1.png")).toBe("/var/out/abs.png");
+    expect(resolveShotPath(dir, undefined, "20260101-000000-1.png")).toBe("/tmp/scratch/shots/20260101-000000-1.png");
+    expect(resolveShotPath(dir, "", "20260101-000000-1.png")).toBe("/tmp/scratch/shots/20260101-000000-1.png");
   });
 });
 
@@ -363,6 +376,126 @@ describe("browse.ts CLI", () => {
     const out = result.stdout.toString();
     expect(out).toContain("--fill SEL=TEXT");
     expect(out).toContain("--element SEL[=PATH]");
+    expect(out).toMatch(/relative PATH is\s+resolved under --dir/i);
+  });
+
+  test("CLI resolves relative --shot, --full, and --element PATHs under --dir and leaves cwd clean", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "hb-paths-")));
+    try {
+      const scriptsDir = join(root, "scripts");
+      const pwDir = join(root, "node_modules", "playwright");
+      const fakeBrowse = join(scriptsDir, "browse.ts");
+      const repoCwd = join(root, "repo");
+      const shotDir = join(root, "shots");
+      const absDir = join(root, "explicit");
+      const defaultTmp = join(root, "default-tmp");
+
+      mkdirSync(scriptsDir, { recursive: true });
+      mkdirSync(pwDir, { recursive: true });
+      mkdirSync(repoCwd, { recursive: true });
+      mkdirSync(defaultTmp, { recursive: true });
+      copyFileSync(SCRIPT, fakeBrowse);
+      writeFileSync(join(root, "package.json"), JSON.stringify({ name: "hb", type: "module", dependencies: { playwright: "1.66.1" } }));
+      writeFileSync(join(pwDir, "package.json"), JSON.stringify({ name: "playwright", version: "1.66.1", type: "module", main: "index.js" }));
+      writeFileSync(
+        join(pwDir, "index.js"),
+        `import { writeFileSync } from "node:fs";
+export const chromium = {
+  async launch() {
+    return {
+      async newPage() {
+        return {
+          setDefaultTimeout() {},
+          on() {},
+          async goto() { return { status: () => 200 }; },
+          async screenshot({ path, fullPage }) { writeFileSync(path, fullPage ? "full" : "shot"); },
+          locator(selector) {
+            return {
+              first() {
+                return {
+                  async screenshot({ path }) { writeFileSync(path, "element:" + selector); },
+                };
+              },
+            };
+          },
+          url() { return "http://127.0.0.1:1/"; },
+          async title() { return "Paths"; },
+        };
+      },
+      async close() {},
+    };
+  },
+};
+`,
+      );
+
+      const absShot = join(absDir, "shot-abs.png");
+      const absFull = join(absDir, "full-abs.png");
+      const absElem = join(absDir, "elem-abs.png");
+
+      const res = Bun.spawnSync(
+        [
+          "bun",
+          fakeBrowse,
+          "http://127.0.0.1:1",
+          "--dir",
+          shotDir,
+          "--shot",
+          "nav.png",
+          "--shot",
+          "nested/view.png",
+          "--full",
+          "full-rel.png",
+          "--element",
+          "main=el-rel.png",
+          "--shot",
+          absShot,
+          "--full",
+          absFull,
+          "--element",
+          `main=${absElem}`,
+        ],
+        { cwd: repoCwd, stdout: "pipe", stderr: "pipe" },
+      );
+
+      expect(res.exitCode).toBe(0);
+      const report = JSON.parse(res.stdout.toString());
+      expect(report.error).toBeNull();
+      const expected = [
+        join(shotDir, "nav.png"),
+        join(shotDir, "nested", "view.png"),
+        join(shotDir, "full-rel.png"),
+        join(shotDir, "el-rel.png"),
+        absShot,
+        absFull,
+        absElem,
+      ];
+      expect(report.screenshots).toEqual(expected);
+      for (const file of expected) {
+        expect(existsSync(file)).toBe(true);
+      }
+      expect(readFileSync(join(shotDir, "nav.png"), "utf8")).toBe("shot");
+      expect(readFileSync(join(shotDir, "full-rel.png"), "utf8")).toBe("full");
+      expect(readFileSync(join(shotDir, "el-rel.png"), "utf8")).toBe("element:main");
+      expect(readFileSync(absShot, "utf8")).toBe("shot");
+      expect(readFileSync(absFull, "utf8")).toBe("full");
+      expect(readFileSync(absElem, "utf8")).toBe("element:main");
+      expect(readdirSync(repoCwd)).toEqual([]);
+
+      // Without --dir, a relative PATH resolves under $TMPDIR/headless-browser, not cwd.
+      const defaultRes = Bun.spawnSync(
+        ["bun", fakeBrowse, "http://127.0.0.1:1", "--shot", "default-rel.png"],
+        { cwd: repoCwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, TMPDIR: defaultTmp } },
+      );
+      expect(defaultRes.exitCode).toBe(0);
+      const defaultReport = JSON.parse(defaultRes.stdout.toString());
+      const expectedDefault = resolve(defaultTmp, "headless-browser", "default-rel.png");
+      expect(defaultReport.screenshots).toEqual([expectedDefault]);
+      expect(existsSync(expectedDefault)).toBe(true);
+      expect(readdirSync(repoCwd)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("CLI handles missing browser, auto-repair, and version drift with clean JSON stdout and no npx", () => {
@@ -523,8 +656,8 @@ describe.skipIf(!HAS_PLAYWRIGHT)("browse.ts end-to-end in headless Chromium", ()
     if (scratch) rmSync(scratch, { recursive: true, force: true });
   });
 
-  async function runBrowse(args) {
-    const proc = Bun.spawn(["bun", SCRIPT, ...args], { stdout: "pipe", stderr: "pipe" });
+  async function runBrowse(args, opts = {}) {
+    const proc = Bun.spawn(["bun", SCRIPT, ...args], { stdout: "pipe", stderr: "pipe", ...opts });
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
@@ -532,6 +665,54 @@ describe.skipIf(!HAS_PLAYWRIGHT)("browse.ts end-to-end in headless Chromium", ()
     ]);
     return { exitCode, stdout, stderr };
   }
+
+  test("writes relative --shot, --full, and --element PATHs under --dir and keeps absolute PATHs", async () => {
+    const repoCwd = mkdtempSync(join(scratch, "repo-cwd-"));
+    const outDir = join(scratch, "rel-shots");
+    const absDir = join(scratch, "abs-shots");
+    const absShot = join(absDir, "shot.png");
+    const absFull = join(absDir, "full.png");
+    const absElem = join(absDir, "form.png");
+
+    const result = await runBrowse(
+      [
+        baseUrl,
+        "--dir",
+        outDir,
+        "--shot",
+        "nav.png",
+        "--full",
+        "page.png",
+        "--element",
+        "form=form.png",
+        "--shot",
+        absShot,
+        "--full",
+        absFull,
+        "--element",
+        `form=${absElem}`,
+      ],
+      { cwd: repoCwd },
+    );
+
+    expect(result.exitCode).toBe(0);
+    const report = JSON.parse(result.stdout);
+    expect(report.error).toBeNull();
+    const expected = [
+      join(outDir, "nav.png"),
+      join(outDir, "page.png"),
+      join(outDir, "form.png"),
+      absShot,
+      absFull,
+      absElem,
+    ];
+    expect(report.screenshots).toEqual(expected);
+    for (const file of expected) {
+      expect(existsSync(file)).toBe(true);
+      expect(statSync(file).size).toBeGreaterThan(0);
+    }
+    expect(readdirSync(repoCwd)).toEqual([]);
+  }, 30_000);
 
   test("fills elements targeted by CSS attribute and Playwright engine selectors and saves screenshots", async () => {
     const shotOut = join(scratch, "textarea.png");
