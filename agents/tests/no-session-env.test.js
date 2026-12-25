@@ -21,10 +21,12 @@ const SESSION = {
   CLAUDE_CODE_SESSION_ID: "session", CLAUDE_CODE_SESSION_ATTENDED: "1", CLAUDE_CODE_MESSAGING_SOCKET: "/tmp/socket",
   CLAUDE_CODE_MESSAGING_TOKEN: "token", CLAUDE_CODE_EXECPATH: "/bin/claude", CLAUDE_PID: "1",
   CLAUDE_AGENT_SDK_VERSION: "0.0.0", AI_AGENT: "claude-code", T3CODE_THREAD_ID: "thread", T3CODE_CLI_PATH: "/bin/t3",
+  AGY_RUN_ACTIVE: "1",
 };
 const KEPT = {
   PATH, HOME: "/home/someone", USER: "someone", LOGNAME: "someone", SHELL: "/bin/zsh", TERM: "xterm-256color", LANG: "en_US.UTF-8",
   ANTHROPIC_API_KEY: "kept", NOT_CLAUDE_X: "kept", CLAUDE: "kept", AI_AGENTS: "kept", T3CODE: "kept",
+  AGY_RUN_POLICY_FILE: "/tmp/policy.json", AGY_RUN_ACTIVE_EXTRA: "kept",
   SPACED: "a b  c", MULTILINE: "line 1\nCLAUDECODE=1\nline 3",
 };
 
@@ -75,7 +77,8 @@ test("without arguments prints the cleaned environment", () => {
   const run = spawnSync(COMMAND, [], { env: { ...KEPT, ...SESSION }, encoding: "utf8" });
   expect(run.status).toBe(0);
   expect(run.stdout).toContain("HOME=/home/someone\n");
-  expect(run.stdout).not.toMatch(/^(?:CLAUDE_CODE_SESSION_ID|T3CODE_THREAD_ID|AI_AGENT)=/m);
+  expect(run.stdout).toContain("AGY_RUN_POLICY_FILE=/tmp/policy.json\n");
+  expect(run.stdout).not.toMatch(/^(?:CLAUDE_CODE_SESSION_ID|T3CODE_THREAD_ID|AI_AGENT|AGY_RUN_ACTIVE)=/m);
 });
 
 test("passes arguments and exit status through and replaces itself with the command", () => {
@@ -95,4 +98,28 @@ test("the command and the test harness remove the same variables", () => {
   expect(sessionVariables(env).sort()).toEqual(Object.keys(SESSION).sort());
   expect(Object.keys(childEnv(env)).filter((name) => SESSION_VARIABLE.test(name))).toEqual([]);
   expect(childEnv(env)).toEqual({ ...KEPT, AGENT_BOARD_HOOKS: "off" });
+});
+
+test("strips exact AGY_RUN_ACTIVE while keeping AGY_RUN_POLICY_FILE and other AGY_RUN_* variables", () => {
+  const env = {
+    ...KEPT,
+    AGY_RUN_ACTIVE: "1",
+    AGY_RUN_POLICY_FILE: "/tmp/agy-policy.json",
+    AGY_RUN_ACTIVE_EXTRA: "kept",
+  };
+  expect(SESSION_VARIABLE.test("AGY_RUN_ACTIVE")).toBe(true);
+  expect(SESSION_VARIABLE.test("AGY_RUN_POLICY_FILE")).toBe(false);
+  expect(SESSION_VARIABLE.test("AGY_RUN_ACTIVE_EXTRA")).toBe(false);
+  expect(sessionVariables(env)).toEqual(["AGY_RUN_ACTIVE"]);
+  expect(seenEnv(env)).toEqual({
+    ...KEPT,
+    AGY_RUN_POLICY_FILE: "/tmp/agy-policy.json",
+    AGY_RUN_ACTIVE_EXTRA: "kept",
+  });
+  expect(childEnv(env)).toEqual({
+    ...KEPT,
+    AGY_RUN_POLICY_FILE: "/tmp/agy-policy.json",
+    AGY_RUN_ACTIVE_EXTRA: "kept",
+    AGENT_BOARD_HOOKS: "off",
+  });
 });
