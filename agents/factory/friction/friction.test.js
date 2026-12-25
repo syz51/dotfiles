@@ -1487,10 +1487,10 @@ describe("LaunchAgent", () => {
     expect(readJson(join(scratch, "state", "friction-state.json")).host).toBe("workstation-pro");
 
     // $BOARD_HOME/worktrees/ maps cleanly alongside T3 worktrees.
-    const checkouts = [{ repo: "github.com/syz51/dotfiles", root: "/Users/roy/.config" }];
+    const checkouts = [{ repo: "github.com/syz51/dotfiles", root: "/Users/me/.config" }];
     expect(locate("/tmp/bh/worktrees/github.com-syz51-dotfiles/run-1/agents/factory/cli.js", checkouts, { BOARD_HOME: "/tmp/bh" })).toEqual({
       repo: "github.com/syz51/dotfiles",
-      root: "/Users/roy/.config",
+      root: "/Users/me/.config",
       path: "agents/factory/cli.js",
     });
   }, FRICTION_TIMEOUT);
