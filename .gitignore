@@ -57,6 +57,7 @@ uv
 /t3/
 /muse
 /agent-board/upgrade.conf
+/kache/github-star-prompt-shown
 /masters/
 
 # Python bytecode caches.

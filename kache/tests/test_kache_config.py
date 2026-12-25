@@ -10,6 +10,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
+REPO = Path(__file__).resolve().parents[2]
 CONFIG = Path(__file__).resolve().parents[1] / "config.toml"
 
 
@@ -27,6 +28,52 @@ class KacheConfigTest(unittest.TestCase):
                 }
             },
         )
+
+    def test_github_star_prompt_marker_is_gitignored(self):
+        marker = "kache/github-star-prompt-shown"
+        tracked = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", "--", marker],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(tracked.returncode, 0, f"{marker} should not be tracked")
+
+        ignored = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.excludesFile=/dev/null",
+                "check-ignore",
+                "-v",
+                "--",
+                marker,
+            ],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(ignored.returncode, 0, ignored.stderr)
+        self.assertRegex(
+            ignored.stdout,
+            r"^\.gitignore:\d+:/kache/github-star-prompt-shown\t",
+        )
+
+        config_ignored = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.excludesFile=/dev/null",
+                "check-ignore",
+                "--no-index",
+                "--",
+                "kache/config.toml",
+            ],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(config_ignored.returncode, 1, config_ignored.stdout)
 
     @unittest.skipUnless(shutil.which("kache"), "kache is not installed")
     def test_kache_cli_validates_config_schema(self):
