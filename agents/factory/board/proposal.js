@@ -1,6 +1,6 @@
 // The work board as a proposal source: the week's server stats and the open tasks agents
 // filed with `board feedback` (a snapshot the board command writes) can propose changes
-// to the server defaults and the coordinator prompt (agent-board) and to the agents'
+// to the server defaults and the worker prompt (agent-board) and to the agents'
 // "Work board" rule (this repository). One proposer session sees fresh clones of both;
 // the tool, not the model, checks what it changed in each, checks that the change does
 // not repeat the feedback (agents wrote it, and the board is private), runs each changed
@@ -21,7 +21,7 @@ import { statsLines } from "./cli.js";
 
 export const BOARD_ID = "work-board";
 export const BOARD_REPO = "git@github.com:syz51/agent-board.git";
-const PROMPT = "prompts/coordinator.md";
+const PROMPT = "prompts/worker.md";
 const CONFIG = "crates/board-server/src/config.rs";
 // Server settings the loop may tune, by their field in `impl Default for Settings`.
 export const DEFAULT_FIELDS = ["owner_stale_after_secs", "lease_ttl_secs", "coordinator_ttl_secs", "max_doing_per_agent", "done_hidden_after_days"];
@@ -95,7 +95,7 @@ export function boardPrompt({ group }) {
   return `You maintain the work board that coding agents share. The working folder holds fresh clones of two public repositories:
 
 - dotfiles/: the agent configuration. The "## ${RULE}" section of dotfiles/gemini/GEMINI.md (plus dotfiles/gemini/docs/work-board-reference.md) is the rule Antigravity / Gemini 4 Neon agents follow; dotfiles/codex/AGENTS.md holds the "${RULE}" section for Codex.
-- agent-board/: the board's server and CLI. The server defaults are the values in \`impl Default for Settings\` in agent-board/${CONFIG}: ${DEFAULT_FIELDS.join(", ")} (when an owner counts as stale, the file and coordinator lease lengths, the tasks one agent may hold in doing, and when done tasks leave snapshots); read their current values there. agent-board/docs/API.md lists them. The coordinator prompt is agent-board/${PROMPT}. That done needs evidence is a server rule, not a setting.
+- agent-board/: the board's server and CLI. The server defaults are the values in \`impl Default for Settings\` in agent-board/${CONFIG}: ${DEFAULT_FIELDS.join(", ")} (when an owner counts as stale, the file and coordinator lease lengths, the tasks one agent may hold in doing, and when done tasks leave snapshots); read their current values there. agent-board/docs/API.md lists them. The worker prompt is agent-board/${PROMPT}. That done needs evidence is a server rule, not a setting.
 
 The server's stats for the last ${group.days ?? "?"} days:
 <stats>
@@ -109,7 +109,7 @@ ${feedback.join("\n")}
 </feedback>` : "No new feedback."}
 
 Your task:
-1. Read the rule in dotfiles/gemini/GEMINI.md, dotfiles/gemini/docs/work-board-reference.md, dotfiles/codex/AGENTS.md, agent-board/${CONFIG}, agent-board/docs/API.md and agent-board/${PROMPT}. Decide whether the stats and feedback show that a default, the coordinator prompt or the rule causes the friction. If they do not support a change (too little data, a one-off, or a request outside these files, such as dropping the evidence rule), change nothing and say why.
+1. Read the rule in dotfiles/gemini/GEMINI.md, dotfiles/gemini/docs/work-board-reference.md, dotfiles/codex/AGENTS.md, agent-board/${CONFIG}, agent-board/docs/API.md and agent-board/${PROMPT}. Decide whether the stats and feedback show that a default, the worker prompt or the rule causes the friction. If they do not support a change (too little data, a one-off, or a request outside these files, such as dropping the evidence rule), change nothing and say why.
 2. Otherwise make the smallest change that fixes that cause. Prefer clarifying, replacing or deleting existing text over adding to it; keep each file's concise style.
 3. Edit only: the "## ${RULE}" section of dotfiles/gemini/GEMINI.md and dotfiles/codex/AGENTS.md, dotfiles/gemini/docs/work-board-reference.md; agent-board/${PROMPT}, agent-board/docs/API.md and agent-board/docs/DESIGN.md (keep their statements of the defaults in step with a changed default); and in agent-board/${CONFIG} only the positive integer values of those fields in \`impl Default for Settings\`, written like \`24 * 3600\`. Do not create or change any other file or line, tests included; any other change is rejected. You cannot run commands; the tool runs both repositories' tests after you finish, and if a change breaks a test that pins a default or rule text, a person updates that test.
 4. Both repositories are public and the board is private. Write the change in general terms: never copy the feedback, task ids, commands, paths, hostnames or project names into it. A change that repeats the feedback verbatim is rejected.
