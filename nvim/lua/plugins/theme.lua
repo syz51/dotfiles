@@ -6,6 +6,9 @@ return {
     priority = 1000,
     opts = {
       flavour = "frappe",
+      -- Explicit integrations avoid catppuccin calling vim.pack.get() on startup,
+      -- which creates an empty site/pack/core/opt dir and triggers vim.pack/lazy checkhealth warnings.
+      auto_integrations = false,
       custom_highlights = function(colors)
         return {
           StatusLineMode = { fg = colors.crust, bg = colors.blue, style = { "bold" } },
@@ -15,6 +18,7 @@ return {
         blink_cmp = true,
         flash = true,
         gitsigns = true,
+        mason = true,
         mini = { enabled = true },
         native_lsp = { enabled = true },
         noice = true,
