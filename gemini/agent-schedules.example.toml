@@ -1,0 +1,60 @@
+# Example native LaunchAgent schedule configuration for `gemini/bin/agent-schedule`.
+#
+# Copy to `~/.local/share/agent-schedules/schedules.toml` (host-local live config)
+# or `~/.config/local/agent-schedules.toml` (private agent-ops overlay) and customize.
+# Never commit personal hostnames, private repository paths, or private prompts to
+# public dotfiles.
+#
+# Manage LaunchAgents with:
+#   ~/.config/gemini/bin/agent-schedule validate
+#   ~/.config/gemini/bin/agent-schedule install
+#   ~/.config/gemini/bin/agent-schedule status
+#   ~/.config/gemini/bin/agent-schedule run <job-id>
+
+[defaults]
+label_prefix = "com.syz51.agent-schedule"
+model = "gemini-4-neon"
+effort = "high"
+timeout_ms = 1800000
+alert_board = "dotfiles"
+retention_runs = 30
+
+[[job]]
+id = "daily-dependabot-sweep"
+title = "Daily Dependabot PR check & merge"
+enabled = true
+repo = "~/.config"
+worktree = true
+base_ref = "origin/main"
+start_from_origin = true
+model = "gemini-4-neon"
+effort = "high"
+timeout_ms = 1800000
+category = "agent_ops"
+alert_board = "dotfiles"
+prompt = "Run the routine in ~/.config/t3code/dependabot-sweep.prompt.md exactly as written."
+
+[job.schedule]
+hour = 10
+minute = 30
+
+[[job]]
+id = "weekly-repo-audit-example"
+title = "Weekly repository audit (example)"
+enabled = false
+repo = "~/Developer/example-repo"
+worktree = true
+base_ref = "origin/main"
+start_from_origin = true
+init_script = "bash scripts/init_worktree.sh --fast"
+model = "gemini-4-neon"
+effort = "high"
+timeout_ms = 2400000
+category = "monitoring"
+alert_board = "dotfiles"
+prompt_file = "~/.config/local/example-audit-prompt.md"
+
+[job.schedule]
+hour = 9
+minute = 0
+weekdays = [1]

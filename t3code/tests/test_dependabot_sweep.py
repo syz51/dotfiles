@@ -1065,6 +1065,7 @@ class PlanAndCliTests(unittest.TestCase):
         self.assertIn("t3_thread_organize", settle_step)
         self.assertIn('action: "settle"', settle_step)
         self.assertIn("before writing the final report", settle_step)
+        self.assertIn("LaunchAgent", settle_step)
         self.assertIn("no trailing tool call", report_step)
         self.assertIn("Open items:", report_step)
 

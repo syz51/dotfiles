@@ -33,6 +33,7 @@ launchd_exclude = [
 ]
 
 [schedules.categories]
+"agent-schedule." = "agent_ops"
 "factory.friction" = "agent_ops"
 "factory.weekly" = "agent_ops"
 "config-sync" = "sync"
