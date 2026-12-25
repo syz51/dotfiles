@@ -192,8 +192,9 @@ const sessionError = (task) => {
 };
 
 // One repository's review: { board, repo, base, head, commits, recipe, reviewCostUSD,
-// verifyCostUSD, confirmed: [finding + task], rejected: [finding], skipped, error }. A failed
-// session or board call ends the repository with error set; what it spent is kept.
+// verifyCostUSD, confirmed: [finding + task (+ error when filing failed)],
+// rejected: [finding], skipped, error }. A failed session or board call ends the
+// repository with error set; what it spent and every confirmed finding are kept.
 export async function reviewRepo({ board, repo }, config, { file = true, now = Date.now(), env = process.env } = {}) {
   const date = new Date(now).toISOString().slice(0, 10);
   const record = { board, repo, base: null, head: null, commits: null, recipe: null, reviewCostUSD: 0, verifyCostUSD: 0, confirmed: [], rejected: [], skipped: null, error: null };
@@ -240,6 +241,7 @@ export async function reviewRepo({ board, repo }, config, { file = true, now = D
     if (!verify.ok || !Array.isArray(findings)) return { ...record, error: `verify session ended without findings (${verify.ok ? "no structured output" : sessionError(verify)})` };
     record.rejected = findings.filter((finding) => finding.verdict === "rejected");
     let passRegister = true;
+    const addErrors = [];
     for (const finding of findings.filter((one) => one.verdict === "confirmed")) {
       if (!file) {
         record.confirmed.push({ ...finding, task: null });
@@ -248,16 +250,23 @@ export async function reviewRepo({ board, repo }, config, { file = true, now = D
       const title = clip(finding.title, 72);
       const body = proposalBody(finding, { repo, base: record.base, head: record.head, level: config.level, date });
       const baseArgs = ["add", title, "--board", board, "--body", body.length > 4000 ? `${body.slice(0, 3999)}…` : body, "--priority", finding.priority, "--auto", "false", "--agent", AGENT];
-      let added;
       try {
-        added = await call([...baseArgs, ...(passRegister ? ["--register"] : []), "--json"], { what: `board add on ${board}` });
+        let added;
+        try {
+          added = await call([...baseArgs, ...(passRegister ? ["--register"] : []), "--json"], { what: `board add on ${board}` });
+        } catch (error) {
+          if (!passRegister || !UNKNOWN_REGISTER_FLAG.test(String(error?.message ?? ""))) throw error;
+          passRegister = false;
+          added = await call([...baseArgs, "--json"], { what: `board add on ${board}` });
+        }
+        record.confirmed.push({ ...finding, task: added?.id ?? null });
       } catch (error) {
-        if (!passRegister || !UNKNOWN_REGISTER_FLAG.test(String(error?.message ?? ""))) throw error;
-        passRegister = false;
-        added = await call([...baseArgs, "--json"], { what: `board add on ${board}` });
+        const message = error?.message || String(error);
+        addErrors.push(message);
+        record.confirmed.push({ ...finding, task: null, error: message });
       }
-      record.confirmed.push({ ...finding, task: added?.id ?? null });
     }
+    if (addErrors.length) record.error = addErrors.join("; ");
     return record;
   } catch (error) {
     return { ...record, error: error.message };
@@ -280,7 +289,10 @@ export function summaryLines(result) {
     else if (repo.skipped) lines.push(`${repo.repo}: skipped: ${repo.skipped}`);
     else if (repo.commits === 0) lines.push(`${repo.repo}: no commits on main in ${result.days} days`);
     else lines.push(`${repo.repo} (${range}, ${cost}${repo.recipe ? `, ${repo.recipe.split(" → ")[0]}` : ""}): ${repo.confirmed.length} confirmed, ${repo.rejected.length} rejected`);
-    for (const finding of repo.confirmed) lines.push(`- Filed ${finding.task ?? "(dry run, not filed)"}: ${finding.title} (${finding.location})`);
+    for (const finding of repo.confirmed) {
+      if (finding.error) lines.push(`- Not filed (${clip(finding.error, 300)}): ${finding.title} (${finding.location})`);
+      else lines.push(`- Filed ${finding.task ?? "(dry run, not filed)"}: ${finding.title} (${finding.location})`);
+    }
     for (const finding of repo.rejected) lines.push(`- Rejected: ${clip(finding.summary, 200)} (${finding.location}). ${clip(finding.reason, 300)}`);
   }
   lines.push(`Total cost ${usd(result.costUSD)}`);
