@@ -619,6 +619,11 @@ repo-a\t M config.toml;
                 self.assertEqual(t3_backup["attachments_allowlist"], ["~/.t3/userdata/attachments"])
                 self.assertEqual(t3_backup["scrub_tables"], expected_t3_scrub_tables)
                 self.assertEqual(t3_backup["scrub_columns"], expected_t3_scrub_columns)
+                orca = next(c for c in loaded["cockpits"] if c["id"] == "orca")
+                self.assertIn(
+                    "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
+                    orca["transcript_globs"],
+                )
 
             # 1b. attachments_allowlist secret overlap and invalid SQL scrub rules fail closed
             for fname, body in (

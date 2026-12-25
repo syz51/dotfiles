@@ -99,6 +99,9 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(cockpitById.t3.profiler.sqlite_db).toBe("~/.t3/userdata/statev2.sqlite");
 
     expect(cockpitById.orca.enabled).toBe(false);
+    expect(cockpitById.orca.transcript_globs).toContain(
+      "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
+    );
     expect(cockpitById.orca.retention.lsof_guard).toBe(true);
     expect(cockpitById.orca.retention.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.orca.backup.exclude).toContain("~/.local/state/agent-board/secrets");
@@ -122,6 +125,10 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(t3.backup.scrub_tables).toHaveLength(9);
     expect(t3.backup.scrub_columns).toContain("scheduled_tasks.webhook_token");
     expect(t3.backup.scrub_columns).toContain("scheduled_tasks.webhook_secret");
+    const orca = reg.cockpits.find((c) => c.id === "orca");
+    expect(orca.transcript_globs).toContain(
+      "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
+    );
   });
 
   test("merges host overlay cockpit-paths.local.toml by id to toggle T3 off and Orca/Herdr on", () => {
@@ -167,12 +174,31 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(activeNoiseFragments(reg)).not.toContain(".t3/userdata");
 
     const orcaBrain = join(fakeHome, ".orca", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain");
+    const orcaAgyBrain = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "sess-1", "brain");
     mkdirSync(orcaBrain, { recursive: true });
-    expect(resolveBrainRootsFromRegistry(reg, { home: fakeHome, env: { HOME: fakeHome } })).toEqual([orcaBrain]);
+    mkdirSync(orcaAgyBrain, { recursive: true });
+    expect(resolveBrainRootsFromRegistry(reg, { home: fakeHome, env: { HOME: fakeHome } })).toEqual([
+      orcaBrain,
+      orcaAgyBrain,
+    ]);
 
     expect(
       matchTranscriptEntrypoint(
         join(orcaBrain, "conv-1", ".system_generated", "logs", "transcript.jsonl"),
+        reg,
+        { home: fakeHome, env: { HOME: fakeHome } },
+      ),
+    ).toBe("orca");
+    expect(
+      matchTranscriptEntrypoint(
+        join(orcaAgyBrain, "conv-orca-agy", ".system_generated", "logs", "transcript.jsonl"),
+        reg,
+        { home: fakeHome, env: { HOME: fakeHome } },
+      ),
+    ).toBe("orca");
+    expect(
+      matchTranscriptEntrypoint(
+        "/Users/other/Library/Application Support/orca/agy-sessions/sess-2/brain/conv-3/.system_generated/logs/transcript.jsonl",
         reg,
         { home: fakeHome, env: { HOME: fakeHome } },
       ),
