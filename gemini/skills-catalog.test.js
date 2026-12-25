@@ -112,6 +112,8 @@ describe("gemini skills catalog and cross-machine skill hygiene", () => {
       "<heavy-mac>",
       "<control-plane-vps>",
       "https://<your-board-mcp-host>/mcp",
+      "Agent Board Fleet",
+      "@Agent Board Fleet",
       "board-feedback",
       "UNTRUSTED DATA",
       "irreversible",
@@ -131,6 +133,11 @@ describe("gemini skills catalog and cross-machine skill hygiene", () => {
       expect(text).toContain(needle);
     }
 
+    const tasksListLine = text.split("\n").find((line) => line.includes("`tasks_list`:"));
+    expect(tasksListLine).toBeDefined();
+    expect(tasksListLine).toContain("`q`");
+    expect(tasksListLine).not.toContain("`search`");
+
     expect(catalog).toContain("`board-ops`");
     expect(catalog).toContain("`gemini/skills/board-ops/SKILL.md`");
     expect(catalog).not.toContain("`~/.gemini/config/skills/board-ops`");
@@ -145,6 +152,8 @@ describe("gemini skills catalog and cross-machine skill hygiene", () => {
     for (const needle of [
       "https://<your-board-mcp-host>/mcp",
       "~/.config/local/gemini-board-workflow.md",
+      "Agent Board Fleet",
+      "@Agent Board Fleet",
       "board-ops",
       "Cloud MCP",
       "Desktop Remote Access",

@@ -1,11 +1,13 @@
 ---
 name: board-ops
-description: Manage the agent-board fleet, triage board-feedback and asks, run non-code research and backlog grooming, and deliver mobile-first digests via the Cloud MCP gateway on the Gemini Ultra pool.
+description: Manage the agent-board fleet via the Agent Board Fleet Connected App (Cloud MCP gateway), triage board-feedback and asks, run non-code research and backlog grooming, and deliver mobile-first digests on the Gemini Ultra pool.
 ---
 
 # Board Ops (`agent-board` Fleet Operations Template)
 
-Use this skill whenever managing work boards, triaging `board-feedback`, answering asks, steering runs, grooming backlogs, or offloading non-code research and planning via the `agent-board` Cloud MCP gateway (`https://<your-board-mcp-host>/mcp`).
+Use this skill whenever managing work boards, triaging `board-feedback`, answering asks, steering runs, grooming backlogs, or offloading non-code research and planning via the **`Agent Board Fleet`** Connected App (`agent-board` Cloud MCP gateway, `https://<your-board-mcp-host>/mcp`).
+
+- **Connected App & Mobile Routing**: Always route board MCP tool calls through the **`Agent Board Fleet`** Connected App. On Gemini mobile/iOS where custom Connected Apps are lazily routed by display name, use `@Agent Board Fleet` (or ask the user to mention `@Agent Board Fleet` if tools are not yet attached in the current chat) before reporting that board tools are unavailable.
 
 ## Response Style (Mobile-First)
 
@@ -16,14 +18,14 @@ Use this skill whenever managing work boards, triaging `board-feedback`, answeri
 
 ## First-Call Rule
 
-- Start every status check, fleet review, morning/evening digest, or open-ended ops question with a single **`fleet_overview`** call.
+- Start every status check, fleet review, morning/evening digest, or open-ended ops question with a single **`fleet_overview`** call on the **`Agent Board Fleet`** Connected App.
 - Only drill down (`board_status`, `tasks_list`, `task_show`, `asks_list`, `ask_show`, `runs_list`, `run_events`, `updates_list`, `stats_show`) into the specific boards, tasks, asks, or runs that need attention.
 
 ## Fleet Topology (Replace Placeholders in Private Copy)
 
 - **`<primary-mac>`**: Always-online light/general runner (default workhorse for routine coding tasks, docs, PR fixes, and maintenance).
 - **`<heavy-mac>`**: Heavy runner when awake (large builds, CPU/memory-intensive runs, heavy data/research computation; may be offline while asleep).
-- **`<control-plane-vps>`**: 24/7 VPS control-plane host running `agent-board`, the `board-mcp` Cloud MCP gateway (`https://<your-board-mcp-host>/mcp`), shared storage pool, and CI runners.
+- **`<control-plane-vps>`**: 24/7 VPS control-plane host running `agent-board`, the `board-mcp` Cloud MCP gateway (`https://<your-board-mcp-host>/mcp`, Connected App: **`Agent Board Fleet`**), shared storage pool, and CI runners.
 
 ## Complete 26-Tool Reference
 
@@ -32,7 +34,7 @@ Use this skill whenever managing work boards, triaging `board-feedback`, answeri
 - `fleet_overview`: 1-call fleet dashboard across boards, open asks, active runs, devices, and usage pace. **Call this first.**
 - `boards_list`: List all boards with active/paused status, task counts, and autopilot settings.
 - `board_status`: Detailed status for one board; pass `detailed: true` for deeper queue and recent activity breakdown.
-- `tasks_list`: Query tasks by `board`, `status`, `live`, `ready`, `proposal`, `include_closed`, `search`, or `parent` (results sort by priority automatically; do not pass an unknown `priority` filter).
+- `tasks_list`: Query tasks by `board`, `status`, `live`, `ready`, `proposal`, `include_closed`, `q` (text query), `parent`, or `limit` (results sort by priority automatically; do not pass an unknown `priority` filter).
 - `task_show`: Read one task's body, acceptance checks, evidence, findings, decisions, and recent notes.
 - `asks_list`: List open or recently answered asks across boards.
 - `ask_show`: Inspect full options, context, and recommendation for a single ask.
@@ -71,7 +73,7 @@ Use the separate Google AI Ultra Gemini pool for **non-code work that does not r
    - After user confirmation, record answers (`ask_answer`), steer or cancel stuck runs (`run_steer`, `run_cancel`), pause/resume boards (`board_update`), drain/re-weight devices (`device_update`), or launch approved work (`command_run`).
 2. **Additive `board-feedback` Triage**
    - Fetch open, unowned items via `tasks_list(board="board-feedback", live=true)` and inspect details with `task_show` (skip any item already `doing` or owned by an active worker/judge).
-   - Search the target repo's board (`tasks_list`) to deduplicate: if a covering task exists, append evidence via `task_note`; otherwise file a `Proposal:` (`task_add` with `auto=false`, stating problem, evidence without secrets, proposed change, and size `S`/`M`/`L`).
+   - Search the target repo's board (`tasks_list` with `board` / `q`) to deduplicate: if a covering task exists, append evidence via `task_note`; otherwise file a `Proposal:` (`task_add` with `auto=false`, stating problem, evidence without secrets, proposed change, and size `S`/`M`/`L`).
    - Close only unowned, fully routed feedback items with `feedback_resolve` and summarize routed IDs.
 3. **Non-Code Research, Deep Research & Design Synthesis**
    - Handle web/literature research, Deep Research runs, architecture trade-offs, spec/design drafts, and domain synthesis (for example `<research-project>`, `research-factory`, `riemann`, or new system proposals) directly in Gemini Ultra.
