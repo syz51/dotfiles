@@ -3,6 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  checkMainMergeLease,
   circleciRunsOnPullRequests,
   classifyChecks,
   extractMcpPrMergeInput,
@@ -10,6 +11,7 @@ import {
   findMergeViolation,
   globMatches,
   parseMerge,
+  runBoard,
   runGh,
   runsOnEveryPullRequest,
 } from "./guard-pr-merge.js";
@@ -2252,7 +2254,7 @@ describe("read-only git tag and post-merge pipelines (dotfiles-959)", () => {
 describe("the hook", () => {
   let root;
   let bin;
-  const env = () => ({ ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_GH_LOG: join(root, "log") });
+  const env = () => ({ ...process.env, AGENT_BOARD_HOOKS: "off", PATH: `${bin}:${process.env.PATH}`, FAKE_GH_LOG: join(root, "log") });
   const hook = (stdin, extraEnv = {}) => {
     const result = Bun.spawnSync({ cmd: [process.execPath, HOOK], stdin: Buffer.from(stdin), env: { ...env(), ...extraEnv } });
     return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
@@ -2336,6 +2338,91 @@ describe("the hook", () => {
     const result = bash(command);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain(reason);
+  });
+
+  test("enforces active main-merge sentinel leases end-to-end via BOARD_BIN (dotfiles-1070)", () => {
+    const fakeBoard = join(root, "fake-board");
+    const boardLog = join(root, "board.log");
+    writeFileSync(fakeBoard, [
+      "#!/bin/sh",
+      'echo "$*" >> "$FAKE_BOARD_LOG"',
+      'if [ -n "$FAKE_BOARD_FAIL_LIST" ] && [ "$2" != "--mine" ]; then echo "$FAKE_BOARD_FAIL_LIST" >&2; exit 1; fi',
+      'if [ "$2" = "--mine" ]; then',
+      '  if [ -n "$FAKE_BOARD_FAIL_MINE" ]; then echo "$FAKE_BOARD_FAIL_MINE" >&2; exit 1; fi',
+      '  printf "%s\\n" "${FAKE_BOARD_MINE:-[]}"',
+      "else",
+      '  printf "%s\\n" "${FAKE_BOARD_LEASES:-[]}"',
+      "fi",
+      "",
+    ].join("\n"));
+    chmodSync(fakeBoard, 0o755);
+
+    const vpsView = { ...VIEW, number: 286, url: "https://github.com/syz51/vps/pull/286" };
+    const holderLease = {
+      id: 463,
+      agent: "t3:mcp:holder",
+      task: "vps-476",
+      repo: "github.com/syz51/vps",
+      glob: "main-merge",
+      created_at: "2026-12-25T07:10:10.509Z",
+      expires_at: "2026-12-25T08:16:07.570Z",
+    };
+    reply(vpsView);
+
+    // Non-holder is blocked with exit 2 and lease details
+    rmSync(boardLog, { force: true });
+    const blocked = bash(pinned("gh pr merge 286 --squash"), {
+      AGENT_BOARD_HOOKS: "",
+      BOARD_BIN: fakeBoard,
+      FAKE_BOARD_LOG: boardLog,
+      FAKE_BOARD_LEASES: JSON.stringify([holderLease]),
+      FAKE_BOARD_MINE: "[]",
+    });
+    expect(blocked.code).toBe(2);
+    expect(blocked.stderr).toContain("Blocked by the guard-pr-merge hook:");
+    expect(blocked.stderr).toContain("`main-merge` sentinel lease #463 for vps-476 by t3:mcp:holder");
+    expect(blocked.stderr).toContain("board leases --repo github.com/syz51/vps");
+    expect(readFileSync(boardLog, "utf8").trim().split("\n")).toEqual([
+      "leases --repo github.com/syz51/vps --json",
+      "leases --mine --repo github.com/syz51/vps --json",
+    ]);
+
+    // Lease holder is allowed
+    const allowed = bash(pinned("gh pr merge 286 --squash"), {
+      AGENT_BOARD_HOOKS: "",
+      BOARD_BIN: fakeBoard,
+      FAKE_BOARD_LOG: boardLog,
+      FAKE_BOARD_LEASES: JSON.stringify([holderLease]),
+      FAKE_BOARD_MINE: JSON.stringify([holderLease]),
+    });
+    expect(allowed).toEqual({ code: 0, stdout: "", stderr: "" });
+
+    // AGENT_BOARD_HOOKS=off skips board check completely
+    rmSync(boardLog, { force: true });
+    const hooksOff = bash(pinned("gh pr merge 286 --squash"), {
+      AGENT_BOARD_HOOKS: "off",
+      BOARD_BIN: fakeBoard,
+      FAKE_BOARD_LOG: boardLog,
+      FAKE_BOARD_LEASES: JSON.stringify([holderLease]),
+      FAKE_BOARD_MINE: "[]",
+    });
+    expect(hooksOff).toEqual({ code: 0, stdout: "", stderr: "" });
+    expect(() => readFileSync(boardLog, "utf8")).toThrow();
+
+    // Missing board binary or failing board leases query degrades safely
+    const missingBin = bash(pinned("gh pr merge 286 --squash"), {
+      AGENT_BOARD_HOOKS: "",
+      BOARD_BIN: join(root, "does-not-exist-board"),
+    });
+    expect(missingBin).toEqual({ code: 0, stdout: "", stderr: "" });
+
+    const failingBoard = bash(pinned("gh pr merge 286 --squash"), {
+      AGENT_BOARD_HOOKS: "",
+      BOARD_BIN: fakeBoard,
+      FAKE_BOARD_LOG: boardLog,
+      FAKE_BOARD_FAIL_LIST: "board: server unreachable",
+    });
+    expect(failingBoard).toEqual({ code: 0, stdout: "", stderr: "" });
   });
 
   test("blocks rather than crash on input it cannot parse", () => {
@@ -3017,5 +3104,257 @@ describe("gh pr merge --disable-auto chaining (dotfiles-830)", () => {
     const violation = verdict(command);
     expect(violation).toBeString();
     expect(violation).toContain(reason);
+  });
+});
+
+describe("main-merge sentinel lease enforcement (dotfiles-1070)", () => {
+  const VPS_VIEW = { ...VIEW, number: 286, url: "https://github.com/syz51/vps/pull/286" };
+  const HOLDER_LEASE = {
+    id: 463,
+    agent: "t3:mcp:holder",
+    task: "vps-476",
+    repo: "github.com/syz51/vps",
+    glob: "main-merge",
+    created_at: "2026-12-25T07:10:00.000Z",
+    expires_at: "2026-12-25T08:15:00.000Z",
+  };
+  const OTHER_TASK_LEASE = {
+    id: 500,
+    agent: "t3:mcp:other",
+    task: "vps-499",
+    repo: "github.com/syz51/vps",
+    glob: "main-merge",
+    created_at: "2026-12-25T07:15:00.000Z",
+    expires_at: "2026-12-25T08:20:00.000Z",
+  };
+  const SAME_TASK_JUDGE_LEASE = {
+    id: 505,
+    agent: "antigravity:judge",
+    task: "vps-476",
+    repo: "github.com/syz51/vps",
+    glob: "main-merge",
+    created_at: "2026-12-25T07:20:00.000Z",
+    expires_at: "2026-12-25T08:25:00.000Z",
+  };
+
+  function fakeBoard({ leases = [], mine = [], listResult, mineResult, calls = [] } = {}) {
+    return (dir, args, timeout) => {
+      calls.push({ dir, args, timeout });
+      if (args.includes("--mine")) {
+        if (typeof mineResult === "function") return mineResult(dir, args, timeout);
+        return mineResult ?? ok(mine);
+      }
+      if (typeof listResult === "function") return listResult(dir, args, timeout);
+      return listResult ?? ok(leases);
+    };
+  }
+
+  test("blocks gh pr merge (direct and --auto) and MCP pull_request_merge when another task/owner holds main-merge", () => {
+    const boardCalls = [];
+    const ghCalls = [];
+    const violation = findMergeViolation(
+      pinned("gh pr merge 286 --squash"),
+      "/repo",
+      fakeGh({ view: VPS_VIEW, calls: ghCalls }),
+      { runBoard: fakeBoard({ leases: [HOLDER_LEASE], mine: [], calls: boardCalls }) },
+    );
+    expect(violation).toContain("cannot merge pull request #286: github.com/syz51/vps has an active `main-merge` sentinel lease #463 for vps-476 by t3:mcp:holder (expires 2026-12-25T08:15:00.000Z)");
+    expect(violation).toContain("board leases --repo github.com/syz51/vps");
+    expect(boardCalls.map((c) => c.args)).toEqual([
+      ["leases", "--repo", "github.com/syz51/vps", "--json"],
+      ["leases", "--mine", "--repo", "github.com/syz51/vps", "--json"],
+    ]);
+    // Blocked before CI GraphQL / branch protection queries run
+    expect(ghCalls).toHaveLength(1);
+
+    // Also blocks `gh pr merge --auto` on a branch requiring checks so auto-merge cannot race main-merge
+    const autoViolation = findMergeViolation(
+      "gh pr merge 286 --auto --squash",
+      "/repo",
+      fakeGh({ view: { ...VPS_VIEW, mergeStateStatus: "BLOCKED" }, branch: PROTECTED }),
+      { runBoard: fakeBoard({ leases: [HOLDER_LEASE], mine: [] }) },
+    );
+    expect(autoViolation).toContain("active `main-merge` sentinel lease #463 for vps-476");
+
+    // Also blocks T3 MCP pull_request_merge (direct and auto: true)
+    const mcpDirect = findMcpMergeViolation(
+      { number: 286, repository: "syz51/vps", expectedHeadSha: HEAD },
+      "/repo",
+      fakeGh({ view: VPS_VIEW }),
+      { runBoard: fakeBoard({ leases: [HOLDER_LEASE], mine: [] }) },
+    );
+    expect(mcpDirect).toStartWith("pull_request_merge: cannot merge pull request #286:");
+    expect(mcpDirect).toContain("lease #463 for vps-476");
+
+    const mcpAuto = findMcpMergeViolation(
+      { number: 286, repository: "syz51/vps", auto: true },
+      "/repo",
+      fakeGh({ view: { ...VPS_VIEW, mergeStateStatus: "BLOCKED" }, branch: PROTECTED }),
+      { runBoard: fakeBoard({ leases: [HOLDER_LEASE], mine: [] }) },
+    );
+    expect(mcpAuto).toContain("lease #463 for vps-476");
+  });
+
+  test("allows the senior main-merge lease holder and same-task holders, while blocking junior conflicting holders", () => {
+    // Exact lease holder passes (Bash + MCP)
+    expect(findMergeViolation(
+      pinned("gh pr merge 288 --squash"),
+      "/repo",
+      fakeGh({ view: { ...VPS_VIEW, number: 288, url: "https://github.com/syz51/vps/pull/288" } }),
+      { runBoard: fakeBoard({ leases: [HOLDER_LEASE], mine: [HOLDER_LEASE] }) },
+    )).toBeUndefined();
+
+    expect(findMcpMergeViolation(
+      { number: 288, repository: "syz51/vps", expectedHeadSha: HEAD },
+      "/repo",
+      fakeGh({ view: { ...VPS_VIEW, number: 288, url: "https://github.com/syz51/vps/pull/288" } }),
+      { runBoard: fakeBoard({ leases: [HOLDER_LEASE], mine: [HOLDER_LEASE] }) },
+    )).toBeUndefined();
+
+    // Same-task review judge holding a lease for vps-476 passes
+    expect(findMergeViolation(
+      pinned("gh pr merge 288 --squash"),
+      "/repo",
+      fakeGh({ view: { ...VPS_VIEW, number: 288, url: "https://github.com/syz51/vps/pull/288" } }),
+      { runBoard: fakeBoard({ leases: [HOLDER_LEASE, SAME_TASK_JUDGE_LEASE], mine: [SAME_TASK_JUDGE_LEASE] }) },
+    )).toBeUndefined();
+
+    // Junior conflicting main-merge holder on a different task (vps-499 #500 after vps-476 #463) stays blocked
+    const juniorBlocked = findMergeViolation(
+      pinned("gh pr merge 286 --squash"),
+      "/repo",
+      fakeGh({ view: VPS_VIEW }),
+      { runBoard: fakeBoard({ leases: [OTHER_TASK_LEASE, HOLDER_LEASE], mine: [OTHER_TASK_LEASE] }) },
+    );
+    expect(juniorBlocked).toContain("lease #463 for vps-476 by t3:mcp:holder");
+
+    // Senior holder (#463) is NOT deadlocked by a junior conflicting lease (#500)
+    expect(findMergeViolation(
+      pinned("gh pr merge 288 --squash"),
+      "/repo",
+      fakeGh({ view: { ...VPS_VIEW, number: 288, url: "https://github.com/syz51/vps/pull/288" } }),
+      { runBoard: fakeBoard({ leases: [OTHER_TASK_LEASE, HOLDER_LEASE], mine: [HOLDER_LEASE] }) },
+    )).toBeUndefined();
+
+    // When created_at is absent, lowest integer id breaks seniority
+    const noTsSenior = { id: 10, agent: "t3:a", task: "vps-1", repo: "github.com/syz51/vps", glob: "main-merge" };
+    const noTsJunior = { id: 20, agent: "t3:b", task: "vps-2", repo: "github.com/syz51/vps", glob: "main-merge" };
+    expect(findMergeViolation(
+      pinned("gh pr merge 286 --squash"),
+      "/repo",
+      fakeGh({ view: VPS_VIEW }),
+      { runBoard: fakeBoard({ leases: [noTsJunior, noTsSenior], mine: [noTsJunior] }) },
+    )).toContain("lease #10 for vps-1 by t3:a");
+  });
+
+  test("handles taskless main-merge leases and fails closed when --mine cannot confirm ownership", () => {
+    const tasklessHolder = { id: 463, agent: "t3:mcp:holder", task: null, repo: "github.com/syz51/vps", glob: "main-merge" };
+    const otherTaskless = { id: 500, agent: "t3:mcp:other", task: null, repo: "github.com/syz51/vps", glob: "other.yml" };
+
+    // Null task never matches null task
+    const blocked = findMergeViolation(
+      pinned("gh pr merge 286 --squash"),
+      "/repo",
+      fakeGh({ view: VPS_VIEW }),
+      { runBoard: fakeBoard({ leases: [tasklessHolder], mine: [otherTaskless] }) },
+    );
+    expect(blocked).toContain("sentinel lease #463 by t3:mcp:holder.");
+    expect(blocked).not.toContain("null");
+
+    // Exact agent still passes for taskless lease
+    expect(findMergeViolation(
+      pinned("gh pr merge 286 --squash"),
+      "/repo",
+      fakeGh({ view: VPS_VIEW }),
+      { runBoard: fakeBoard({ leases: [tasklessHolder], mine: [tasklessHolder] }) },
+    )).toBeUndefined();
+
+    // Active lease confirmed, then `--mine` fails (no agent id, throw, or invalid JSON) -> fails closed
+    for (const mineResult of [
+      { code: 1, stdout: "", stderr: "board: no agent id" },
+      { code: 0, stdout: "not json", stderr: "" },
+      () => { throw new Error("ETIMEDOUT"); },
+    ]) {
+      const res = findMergeViolation(
+        pinned("gh pr merge 286 --squash"),
+        "/repo",
+        fakeGh({ view: VPS_VIEW }),
+        { runBoard: fakeBoard({ leases: [HOLDER_LEASE], mineResult }) },
+      );
+      expect(res).toContain("lease #463 for vps-476");
+    }
+  });
+
+  test("allows merges when no main-merge lease is active and degrades safely when board is absent or fails", () => {
+    // Empty lease list (e.g. repo has no board) -> skips --mine
+    const emptyCalls = [];
+    expect(findMergeViolation(
+      pinned("gh pr merge 286 --squash"),
+      "/repo",
+      fakeGh({ view: VPS_VIEW }),
+      { runBoard: fakeBoard({ leases: [], calls: emptyCalls }) },
+    )).toBeUndefined();
+    expect(emptyCalls).toHaveLength(1);
+
+    // File leases only, or main-merge lease on a different repo -> skips --mine
+    const unrelatedCalls = [];
+    expect(findMergeViolation(
+      pinned("gh pr merge 286 --squash"),
+      "/repo",
+      fakeGh({ view: VPS_VIEW }),
+      {
+        runBoard: fakeBoard({
+          leases: [
+            { id: 1, agent: "t3:a", task: "vps-1", repo: "github.com/syz51/vps", glob: "infra/app.yml" },
+            { id: 2, agent: "t3:b", task: "dotfiles-1", repo: "github.com/syz51/dotfiles", glob: "main-merge" },
+          ],
+          calls: unrelatedCalls,
+        }),
+      },
+    )).toBeUndefined();
+    expect(unrelatedCalls).toHaveLength(1);
+
+    // Normalizes uppercase host/owner/name when querying board leases
+    const gheCalls = [];
+    expect(findMergeViolation(
+      pinned("gh pr merge 12 --squash"),
+      "/repo",
+      fakeGh({ view: { ...VIEW, url: "https://GHE.Example/Team/App/pull/12" } }),
+      { runBoard: fakeBoard({ leases: [], calls: gheCalls }) },
+    )).toBeUndefined();
+    expect(gheCalls[0].args).toEqual(["leases", "--repo", "ghe.example/team/app", "--json"]);
+
+    // Degrades safely when board binary is missing (null), exits non-zero, returns invalid JSON/non-array, or throws
+    for (const listResult of [
+      null,
+      { code: 1, stdout: "", stderr: "board: server unreachable" },
+      { code: 0, stdout: "not json", stderr: "" },
+      { code: 0, stdout: '{"error":"bad"}', stderr: "" },
+      () => { throw new Error("ENOENT"); },
+    ]) {
+      expect(findMergeViolation(
+        pinned("gh pr merge 286 --squash"),
+        "/repo",
+        fakeGh({ view: VPS_VIEW }),
+        { runBoard: fakeBoard({ listResult }) },
+      )).toBeUndefined();
+    }
+
+    // `runBoard` directly returns null when AGENT_BOARD_HOOKS=off or binary is missing
+    expect(runBoard("/repo", ["leases", "--json"], 1000, { env: { AGENT_BOARD_HOOKS: "off" } })).toBeNull();
+    expect(runBoard("/repo", ["leases", "--json"], 1000, { env: { AGENT_BOARD_HOOKS: "" }, boardBin: "/nonexistent/board-bin" })).toBeNull();
+    expect(checkMainMergeLease(undefined, "/repo", "github.com/syz51/vps", "pull request #286", Date.now() + 5000)).toBeUndefined();
+  });
+
+  test("preserves earlier refusals and no-op subcommands without querying board", () => {
+    const calls = [];
+    const board = fakeBoard({ leases: [HOLDER_LEASE], mine: [], calls });
+    expect(findMergeViolation("gh pr merge 286 --admin", "/repo", fakeGh({ view: VPS_VIEW }), { runBoard: board })).toContain("--admin bypasses");
+    expect(findMergeViolation("gh pr merge 286 --disable-auto", "/repo", fakeGh({ view: VPS_VIEW }), { runBoard: board })).toBeUndefined();
+    expect(findMergeViolation("gh pr merge --help", "/repo", fakeGh({ view: VPS_VIEW }), { runBoard: board })).toBeUndefined();
+    expect(findMergeViolation(pinned("gh pr merge 286"), "/repo", fakeGh({ view: { ...VPS_VIEW, state: "MERGED" } }), { runBoard: board })).toBeUndefined();
+    expect(findMergeViolation(pinned("gh pr merge 286"), "/repo", fakeGh({ view: { ...VPS_VIEW, isDraft: true } }), { runBoard: board })).toContain("is a draft");
+    expect(findMergeViolation("gh pr merge 286 --match-head-commit deadbeef", "/repo", fakeGh({ view: VPS_VIEW }), { runBoard: board })).toContain("is not pull request #286's head commit");
+    expect(calls).toHaveLength(0);
   });
 });

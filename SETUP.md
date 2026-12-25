@@ -323,7 +323,11 @@ including deferred `mcp__t3-code__tool_call` / `mcp_t3-code_tool_call` invocatio
 refusing `stack=true`, invalid arguments, drafts, behind/dirty branches, failing/pending/missing
 checks, stale/missing `expectedHeadSha`, and remote `environmentId` calls without explicit
 `repository` and `number`). Before a `gh pr merge` runs, it reads the pull request with `gh pr view` and refuses
-`--admin`, a draft, a branch that is `BEHIND` or `DIRTY`, and a pending or failed check on the
+`--admin`, a draft, an active `main-merge` sentinel lease held by another task/owner on the
+target repository's work board (queried via `board leases --repo <host>/<owner>/<repo> --json`
+and verified with `--mine`; allows the senior lease holder or a same-task holder, and degrades
+safely when `board` is absent, disabled with `AGENT_BOARD_HOOKS=off`, unreachable, or has no
+board/lease for the repository), a branch that is `BEHIND` or `DIRTY`, and a pending or failed check on the
 head commit. A merge that it checks like a direct merge must also pin that head with
 `--match-head-commit <SHA>`, the `headRefOid` read in the same query as the checks, so
 GitHub refuses the merge if a commit was pushed after the check. The guard refuses a merge
