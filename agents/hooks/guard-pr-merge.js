@@ -70,7 +70,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { expands, ghSubcommands, GIT_VALUE_OPTIONS, visitCommands } from "./shell.js";
+import { expands, ghSubcommands, GIT_VALUE_OPTIONS, GLOB, globMatches, visitCommands } from "./shell.js";
 
 const TOO_DEEP = "it nests shell commands too deeply to check.";
 // `gh pr merge --help`: options without a value, and options that take one, by long name.
@@ -132,9 +132,6 @@ export const CALL_TIMEOUT_MS = 8000;
 export const BOARD_CALL_TIMEOUT_MS = 3000;
 export const BUDGET_MS = 35000;
 const MAIN_MERGE_LEASE = "main-merge";
-
-// zsh expands these glob characters in any word, the command name too.
-const GLOB = /[*?[]/;
 
 class Refusal extends Error {}
 
@@ -1117,27 +1114,6 @@ function rerun(words, next, merge, url, sha) {
 
 const quoted = (words) => `\`${words.join(" ")}\``;
 const unsure = (word) => expands(word) || GLOB.test(word);
-
-/** Whether zsh glob `pattern` (`*`, `?` and `[…]`) can match `name`, ignoring case. A pattern it cannot read counts as a match. */
-export function globMatches(pattern, name) {
-  let source = "";
-  for (let i = 0; i < pattern.length; i += 1) {
-    const c = pattern[i];
-    const close = c === "[" ? pattern.indexOf("]", i + 2) : -1;
-    if (c === "*") source += ".*";
-    else if (c === "?") source += ".";
-    else if (close !== -1) {
-      const set = pattern.slice(i + 1, close).replace(/^[!^]/, "^").replace(/[\\\]]/g, "\\$&");
-      source += `[${set}]`;
-      i = close;
-    } else source += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-  }
-  try {
-    return new RegExp(`^${source}$`, "i").test(name);
-  } catch {
-    return true;
-  }
-}
 
 /** Whether the command name `word` runs `program`, or may: the shell fills it in, or a glob can match it. */
 const runs = (word, program) => {

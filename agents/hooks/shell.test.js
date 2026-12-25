@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { homedir } from "node:os";
-import { ghSubcommands, gitAlias, gitGlobalOptions, parseScript, visitCommands } from "./shell.js";
+import { ghSubcommands, gitAlias, gitGlobalOptions, GLOB, globMatches, parseScript, visitCommands } from "./shell.js";
 
 /** Every command `source` runs, with the directory it runs in. */
 function commands(source, cwd = "/repo") {
@@ -1068,5 +1068,51 @@ test("array assignments name=(...) and name+=(...) parse as assignment words, no
     "bash <<EOF; a=(\nmake\nEOF\nbar\n)",
   ]) {
     expect(commands(source).map(([cmd]) => cmd), source).toContain("make");
+  }
+});
+
+test("GLOB and globMatches match zsh *, ?, and [...] patterns (dotfiles-305)", () => {
+  expect(GLOB.test("[g]it")).toBe(true);
+  expect(GLOB.test("g?t")).toBe(true);
+  expect(GLOB.test("g*")).toBe(true);
+  expect(GLOB.test("git")).toBe(false);
+
+  // Matches (case-insensitive)
+  for (const [pattern, target] of [
+    ["[g]it", "git"],
+    ["[G]IT", "git"],
+    ["g?t", "git"],
+    ["gi?", "git"],
+    ["g*", "git"],
+    ["*", "git"],
+    ["**", "git"],
+    ["[a-z]it", "git"],
+    ["[]g]it", "git"],
+    ["[!]]it", "git"],
+    ["[[:alpha:]]it", "git"],
+    ["[[:lower:]]it", "git"],
+    ["[g]h", "gh"],
+    ["G?", "gh"],
+    ["*", "gh"],
+    ["[z-a]it", "git"], // invalid range fails closed
+  ]) {
+    expect(globMatches(pattern, target), `${pattern} vs ${target}`).toBe(true);
+  }
+
+  // Non-matches
+  for (const [pattern, target] of [
+    ["[!g]it", "git"],
+    ["[^g]it", "git"],
+    ["[!]]oo", "git"],
+    ["[[:alpha:]]oo", "git"],
+    ["g[i", "git"],
+    ["[]", "git"],
+    ["l?", "git"],
+    ["g.t", "git"],
+    ["[!g]h", "gh"],
+    ["l?", "gh"],
+    ["g.", "gh"],
+  ]) {
+    expect(globMatches(pattern, target), `${pattern} vs ${target}`).toBe(false);
   }
 });

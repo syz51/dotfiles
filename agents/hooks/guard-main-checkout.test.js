@@ -989,6 +989,38 @@ describe("hook process", () => {
     expect(run("gh pr merge 377 --merge --match-head-commit \"$HEAD_SHA\" -R syz51/dotfiles", main).code).toBe(2);
   });
 
+  test("blocks globbed git and gh command names through the prefilter in the main checkout (dotfiles-305)", () => {
+    for (const [cmd, dir, expected] of [
+      ["[g]it reset --hard HEAD~1", main, `it changes the branch of ${main}, a main checkout`],
+      [`cd ${main}; [g]it reset --hard HEAD~1`, root, `it changes the branch of ${main}, a main checkout`],
+      ["/usr/bin/gi? switch feature", main, `it changes the branch of ${main}, a main checkout`],
+      ["/usr/bin/g* commit -m x", main, `it changes the branch of ${main}, a main checkout`],
+      ["[g]it config claude.mainCheckout allow", main, "only the user sets it"],
+      ["[g]h pr checkout 12", main, `it changes the branch of ${main}, a main checkout`],
+      ["/opt/homebrew/bin/g? pr merge 12 --squash", main, `it merges a pull request from ${main}`],
+      ["/opt/homebrew/bin/g* pr checkout 12", main, `it changes the branch of ${main}, a main checkout`],
+      ["/opt/homebrew/bin/* pr merge 12 --squash", main, `it merges a pull request from ${main}`],
+    ]) {
+      const blocked = run(cmd, dir);
+      expect(blocked.code, cmd).toBe(2);
+      expect(blocked.stderr, cmd).toStartWith("Blocked by the guard-main-checkout hook:");
+      expect(blocked.stderr, cmd).toContain(expected);
+    }
+
+    for (const [cmd, dir] of [
+      ["[g]it status", main],
+      ["/usr/bin/gi? log -n 1", main],
+      ["[g]it switch feature", linked],
+      ["[g]h pr view 12", main],
+      ["[g]h pr merge 12 -R owner/repo --squash", main],
+      ["[!g]it switch feature", main],
+      ["[!g]h pr checkout 12", main],
+      ["ls *.txt", main],
+    ]) {
+      expect(run(cmd, dir), cmd).toEqual({ code: 0, stderr: "" });
+    }
+  });
+
   test("blocks git reset --hard after cd into main checkout via eval, source, or piped loop (dotfiles-306)", () => {
     expect(run(`eval cd ${main}; git reset --hard HEAD~1`, linked).code).toBe(2);
     expect(run(`eval cd ${main}; git reset --hard HEAD~1`, root).code).toBe(2);
@@ -1627,5 +1659,52 @@ describe("Antigravity and T3 conversation scratch/ directory exemption (dotfiles
     expect(isConversationScratchPath(repoDir, { home })).toBe(false);
     const reason = check("git checkout -b release/v0.1.4", repoDir);
     expect(reason).toContain("a main checkout other threads share");
+  });
+});
+
+describe("glob command names matching git or gh (dotfiles-305)", () => {
+  test.each([
+    ["[g]it switch feature", "/main", "it changes the branch of /main"],
+    ["/usr/bin/gi? reset --hard HEAD~1", "/main", "it changes the branch of /main"],
+    ["/usr/bin/g* commit -m x", "/main", "it changes the branch of /main"],
+    ["/usr/bin/* switch feature", "/main", "it changes the branch of /main"],
+    ["[g]it config claude.mainCheckout allow", "/main", "only the user sets it"],
+    ["echo feature | xargs [g]it switch", "/main", "xargs adds words"],
+    ["[g]h pr checkout 12", "/main", "it changes the branch of /main"],
+    ["/opt/homebrew/bin/g? pr co 12", "/main", "it changes the branch of /main"],
+    ["/opt/homebrew/bin/[g]h pr merge 12", "/main", "it merges a pull request from /main"],
+    ["/opt/homebrew/bin/g* pr checkout 12", "/main", "it changes the branch of /main"],
+    ["/opt/homebrew/bin/* pr merge 12", "/main", "it merges a pull request from /main"],
+    ["echo 'merge 12' | xargs [g]h pr", "/main", "it merges a pull request from /main"],
+    ["sh -c 'cd /main && [g]it reset --hard HEAD~1'", "/linked", "it changes the branch of /main"],
+  ])("blocks %s (from %s)", (command, cwd, expected) => {
+    expect(verdict(command, cwd)).toContain(expected);
+  });
+
+  test("blocks globbed git worktree remove while worktree is in use", () => {
+    const reason = findMainCheckoutViolation("[g]it worktree remove -f /wt/busy", "/linked", fakeGit, [], {
+      callerPid: 300,
+      callerPpid: 200,
+      callerThreadId: "thread-self",
+      listProcessCwds: () => [{ pid: 901, ppid: 100, command: "zsh", cwd: "/wt/busy" }],
+      listT3ActiveWorktrees: () => [],
+    });
+    expect(reason).toContain("PID 901 (zsh)");
+  });
+
+  test.each([
+    ["[g]it status", "/main"],
+    ["/usr/bin/gi? diff", "/main"],
+    ["/usr/bin/* status", "/main"],
+    ["[g]it switch feature", "/linked"],
+    ["[g]h pr view 12", "/main"],
+    ["[g]h pr merge 12 -R owner/repo --squash", "/main"],
+    ["[!g]it switch feature", "/main"],
+    ["[^g]it reset --hard HEAD~1", "/main"],
+    ["[!g]h pr checkout 12", "/main"],
+    ["/usr/bin/g?p switch feature", "/main"],
+    ["ssh host '[g]it reset --hard HEAD~1'", "/main"],
+  ])("allows %s (from %s)", (command, cwd) => {
+    expect(verdict(command, cwd)).toBeUndefined();
   });
 });
