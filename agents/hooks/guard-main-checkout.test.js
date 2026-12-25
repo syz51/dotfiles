@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { changesBranch, findMainCheckoutViolation } from "./guard-main-checkout.js";
+import { changesBranch, findMainCheckoutViolation, isConversationScratchPath } from "./guard-main-checkout.js";
 
 const HOOK = join(import.meta.dir, "guard-main-checkout.js");
 
@@ -681,6 +681,92 @@ describe("hook process", () => {
     expect(run("git switch feature", main, root)).toEqual({ code: 0, stderr: "" });
   });
 
+  test("allows branch changes in Antigravity and T3 conversation scratch/ clones, while blocking real shared checkouts and symlinks out of scratch/ (dotfiles-1068)", () => {
+    const fakeHome = join(root, "fake-home");
+    const t3ScratchClone = join(
+      fakeHome,
+      ".t3",
+      "userdata",
+      "providers",
+      "antigravity",
+      "ac0a3dfd",
+      "antigravity-acp",
+      "brain",
+      "a7ed4f55-c6e1-458d-8c4d-b4add1ea82f4",
+      "scratch",
+      "release-clone",
+    );
+    const cliScratchClone = join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-cli-1", "scratch", "cli-clone");
+    const nonScratchBrainClone = join(
+      fakeHome,
+      ".t3",
+      "userdata",
+      "providers",
+      "antigravity",
+      "ac0a3dfd",
+      "antigravity-acp",
+      "brain",
+      "a7ed4f55-c6e1-458d-8c4d-b4add1ea82f4",
+      "not-scratch",
+      "repo",
+    );
+    for (const cloneDir of [t3ScratchClone, cliScratchClone, nonScratchBrainClone]) {
+      mkdirSync(cloneDir, { recursive: true });
+      git(cloneDir, "init", "-q", ".");
+      writeFileSync(join(cloneDir, "f.txt"), "f\n");
+      git(cloneDir, "add", ".");
+      git(cloneDir, "commit", "-q", "-m", "init");
+    }
+
+    const scratchLinkToMain = join(
+      fakeHome,
+      ".t3",
+      "userdata",
+      "providers",
+      "antigravity",
+      "ac0a3dfd",
+      "antigravity-acp",
+      "brain",
+      "a7ed4f55-c6e1-458d-8c4d-b4add1ea82f4",
+      "scratch",
+      "link-to-main",
+    );
+    symlinkSync(main, scratchLinkToMain);
+
+    const homeEnv = { HOME: fakeHome, T3CODE_HOME: "" };
+
+    // T3 conversation scratch/ clone -> allowed directly and via `git -C` from main
+    expect(run("git checkout -b release/v0.1.4", t3ScratchClone, otherTmp, homeEnv)).toEqual({ code: 0, stderr: "" });
+    expect(run(`git -C ${t3ScratchClone} checkout -b release/v0.1.4`, main, otherTmp, homeEnv)).toEqual({ code: 0, stderr: "" });
+
+    // Antigravity CLI conversation scratch/ clone -> allowed
+    expect(run("git checkout -b release/v0.1.4", cliScratchClone, otherTmp, homeEnv)).toEqual({ code: 0, stderr: "" });
+
+    // Isolated home (as used by `agy-run`) symlinking $HOME/.gemini/antigravity-cli to the real cli dir -> allowed
+    const isolatedHome = join(root, "isolated-home");
+    mkdirSync(join(isolatedHome, ".gemini"), { recursive: true });
+    symlinkSync(join(fakeHome, ".gemini", "antigravity-cli"), join(isolatedHome, ".gemini", "antigravity-cli"));
+    expect(run("git checkout -b release/v0.1.4", cliScratchClone, otherTmp, { HOME: isolatedHome, T3CODE_HOME: "" })).toEqual({
+      code: 0,
+      stderr: "",
+    });
+
+    // Symlink inside scratch/ pointing to the real shared main checkout -> still blocked
+    const symlinkBlocked = run("git checkout -b release/v0.1.4", scratchLinkToMain, otherTmp, homeEnv);
+    expect(symlinkBlocked.code).toBe(2);
+    expect(symlinkBlocked.stderr).toContain(main);
+
+    // Non-scratch directory under brain/<id>/ -> still blocked
+    const nonScratchBlocked = run("git checkout -b release/v0.1.4", nonScratchBrainClone, otherTmp, homeEnv);
+    expect(nonScratchBlocked.code).toBe(2);
+    expect(nonScratchBlocked.stderr).toContain("a main checkout other threads share");
+
+    // Real shared main checkout -> still blocked
+    const mainBlocked = run("git checkout -b release/v0.1.4", main, otherTmp, homeEnv);
+    expect(mainBlocked.code).toBe(2);
+    expect(mainBlocked.stderr).toContain(main);
+  });
+
   test("allows commands outside a repository", () => {
     expect(run("git switch feature", root)).toEqual({ code: 0, stderr: "" });
   });
@@ -1315,5 +1401,66 @@ describe("tracked pushd/popd, cd -, and fail-closed unknown local directories (d
     ["ssh sai 'cd /main && gh pr merge 12 --squash'", "/main"],
   ])("allows %s (from %s)", (command, cwd) => {
     expect(verdict(command, cwd)).toBeUndefined();
+  });
+});
+
+describe("Antigravity and T3 conversation scratch/ directory exemption (dotfiles-1068)", () => {
+  const home = "/Users/tester";
+  const customT3Home = "/opt/custom-t3";
+  const fakeMainGit = (dir, args) => {
+    if (args[0] === "rev-parse") return `${dir}/.git\n${dir}/.git\n${dir}`;
+    return undefined;
+  };
+  const check = (command, cwd, options = { home }) =>
+    findMainCheckoutViolation(command, cwd, fakeMainGit, [], options);
+
+  test.each([
+    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/a7ed4f55-c6e1-458d-8c4d-b4add1ea82f4/scratch/repo`,
+    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/scratch`,
+    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/scratch/nested/repo`,
+    `${home}/.gemini/antigravity-cli/brain/conv-1/scratch/repo`,
+    `${home}/.gemini/antigravity-acp/brain/conv-1/scratch/repo`,
+    `${home}/.gemini/antigravity/brain/conv-1/scratch/repo`,
+    `${home}/.gemini/antigravity-cli/brain/conv-1/scratch`,
+  ])("allows branch changes inside conversation scratch/ path: %s", (repoDir) => {
+    expect(isConversationScratchPath(repoDir, { home })).toBe(true);
+    expect(check("git checkout -b release/v0.1.4", repoDir)).toBeUndefined();
+    expect(check("git switch -c feat", repoDir)).toBeUndefined();
+    expect(check("git reset --hard HEAD~1", repoDir)).toBeUndefined();
+    expect(check("git stash", repoDir)).toBeUndefined();
+    expect(check("gh pr checkout 12", repoDir)).toBeUndefined();
+    // Setting claude.mainCheckout in git config stays blocked everywhere.
+    expect(check("git config claude.mainCheckout allow", repoDir)).toContain("only the user sets it");
+  });
+
+  test("honors T3CODE_HOME for conversation scratch/ clones", () => {
+    const repoDir = `${customT3Home}/userdata/providers/antigravity/hash/antigravity-acp/brain/conv-1/scratch/repo`;
+    expect(isConversationScratchPath(repoDir, { home })).toBe(false);
+    expect(check("git checkout -b release/v0.1.4", repoDir, { home })).toContain("a main checkout other threads share");
+
+    const envOpts = { home, env: { T3CODE_HOME: customT3Home } };
+    expect(isConversationScratchPath(repoDir, envOpts)).toBe(true);
+    expect(check("git checkout -b release/v0.1.4", repoDir, envOpts)).toBeUndefined();
+  });
+
+  test.each([
+    `${home}/Developer/repo`,
+    `${home}/.config`,
+    `${home}/.t3/projects/repo`,
+    `${home}/.t3/userdata/repo`,
+    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/repo`,
+    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/scratch-other/repo`,
+    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/scratch/repo`,
+    `${home}/.gemini/config/repo`,
+    `${home}/.gemini/antigravity-cli/brain/conv-1/repo`,
+    `${home}/.gemini/antigravity-cli/brain/scratch/repo`,
+    `${home}/Developer/project/.gemini/antigravity-cli/brain/conv-1/scratch/repo`,
+    `${home}/Developer/project/.t3/userdata/providers/antigravity/abc/antigravity-acp/brain/conv-1/scratch/repo`,
+    `/Users/other/.t3/userdata/providers/antigravity/abc/antigravity-acp/brain/conv-1/scratch/repo`,
+    `/Users/other/.gemini/antigravity-cli/brain/conv-1/scratch/repo`,
+  ])("still blocks branch changes outside scoped conversation scratch/ path: %s", (repoDir) => {
+    expect(isConversationScratchPath(repoDir, { home })).toBe(false);
+    const reason = check("git checkout -b release/v0.1.4", repoDir);
+    expect(reason).toContain("a main checkout other threads share");
   });
 });

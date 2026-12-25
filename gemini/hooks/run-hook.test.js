@@ -3710,4 +3710,43 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
       },
     });
   });
+
+  test("PreToolUse guard-main-checkout allows conversation scratch/ clones and blocks shared main checkouts (dotfiles-1068)", () => {
+    const home = "/Users/tester";
+    const t3ScratchRepo = `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/scratch/release-clone`;
+    const cliScratchRepo = `${home}/.gemini/antigravity-cli/brain/conv-2/scratch/cli-clone`;
+    const sharedMainRepo = `${home}/Developer/real-repo`;
+    const nonScratchBrainRepo = `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/repo`;
+    const makeGit = (repoDir) => (_dir, args) =>
+      args[0] === "rev-parse" && args.includes("--git-common-dir")
+        ? `${repoDir}/.git\n${repoDir}/.git\n${repoDir}`
+        : undefined;
+
+    for (const scratchRepo of [t3ScratchRepo, cliScratchRepo]) {
+      const allowed = runAdaptedHook(
+        "pre-tool-use",
+        "guard-main-checkout",
+        {
+          cwd: scratchRepo,
+          toolCall: { id: `scratch-${scratchRepo}`, name: "run_command", args: { CommandLine: "git checkout -b release/v0.1.4" } },
+        },
+        { runners: { home, tempRoots: [], gitLenient: makeGit(scratchRepo) } },
+      );
+      expect(allowed.decision, scratchRepo).toBe("allow");
+    }
+
+    for (const blockedRepo of [sharedMainRepo, nonScratchBrainRepo]) {
+      const denied = runAdaptedHook(
+        "pre-tool-use",
+        "guard-main-checkout",
+        {
+          cwd: blockedRepo,
+          toolCall: { id: `blocked-${blockedRepo}`, name: "run_command", args: { CommandLine: "git checkout -b release/v0.1.4" } },
+        },
+        { runners: { home, tempRoots: [], gitLenient: makeGit(blockedRepo) } },
+      );
+      expect(denied.decision, blockedRepo).toBe("deny");
+      expect(denied.reason, blockedRepo).toContain("guard-main-checkout");
+    }
+  });
 });

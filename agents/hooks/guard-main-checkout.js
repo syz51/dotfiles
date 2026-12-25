@@ -8,7 +8,8 @@
 // -R/--repo flag. Their read-only, continue and abort
 // forms, file restores, fast-forward-only merges and pulls (see fastForwardOnly), a switch to
 // the default branch with no tracked changes, every command in a linked worktree and every
-// repository in a temporary directory still run, as does every command over `ssh`, which
+// repository in a temporary directory or Antigravity/T3 conversation `scratch/` folder still
+// run, as does every command over `ssh`, which
 // changes a repository on another host. When the user asked for the change in that
 // checkout, the agent runs that one git command with `-c claude.mainCheckout=allow`, which
 // the guard lets through; the block message says so, so agents never hand the command back
@@ -34,11 +35,11 @@
 // if the process or T3 state check errors (dotfiles-423).
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { parseMerge } from "./guard-pr-merge.js";
 import { expands, ghSubcommands, gitAlias, gitGlobalOptions, visitCommands } from "./shell.js";
-import { createWorktreeInUseChecker, parseWorktreeRemoveTargets, resolveWorktreeTarget } from "./worktree-in-use.js";
+import { canonicalPath, createWorktreeInUseChecker, parseWorktreeRemoveTargets, resolveWorktreeTarget } from "./worktree-in-use.js";
 
 const OVERRIDE_KEY = "claude.maincheckout"; // git config keys ignore case
 // `git -c claude.mainCheckout=allow <command>`: the user asked for this one change here.
@@ -81,6 +82,12 @@ const XARGS_OPAQUE_ROUTE = 'Write the command out literally, pass each item as a
   + "or run it from your own worktree (EnterWorktree in Claude Code, a worktree thread in T3).";
 const CONFIG_WRITES = ["set", "unset", "rename-section", "remove-section", "edit", "--unset", "--unset-all", "--add",
   "--replace-all", "--rename-section", "--remove-section", "--edit", "-e"];
+const CASE_INSENSITIVE = process.platform === "darwin";
+// Scoped relative path inside `~/.gemini/` or `<t3Home>/userdata/` for per-conversation scratch dirs:
+//   - `~/.gemini/<app>/brain/<conv-id>/scratch[/...]` (e.g. `antigravity-cli`, `antigravity-acp`, `antigravity`)
+//   - `<t3Home>/userdata/<...>/brain/<conv-id>/scratch[/...]` (e.g. `providers/antigravity/<hash>/antigravity-acp/brain/<conv-id>/scratch`)
+const NESTED_BRAIN_SCRATCH_RE = /^(?:[^/]+\/)+brain\/[^/]+\/scratch(?:\/|$)/;
+const DIRECT_BRAIN_SCRATCH_RE = /^brain\/[^/]+\/scratch(?:\/|$)/;
 
 /** Whether `arg` is long option `name`, git's unambiguous-prefix spelling of it, or either with `=value`. */
 const isLong = (arg, name) => {
@@ -200,17 +207,82 @@ function setsOverride(args) {
   return args.some((arg) => CONFIG_WRITES.includes(arg)) || args.slice(at + 1).some((arg) => !arg.startsWith("-"));
 }
 
+function relativeWithin(target, base) {
+  if (!target || !base) return undefined;
+  const cleanTarget = target.length > 1 ? target.replace(/\/+$/, "") : target;
+  const cleanBase = base.length > 1 ? base.replace(/\/+$/, "") : base;
+  const normTarget = CASE_INSENSITIVE ? cleanTarget.toLowerCase() : cleanTarget;
+  const normBase = CASE_INSENSITIVE ? cleanBase.toLowerCase() : cleanBase;
+  if (normBase === "/") return undefined;
+  if (!normTarget.startsWith(`${normBase}/`)) return undefined;
+  return normTarget.slice(normBase.length + 1);
+}
+
+function resolveScratchContext(options = {}) {
+  const explicitHome = typeof options.home === "string" && options.home.length > 0;
+  const env = options.env ?? (explicitHome ? {} : process.env);
+  const home = explicitHome
+    ? options.home
+    : (typeof env?.HOME === "string" && env.HOME.length > 0 ? env.HOME : homedir());
+  const t3Home = typeof env?.T3CODE_HOME === "string" && env.T3CODE_HOME.length > 0
+    ? env.T3CODE_HOME
+    : undefined;
+  return { home, t3Home };
+}
+
+/**
+ * Whether `targetPath` lies inside an Antigravity or T3 Code per-conversation `scratch/` folder
+ * (`~/.gemini/<app>/brain/<id>/scratch[/...]` or `<t3Home>/userdata/.../brain/<id>/scratch[/...]`).
+ * Anchored to the resolved user home / `T3CODE_HOME` so shared repositories containing `.gemini/`
+ * or `.t3/` segments, non-scratch `brain/` paths, and symlinks pointing out of `scratch/` are not
+ * exempted.
+ */
+export function isConversationScratchPath(targetPath, options = {}) {
+  if (typeof targetPath !== "string" || !targetPath) return false;
+  const realTarget = canonicalPath(targetPath);
+  const { home, t3Home } = resolveScratchContext(options);
+  if (!home) return false;
+
+  const nestedBases = [
+    canonicalPath(join(home, ".gemini")),
+    canonicalPath(join(home, ".t3", "userdata")),
+  ];
+  if (t3Home) {
+    nestedBases.push(canonicalPath(join(t3Home, "userdata")));
+  }
+  for (const base of nestedBases) {
+    const rel = relativeWithin(realTarget, base);
+    if (rel !== undefined && NESTED_BRAIN_SCRATCH_RE.test(rel)) return true;
+  }
+
+  // Handle isolated-home runs (e.g. `agy-run`) where `$HOME/.gemini/antigravity-cli` is a symlink
+  // to the user's real `~/.gemini/antigravity-cli` outside the isolated home.
+  const cliDir = join(home, ".gemini", "antigravity-cli");
+  if (existsSync(cliDir)) {
+    const realCliDir = canonicalPath(cliDir);
+    const rel = relativeWithin(realTarget, realCliDir);
+    if (rel !== undefined && DIRECT_BRAIN_SCRATCH_RE.test(rel)) return true;
+  }
+  return false;
+}
+
 /**
  * The top folder of `dir` when it is a main checkout that other threads share, or undefined.
  * `git(dir, args)` returns trimmed stdout, or undefined when git fails (not a repository, no
  * such config).
  */
-function sharedMainCheckout(dir, git, tempRoots) {
+function sharedMainCheckout(dir, git, tempRoots, scratchOptions) {
   const lines = git(dir, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"])?.split("\n");
   if (lines?.length !== 3 || resolve(lines[0]) !== resolve(lines[1])) return undefined;
   const top = resolve(lines[2]);
-  // A repository in a temporary directory is a session's own scratch copy, not a shared checkout.
-  if (tempRoots.some((root) => top === root || top.startsWith(root + sep))) return undefined;
+  const realTop = canonicalPath(top);
+  // A repository in a temporary directory or conversation scratch folder is a session's own
+  // scratch copy, not a shared checkout.
+  if (tempRoots.some((root) => {
+    const realRoot = canonicalPath(root);
+    return realTop === realRoot || realTop.startsWith(realRoot + sep);
+  })) return undefined;
+  if (isConversationScratchPath(realTop, scratchOptions)) return undefined;
   if (git(dir, ["config", "--get", OVERRIDE_KEY])?.toLowerCase() === "allow") return undefined;
   return top;
 }
@@ -346,7 +418,7 @@ function lossReason(top, subcommand, args, dir, git) {
     + "Set them aside first with `git -c claude.mainCheckout=allow stash push -m <why>`, which keeps them recoverable, then run the command again.";
 }
 
-function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, worktreeHome) {
+function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, worktreeOptions) {
   const { dir, settings, otherRepo: unknownRepo, index } = gitGlobalOptions(words, cwd);
   // `-c merge.autostash=true` and the like can turn a fast-forward into something else.
   const configured = settings.length > 0;
@@ -362,7 +434,7 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
       return { reason: `\`${alias.unknown}\` makes the git subcommand an alias the guard cannot read, and its target directory is unknown, so it may change the branch of a main checkout other threads share. `
         + "Run the command it stands for from a literal directory path instead." };
     }
-    const top = sharedMainCheckout(dir, git, tempRoots);
+    const top = sharedMainCheckout(dir, git, tempRoots, worktreeOptions);
     return top ? { reason: `\`${alias.unknown}\` makes the git subcommand an alias the guard cannot read, and it may change the branch of ${top}, `
       + "a main checkout other threads share. Run the command it stands for instead." } : undefined;
   }
@@ -377,7 +449,7 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
         );
       } else {
         for (const rawTarget of remove.targets) {
-          const targetPath = resolveWorktreeTarget(rawTarget, dir, git, { home: worktreeHome });
+          const targetPath = resolveWorktreeTarget(rawTarget, dir, git, { home: worktreeOptions.home });
           if (targetPath === null) {
             checker.warn(
               `Warning (guard-main-checkout): could not statically resolve \`git worktree remove\` target \`${rawTarget}\`, so active sessions cannot be verified; allowing command (fail open).`,
@@ -405,7 +477,7 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
     if (dir === undefined) {
       return { reason: `xargs adds words the guard cannot see, and its target directory is unknown, so they may change the branch of a main checkout other threads share. ${XARGS_ROUTE}` };
     }
-    const top = sharedMainCheckout(dir, git, tempRoots);
+    const top = sharedMainCheckout(dir, git, tempRoots, worktreeOptions);
     if (top !== undefined) return { reason: `xargs adds words the guard cannot see, and they may change the branch of ${top}, a main checkout other threads share. ${XARGS_ROUTE}` };
   }
   const stashMutator = mayMutateStash(subcommand, args);
@@ -416,7 +488,7 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
   if (dir === undefined) {
     return { reason: unknownDirBlockReason(HINTS[subcommand] ?? "") };
   }
-  const top = sharedMainCheckout(dir, git, tempRoots);
+  const top = sharedMainCheckout(dir, git, tempRoots, worktreeOptions);
   if (top === undefined) return stashMutator ? { stashMutator: true } : undefined;
   if (userAsked) {
     const reason = lossReason(top, subcommand, args, dir, git);
@@ -505,7 +577,7 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
           return `\`${words.join(" ")}\`: xargs runs the words it reads as a command the guard cannot see, and its target directory is unknown, so it may change the branch of a main checkout other threads share. ${XARGS_OPAQUE_ROUTE}`;
         }
         // xargs runs a command the guard cannot see; in a main checkout it may change the branch.
-        const top = sharedMainCheckout(candidate, git, tempRoots);
+        const top = sharedMainCheckout(candidate, git, tempRoots, worktreeOptions);
         if (top !== undefined) return `\`${words.join(" ")}\`: xargs runs the words it reads as a command the guard cannot see, in ${top}, a main checkout other threads share. ${XARGS_OPAQUE_ROUTE}`;
       }
       return undefined;
@@ -518,7 +590,7 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
         const resolved = gitGlobalOptions(words, candidate).dir;
         if (seen.has(resolved)) continue;
         seen.add(resolved);
-        const result = gitCommand(words, candidate, git, tempRoots, appended, getWorktreeChecker, worktreeOptions.home);
+        const result = gitCommand(words, candidate, git, tempRoots, appended, getWorktreeChecker, worktreeOptions);
         if (result?.reason) return `\`${words.join(" ")}\`: ${result.reason}`;
         if (result?.stashDrop) droppedHere = true;
         if (result?.stashMutator) mutatedHere = true;
@@ -544,7 +616,7 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
         if (candidate === undefined) {
           return `\`${words.join(" ")}\`: ${merges ? UNKNOWN_DIR_GH_MERGE : UNKNOWN_DIR_GH_CHECKOUT}`;
         }
-        const top = sharedMainCheckout(candidate, git, tempRoots);
+        const top = sharedMainCheckout(candidate, git, tempRoots, worktreeOptions);
         if (top !== undefined) return `\`${words.join(" ")}\`: ${merges ? mergeReason(top) : blockReason(top, "", GH_ROUTE)}`;
       }
     }
@@ -579,9 +651,9 @@ function runGit(dir, args) {
 }
 
 // The system temporary directory and Claude Code's per-user scratch folder under /tmp.
-function tempRoots() {
+export function defaultTempRoots() {
   const roots = [tmpdir(), join("/tmp", `claude-${userInfo().uid}`)];
-  return roots.filter((root) => existsSync(root)).map((root) => realpathSync(root));
+  return [...new Set(roots.filter((root) => existsSync(root)).map((root) => realpathSync(root)))];
 }
 
 if (import.meta.main) {
@@ -593,7 +665,7 @@ if (import.meta.main) {
       command,
       typeof input.cwd === "string" ? input.cwd : process.cwd(),
       runGit,
-      tempRoots(),
+      defaultTempRoots(),
       { onWarning: (message) => process.stderr.write(`${message}\n`) },
     );
     if (violation) {

@@ -18,7 +18,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 const HOOKS_DIR = resolve(dirname(import.meta.path), "..", "..", "agents", "hooks");
@@ -54,11 +53,6 @@ function runGitLenient(dir, args) {
   });
   if (result.error || result.signal || result.status !== 0) return undefined;
   return result.stdout.trim() || undefined;
-}
-
-function mainCheckoutTempRoots() {
-  const roots = [tmpdir(), join("/tmp", `claude-${userInfo().uid}`)];
-  return roots.filter((root) => existsSync(root)).map((root) => realpathSync(root));
 }
 
 const CREATE_BOOL_FLAGS = new Set([
@@ -1020,7 +1014,7 @@ function runInProcessPreToolUse(hookName, command, cwd, runners = {}, agyInput =
   }
   if (hookName === "guard-main-checkout") {
     if (/\b(?:git|gh|xargs)\b/i.test(unquoted)) {
-      const { findMainCheckoutViolation } = loadHookModule("guard-main-checkout");
+      const { defaultTempRoots, findMainCheckoutViolation } = loadHookModule("guard-main-checkout");
       const effectiveEnv = runners.env ?? process.env;
       const worktreeOptions = {
         callerThreadId:
@@ -1043,7 +1037,7 @@ function runInProcessPreToolUse(hookName, command, cwd, runners = {}, agyInput =
         command,
         cwd,
         runners.gitLenient ?? runGitLenient,
-        runners.tempRoots ?? mainCheckoutTempRoots(),
+        runners.tempRoots ?? defaultTempRoots(),
         worktreeOptions,
       );
       if (violation) return { decision: "deny", reason: `Blocked by the guard-main-checkout hook: ${violation}` };
