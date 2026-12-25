@@ -994,3 +994,79 @@ test("pushd/popd stack and cd - track directory transitions and leave untracked 
   });
   expect(remoteVisits).toEqual([["make", undefined, true]]);
 });
+
+test("array assignments name=(...) and name+=(...) parse as assignment words, not subshells (dotfiles-309)", () => {
+  // Standalone, append, empty, multiple, multiline, keyword-prefixed, and declaration-builtin assignments.
+  expect(parseScript("cmd=(git switch feature); echo ${#cmd}").commands.map(({ argv, opens, closes, next }) => [argv, opens, closes, next])).toEqual([
+    [["cmd=(git switch feature)"], 0, 0, ";"],
+    [["echo", "${#cmd}"], 0, 0, undefined],
+  ]);
+  expect(parseScript("local -a cmd=(git stash)").commands.map(({ argv, opens, closes }) => [argv, opens, closes])).toEqual([
+    [["local", "-a", "cmd=(git stash)"], 0, 0],
+  ]);
+  expect(parseScript("a=(); a+=(git switch feature); echo ${#a}").commands.map(({ argv }) => argv)).toEqual([
+    ["a=()"],
+    ["a+=(git switch feature)"],
+    ["echo", "${#a}"],
+  ]);
+
+  expect(commands("cmd=(git switch feature); echo ${#cmd}")).toEqual([["echo ${#cmd}", "/repo"]]);
+  expect(commands("cmd+=(git switch feature); echo ${#cmd}")).toEqual([["echo ${#cmd}", "/repo"]]);
+  expect(commands("a=(git switch feature) b=(git stash); echo ok")).toEqual([["echo ok", "/repo"]]);
+  expect(commands('a="x y" cmd=(git switch feature); echo ok')).toEqual([["echo ok", "/repo"]]);
+  expect(commands("if true; then cmd=(git switch feature); fi")).toEqual([["true", "/repo"], ["fi", "/repo"]]);
+  expect(commands("{ cmd=(git switch feature); }")).toEqual([]);
+  expect(commands("case x in x) cmd=(git switch feature);; esac")).toEqual([["case x in", "/repo"], ["esac", "/repo"]]);
+  for (const decl of ["local -a", "local", "typeset -a", "declare -a", "readonly -a", "export"]) {
+    expect(commands(`${decl} cmd=(git stash)`), decl).toEqual([[`${decl} cmd=(git stash)`, "/repo"]]);
+  }
+  // Multiline arrays, comments with ), quotes, escapes, ${...}, and $((...)) keep the array intact.
+  expect(commands("cmd=(\n  git # )\n  \"switch)\"\n  'feature)'\n  $'x\\')'\n  \\)\n  ${x/)/y}\n  $((1 + 2))\n); echo ok")).toEqual([["echo ok", "/repo"]]);
+  expect(commands('echo "$(cmd=(git switch feature); echo ${#cmd})"')).toEqual([
+    ["echo ${#cmd}", "/repo"],
+    ["echo $(cmd=(git switch feature); echo ${#cmd})", "/repo"],
+  ]);
+
+  // Substitutions and process substitutions inside array elements stay visible and run in the current dir.
+  expect(commands("a=($(make a))")).toEqual([["make a", "/repo"]]);
+  expect(commands("a+=(`make b`)")).toEqual([["make b", "/repo"]]);
+  expect(commands('local -a a=("$(make c)" "${x:-$(make d)}" ${y:-`make e`} $(( $(make f) + 1 )) <(make g) >(make h))')).toEqual([
+    ["make c", "/repo"],
+    ["make d", "/repo"],
+    ["make e", "/repo"],
+    ["make f", "/repo"],
+    ["make g", "/repo"],
+    ["make h", "/repo"],
+    ['local -a a=("$(make c)" "${x:-$(make d)}" ${y:-`make e`} $(( $(make f) + 1 )) <(make g) >(make h))', "/repo"],
+  ]);
+  expect(commands("a=(=(make z))").map(([cmd]) => cmd)).toContain("make z");
+  expect(commands("cd sub && a=($(make))")).toEqual([["make", "/repo/sub"]]);
+
+  // Prefix array assignments before a command, later commands, plain subshells, and enclosing subshell cd isolation stay guarded.
+  expect(commands("a=(foo) make")).toEqual([["make", "/repo"]]);
+  expect(commands("a+=(foo) make")).toEqual([["make", "/repo"]]);
+  expect(commands("a=(foo); make")).toEqual([["make", "/repo"]]);
+  expect(commands("a=(foo); (make)")).toEqual([["make", "/repo"]]);
+  expect(commands("a= (make)")).toEqual([["make", "/repo"]]);
+  expect(commands("(a=(foo); cd /tmp); make")).toEqual([["make", "/repo"]]);
+  // Array elements named `case` inside $(...) do not open a case statement or swallow trailing commands.
+  expect(commands('echo "$(a=(case); echo hi)"; make').map(([cmd]) => cmd)).toContain("make");
+
+  // Fail-closed on unclosed arrays, quoted assignment prefixes, non-assignment positions, attached text after ),
+  // pending heredocs across newlines, and unquoted operators/bare parens that trigger bash line recovery.
+  for (const source of [
+    "a=(make",
+    "'a='(make)",
+    "a\\=(make)",
+    "echo a=(make)",
+    "a=(foo)make",
+    "case x in a=(foo)) make;; esac",
+    "bash -c 'a=(x && y\nmake\n)'",
+    "bash -c 'a=(x; y\nmake\n)'",
+    "bash -c 'a=( (foo)\nmake\n)'",
+    "bash -c 'a=( =(true)\nmake\n)'",
+    "bash <<EOF; a=(\nmake\nEOF\nbar\n)",
+  ]) {
+    expect(commands(source).map(([cmd]) => cmd), source).toContain("make");
+  }
+});
