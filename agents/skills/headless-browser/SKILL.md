@@ -25,8 +25,10 @@ bun $B file:///abs/path/page.html --strict
 `bun $B --help` lists every option. Steps are `--click`, `--hover`,
 `--fill SEL=TEXT`, `--press`, `--scroll`, `--wait MS`, `--wait-for SEL`,
 `--goto`, `--eval JS`, `--shot`, `--full` and `--element SEL`. Each screenshot
-step takes an optional output path. Without a screenshot step, one viewport
-shot is taken at the end.
+step takes an optional output `PATH`: omitting `PATH` writes a numbered PNG in
+`--dir`, a relative `PATH` is resolved under `--dir`, and an absolute `PATH` is
+written as given. Without a screenshot step, one viewport shot is taken at the
+end.
 
 The report has `url`, `title`, `status`, `screenshots`, `evals`, `pageErrors`,
 `consoleErrors`, `consoleWarnings`, `failedRequests` and `error`. Check the
@@ -59,10 +61,10 @@ cleanup: they are this tool's installation, not task files.
 - Use `--scheme dark` and `--scheme light` to check both themes, and
   `--reduced-motion` for motion-sensitive pages.
 - When the session has a scratchpad directory, pass
-  `--dir <scratchpad>/headless-browser` so screenshots land there. Otherwise
-  they default to `$TMPDIR/headless-browser/`. Delete the ones you made when the
-  task is done, unless the user wants to keep them. Save shots meant for the
-  user elsewhere with an explicit path.
+  `--dir <scratchpad>/headless-browser` so numbered screenshots and relative
+  `PATH`s land there. Otherwise `--dir` defaults to `$TMPDIR/headless-browser/`.
+  Delete the ones you made when the task is done, unless the user wants to keep
+  them. Save shots meant for the user elsewhere with an absolute path.
 - Pages served by a dev server need it running first. Start it in the
   background, and stop it afterwards if you started it.
 
