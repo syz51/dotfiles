@@ -739,6 +739,10 @@ export async function runAgyPrompt({
         })
       : null;
 
+    const customGeminiConfigDir = env.GEMINI_CONFIG_DIR?.trim()
+      ? resolve(callerBase, expandHome(env.GEMINI_CONFIG_DIR.trim(), home))
+      : null;
+
     const internalDenyPaths = [
       policyPath,
       cliSettingsPath,
@@ -747,6 +751,7 @@ export async function runAgyPrompt({
       join(home, "Library", "Keychains"),
       join(home, ".gemini", "antigravity-cli"),
       join(home, ".gemini", "config"),
+      ...(customGeminiConfigDir ? [customGeminiConfigDir] : []),
       join(home, ".t3", "userdata", "providers", "antigravity"),
       join(home, ".config", "agent-desktop"),
       join(home, ".config", "colab-cli", "accounts"),

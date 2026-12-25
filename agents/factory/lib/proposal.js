@@ -17,13 +17,14 @@ const LEAK_RUN = 40;
 // The proposer runs with the user's configuration; whatever it allows, these stay unread:
 // credentials, and the private sources the leak check never sees (raw transcripts, the skill
 // feedback notes taken from them, the state folder with its scores and evidence files, the work board's local cache).
-const DENY_READ = ["~/.ssh/**", "~/.aws/**", "~/.gnupg/**", "~/.config/gh/**", "~/.config/agent-desktop/**", "~/.config/colab-cli/accounts/**", "~/.config/kb-rag-agent/**", "~/.config/rclone/colab-drive.conf", "~/.config/zenodo/**", "~/.local/share/vps-infra/recovery/**", "~/.local/share/vps-infra/secrets/**", "~/.netrc", "~/.claude.json", "~/.docker/config.json", "~/.claude/projects/**", "~/.codex/**", "~/.t3/userdata/providers/antigravity/**", "~/.gemini/antigravity-cli/**", "~/.local/share/agent-skills/skill-feedback/**", "~/.local/share/agent-board/**"];
+const DENY_READ = ["~/.ssh/**", "~/.aws/**", "~/.gnupg/**", "~/.config/gh/**", "~/.config/agent-desktop/**", "~/.config/colab-cli/accounts/**", "~/.config/kb-rag-agent/**", "~/.config/rclone/colab-drive.conf", "~/.config/zenodo/**", "~/.local/share/vps-infra/recovery/**", "~/.local/share/vps-infra/secrets/**", "~/.netrc", "~/.claude.json", "~/.docker/config.json", "~/.claude/projects/**", "~/.codex/**", "~/.t3/userdata/providers/antigravity/**", "~/.gemini/antigravity-cli/**", "~/.gemini/config/mcp_config.json", "~/.local/share/agent-skills/skill-feedback/**", "~/.local/share/agent-board/**"];
 
 // Read deny rules for DENY_READ and the given absolute folders. A rule takes an absolute
 // path as //path; a folder under home gets its ~/ form as well.
 export function readDenies(folders, home = homedir()) {
   const paths = [...DENY_READ];
-  for (const folder of folders.map((path) => resolve(path))) {
+  const expand = (path) => (path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path);
+  for (const folder of folders.map((path) => resolve(expand(path)))) {
     paths.push(`/${folder}/**`);
     if (folder.startsWith(`${home}/`)) paths.push(`~/${relative(home, folder)}/**`);
   }
@@ -141,6 +142,7 @@ export const proposerSettings = () => JSON.stringify({
       ...antigravityBrainRoots(),
       ...(process.env.T3CODE_HOME ? [join(process.env.T3CODE_HOME, "userdata", "providers", "antigravity")] : []),
       ...(process.env.BOARD_HOME ? [process.env.BOARD_HOME] : []),
+      ...(process.env.GEMINI_CONFIG_DIR?.trim() ? [process.env.GEMINI_CONFIG_DIR.trim()] : []),
     ]),
   },
 });

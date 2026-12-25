@@ -934,6 +934,100 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     ]);
   });
 
+  test("internalDenyPaths denies default ~/.gemini/config/mcp_config.json and custom GEMINI_CONFIG_DIR on read_file/view_file", () => {
+    const home = createTestHome();
+    const work = join(scratch, "work");
+    const customGeminiConfig = join(scratch, "custom-gemini-config");
+    const tildeGeminiConfig = join(home, "tilde-gemini-config");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(customGeminiConfig, { recursive: true });
+    mkdirSync(tildeGeminiConfig, { recursive: true });
+
+    const defaultMcp = join(home, ".gemini", "config", "mcp_config.json");
+    const customMcp = join(customGeminiConfig, "mcp_config.json");
+    const tildeMcp = join(tildeGeminiConfig, "mcp_config.json");
+    const siblingNote = join(scratch, "custom-gemini-config-note.txt");
+    const workNote = join(work, "note.txt");
+    writeFileSync(defaultMcp, '{"mcpServers":{"x":{"env":{"TOKEN":"secret"}}}}\n');
+    writeFileSync(customMcp, '{"mcpServers":{"x":{"env":{"TOKEN":"secret"}}}}\n');
+    writeFileSync(tildeMcp, '{"mcpServers":{"x":{"env":{"TOKEN":"secret"}}}}\n');
+    writeFileSync(siblingNote, "ok\n");
+    writeFileSync(workNote, "ok\n");
+
+    const { bin, logFile } = createFakeAgyCli({
+      hookChecks: [
+        { cwd: work, toolCall: { name: "read_file", args: { Path: siblingNote } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: siblingNote } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: defaultMcp } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: defaultMcp } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: customMcp } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: customMcp } } },
+      ],
+      reply: "done",
+    });
+
+    const runAbs = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect gemini config",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, GEMINI_CONFIG_DIR: customGeminiConfig, AGY_RUN_BIN: bin },
+      },
+    );
+    expect(runAbs.status, runAbs.stderr).toBe(0);
+
+    const logAbs = JSON.parse(readFileSync(logFile, "utf8"));
+    expect(logAbs.hookResults.map((r) => ({ tool: r.tool, path: r.path, decision: r.output?.decision }))).toEqual([
+      { tool: "read_file", path: siblingNote, decision: "allow" },
+      { tool: "view_file", path: siblingNote, decision: "allow" },
+      { tool: "read_file", path: defaultMcp, decision: "deny" },
+      { tool: "view_file", path: defaultMcp, decision: "deny" },
+      { tool: "read_file", path: customMcp, decision: "deny" },
+      { tool: "view_file", path: customMcp, decision: "deny" },
+    ]);
+
+    const { bin: binTilde, logFile: logFileTilde } = createFakeAgyCli({
+      hookChecks: [
+        { cwd: work, toolCall: { name: "read_file", args: { Path: workNote } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: tildeMcp } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: tildeMcp } } },
+      ],
+      reply: "done",
+    });
+    const runTilde = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect tilde gemini config",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, GEMINI_CONFIG_DIR: "~/tilde-gemini-config", AGY_RUN_BIN: binTilde },
+      },
+    );
+    expect(runTilde.status, runTilde.stderr).toBe(0);
+
+    const logTilde = JSON.parse(readFileSync(logFileTilde, "utf8"));
+    expect(logTilde.hookResults.map((r) => ({ tool: r.tool, path: r.path, decision: r.output?.decision }))).toEqual([
+      { tool: "read_file", path: workNote, decision: "allow" },
+      { tool: "read_file", path: tildeMcp, decision: "deny" },
+      { tool: "view_file", path: tildeMcp, decision: "deny" },
+    ]);
+  });
+
   test("fails closed before spawning when ~/.gemini/config/hooks.json is missing or shadowed by workspace .agents/hooks.json", () => {
     const emptyHome = join(scratch, "no-hooks-home");
     const work = join(scratch, "work");
