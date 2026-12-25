@@ -889,7 +889,8 @@ describe("desktop MCP launcher", () => {
 });
 
 // The repository is public, so no tracked file may hold the login of the Mac it is edited
-// on, the local git user.email, or private User/HostName entries from ~/.ssh/config.d.
+// on, the local git user.email, or private User/HostName entries from ~/.ssh/config or
+// ~/.ssh/config.d.
 // Values are read from the local environment at run time and never written into this file.
 // CI's login is an ordinary word ("runner") and has no personal SSH config, so live checks
 // run only outside CI while parser/matcher unit tests run everywhere.
@@ -958,34 +959,56 @@ describe("local login, git email, and SSH config", () => {
     return PUBLIC_HOST_DOMAINS.some((domain) => normalized === domain || normalized.endsWith(`.${domain}`));
   }
 
-  function readSshConfigDir(dir) {
-    if (!dir || !existsSync(dir)) return { users: [], hostNames: [] };
-    const users = new Set();
-    const hostNames = new Set();
-    for (const entry of readdirSync(dir).sort()) {
-      if (entry.startsWith(".")) continue;
-      const full = join(dir, entry);
-      let stat;
-      try {
-        stat = statSync(full);
-      } catch {
-        continue;
-      }
-      if (!stat.isFile()) continue;
-      const content = readFileSync(full, "utf8");
-      for (const rawLine of content.split(/\r?\n/)) {
-        const match = /^\s*(user|hostname)(?:\s*=\s*|\s+)(?:"([^"]+)"|'([^']+)'|([^\s#]+))/i.exec(rawLine);
-        if (!match) continue;
-        const key = match[1].toLowerCase();
-        const value = (match[2] ?? match[3] ?? match[4] ?? "").trim();
-        if (!value || /[%*?\s]/.test(value)) continue;
-        if (key === "user") {
-          if (!COMMON_SSH_USERS.has(value.toLowerCase())) users.add(value);
-        } else if (key === "hostname") {
-          if (!isPublicOrPlaceholderHost(value)) hostNames.add(value);
-        }
+  function parseSshConfigContent(content, users, hostNames) {
+    for (const rawLine of content.split(/\r?\n/)) {
+      const match = /^\s*(user|hostname)(?:\s*=\s*|\s+)(?:"([^"]+)"|'([^']+)'|([^\s#]+))/i.exec(rawLine);
+      if (!match) continue;
+      const key = match[1].toLowerCase();
+      const value = (match[2] ?? match[3] ?? match[4] ?? "").trim();
+      if (!value || /[%*?\s]/.test(value)) continue;
+      if (key === "user") {
+        if (!COMMON_SSH_USERS.has(value.toLowerCase())) users.add(value);
+      } else if (key === "hostname") {
+        if (!isPublicOrPlaceholderHost(value)) hostNames.add(value);
       }
     }
+  }
+
+  function readSshConfigFile(file, users = new Set(), hostNames = new Set()) {
+    if (!file || !existsSync(file)) return { users: [...users].sort(), hostNames: [...hostNames].sort() };
+    let stat;
+    try {
+      stat = statSync(file);
+    } catch {
+      return { users: [...users].sort(), hostNames: [...hostNames].sort() };
+    }
+    if (!stat.isFile()) return { users: [...users].sort(), hostNames: [...hostNames].sort() };
+    parseSshConfigContent(readFileSync(file, "utf8"), users, hostNames);
+    return { users: [...users].sort(), hostNames: [...hostNames].sort() };
+  }
+
+  function readSshConfigDir(dir, users = new Set(), hostNames = new Set()) {
+    if (!dir || !existsSync(dir)) return { users: [...users].sort(), hostNames: [...hostNames].sort() };
+    let stat;
+    try {
+      stat = statSync(dir);
+    } catch {
+      return { users: [...users].sort(), hostNames: [...hostNames].sort() };
+    }
+    if (!stat.isDirectory()) return { users: [...users].sort(), hostNames: [...hostNames].sort() };
+    for (const entry of readdirSync(dir).sort()) {
+      if (entry.startsWith(".")) continue;
+      readSshConfigFile(join(dir, entry), users, hostNames);
+    }
+    return { users: [...users].sort(), hostNames: [...hostNames].sort() };
+  }
+
+  function readSshConfig(sshDir) {
+    if (!sshDir) return { users: [], hostNames: [] };
+    const users = new Set();
+    const hostNames = new Set();
+    readSshConfigFile(join(sshDir, "config"), users, hostNames);
+    readSshConfigDir(join(sshDir, "config.d"), users, hostNames);
     return { users: [...users].sort(), hostNames: [...hostNames].sort() };
   }
 
@@ -1025,7 +1048,7 @@ describe("local login, git email, and SSH config", () => {
   const home = process.env.HOME ?? "";
   const login = process.env.CI ? undefined : /^\/Users\/([^/]+)$/.exec(home)?.[1];
   const gitEmail = process.env.CI ? undefined : readGitUserEmail(REPO);
-  const sshEntries = process.env.CI ? { users: [], hostNames: [] } : readSshConfigDir(join(home, ".ssh", "config.d"));
+  const sshEntries = process.env.CI || !home ? { users: [], hostNames: [] } : readSshConfig(join(home, ".ssh"));
   const extraUsers = sshEntries.users.filter((user) => user !== login);
 
   test.skipIf(login === undefined)("HOME login is in no tracked file", () => {
@@ -1036,18 +1059,18 @@ describe("local login, git email, and SSH config", () => {
     expect(filesNamingEmail(gitEmail, REPO)).toEqual([]);
   });
 
-  test.skipIf(extraUsers.length === 0)("~/.ssh/config.d User values are in no tracked file", () => {
+  test.skipIf(extraUsers.length === 0)("~/.ssh/config and ~/.ssh/config.d User values are in no tracked file", () => {
     const offenders = [];
     for (const user of extraUsers) {
-      for (const file of filesNaming(user, REPO)) offenders.push(`ssh config.d User -> ${file}`);
+      for (const file of filesNaming(user, REPO)) offenders.push(`ssh config User -> ${file}`);
     }
     expect(offenders).toEqual([]);
   });
 
-  test.skipIf(sshEntries.hostNames.length === 0)("~/.ssh/config.d HostName values are in no tracked file", () => {
+  test.skipIf(sshEntries.hostNames.length === 0)("~/.ssh/config and ~/.ssh/config.d HostName values are in no tracked file", () => {
     const offenders = [];
     for (const hostName of sshEntries.hostNames) {
-      for (const file of filesNamingHost(hostName, REPO)) offenders.push(`ssh config.d HostName -> ${file}`);
+      for (const file of filesNamingHost(hostName, REPO)) offenders.push(`ssh config HostName -> ${file}`);
     }
     expect(offenders).toEqual([]);
   });
@@ -1098,10 +1121,40 @@ describe("local login, git email, and SSH config", () => {
     }
   });
 
-  test("SSH config.d parser extracts private User/HostName entries and skips common users, public hosts, comments, and tokens", () => {
-    const dir = mkdtempSync(join(tmpdir(), "ssh-config-d-"));
+  test("SSH config parser extracts private User/HostName entries across ~/.ssh/config and ~/.ssh/config.d layouts", () => {
+    const root = mkdtempSync(join(tmpdir(), "ssh-config-"));
     try {
       const privateIp = [198, 18, 1, 7].join(".");
+      const peerIp = [198, 18, 2, 9].join(".");
+
+      // Layout 1: ~/.ssh/config only (no config.d directory)
+      const configOnly = join(root, "config-only");
+      mkdirSync(configOnly);
+      writeFileSync(
+        join(configOnly, "config"),
+        [
+          "# User commented-out",
+          "Host github.com",
+          "  HostName ssh.github.com",
+          "  User git",
+          "Host peer-mac",
+          `  HostName '${peerIp}' # peer box`,
+          "  User airuser",
+        ].join("\n"),
+      );
+      expect(readSshConfigFile(join(configOnly, "config"))).toEqual({
+        users: ["airuser"],
+        hostNames: [peerIp],
+      });
+      expect(readSshConfig(configOnly)).toEqual({
+        users: ["airuser"],
+        hostNames: [peerIp],
+      });
+
+      // Layout 2: ~/.ssh/config.d/ only (no top-level config file)
+      const configDirOnly = join(root, "config-d-only");
+      const dir = join(configDirOnly, "config.d");
+      mkdirSync(dir, { recursive: true });
       writeFileSync(
         join(dir, "01-github.conf"),
         [
@@ -1141,9 +1194,38 @@ describe("local login, git email, and SSH config", () => {
         users: ["ops3", "prouser"],
         hostNames: [privateIp, "box.private.lan"],
       });
-      expect(readSshConfigDir(join(dir, "missing"))).toEqual({ users: [], hostNames: [] });
+      expect(readSshConfig(configDirOnly)).toEqual({
+        users: ["ops3", "prouser"],
+        hostNames: [privateIp, "box.private.lan"],
+      });
+
+      // Layout 3: both ~/.ssh/config and ~/.ssh/config.d/* combined and deduplicated
+      writeFileSync(
+        join(configDirOnly, "config"),
+        [
+          "Include config.d/*",
+          "Host peer-mac",
+          `  HostName ${peerIp}`,
+          "  User airuser",
+          "Host dup-vps",
+          "  HostName box.private.lan",
+          "  User ops3",
+        ].join("\n"),
+      );
+      expect(readSshConfig(configDirOnly)).toEqual({
+        users: ["airuser", "ops3", "prouser"],
+        hostNames: [privateIp, peerIp, "box.private.lan"],
+      });
+
+      // Missing paths and non-file/non-dir targets return empty results
+      expect(readSshConfigFile(join(root, "missing"))).toEqual({ users: [], hostNames: [] });
+      expect(readSshConfigFile(dir)).toEqual({ users: [], hostNames: [] });
+      expect(readSshConfigDir(join(root, "missing"))).toEqual({ users: [], hostNames: [] });
+      expect(readSshConfigDir(join(configOnly, "config"))).toEqual({ users: [], hostNames: [] });
+      expect(readSshConfig(join(root, "missing"))).toEqual({ users: [], hostNames: [] });
+      expect(readSshConfig("")).toEqual({ users: [], hostNames: [] });
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
