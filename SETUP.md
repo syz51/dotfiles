@@ -354,9 +354,11 @@ check is pending or failed, the guard expects a check from the CI that runs on e
 request. One GraphQL call reads each file in `.github/workflows` at the head commit and on
 the base branch, and `.circleci/config.yml` at the head commit; `Bun.YAML`
 parses the workflows. A workflow is expected when its `on:` has `pull_request`, at the head
-commit, or `pull_request_target`, on the base branch that GitHub runs it from, with no
-`paths`, `paths-ignore`, `branches`, `branches-ignore` or `types` filter, in string, list or
-map form. The guard refuses, naming each one, until the rollup has a check run with the
+commit, or `pull_request_target`, on the base branch that GitHub runs it from, in string,
+list or map form, with no `paths` or `paths-ignore` filter, with `types` omitted or
+including both `opened` and `synchronize`, and with either no branch filter or a valid
+`branches` / `branches-ignore` filter matching the pull request's base branch. The guard
+refuses, naming each one, until the rollup has a check run with the
 workflow's `name:`, or its path where it has none. Workflows that share a name need a
 workflow run each. Only when one is missing does a REST call list the repository's
 workflows, and one that Actions lists as disabled is not expected. With
@@ -367,8 +369,9 @@ ungated, or indeterminate configs fail closed and keep expecting CircleCI); a co
 repository that CircleCI does not build stays refused. So a head
 commit without checks passes where no workflow runs on pull requests, such as
 dispatch-, push-, schedule- or tag-only workflows, and a fast third-party status no longer
-lets a merge pass before the Actions runs appear. A workflow with a filtered pull request
-trigger is not expected, so its check can still arrive after the merge. A workflow file that
+lets a merge pass before the Actions runs appear. A workflow with a path filter, a
+non-matching or unparsable branch filter, or a `types` filter missing `opened` or
+`synchronize` is not expected, so its check can still arrive after the merge. A workflow file that
 does not parse, or a query that fails, refuses the merge. The call adds about 1 second, 0.7 to 1.4 seconds, on
 syz51/vps, with 25 workflows. A job queued forever on a runner label with no runner stays
 pending, so it still blocks the merge. `--auto` on a non-draft passes when the base branch requires status

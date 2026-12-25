@@ -1200,12 +1200,15 @@ describe("CI that runs on every pull request", () => {
     [{ pull_request: null }, true],
     [{ pull_request: {} }, true],
     [{ pull_request_target: null, push: { branches: ["main"] } }, true],
-    // a filter the guard does not evaluate: the workflow may not run on a given pull request
+    // a filter the guard does not evaluate, or a branch filter with no base branch to test against
     [{ pull_request: { paths: ["src/**"] } }, false],
     [{ pull_request: { "paths-ignore": ["docs/**"] } }, false],
     [{ pull_request: { branches: ["main"] } }, false],
     [{ pull_request: { "branches-ignore": ["dev"] } }, false],
     [{ pull_request: { types: ["opened"] } }, false],
+    [{ pull_request: { types: ["synchronize"] } }, false],
+    [{ pull_request: { types: ["opened", "synchronize"] } }, true],
+    [{ pull_request: { types: ["opened", "synchronize", "reopened", "labeled"] } }, true],
     [{ pull_request: { types: ["opened"] }, pull_request_target: null }, true],
     // marketing-frontend's shape: dispatch only, and dispatch with tag pushes
     [{ workflow_dispatch: null }, false],
@@ -1382,6 +1385,197 @@ describe("CI that runs on every pull request", () => {
   test("passes two workflows of the same name once each has a workflow run", () => {
     const rollup = [job("test", 1, "SUCCESS"), { ...job("test", 2, "SUCCESS"), detailsUrl: "https://github.com/o/r/actions/runs/8/job/2" }];
     expect(merge({ view: { statusCheckRollup: rollup }, ci: { files: { "a.yml": PR_WORKFLOW, "b.yml": PR_WORKFLOW } } })).toBeUndefined();
+  });
+
+  test("waits for matching pull_request / pull_request_target branch and types filters (dotfiles-758)", () => {
+    const branchWorkflow = "name: Branch CI\non:\n  pull_request:\n    branches: [main]\n";
+    const ignoreWorkflow = "name: Non-Dev CI\non:\n  pull_request:\n    branches-ignore: [dev]\n";
+    const globTypesWorkflow = "name: Release CI\non:\n  pull_request:\n    branches:\n      - 'release/**'\n      - '!release/beta/**'\n    types: [opened, synchronize, reopened]\n";
+    const targetBranchWorkflow = "name: Target Main\non:\n  pull_request_target:\n    branches: [main]\n    types: [opened, synchronize]\n";
+
+    // Matching branch / branches-ignore / types filters block 0-check merges until CI reports
+    expect(merge({ view: { statusCheckRollup: [] }, ci: { files: { "ci.yml": branchWorkflow } } }))
+      .toContain('no check yet from workflow "Branch CI"');
+    expect(merge({ view: { statusCheckRollup: [] }, ci: { files: { "ci.yml": ignoreWorkflow } } }))
+      .toContain('no check yet from workflow "Non-Dev CI"');
+    expect(merge({ view: { baseRefName: "release/v1/rc", statusCheckRollup: [] }, ci: { files: { "ci.yml": globTypesWorkflow } } }))
+      .toContain('no check yet from workflow "Release CI"');
+    expect(merge({ view: { statusCheckRollup: [] }, ci: { baseFiles: { "target.yml": targetBranchWorkflow } } }))
+      .toContain('no check yet from workflow "Target Main"');
+    // MCP pull_request_merge shares the same matching branch filter check
+    expect(findMcpMergeViolation(
+      { number: 12, expectedHeadSha: HEAD },
+      "/repo",
+      fakeGh({ view: { statusCheckRollup: [] }, ci: { files: { "ci.yml": branchWorkflow } } }),
+    )).toContain('no check yet from workflow "Branch CI"');
+
+    // Once the expected workflow reports a passing check, the merge is allowed
+    const branchCheck = run("test", "COMPLETED", "SUCCESS", { workflowName: "Branch CI" });
+    expect(merge({ view: { statusCheckRollup: [branchCheck] }, ci: { files: { "ci.yml": branchWorkflow } } }))
+      .toBeUndefined();
+
+    // Non-matching branch filters, negated matches, path filters, incomplete types, and unparsable patterns stay skipped
+    expect(merge({ view: { baseRefName: "develop", statusCheckRollup: [] }, ci: { files: { "ci.yml": branchWorkflow } } }))
+      .toBeUndefined();
+    expect(merge({ view: { baseRefName: "dev", statusCheckRollup: [] }, ci: { files: { "ci.yml": ignoreWorkflow } } }))
+      .toBeUndefined();
+    expect(merge({ view: { baseRefName: "release/beta/1", statusCheckRollup: [] }, ci: { files: { "ci.yml": globTypesWorkflow } } }))
+      .toBeUndefined();
+    expect(merge({ view: { baseRefName: "release", statusCheckRollup: [] }, ci: { baseFiles: { "target.yml": targetBranchWorkflow } } }))
+      .toBeUndefined();
+    for (const skipped of [
+      "name: PathFiltered\non:\n  pull_request:\n    branches: [main]\n    paths: [src/**]\n",
+      "name: PathIgnored\non:\n  pull_request:\n    branches: [main]\n    paths-ignore: [docs/**]\n",
+      "name: OpenedOnly\non:\n  pull_request:\n    branches: [main]\n    types: [opened]\n",
+      "name: SyncOnly\non:\n  pull_request:\n    branches: [main]\n    types: [synchronize]\n",
+      "name: Unparsable\non:\n  pull_request:\n    branches: ['release/[0-9']\n",
+      "name: BothBranchFilters\non:\n  pull_request:\n    branches: [main]\n    branches-ignore: [dev]\n",
+    ]) {
+      expect(merge({ view: { statusCheckRollup: [] }, ci: { files: { "ci.yml": skipped } } }))
+        .toBeUndefined();
+    }
+  });
+
+  describe("branch and types filter evaluation (dotfiles-758)", () => {
+    const pr = (filters) => ({ pull_request: filters });
+
+    test.each([
+      // exact, single-string, and case-sensitive branches
+      [pr({ branches: ["main"] }), "main", true],
+      [pr({ branches: ["main"] }), "develop", false],
+      [pr({ branches: ["main"] }), "Main", false],
+      [pr({ branches: "main" }), "main", true],
+      [pr({ branches: "main" }), "dev", false],
+      [pr({ branches: ["main", "release"] }), "release", true],
+      // `*` (non-slash) and `**` (including `/`)
+      [pr({ branches: ["*"] }), "main", true],
+      [pr({ branches: ["*"] }), "release/v1", false],
+      [pr({ branches: ["**"] }), "main", true],
+      [pr({ branches: ["**"] }), "release/v1/beta", true],
+      [pr({ branches: ["release/*"] }), "release/v1", true],
+      [pr({ branches: ["release/*"] }), "release/v1/beta", false],
+      [pr({ branches: ["release/*"] }), "release", false],
+      [pr({ branches: ["release/**"] }), "release/v1", true],
+      [pr({ branches: ["release/**"] }), "release/v1/beta", true],
+      [pr({ branches: ["release/**"] }), "release", false],
+      [pr({ branches: ["releases/**-alpha"] }), "releases/beta/v1-alpha", true],
+      [pr({ branches: ["releases/**-alpha"] }), "releases/-alpha", true],
+      [pr({ branches: ["releases/**-alpha"] }), "releases/v1-beta", false],
+      [pr({ branches: ["***"] }), "a/b/c", true],
+      // `?` (zero or one of preceding char) and `+` (one or more of preceding char)
+      [pr({ branches: ["main?"] }), "main", true],
+      [pr({ branches: ["main?"] }), "mai", true],
+      [pr({ branches: ["main?"] }), "mains", false],
+      [pr({ branches: ["release-+"] }), "release-", true],
+      [pr({ branches: ["release-+"] }), "release---", true],
+      [pr({ branches: ["release-+"] }), "release", false],
+      [pr({ branches: ["v[0-9]+.[0-9]+"] }), "v1.0", true],
+      [pr({ branches: ["v[0-9]+.[0-9]+"] }), "v12.34", true],
+      [pr({ branches: ["v[0-9]+.[0-9]+"] }), "v1x0", false],
+      [pr({ branches: ["v[0-9]+.[0-9]+"] }), "v.0", false],
+      // `[...]` character classes and alphanumeric ranges
+      [pr({ branches: ["release/v[1-2].0"] }), "release/v1.0", true],
+      [pr({ branches: ["release/v[1-2].0"] }), "release/v2.0", true],
+      [pr({ branches: ["release/v[1-2].0"] }), "release/v3.0", false],
+      [pr({ branches: ["[mM]ain"] }), "main", true],
+      [pr({ branches: ["[mM]ain"] }), "Main", true],
+      [pr({ branches: ["[0-9a-z]+"] }), "v1", true],
+      [pr({ branches: ["[0-9a-z]+"] }), "V1", false],
+      // backslash escapes and literal regex metacharacters
+      [pr({ branches: ["foo\\*bar"] }), "foo*bar", true],
+      [pr({ branches: ["foo\\*bar"] }), "fooxbar", false],
+      [pr({ branches: ["foo\\?bar"] }), "foo?bar", true],
+      [pr({ branches: ["foo\\?bar"] }), "foobar", false],
+      [pr({ branches: ["foo\\+bar"] }), "foo+bar", true],
+      [pr({ branches: ["foo\\+bar"] }), "foooobar", false],
+      [pr({ branches: ["foo\\[0\\]"] }), "foo[0]", true],
+      [pr({ branches: ["foo\\\\bar"] }), "foo\\bar", true],
+      [pr({ branches: ["\\!main"] }), "!main", true],
+      [pr({ branches: ["\\!main"] }), "main", false],
+      [pr({ branches: ["(main)"] }), "(main)", true],
+      [pr({ branches: ["(main)"] }), "main", false],
+      [pr({ branches: ["main|dev"] }), "main|dev", true],
+      [pr({ branches: ["main|dev"] }), "main", false],
+      // `!` negation ordering under `branches` (last match wins)
+      [pr({ branches: ["**", "!dev"] }), "main", true],
+      [pr({ branches: ["**", "!dev"] }), "dev", false],
+      [pr({ branches: ["releases/**", "!releases/v1/**"] }), "releases/v2/a", true],
+      [pr({ branches: ["releases/**", "!releases/v1/**"] }), "releases/v1/a", false],
+      [pr({ branches: ["releases/**", "!releases/v1/**", "releases/v1/hotfix"] }), "releases/v1/hotfix", true],
+      [pr({ branches: ["releases/**", "!releases/v1/**", "releases/v1/hotfix"] }), "releases/v1/other", false],
+      [pr({ branches: ["!main", "**"] }), "main", true],
+      [pr({ branches: ["main", "!main"] }), "main", false],
+      // `branches-ignore`
+      [pr({ "branches-ignore": ["dev"] }), "main", true],
+      [pr({ "branches-ignore": ["dev"] }), "dev", false],
+      [pr({ "branches-ignore": "dev" }), "main", true],
+      [pr({ "branches-ignore": "dev" }), "dev", false],
+      [pr({ "branches-ignore": ["release/**"] }), "main", true],
+      [pr({ "branches-ignore": ["release/**"] }), "release/v1/a", false],
+      [pr({ "branches-ignore": ["release/*"] }), "release/v1/a", true],
+      // `types` filter (must include both `opened` and `synchronize`)
+      [pr({ branches: ["main"], types: ["opened", "synchronize"] }), "main", true],
+      [pr({ branches: ["main"], types: ["opened", "synchronize", "reopened"] }), "main", true],
+      [pr({ branches: ["main"], types: ["opened"] }), "main", false],
+      [pr({ branches: ["main"], types: ["synchronize"] }), "main", false],
+      [pr({ branches: ["main"], types: ["opened", "reopened"] }), "main", false],
+      [pr({ branches: ["main"], types: ["synchronize", "reopened"] }), "main", false],
+      [pr({ branches: ["main"], types: [] }), "main", false],
+      [pr({ branches: ["main"], types: "opened" }), "main", false],
+      [pr({ branches: ["main"], types: null }), "main", false],
+      [pr({ branches: ["main"], types: ["opened", "synchronize", 123] }), "main", false],
+      [pr({ branches: ["main"], types: ["opened", "synchronize", ""] }), "main", false],
+      [pr({ "branches-ignore": ["dev"], types: ["opened", "synchronize"] }), "main", true],
+      [pr({ "branches-ignore": ["dev"], types: ["opened", "synchronize"] }), "dev", false],
+      // path filters always stay skipped even when branches & types match
+      [pr({ branches: ["main"], paths: ["src/**"] }), "main", false],
+      [pr({ branches: ["main"], "paths-ignore": ["docs/**"] }), "main", false],
+      [pr({ types: ["opened", "synchronize"], paths: ["src/**"] }), "main", false],
+      // unparsable / invalid branch filters and patterns stay not expected
+      [pr({ branches: ["main"], "branches-ignore": ["dev"] }), "main", false],
+      [pr({ branches: [] }), "main", false],
+      [pr({ branches: null }), "main", false],
+      [pr({ branches: "" }), "main", false],
+      [pr({ branches: [1] }), "1", false],
+      [pr({ branches: ["main", ""] }), "main", false],
+      [pr({ "branches-ignore": [] }), "main", false],
+      [pr({ "branches-ignore": null }), "main", false],
+      [pr({ branches: ["!dev"] }), "main", false],
+      [pr({ "branches-ignore": ["!main"] }), "main", false],
+      [pr({ branches: ["**", "!"] }), "main", false],
+      [pr({ branches: ["main", "release/[0-9"] }), "main", false],
+      [pr({ "branches-ignore": ["dev", "release/[0-9"] }), "main", false],
+      [pr({ branches: ["?main"] }), "main", false],
+      [pr({ branches: ["+main"] }), "main", false],
+      [pr({ branches: ["*?main"] }), "main", false],
+      [pr({ branches: ["**?main"] }), "main", false],
+      [pr({ branches: ["*+main"] }), "main", false],
+      [pr({ branches: ["a??"] }), "a", false],
+      [pr({ branches: ["a++"] }), "a", false],
+      [pr({ branches: ["[]"] }), "a", false],
+      [pr({ branches: ["[abc"] }), "a", false],
+      [pr({ branches: ["abc]"] }), "abc]", false],
+      [pr({ branches: ["[^0-9]"] }), "a", false],
+      [pr({ branches: ["[!0-9]"] }), "a", false],
+      [pr({ branches: ["[z-a]"] }), "m", false],
+      [pr({ branches: ["[a-Z]"] }), "a", false],
+      [pr({ branches: ["[a-9]"] }), "a", false],
+      [pr({ branches: ["[a-]"] }), "a", false],
+      [pr({ branches: ["[-a]"] }), "a", false],
+      [pr({ branches: ["[a-z-0]"] }), "a", false],
+      [pr({ branches: ["[[a]]"] }), "a", false],
+      [pr({ branches: ["main\\"] }), "main", false],
+      [pr({ branches: ["{main,master}"] }), "main", false],
+      [pr({ branches: ["main"], draft: false }), "main", false],
+      // missing/empty base branch with branch filter stays not expected
+      [pr({ branches: ["main"] }), "", false],
+      [pr({ branches: ["main"] }), undefined, false],
+      // pull_request_target uses the same filter rules
+      [{ pull_request_target: { branches: ["main"], types: ["opened", "synchronize"] } }, "main", true],
+      [{ pull_request_target: { branches: ["release"] } }, "main", false],
+    ])("runsOnEveryPullRequest(%j, PR_EVENTS, %j) === %p", (on, base, expected) => {
+      expect(runsOnEveryPullRequest(on, undefined, base)).toBe(expected);
+    });
   });
 
   test("does not expect a workflow that Actions lists as disabled", () => {
