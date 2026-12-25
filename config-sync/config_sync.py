@@ -79,6 +79,11 @@ GEMINI_MCP_CONFIG = "gemini/mcp_config.json"
 HEADLESS_BROWSER_DIR = "agents/skills/headless-browser"
 HEADLESS_BROWSER_SETUP = f"{HEADLESS_BROWSER_DIR}/scripts/setup.sh"
 EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+UNKNOWN_REGISTER_RE = re.compile(
+    r"(?:unexpected|unknown|unrecognized)\s+(?:argument|option|flag)\s+['\"`]?--register\b"
+    r"|found argument\s+['\"`]?--register\b.*wasn't expected",
+    re.IGNORECASE,
+)
 LOCKS = "locks"
 # A live suite rewrites its lock before each session (at most minutes long), so a lock
 # older than this belongs to a killed run whose PID another process now has.
@@ -670,14 +675,33 @@ def report_text(
     return "\n".join(lines)
 
 
+def _unknown_register_flag(result: subprocess.CompletedProcess) -> bool:
+    if result.returncode == 0:
+        return False
+    output = f"{result.stderr or ''}\n{result.stdout or ''}"
+    return bool(UNKNOWN_REGISTER_RE.search(output))
+
+
 def report(run: Runner, board: Optional[str], text: str, signature: str) -> str:
     """File feedback, falling back to the plain command, then to a notification. Returns the channel."""
     if board:
-        full = [board, "--agent", AGENT, "feedback", "--about", "config-sync", "--activity", "operate", "--signature", signature, "--", text]
-        if run(full).returncode == 0:
+        agent_args = ["--agent", AGENT, "--register"]
+        full = [board, *agent_args, "feedback", "--about", "config-sync", "--activity", "operate", "--signature", signature, "--", text]
+        res = run(full)
+        if res.returncode == 0:
             return "feedback"
-        if run([board, "--agent", AGENT, "feedback", "--", f"[config-sync] {text}"]).returncode == 0:
+        if _unknown_register_flag(res):
+            agent_args = ["--agent", AGENT]
+            full = [board, *agent_args, "feedback", "--about", "config-sync", "--activity", "operate", "--signature", signature, "--", text]
+            if run(full).returncode == 0:
+                return "feedback"
+        plain = [board, *agent_args, "feedback", "--", f"[config-sync] {text}"]
+        plain_res = run(plain)
+        if plain_res.returncode == 0:
             return "feedback-plain"
+        if "--register" in agent_args and _unknown_register_flag(plain_res):
+            if run([board, "--agent", AGENT, "feedback", "--", f"[config-sync] {text}"]).returncode == 0:
+                return "feedback-plain"
     title = text.splitlines()[0]
     script = f"display notification {json.dumps(text)} with title {json.dumps(title)}"
     run(["/usr/bin/osascript", "-e", script])

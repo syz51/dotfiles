@@ -27,6 +27,7 @@ const REVIEW_TOOLS = ["Read", "Grep", "Glob", "Bash"];
 const VERIFY_TOOLS = ["Read", "Grep", "Glob", "Bash"];
 const OUTPUT_CHARS = 60_000;
 const CLOSED = new Set(["done", "dropped"]);
+const UNKNOWN_REGISTER_FLAG = /(?:unexpected|unknown|unrecognized)\s+(?:argument|option|flag)\s+['"`]?--register\b|found argument\s+['"`]?--register\b.*wasn't expected/i;
 
 const USAGE = `Usage: bun ~/.config/agents/factory/cli.js review [options]
 
@@ -238,6 +239,7 @@ export async function reviewRepo({ board, repo }, config, { file = true, now = D
     const findings = verify.output?.findings;
     if (!verify.ok || !Array.isArray(findings)) return { ...record, error: `verify session ended without findings (${verify.ok ? "no structured output" : sessionError(verify)})` };
     record.rejected = findings.filter((finding) => finding.verdict === "rejected");
+    let passRegister = true;
     for (const finding of findings.filter((one) => one.verdict === "confirmed")) {
       if (!file) {
         record.confirmed.push({ ...finding, task: null });
@@ -245,7 +247,15 @@ export async function reviewRepo({ board, repo }, config, { file = true, now = D
       }
       const title = clip(finding.title, 72);
       const body = proposalBody(finding, { repo, base: record.base, head: record.head, level: config.level, date });
-      const added = await call(["add", title, "--board", board, "--body", body.length > 4000 ? `${body.slice(0, 3999)}…` : body, "--priority", finding.priority, "--auto", "false", "--agent", AGENT, "--json"], { what: `board add on ${board}` });
+      const baseArgs = ["add", title, "--board", board, "--body", body.length > 4000 ? `${body.slice(0, 3999)}…` : body, "--priority", finding.priority, "--auto", "false", "--agent", AGENT];
+      let added;
+      try {
+        added = await call([...baseArgs, ...(passRegister ? ["--register"] : []), "--json"], { what: `board add on ${board}` });
+      } catch (error) {
+        if (!passRegister || !UNKNOWN_REGISTER_FLAG.test(String(error?.message ?? ""))) throw error;
+        passRegister = false;
+        added = await call([...baseArgs, "--json"], { what: `board add on ${board}` });
+      }
       record.confirmed.push({ ...finding, task: added?.id ?? null });
     }
     return record;
