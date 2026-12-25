@@ -15,6 +15,7 @@ There is no repository-wide installer or complete dependency manifest.
 | Component | Prerequisites |
 | --- | --- |
 | Terminal | Rex (`Rex.app`) and zsh. |
+| Neovim | Neovim 0.12+, Git, `ripgrep`, `fd`, and `tree-sitter-cli` (via Homebrew). Run `:TSSync` and `:MasonSync` after first launch to install curated parsers and editor-only LSPs/formatters. |
 | mpv | mpv; the uosc and thumbfast scripts and their bundled assets are included. |
 | Agent tools | Antigravity / Gemini 4 Neon (`gemini/`) and Codex (`codex/`) with harness-neutral shared hooks, skills, binaries, factory, and tests under `agents/`. Review settings, permissions, and hooks before enabling them; the tracked hooks invoke `~/.atuin/bin/atuin`, `~/.bun/bin/bun`, `gemini/hooks/run-hook.js` (wrapping `agents/hooks/*.js`), and, through `agents/hooks/board-hook.sh` and `agents/hooks/open-items.js` when installed, `~/.cargo/bin/board` (see [Work board](#work-board)). |
 | Tests | Bun, uv, and Python 3.11 or newer. |
@@ -259,6 +260,22 @@ cached output is sourced at the top level, exactly as `eval` ran it. An unusable
 cache falls back to live generation; an empty or truncated entry is regenerated. The uv, uvx, and rex completions are autoloaded
 from that cache, so zsh reads their large definitions on the first completion
 instead of at every startup. Open a new shell after applying.
+
+## Neovim
+
+The `nvim/` configuration targets Neovim 0.12+ as a fast terminal code reader and
+quick editor using standalone `lazy.nvim` (no LazyVim), native `vim.lsp.config` /
+`vim.lsp.enable`, native `vim._core.ui2`, and a lightweight native Lua statusline.
+`nvim/lua/config/lazy.lua` stores the per-host `lazy-lock.json` under
+`vim.fn.stdpath("state")` (`~/.local/state/nvim/lazy-lock.json`), and
+`nvim/.gitignore` ignores `/lazy-lock.json` so plugin updates never dirty `~/.config`
+or stall `config-sync`.
+
+On first launch, `lazy.nvim` clones the configured plugins. Run `:TSSync` to install
+the curated Treesitter parsers, and `:MasonSync` to install any missing editor-only
+LSPs/formatters via `mason.nvim` (`PATH = "append"`, so system binaries such as
+`rust-analyzer`, `gopls`, and `ruff` always take precedence). Formatting is strictly
+on-demand (`<leader>cf` or `:Format` via `conform.nvim`).
 
 ## Agent tools and optional configuration
 
@@ -1156,6 +1173,7 @@ skip with a warning. It only downloads what is missing, and git ignores what it 
 
 ```sh
 sh agents/skills/headless-browser/scripts/setup.sh
+nvim --headless -u NONE -l nvim/tests/config.lua
 bun test gemini agents/hooks agents/tests agents/factory
 bun agents/factory/cli.js setups --check
 uv run --no-project --python 3.11 python -B -m unittest discover -s rex/tests -v

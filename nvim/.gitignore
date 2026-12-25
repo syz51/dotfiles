@@ -1,0 +1,6 @@
+/lazy-lock.json
+doc/tags
+*.log
+.tests
+.repro
+data

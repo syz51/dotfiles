@@ -1,0 +1,230 @@
+-- Headless offline test suite for ~/.config/nvim (run with: nvim --headless -u NONE -l nvim/tests/config.lua).
+local source = debug.getinfo(1, "S").source:sub(2)
+local nvim_root = vim.fn.fnamemodify(source, ":p:h:h")
+package.path = nvim_root .. "/lua/?.lua;" .. nvim_root .. "/lua/?/init.lua;" .. package.path
+
+local passed = 0
+local failed = 0
+
+local function assert_eq(actual, expected, msg)
+  if not vim.deep_equal(actual, expected) then
+    error(string.format("%s\nexpected: %s\nactual:   %s", msg or "assertion failed", vim.inspect(expected), vim.inspect(actual)), 2)
+  end
+end
+
+local function assert_true(cond, msg)
+  if not cond then
+    error(msg or "expected truthy value", 2)
+  end
+end
+
+local function test(name, fn)
+  local ok, err = pcall(fn)
+  if ok then
+    passed = passed + 1
+    print("PASS " .. name)
+  else
+    failed = failed + 1
+    io.stderr:write("FAIL " .. name .. ": " .. tostring(err) .. "\n")
+  end
+end
+
+-- 1. Options & SSH OSC 52 clipboard
+test("options sets core defaults and templ filetype", function()
+  local options = require("config.options")
+  assert_eq(vim.o.cmdheight, 0, "cmdheight")
+  assert_eq(vim.o.laststatus, 3, "laststatus")
+  assert_eq(vim.o.winborder, "rounded", "winborder")
+  assert_eq(vim.o.swapfile, false, "swapfile")
+  assert_eq(vim.o.undofile, true, "undofile")
+  assert_eq(vim.filetype.match({ filename = "page.templ" }), "templ", "templ filetype")
+  assert_true(type(options.setup_clipboard) == "function", "setup_clipboard exported")
+end)
+
+test("SSH clipboard uses write-only OSC 52 with local paste cache", function()
+  local options = require("config.options")
+  local orig_clipboard = vim.g.clipboard
+  local sent = {}
+  local orig_osc52 = package.loaded["vim.ui.clipboard.osc52"]
+  package.loaded["vim.ui.clipboard.osc52"] = {
+    copy = function()
+      return function(lines)
+        sent[#sent + 1] = lines
+      end
+    end,
+  }
+
+  local ok, err = pcall(function()
+    vim.g.clipboard = nil
+    options.setup_clipboard({ SSH_CONNECTION = "" })
+    assert_eq(vim.g.clipboard, nil, "local session should not set OSC 52 clipboard")
+
+    options.setup_clipboard({ SSH_CONNECTION = "1.2.3.4 1234 5.6.7.8 22" })
+    assert_true(type(vim.g.clipboard) == "table", "SSH session sets OSC 52 clipboard")
+    assert_eq(vim.g.clipboard.name, "OSC 52", "clipboard name")
+    vim.g.clipboard.copy["+"]({ "hello" }, "v")
+    assert_eq(sent, { { "hello" } }, "copy forwards to OSC 52")
+    assert_eq(vim.g.clipboard.paste["+"](), { { "hello" }, "v" }, "paste returns cached value")
+  end)
+
+  package.loaded["vim.ui.clipboard.osc52"] = orig_osc52
+  vim.g.clipboard = orig_clipboard
+  if not ok then
+    error(err)
+  end
+end)
+
+-- 2. Native statusline
+test("statusline renders mode, git hunks, file flags, and diagnostics", function()
+  local statusline = require("config.statusline")
+  statusline.setup()
+  assert_eq(vim.o.statusline, "%!v:lua.ConfigStatusline()", "statusline option")
+
+  local unnamed = statusline.render()
+  assert_true(unnamed:find("NORMAL", 1, true) ~= nil, "contains mode")
+  assert_true(unnamed:find("[No Name]", 1, true) ~= nil, "contains [No Name]")
+
+  vim.b.gitsigns_status_dict = { head = "feat/100%{evil}", added = 2, changed = 1, removed = 3 }
+  local with_git = statusline.render()
+  assert_true(with_git:find("feat/100%%{evil}", 1, true) ~= nil, "escapes % in git branch")
+  assert_true(with_git:find("+2 ~1 -3", 1, true) ~= nil, "contains hunk counts")
+  vim.b.gitsigns_status_dict = nil
+
+  local pct_buf = vim.api.nvim_create_buf(true, true)
+  vim.api.nvim_buf_set_name(pct_buf, "/tmp/100%real%{x}.lua")
+  vim.api.nvim_set_current_buf(pct_buf)
+  local with_pct_name = statusline.render()
+  assert_true(with_pct_name:find("100%%real%%{x}.lua", 1, true) ~= nil, "escapes % in filename")
+  vim.api.nvim_buf_delete(pct_buf, { force = true })
+end)
+
+-- 3. Native UI (ui2 + diagnostics)
+test("ui module loads cleanly on Neovim 0.12 with msg target", function()
+  require("config.ui")
+  local ui2 = require("vim._core.ui2")
+  assert_eq(ui2.cfg.msg.target, "msg", "ui2 routes messages to ephemeral msg window for cmdheight=0")
+  local cfg = vim.diagnostic.config()
+  assert_eq(cfg.severity_sort, true, "severity_sort")
+  assert_eq(cfg.update_in_insert, false, "update_in_insert")
+end)
+
+-- 4. Keymaps & autocmds
+test("keymaps and autocmds load cleanly", function()
+  vim.g.mapleader = " "
+  require("config.keymaps")
+  require("config.autocmds")
+  local save = vim.fn.maparg("<C-s>", "n", false, true)
+  assert_true(save and save.rhs ~= nil, "<C-s> mapped in normal mode")
+  local comment = vim.fn.maparg("<C-/>", "n", false, true)
+  assert_eq(comment.rhs, "gcc", "<C-/> mapped to gcc")
+
+  -- <leader>bo deletes other clean listed buffers without deleting the current buffer.
+  local other_clean = vim.api.nvim_create_buf(true, false)
+  local current = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_set_current_buf(current)
+  vim.api.nvim_buf_set_lines(current, 0, -1, false, { "unsaved change" })
+  local bo = vim.fn.maparg(" bo", "n", false, true)
+  assert_true(type(bo.callback) == "function", "<leader>bo has Lua callback")
+  bo.callback()
+  assert_eq(vim.api.nvim_buf_is_valid(current), true, "current modified buffer preserved")
+  assert_eq(vim.api.nvim_buf_is_valid(other_clean), false, "other clean buffer deleted")
+  vim.api.nvim_buf_delete(current, { force = true })
+end)
+
+-- 5. LSP PATH-append & executable guard
+test("lsp.append_mason_bin appends existing directory without duplicating", function()
+  local lsp = require("config.lsp")
+  local tmp = vim.fn.tempname()
+  vim.fn.mkdir(tmp, "p")
+  local ok, err = pcall(function()
+    local env = { PATH = "/usr/bin:/opt/homebrew/bin" }
+    assert_eq(lsp.append_mason_bin(tmp, env), true, "first append succeeds")
+    assert_eq(env.PATH, "/usr/bin:/opt/homebrew/bin:" .. tmp, "appended at end so system wins")
+    assert_eq(lsp.append_mason_bin(tmp, env), false, "second append is no-op")
+    assert_eq(lsp.append_mason_bin(tmp .. "/missing", env), false, "missing dir skipped")
+  end)
+  vim.fn.delete(tmp, "rf")
+  if not ok then
+    error(err)
+  end
+end)
+
+test("lsp.enable_available enables only executable servers", function()
+  local lsp = require("config.lsp")
+  local configured = {}
+  local enabled = {}
+  local result = lsp.enable_available({
+    is_executable = function(bin)
+      return bin == "rust-analyzer" or bin == "ruff"
+    end,
+    configure = function(name, cfg)
+      configured[name] = cfg
+    end,
+    enable = function(name)
+      enabled[#enabled + 1] = name
+    end,
+  })
+  assert_eq(result, { "ruff", "rust_analyzer" }, "only executable servers enabled")
+  assert_eq(enabled, { "ruff", "rust_analyzer" }, "enable called for executable servers")
+  assert_true(configured.rust_analyzer ~= nil, "rust_analyzer config applied")
+  assert_true(configured.lua_ls ~= nil, "lua_ls config registered even when not enabled yet")
+end)
+
+-- 6. Plugin specs stay lean and match agreed architecture
+test("plugin specs are valid tables with expected architecture invariants", function()
+  local files = vim.fn.glob(nvim_root .. "/lua/plugins/*.lua", false, true)
+  table.sort(files)
+  assert_true(#files >= 8, "expected modular plugin spec files")
+
+  local plugins = {}
+  for _, file in ipairs(files) do
+    local specs = dofile(file)
+    assert_true(type(specs) == "table", file .. " must return a table")
+    for _, spec in ipairs(specs) do
+      local repo = spec[1]
+      assert_true(type(repo) == "string" and repo ~= "", file .. " spec missing repo string")
+      plugins[repo] = spec
+    end
+  end
+
+  -- Required core plugins
+  for _, required in ipairs({
+    "catppuccin/nvim",
+    "folke/snacks.nvim",
+    "nvim-treesitter/nvim-treesitter",
+    "neovim/nvim-lspconfig",
+    "mason-org/mason.nvim",
+    "saghen/blink.cmp",
+    "stevearc/conform.nvim",
+    "lewis6991/gitsigns.nvim",
+    "folke/which-key.nvim",
+    "MeanderingProgrammer/render-markdown.nvim",
+  }) do
+    assert_true(plugins[required] ~= nil, "missing required plugin: " .. required)
+  end
+
+  -- Excluded legacy / bloated plugins
+  for _, excluded in ipairs({
+    "LazyVim/LazyVim",
+    "folke/noice.nvim",
+    "akinsho/bufferline.nvim",
+    "nvim-lualine/lualine.nvim",
+    "mfussenegger/nvim-lint",
+    "syz51/go-mod.nvim",
+    "lervag/vimtex",
+    "iamcco/markdown-preview.nvim",
+  }) do
+    assert_eq(plugins[excluded], nil, "excluded plugin should not be present: " .. excluded)
+  end
+
+  -- Architectural invariants
+  assert_eq(plugins["mason-org/mason.nvim"].opts.PATH, "append", "mason must use PATH=append")
+  assert_eq(plugins["stevearc/conform.nvim"].opts.format_on_save, nil, "conform must stay format-on-demand")
+  assert_eq(plugins["folke/snacks.nvim"].opts.dashboard.enabled, false, "snacks dashboard disabled")
+  assert_eq(plugins["folke/snacks.nvim"].opts.notifier.enabled, false, "snacks notifier disabled")
+end)
+
+print(string.format("\n%d passed, %d failed", passed, failed))
+if failed > 0 then
+  vim.cmd("cquit 1")
+end
