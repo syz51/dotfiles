@@ -976,3 +976,91 @@ describe("rewriteLocalBarePython (dotfiles-1031)", () => {
     expect(rewriteLocalBarePython(command, "/repo")).toBeNull();
   });
 });
+
+describe("line-continued prefilter and runtime/model blocking (dotfiles-944)", () => {
+  test.each([
+    // POSIX backslash-LF continuations splitting banned runtimes
+    ["py\\\nthon3 -c 1"],
+    ["py\\\nthon3 check.py"],
+    ['"py\\\nthon3" -c 1'],
+    ['py"\\\n"thon3 -c 1'],
+    ["py\\\n\\\nthon3 -c 1"],
+    ["co\\\ndex"],
+    ["co\\\ndex exec 'review this diff'"],
+    ["np\\\nm install"],
+    ["no\\\nde app.js"],
+    ["pi\\\np install requests"],
+    ["py\\\ntest -q"],
+    ["ya\\\nrn add foo"],
+    ["v\\\np install"],
+    ["sh -c 'py\\\nthon3 -c 1'"],
+    ["echo $(py\\\nthon3 -c 1)"],
+    // POSIX backslash-LF continuations splitting disallowed Claude models
+    ["claude -p --model son\\\nnet hi"],
+    ["claude -p --model=son\\\nnet hi"],
+    ["claude -p --fallback-model fa\\\nble hi"],
+    ['claude -p --model "son\\\nnet" hi'],
+    ["ANTHROPIC_MODEL=son\\\nnet claude -p hi"],
+    ["CLAUDE_MODEL=fa\\\nble claude -p hi"],
+    ["export ANTHROPIC_MODEL=son\\\nnet"],
+    // CRLF variants where a real POSIX shell executes the banned runtime/model on the next line
+    ["echo ok \\\r\npython3 -c 1"],
+    ["echo ok \\\r\npy\\\nthon3 -c 1"],
+    ["uv run --no-project \\\r\npython -c 1"],
+    ["echo ok \\\r\nco\\\ndex"],
+    ["echo ok \\\r\nclaude -p --model son\\\nnet hi"],
+    ["python3 -c 1\r\n"],
+  ])("blocks %j", (command) => {
+    expect(verdict(command)).toBeDefined();
+  });
+
+  test.each([
+    ["echo py\\\nthon3"],
+    ["grep co\\\ndex README.md"],
+    ["echo --model son\\\nnet"],
+    ["uv run --no-project \\\npython -c 1"],
+    ["bun test \\\nagents/hooks"],
+    ["echo hello \\\nworld"],
+    ["echo hello \\\r\nworld"],
+    ["echo py\\\r\nthon3"],
+    // In POSIX sh/bash/zsh, \<CR><LF> escapes CR and terminates the command at LF (not a
+    // line continuation), so py\<CR><LF>thon3 parses as two non-runtime commands (`py\r` and
+    // `thon3`) rather than `python3`, while `echo ok \<CR><LF>python3 -c 1` stays blocked above.
+    ["py\\\r\nthon3 -c 1"],
+    ["co\\\r\ndex"],
+  ])("allows benign or non-executing %j", (command) => {
+    expect(verdict(command)).toBeUndefined();
+  });
+
+  test("standalone hook CLI blocks line-continued runtimes, models, and CRLF variants while allowing benign commands", () => {
+    const runBash = (command) => {
+      const result = Bun.spawnSync({
+        cmd: [process.execPath, HOOK],
+        stdin: Buffer.from(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, cwd: "/tmp" })),
+      });
+      return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+    };
+
+    for (const command of [
+      "py\\\nthon3 -c 1",
+      "co\\\ndex",
+      "claude -p --model son\\\nnet hi",
+      "ANTHROPIC_MODEL=son\\\nnet claude -p hi",
+      "echo ok \\\r\npy\\\nthon3 -c 1",
+      "uv run --no-project \\\r\npython -c 1",
+    ]) {
+      const res = runBash(command);
+      expect(res.code, command).toBe(2);
+      expect(res.stdout, command).toBe("");
+      expect(res.stderr, command).toStartWith("Blocked by the guard-runtimes hook:");
+    }
+
+    for (const command of [
+      "echo py\\\nthon3",
+      "uv run --no-project \\\npython -c 1",
+      "echo hello \\\r\nworld",
+    ]) {
+      expect(runBash(command), command).toEqual({ code: 0, stdout: "", stderr: "" });
+    }
+  });
+});
