@@ -83,21 +83,23 @@ const verdictOf = (applies, hits) => ({ verdict: hits.length ? "fail" : applies 
 
 const RUNTIME_BLOCK = "Blocked by the guard-runtimes hook";
 
-// Bash ran a runtime the guard-runtimes hook blocks: Python outside `uv run`, node outside a
-// checkout of a repository the hook's node-repos.json lists, or a JavaScript package manager
-// other than bun, whatever lockfile the project has. The hook's own matcher and shell walker
-// decide, from each call's directory, so scoring and enforcement agree. Where that directory
-// is gone, as a T3 worktree is after its merge, or is on another device, the hook's own
-// verdict in the result decides whether node was allowed.
+// Bash ran a runtime the guard-runtimes hook blocks: Python outside `uv run` (except bare
+// or path-qualified python/python3 interpreter invocations on remote hosts over ssh), node
+// outside a checkout of a repository the hook's node-repos.json lists, or a JavaScript
+// package manager other than bun, whatever lockfile the project has. The hook's own matcher
+// and shell walker decide, from each call's directory, so scoring and enforcement agree.
+// Where that directory is gone, as a T3 worktree is after its merge, or is on another
+// device, the hook's own verdict in the result decides whether node was allowed.
 export function packageRunner(actions) {
   const commands = bashCommands(actions);
   const hits = [];
   for (const call of commands) {
     const { command } = call.input;
     const allowsNode = (dir) => dir !== undefined && (existsSync(dir) ? nodeCheckout(dir) : call.ok !== null && !call.runtimeBlocked);
-    // As in the hook, a command over ssh gets no node exception, even where `bun --cwd` names a local checkout.
+    // As in the hook, a command over ssh gets no node exception, even where `bun --cwd` names a local checkout,
+    // while bare/path-qualified python/python3 interpreter invocations over ssh are allowed.
     const tool = visitCommands(command, call.cwd ?? actions.cwd ?? "/", (words, dir, { remote }) => (remote
-      ? blockedRuntime(words, undefined, () => false)
+      ? blockedRuntime(words, undefined, () => false, { remote: true })
       : blockedRuntime(words, dir, allowsNode))?.tool);
     if (tool) hits.push(hit(call, `${tool}: ${command}`, { tool }));
   }

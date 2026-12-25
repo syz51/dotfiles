@@ -36,8 +36,9 @@ describe("blocks", () => {
     ["node --version --require x.js"],
     ["bunx node --version"],
     ["vp node --version"],
-    ["ssh host python3 -c pass"],
-    ["ssh host 'python3 --version; python3 x.py'"],
+    ["ssh host python3 -m pip install requests"],
+    ["ssh host python3 -Im pytest -q"],
+    ["ssh host 'python3 --version; pip list'"],
     ["ssh host node x.js"],
     // other JavaScript package managers, also through bunx, even where a lockfile selects them
     ["npx x"],
@@ -131,14 +132,19 @@ describe("blocks", () => {
     ["sudo -uubuntu python3 check.py"],
     ["xargs -IFILE python3 FILE"],
     ["env -uTMP python3 check.py"],
-    ["ssh -lme host python3 check.py"],
-    ["ssh host -t python3 check.py"],
-    ["ssh host -- python3 check.py"],
-    ["echo 'python3 x' | ssh -lme host"],
-    ["ssh host 'cd app && bash -s' <<'EOF'\npython3 x.py\nEOF"],
+    ["ssh -lme host pip install x"],
+    ["ssh host -t pytest -q"],
+    ["ssh host -- ipython"],
+    ["ssh host pypy3 check.py"],
+    ["ssh host py.test -q"],
+    ["ssh host bunx python3 x.py"],
+    ["echo 'pip install x' | ssh -lme host"],
+    ["ssh host 'cd app && bash -s' <<'EOF'\npytest -q\nEOF"],
     ["ssh -o ProxyCommand='python3 proxy.py' host ls"],
-    ["ssh -o RemoteCommand='python3 x' host"],
-    ["sshpass -p pw ssh host python3 x"],
+    ["ssh -o LocalCommand='python3 local.py' host ls"],
+    ["ssh -o KnownHostsCommand='python3 kh.py' host ls"],
+    ["ssh -o RemoteCommand='pip install x' host"],
+    ["sshpass -p pw ssh host pip install x"],
     ["sshpass -e ssh host 'cd app && pytest -q'"],
     ["fish --command 'python3 x'"],
     ["fish -C 'node x.js'"],
@@ -157,10 +163,10 @@ describe("blocks", () => {
     ["find src -execdir node lint.js {} +"],
     ["echo 'python3 check.py' | sh"],
     ["printf 'node check.js\\n' | bash -s"],
-    ["ssh host python3 check.py"],
+    ["ssh host pip3 install requests"],
     ["ssh -o ConnectTimeout=5 -p 2222 host 'cd app && pytest -q'"],
     ["ssh -t host 'bash -lc \"node check.js\"'"],
-    ["ssh host <<'EOF'\npython3 check.py\nEOF"],
+    ["ssh host <<'EOF'\npytest -q\nEOF"],
     ["ssh host bash -s <<'EOF'\npip install x\nEOF"],
     // the Codex CLI: the user has only a Claude plan
     ["codex exec 'review this diff'"],
@@ -306,6 +312,24 @@ describe("allows", () => {
     ["bunx vite-plus"],
     ["ssh host 'cd app && vp test'"],
     ["ssh host 'uv run python check.py'"],
+    // bare or path-qualified python/python3 interpreter invocations are allowed over ssh
+    ["ssh host python script.py"],
+    ["ssh host python3 -c pass"],
+    ["ssh host 'python3 --version; python3 x.py'"],
+    ["ssh host /usr/bin/python3 check.py"],
+    ["ssh host python3.12 -c 'import json'"],
+    ["ssh host PYTHON3 check.py"],
+    ["ssh host python3 -m json.tool"],
+    ["ssh host 'python3 script.py -m pip'"],
+    ["ssh -lme host python3 check.py"],
+    ["ssh host -t python3 check.py"],
+    ["ssh host -- python3 check.py"],
+    ["echo 'python3 x.py' | ssh -lme host"],
+    ["ssh host <<'EOF'\npython3 check.py\nEOF"],
+    ["ssh host 'cd app && bash -s' <<'EOF'\npython3 x.py\nEOF"],
+    ["ssh -o RemoteCommand='python3 x.py' host"],
+    ["sshpass -p pw ssh host python3 x.py"],
+    ["vpx -c 'ssh host python3 x.py'"],
     ["ssh -i ~/.ssh/key host ls node_modules"],
     ["ssh host"],
     ["echo 'python3 x' | ssh -n host"],
@@ -422,34 +446,69 @@ test("local python refusal leads with uv run --no-project python, names -I, sand
   }
 });
 
-// uv may be missing on a remote host, so the reason there names jq for JSON and uv only where
-// it is installed. A python3 that runs here keeps the local reason, also beside an ssh command.
-test("python over ssh stays blocked, and its reason names what works on the remote host", () => {
-  const remote = [
+// Bare/path-qualified python/python3 interpreter invocations are allowed over ssh, while
+// pip, pytest/py.test, ipython, pypy (and `python3 -m pip`/`pytest`/`ipython`), JS tools,
+// codex, disallowed models, and local ssh options stay blocked. A python3 that runs here
+// keeps the local reason, also beside an ssh command.
+test("python/python3 over ssh is allowed while remote python tools and local python stay blocked", () => {
+  const allowedRemote = [
+    "ssh host python -c 'import json'",
     "ssh host python3 -c 'import json'",
+    "ssh host /usr/bin/python3 -c 'import json'",
+    "ssh host python3.12 - <<'EOF'\nprint(1)\nEOF",
     "ssh host 'sudo python3 -c \"print(1)\"'",
     "ssh -p 22 host 'cd app && python3 check.py'",
     "echo 'python3 x.py' | ssh host",
     "ssh host bash -s <<'EOF'\npython3 x.py\nEOF",
-    "ssh host 'bash -c \"pytest -q\"'",
     "sudo ssh host 'echo $(python3 -V x.py)'",
-    "ssh host pip install requests",
-    "ssh host pytest -q",
     "vpx -c 'ssh host python3 x.py'",
     "ssh -o RemoteCommand='python3 x' host",
     "sshpass -p pw ssh host python3 x",
   ];
-  for (const command of remote) {
+  for (const command of allowedRemote) {
+    expect(verdict(command), command).toBeUndefined();
+  }
+  const blockedRemoteTools = [
+    "ssh host pip install requests",
+    "ssh host pip3 install -r requirements.txt",
+    "ssh host pytest -q",
+    "ssh host py.test -q",
+    "ssh host ipython",
+    "ssh host pypy3 check.py",
+    "ssh host 'bash -c \"pytest -q\"'",
+    "ssh host python3 -m pip install requests",
+    "ssh host python3 -Im pytest -q",
+    "ssh host python3 -W ignore -m pip list",
+    "ssh host python3 --check-hash-based-pycs always -m pip list",
+    "ssh host python3 -m IPython",
+    "echo 'pip install requests' | ssh host",
+    "ssh host bash -s <<'EOF'\npip install x\nEOF",
+    "vpx -c 'ssh host pip install requests'",
+    "vpx -c 'ssh host python3 -m pytest -q'",
+    "ssh -o RemoteCommand='pytest -q' host",
+    "sshpass -p pw ssh host pip install x",
+  ];
+  for (const command of blockedRemoteTools) {
     const reason = verdict(command);
-    expect(reason).toContain("on the remote host over ssh");
-    expect(reason).toContain("`jq`");
-    expect(reason).toContain("`uv run --no-project python …`, `uv pip …` or `uv run --no-project --with pytest pytest …` where uv is on that host");
+    expect(reason, command).toContain("on the remote host over ssh");
+    expect(reason, command).toContain("`uv pip …`");
+    expect(reason, command).toContain("`uv run --no-project --with pytest pytest …`");
   }
   expect(verdict("ssh host 'cd app && npm ci'")).toContain("`bun install`");
-  for (const command of ["python3 -c 'import json'", "ssh host ls; python3 check.py", "ssh -o ProxyCommand='python3 proxy.py' host ls",
-    "ssh host cat x.json | python3 -c 'import json'", "python3 -c \"$(ssh host cat x.py)\"", "vpx -c 'python3 x.py; ssh host ls'"]) {
-    expect(verdict(command)).toContain("Run Python through uv instead: `uv run --no-project python …`");
-    expect(verdict(command)).not.toContain("remote host");
+  expect(verdict("ssh host 'python3 -c pass && codex exec hi'")).toContain("no Codex subscription");
+  expect(verdict("ssh host 'python3 -c pass --model claude-sonnet-5-5'")).toContain("Opus, Haiku or Fable 5.2");
+  for (const command of [
+    "python3 -c 'import json'",
+    "ssh host ls; python3 check.py",
+    "ssh -o ProxyCommand='python3 proxy.py' host ls",
+    "ssh -o LocalCommand='python3 local.py' host ls",
+    "ssh -o KnownHostsCommand='python3 kh.py' host ls",
+    "ssh host cat x.json | python3 -c 'import json'",
+    "python3 -c \"$(ssh host cat x.py)\"",
+    "vpx -c 'python3 x.py; ssh host ls'",
+  ]) {
+    expect(verdict(command), command).toContain("Run Python through uv instead: `uv run --no-project python …`");
+    expect(verdict(command), command).not.toContain("remote host");
   }
 });
 
@@ -617,13 +676,30 @@ describe("hook process", () => {
     expect(bash("node x.js", dirs.dotfiles).code).toBe(2);
   });
 
-  test("allows a bare version probe anywhere and blocks every other interpreter call", () => {
-    for (const command of ["/usr/bin/python3 --version", "python3 -V", "node --version", "ssh host node --version"]) {
-      expect(bash(command, dirs.dotfiles)).toEqual({ code: 0, stderr: "" });
+  test("allows version probes anywhere and remote python/python3 over ssh, while blocking local python and remote tools", () => {
+    for (const command of [
+      "/usr/bin/python3 --version",
+      "python3 -V",
+      "node --version",
+      "ssh host node --version",
+      "ssh host python3 -c pass",
+      "ssh host /usr/bin/python3 script.py",
+    ]) {
+      expect(bash(command, dirs.dotfiles), command).toEqual({ code: 0, stderr: "" });
     }
-    for (const command of ["python3 -c pass", "python3 script.py", "python3 -m pip", "node x.js", "python3 --version; python3 x.py",
-      "ssh host python3 -c pass", "ssh host python3 script.py", "ssh host python3 -m pip", "ssh host node x.js"]) {
-      expect(bash(command, dirs.dotfiles).code).toBe(2);
+    for (const command of [
+      "python3 -c pass",
+      "python3 script.py",
+      "python3 -m pip",
+      "node x.js",
+      "python3 --version; python3 x.py",
+      "ssh host python3 -m pip",
+      "ssh host pip install requests",
+      "ssh host pytest -q",
+      "ssh host node x.js",
+      "ssh -o ProxyCommand='python3 proxy.py' host ls",
+    ]) {
+      expect(bash(command, dirs.dotfiles).code, command).toBe(2);
     }
     expect(bash("pnpm i", dirs.fork).code).toBe(2);
   });
@@ -640,12 +716,17 @@ describe("hook process", () => {
     expect(result.stderr).toStartWith("Blocked by the guard-runtimes hook: `python3 check.py` runs python3 directly.");
   });
 
-  test("blocks python over ssh with exit 2 and names jq and uv run for the remote host", () => {
-    const result = bash("ssh host python3 -c 'import json'");
+  test("allows python3 over ssh and blocks remote pip/pytest with exit 2 and uv guidance on stderr", () => {
+    expect(bash("ssh host python3 -c 'import json'")).toEqual({ code: 0, stderr: "" });
+    const result = bash("ssh host pip install requests");
     expect(result.code).toBe(2);
-    expect(result.stderr).toBe("Blocked by the guard-runtimes hook: `python3 -c import json` runs python3 on the remote host over ssh. "
-      + "Python runs through uv there too. Read JSON there with `jq` instead, or run `uv run --no-project python …`, `uv pip …` or "
-      + "`uv run --no-project --with pytest pytest …` where uv is on that host.\n");
+    expect(result.stderr).toBe("Blocked by the guard-runtimes hook: `pip install requests` runs pip on the remote host over ssh. "
+      + "Python packaging and test tools run through uv there too: use `uv pip …`, "
+      + "`uv run --no-project --with pytest pytest …`, or `uv run --no-project python …` where uv is on that host "
+      + "(bare `python`/`python3` is allowed over ssh for remote system scripts).\n");
+    const modResult = bash("ssh host python3 -m pip install requests");
+    expect(modResult.code).toBe(2);
+    expect(modResult.stderr).toContain("`python3 -m pip install requests` runs pip on the remote host over ssh.");
   });
 
   test("blocks the Codex CLI with exit 2 before it starts", () => {

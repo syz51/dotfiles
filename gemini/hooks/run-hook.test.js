@@ -53,6 +53,48 @@ describe("Antigravity hook adapter", () => {
     expect(venvBlocked.reason).toContain("`--no-cache` to `uv pip`");
   });
 
+  test("PreToolUse allows remote ssh python/python3 while still blocking remote pip/pytest/JS/codex and local ssh options", () => {
+    for (const CommandLine of [
+      "ssh host python script.py",
+      "ssh host python3 -c 'import json'",
+      "ssh host /usr/bin/python3 check.py",
+      "ssh host python3.12 - <<'EOF'\nprint(1)\nEOF",
+      "ssh -o RemoteCommand='python3 x.py' host",
+      "echo 'python3 x.py' | ssh host",
+    ]) {
+      expect(
+        runAdaptedHook("pre-tool-use", "guard-runtimes", {
+          cwd: "/tmp",
+          toolCall: { id: `ssh-allow-${CommandLine}`, name: "run_command", args: { CommandLine } },
+        }),
+        CommandLine,
+      ).toEqual({ decision: "allow" });
+    }
+    for (const CommandLine of [
+      "ssh host pip install requests",
+      "ssh host pytest -q",
+      "ssh host py.test -q",
+      "ssh host ipython",
+      "ssh host pypy3 check.py",
+      "ssh host python3 -m pip install requests",
+      "ssh host python3 -m pytest -q",
+      "ssh host node check.js",
+      "ssh host 'cd app && npm ci'",
+      "ssh host 'codex exec hi'",
+      "ssh host 'claude -p --model claude-sonnet-5-5 hi'",
+      "ssh -o ProxyCommand='python3 proxy.py' host ls",
+      "ssh -o LocalCommand='python3 local.py' host ls",
+      "ssh -o KnownHostsCommand='python3 kh.py' host ls",
+    ]) {
+      const res = runAdaptedHook("pre-tool-use", "guard-runtimes", {
+        cwd: "/tmp",
+        toolCall: { id: `ssh-deny-${CommandLine}`, name: "run_command", args: { CommandLine } },
+      });
+      expect(res.decision, CommandLine).toBe("deny");
+      expect(res.reason, CommandLine).toContain("guard-runtimes");
+    }
+  });
+
   test("PreToolUse blocks force push to main via guard-git-push", () => {
     const res = runAdaptedHook("pre-tool-use", "guard-git-push", {
       cwd: "/tmp",
