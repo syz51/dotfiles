@@ -23,6 +23,59 @@ export const GIT_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree"
  * expansion, so its value is unknown to a guard. parseScript drops quoting, so a quoted `$` counts too.
  */
 export const expands = (word) => /[$`]|\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(word);
+/** Whether `word` contains a zsh/POSIX glob metacharacter (`*`, `?`, or `[`). */
+export const GLOB = /[*?[]/;
+
+/** Whether zsh glob `pattern` (`*`, `?` and `[…]`) can match `name`, ignoring case. A pattern it cannot read counts as a match. */
+export function globMatches(pattern, name) {
+  let source = "";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const c = pattern[i];
+    if (c === "*") source += ".*";
+    else if (c === "?") source += ".";
+    else if (c === "[") {
+      // Find the closing `]`, skipping POSIX character classes (`[:alpha:]`, `[=a=]`, `[.ch.]`)
+      // whose inner `]` does not end the bracket expression.
+      let j = i + 1;
+      if (pattern[j] === "!" || pattern[j] === "^") j += 1;
+      if (pattern[j] === "]") j += 1;
+      let hasPosixClass = false;
+      let close = -1;
+      while (j < pattern.length) {
+        if (pattern[j] === "[" && (pattern[j + 1] === ":" || pattern[j + 1] === "=" || pattern[j + 1] === ".")) {
+          const marker = pattern[j + 1];
+          const endClass = pattern.indexOf(`${marker}]`, j + 2);
+          if (endClass !== -1) {
+            hasPosixClass = true;
+            j = endClass + 2;
+            continue;
+          }
+        }
+        if (pattern[j] === "]") {
+          close = j;
+          break;
+        }
+        j += 1;
+      }
+      if (close !== -1) {
+        if (hasPosixClass) {
+          source += ".";
+        } else {
+          const set = pattern.slice(i + 1, close).replace(/^[!^]/, "^").replace(/[\\\]]/g, "\\$&");
+          source += `[${set}]`;
+        }
+        i = close;
+      } else {
+        source += "\\[";
+      }
+    } else source += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  try {
+    return new RegExp(`^${source}$`, "i").test(name);
+  } catch {
+    return true;
+  }
+}
 /**
  * gh's first `count` subcommand words in `words` (a gh command), skipping options: `path`, the
  * index after them (`next`), the last -R/--repo value given before them (`repo`), and the first
@@ -87,7 +140,6 @@ const SSH_NO_STDIN = new Set(["-n", "-f", "-N"]);
 const FILLED = "${xargs}";
 // Options allowed on a single replace-only `xargs` (`-I`, standalone `-i`, or `--replace[=<str>]`)
 // that preserve single-word substitution and cannot revert xargs to appending/splicing.
-const XARGS_GLOB = /[*?[]/;
 const XARGS_SAFE_SHORT_BOOL = new Set(["0", "o", "p", "r", "t", "x"]);
 const XARGS_SAFE_SHORT_VALUE = new Set(["a", "d", "E", "P", "R", "S", "s"]);
 const XARGS_SAFE_LONG_BOOL = new Set(["--null", "--open-tty", "--interactive", "--no-run-if-empty", "--verbose", "--exit"]);
@@ -1279,7 +1331,7 @@ function isXargsReplaceOnly(rawArgs) {
       if (i !== rawArgs.length - 1) return false;
       break;
     }
-    if (expands(word) || XARGS_GLOB.test(word)) return false;
+    if (expands(word) || GLOB.test(word)) return false;
     if (word === "-i" || word === "--replace") {
       replaceStr = "{}";
       replaceCount += 1;
@@ -1290,7 +1342,7 @@ function isXargsReplaceOnly(rawArgs) {
       const name = equals === -1 ? word : word.slice(0, equals);
       if (name === "--replace") {
         const value = word.slice(equals + 1);
-        if (value === "" || expands(value) || XARGS_GLOB.test(value)) return false;
+        if (value === "" || expands(value) || GLOB.test(value)) return false;
         replaceStr = value;
         replaceCount += 1;
       } else if (name === "--eof") {
@@ -1298,7 +1350,7 @@ function isXargsReplaceOnly(rawArgs) {
       } else if (XARGS_SAFE_LONG_VALUE.has(name)) {
         if (equals === -1) {
           const value = rawArgs[++i];
-          if (value === undefined || expands(value) || XARGS_GLOB.test(value)) return false;
+          if (value === undefined || expands(value) || GLOB.test(value)) return false;
         }
       } else if (XARGS_SAFE_LONG_BOOL.has(name)) {
         if (equals !== -1) return false;
@@ -1312,14 +1364,14 @@ function isXargsReplaceOnly(rawArgs) {
       const ch = word[k];
       if (ch === "I") {
         const value = k + 1 < word.length ? word.slice(k + 1) : rawArgs[++i];
-        if (value === undefined || value === "" || expands(value) || XARGS_GLOB.test(value)) return false;
+        if (value === undefined || value === "" || expands(value) || GLOB.test(value)) return false;
         replaceStr = value;
         replaceCount += 1;
         break;
       }
       if (XARGS_SAFE_SHORT_VALUE.has(ch)) {
         const value = k + 1 < word.length ? word.slice(k + 1) : rawArgs[++i];
-        if (value === undefined || expands(value) || XARGS_GLOB.test(value)) return false;
+        if (value === undefined || expands(value) || GLOB.test(value)) return false;
         break;
       }
       if (!XARGS_SAFE_SHORT_BOOL.has(ch)) return false;

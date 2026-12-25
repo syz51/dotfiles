@@ -144,6 +144,83 @@ describe("Antigravity hook adapter", () => {
     }
   });
 
+  test("PreToolUse guard-git-push and guard-main-checkout prefilters refuse globbed git and gh command names (dotfiles-305)", () => {
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-pr-merge";
+    const mainGitLenient = (_dir, args) => {
+      if (args[0] === "rev-parse" && args.includes("--git-common-dir")) {
+        return "/fake/repo/.git\n/fake/repo/.git\n/fake/repo";
+      }
+      return undefined;
+    };
+
+    for (const [CommandLine, expected] of [
+      ["[g]it push --force origin main", "main, a default branch"],
+      ["/usr/bin/g?t push -f origin main", "main, a default branch"],
+      ["/usr/bin/gi* push --force origin feature", "plain force push"],
+      ["[g]it -c alias.p=push p --force origin main", "main, a default branch"],
+      ["[g]it --config-env=alias.p=V p --force origin main", "alias the guard cannot read"],
+      ["[g]it $SUB --force origin main", "the shell fills in the git subcommand"],
+    ]) {
+      for (const hook of ["guard-git-push", combined]) {
+        const res = runAdaptedHook("pre-tool-use", hook, {
+          cwd: "/tmp",
+          toolCall: { id: `glob-push-deny-${hook}`, name: "run_command", args: { CommandLine } },
+        });
+        expect(res.decision, `${hook}: ${CommandLine}`).toBe("deny");
+        expect(res.reason, `${hook}: ${CommandLine}`).toContain("guard-git-push");
+        expect(res.reason, `${hook}: ${CommandLine}`).toContain(expected);
+      }
+    }
+
+    for (const [CommandLine, expected] of [
+      ["[g]it reset --hard HEAD~1", "a main checkout other threads share"],
+      ["/usr/bin/gi? switch feature", "a main checkout other threads share"],
+      ["/usr/bin/g* commit -m x", "a main checkout other threads share"],
+      ["[g]h pr checkout 12", "a main checkout other threads share"],
+      ["/opt/homebrew/bin/g? pr merge 12", "it merges a pull request from /fake/repo"],
+      ["/opt/homebrew/bin/g* pr checkout 12", "a main checkout other threads share"],
+      ["/opt/homebrew/bin/* pr merge 12", "it merges a pull request from /fake/repo"],
+    ]) {
+      for (const hook of ["guard-main-checkout", combined]) {
+        const res = runAdaptedHook(
+          "pre-tool-use",
+          hook,
+          {
+            cwd: "/fake/repo",
+            toolCall: { id: `glob-main-deny-${hook}`, name: "run_command", args: { CommandLine } },
+          },
+          { runners: { tempRoots: [], gitLenient: mainGitLenient } },
+        );
+        expect(res.decision, `${hook}: ${CommandLine}`).toBe("deny");
+        expect(res.reason, `${hook}: ${CommandLine}`).toContain("guard-main-checkout");
+        expect(res.reason, `${hook}: ${CommandLine}`).toContain(expected);
+      }
+    }
+
+    for (const CommandLine of [
+      "[g]it push origin feature",
+      "/usr/bin/g?t status",
+      "[!g]it push --force origin main",
+      "[!g]it switch feature",
+      "[!g]h pr checkout 12",
+      "[g]h pr view 12",
+      "ls *.js",
+    ]) {
+      expect(
+        runAdaptedHook(
+          "pre-tool-use",
+          combined,
+          {
+            cwd: "/fake/repo",
+            toolCall: { id: "glob-allow", name: "run_command", args: { CommandLine } },
+          },
+          { runners: { tempRoots: [], gitLenient: mainGitLenient } },
+        ),
+        CommandLine,
+      ).toEqual({ decision: "allow" });
+    }
+  });
+
   test("PreToolUse combined command-guards runs all four guards in-process with identical deny/allow behavior", () => {
     const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-pr-merge";
 

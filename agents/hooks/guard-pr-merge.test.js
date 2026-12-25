@@ -9,12 +9,12 @@ import {
   extractMcpPrMergeInput,
   findMcpMergeViolation,
   findMergeViolation,
-  globMatches,
   parseMerge,
   runBoard,
   runGh,
   runsOnEveryPullRequest,
 } from "./guard-pr-merge.js";
+import { globMatches } from "./shell.js";
 
 const HOOK = join(import.meta.dir, "guard-pr-merge.js");
 

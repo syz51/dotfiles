@@ -363,14 +363,35 @@ describe("hook process", () => {
     [`g"i"t push --force origin main`],
     ["g\\it push --force origin main"],
     ["gi''t push --force origin main"],
+    // zsh expands globs in the command name too (dotfiles-305).
+    ["[g]it push --force origin main"],
+    ["/usr/bin/g?t push -f origin main"],
+    ["/usr/bin/gi* push --force origin main"],
+    ["/usr/bin/[[:alpha:]]it push --force origin main"],
+    ["[g]it -c alias.p=push p --force origin main"],
   ])("blocks a force push to main by another spelling of git: %s", (command) => {
     const result = bash(command, join(root, "work"));
     expect(result.code).toBe(2);
     expect(result.stderr).toContain("main, a default branch");
   });
 
+  test.each([
+    ["[g]it --config-env=alias.p=V p --force origin main", "alias the guard cannot read"],
+    ["[g]it $SUB --force origin main", "the shell fills in the git subcommand"],
+    ["echo --force | xargs [g]it push origin main", "xargs adds arguments"],
+  ])("blocks disguised globbed git command through prefilter: %s", (command, reason) => {
+    const result = bash(command, join(root, "work"));
+    expect(result.code).toBe(2);
+    expect(result.stderr).toStartWith("Blocked by the guard-git-push hook:");
+    expect(result.stderr).toContain(reason);
+  });
+
   test("allows a push to a feature branch by another spelling of git", () => {
     expect(bash("GIT push --dry-run origin feature", join(root, "work"))).toEqual({ code: 0, stderr: "" });
+    expect(bash("[g]it push --dry-run origin feature", join(root, "work"))).toEqual({ code: 0, stderr: "" });
+    expect(bash("/usr/bin/g?t status", join(root, "work"))).toEqual({ code: 0, stderr: "" });
+    expect(bash("[!g]it push --force origin main", join(root, "work"))).toEqual({ code: 0, stderr: "" });
+    expect(bash("ls *.js", join(root, "work"))).toEqual({ code: 0, stderr: "" });
   });
 
   test("allows an alias for a command that does not push", () => {
@@ -546,6 +567,36 @@ describe("git in any case, as macOS volumes ignore case (dotfiles-168)", () => {
   test.each([
     ["GIT push origin feature"],
     ["Git status"],
+  ])("allows %s", (command) => {
+    expect(verdict(command)).toBeUndefined();
+  });
+});
+
+describe("glob command names matching git (dotfiles-305)", () => {
+  test.each([
+    ["[g]it push --force origin main", "main, a default branch"],
+    ["/usr/bin/g?t push -f origin main", "main, a default branch"],
+    ["/usr/bin/gi* push --force origin feature", "plain force push"],
+    ["/usr/bin/* push --force origin main", "main, a default branch"],
+    ["[G]it -c alias.p=push p --force origin main", "main, a default branch"],
+    ["[g]it --config-env=alias.p=V p --force origin main", "alias the guard cannot read"],
+    ["[g]it $SUB --force origin main", "the shell fills in the git subcommand"],
+    ["[g]it config remote.origin.push +HEAD:main; [g]it push", "changes the push configuration"],
+    ["echo --force | xargs [g]it push origin main", "xargs adds arguments"],
+    ["sh -c '[g]it push --force origin main'", "main, a default branch"],
+    ["ssh host '/usr/bin/g?t push -f origin main'", "main, a default branch"],
+  ])("blocks %s", (command, reason) => {
+    expect(verdict(command)).toContain(reason);
+  });
+
+  test.each([
+    ["[g]it push origin feature"],
+    ["/usr/bin/g?t status"],
+    ["/usr/bin/* status"],
+    ["[!g]it push --force origin main"],
+    ["[^g]it push --force origin main"],
+    ["/usr/bin/g?p push --force origin main"],
+    ["[l]s push --force origin main"],
   ])("allows %s", (command) => {
     expect(verdict(command)).toBeUndefined();
   });
