@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../cli.js";
@@ -76,6 +76,12 @@ if (args[0] === "ls") {
 }
 if (args[0] === "add") {
   if (process.env.FAKE_BOARD_NO_REGISTER === "1" && args.includes("--register")) { console.error("error: unexpected argument '--register' found"); process.exit(2); }
+  if (process.env.FAKE_BOARD_ADD_FAIL_ON) {
+    const failures = JSON.parse(process.env.FAKE_BOARD_ADD_FAIL_ON);
+    for (const [needle, message] of Object.entries(failures)) {
+      if (args[1]?.includes(needle)) { console.error(message); process.exit(1); }
+    }
+  }
   if (process.env.FAKE_BOARD_ADD_FAIL === "1") { console.error("board unreachable"); process.exit(1); }
   const count = fs.readFileSync(process.env.FAKE_BOARD_LOG, "utf8").trim().split("\\n").filter((line) => line.startsWith('["add"') && !(process.env.FAKE_BOARD_NO_REGISTER === "1" && line.includes('"--register"'))).length;
   console.log(JSON.stringify({ id: "dotfiles-" + (500 + count), title: args[1] }));
@@ -128,7 +134,7 @@ beforeEach(() => {
     CLAUDE_FACTORY_STATE: join(scratch, "state"), FAKE_CLAUDE_MODE: "script", FAKE_CLAUDE_SCRIPT: SCRIPT,
     CLAUDE_FACTORY_BOARD: fakeBoard(), FAKE_BOARD_LOG: join(scratch, "board.jsonl"), FAKE_BOARD_LS_FILE: undefined, CLAUDE_FACTORY_REVIEW_REMOTE: remotes,
     FAKE_REVIEW_LOG: join(scratch, "sessions.jsonl"), FAKE_REVIEW_TEXT: DEFAULT_REVIEW_JSON,
-    FAKE_REVIEW_FAIL: undefined, FAKE_REVIEW_EMPTY: undefined, FAKE_VERIFY_NONE: undefined, FAKE_BOARD_ADD_FAIL: undefined, FAKE_BOARD_NO_REGISTER: undefined,
+    FAKE_REVIEW_FAIL: undefined, FAKE_REVIEW_EMPTY: undefined, FAKE_VERIFY_NONE: undefined, FAKE_BOARD_ADD_FAIL: undefined, FAKE_BOARD_ADD_FAIL_ON: undefined, FAKE_BOARD_NO_REGISTER: undefined,
   });
 }, HOOK_TIMEOUT);
 afterEach(() => {
@@ -331,11 +337,81 @@ describe("reviewRepo", () => {
     setEnv({ FAKE_VERIFY_NONE: undefined, FAKE_BOARD_ADD_FAIL: "1" });
     record = await reviewRepo(target, config(), { now: NOW });
     expect(record.error).toMatch(/^board add on dotfiles exited 1: board unreachable/);
+    expect(record.confirmed.map((finding) => [finding.title, finding.task, finding.error])).toEqual([
+      ["Fix lock race REAL", null, "board add on dotfiles exited 1: board unreachable"],
+    ]);
     expect(record.rejected.length).toBe(1);
     const failedAdds = boardCalls().filter(([command]) => command === "add");
     expect(failedAdds.length).toBe(1);
     expect(failedAdds[0]).toContain("--register");
   }, 45_000);
+
+  test("one failed board add keeps the failed finding and still files later confirmed findings", async () => {
+    setEnv({
+      FAKE_REVIEW_TEXT: JSON.stringify([
+        { file: "a.js", line: 1, category: "correctness", summary: "first race REAL", failure_scenario: "Race 1." },
+        { file: "a.js", line: 2, category: "correctness", summary: "second race REAL", failure_scenario: "Race 2." },
+        { file: "a.js", line: 3, category: "conventions", summary: "naming", failure_scenario: "Style nit." },
+      ]),
+      FAKE_BOARD_ADD_FAIL_ON: JSON.stringify({ "first race": "first add failed" }),
+    });
+    const record = await reviewRepo(target, config(), { now: NOW });
+    expect(record.error).toBe("board add on dotfiles exited 1: first add failed");
+    expect(record.confirmed.map((finding) => [finding.title, finding.task, finding.error ?? null])).toEqual([
+      ["Fix first race REAL", null, "board add on dotfiles exited 1: first add failed"],
+      ["Fix second race REAL", "dotfiles-502", null],
+    ]);
+    expect(record.rejected.length).toBe(1);
+    expect(boardCalls().filter(([command]) => command === "add").length).toBe(2);
+
+    const lines = summaryLines({ days: 7, costUSD: 1.1, repos: [record] });
+    expect(lines[0]).toContain("github.com/o/dotfiles: FAILED");
+    expect(lines[0]).toContain("first add failed");
+    expect(lines).toContain("- Not filed (board add on dotfiles exited 1: first add failed): Fix first race REAL (a.js:1)");
+    expect(lines).toContain("- Filed dotfiles-502: Fix second race REAL (a.js:2)");
+    expect(lines.join("\n")).not.toContain("(dry run, not filed)");
+  }, REVIEW_TIMEOUT);
+
+  test("multiple failed board adds keep every confirmed finding and record every error", async () => {
+    setEnv({
+      FAKE_REVIEW_TEXT: JSON.stringify([
+        { file: "a.js", line: 1, category: "correctness", summary: "first race REAL", failure_scenario: "Race 1." },
+        { file: "a.js", line: 2, category: "correctness", summary: "second race REAL", failure_scenario: "Race 2." },
+        { file: "a.js", line: 3, category: "conventions", summary: "naming", failure_scenario: "Style nit." },
+      ]),
+      FAKE_BOARD_ADD_FAIL_ON: JSON.stringify({ "first race": "first failure", "second race": "second failure" }),
+    });
+    const record = await reviewRepo(target, config(), { now: NOW });
+    expect(record.error).toBe("board add on dotfiles exited 1: first failure; board add on dotfiles exited 1: second failure");
+    expect(record.confirmed.map((finding) => [finding.title, finding.task, finding.error])).toEqual([
+      ["Fix first race REAL", null, "board add on dotfiles exited 1: first failure"],
+      ["Fix second race REAL", null, "board add on dotfiles exited 1: second failure"],
+    ]);
+    expect(record.rejected.length).toBe(1);
+    expect(boardCalls().filter(([command]) => command === "add").length).toBe(2);
+  }, REVIEW_TIMEOUT);
+
+  test("a failed retry after --register fallback does not abort filing later findings", async () => {
+    setEnv({
+      FAKE_REVIEW_TEXT: JSON.stringify([
+        { file: "a.js", line: 1, category: "correctness", summary: "first race REAL", failure_scenario: "Race 1." },
+        { file: "a.js", line: 2, category: "correctness", summary: "second race REAL", failure_scenario: "Race 2." },
+      ]),
+      FAKE_BOARD_NO_REGISTER: "1",
+      FAKE_BOARD_ADD_FAIL_ON: JSON.stringify({ "first race": "retry failed" }),
+    });
+    const record = await reviewRepo(target, config(), { now: NOW });
+    expect(record.error).toBe("board add on dotfiles exited 1: retry failed");
+    expect(record.confirmed.map((finding) => [finding.title, finding.task, finding.error ?? null])).toEqual([
+      ["Fix first race REAL", null, "board add on dotfiles exited 1: retry failed"],
+      ["Fix second race REAL", "dotfiles-502", null],
+    ]);
+    const adds = boardCalls().filter(([command]) => command === "add");
+    expect(adds.length).toBe(3);
+    expect(adds[0]).toContain("--register");
+    expect(adds[1]).not.toContain("--register");
+    expect(adds[2]).not.toContain("--register");
+  }, REVIEW_TIMEOUT);
 });
 
 describe("prompts and report", () => {
@@ -413,5 +489,21 @@ describe("the review command", () => {
     expect(code).toBe(1);
     expect(out).toContain("github.com/o/dotfiles: FAILED");
     expect(out).not.toContain("agent-board");
+
+    setEnv({
+      FAKE_REVIEW_FAIL: undefined,
+      FAKE_REVIEW_TEXT: JSON.stringify([
+        { file: "a.js", line: 1, category: "correctness", summary: "first race REAL", failure_scenario: "Race 1." },
+        { file: "a.js", line: 2, category: "correctness", summary: "second race REAL", failure_scenario: "Race 2." },
+      ]),
+      FAKE_BOARD_ADD_FAIL_ON: JSON.stringify({ "first race": "board unreachable" }),
+    });
+    const partial = await capture(() => main(["review", "--board", "dotfiles"]));
+    expect(partial.code).toBe(1);
+    expect(partial.out).toContain("- Not filed (board add on dotfiles exited 1: board unreachable): Fix first race REAL (a.js:1)");
+    expect(partial.out).toContain("- Filed dotfiles-502: Fix second race REAL (a.js:2)");
+    const stateDir = join(scratch, "state", "review");
+    const kept = JSON.parse(readFileSync(join(stateDir, readdirSync(stateDir).sort().at(-1)), "utf8"));
+    expect(kept.repos[0].confirmed).toHaveLength(2);
   }, REVIEW_TIMEOUT);
 });

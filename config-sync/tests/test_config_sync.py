@@ -89,11 +89,11 @@ class Sandbox(unittest.TestCase):
         git(self.upstream, "push", "origin", "HEAD:main")
         return git(self.upstream, "rev-parse", "HEAD")
 
-    def check(self, runner, now=NOW, board="board", repos_file=None):
+    def check(self, runner, now=NOW, board="board", repos_file=None, host="mac"):
         """Runs a check; what it printed is in self.stdout and self.stderr."""
         self.stdout, self.stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(self.stdout), contextlib.redirect_stderr(self.stderr):
-            return sync.check(self.repo, self.state, runner, board, now, "mac", repos_file=repos_file)
+            return sync.check(self.repo, self.state, runner, board, now, host, repos_file=repos_file)
 
     def head(self):
         return git(self.repo, "rev-parse", "HEAD")
@@ -161,15 +161,20 @@ class PullTests(Sandbox):
 
 
 class BlockedTests(Sandbox):
-    def assert_reported_untouched(self, runner, before, kind):
+    def assert_reported_untouched(self, runner, before, kind, expected_sig=None):
         self.assertEqual(self.head(), before)
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
         call = reports[0]
         self.assertEqual(call[:10], ["board", "--agent", "claude:config-sync", "--register", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
-        self.assertEqual(call[10:12], [f"config-sync:{kind}", "--"])
+        sig = expected_sig or f"config-sync:mac:{kind}"
+        self.assertEqual(call[10:12], [sig, "--"])
+        self.assertLessEqual(len(call[10]), sync.MAX_SIGNATURE_LEN)
         self.assertIn(f"- {kind}:", call[12])
-        self.assertTrue(call[12].startswith("config-sync on mac: "))
+        first_line = call[12].splitlines()[0]
+        self.assertTrue(first_line.startswith("config-sync on mac: "))
+        self.assertIn(kind, first_line)
+        self.assertLessEqual(len(first_line), sync.MAX_TITLE_LEN)
 
     def test_tracked_changes_are_reported_and_kept(self):
         before = self.head()
@@ -177,9 +182,10 @@ class BlockedTests(Sandbox):
         (self.repo / "gemini" / "GEMINI.md").write_text("hand-copied\n")
         runner = Runner()
         self.check(runner)
-        self.assert_reported_untouched(runner, before, "dirty")
+        self.assert_reported_untouched(runner, before, "dirty", "config-sync:mac:dirty:gemini/GEMINI.md")
         self.assertEqual((self.repo / "gemini" / "GEMINI.md").read_text(), "hand-copied\n")
-        self.assertIn("gemini/GEMINI.md", runner.reports()[0][12])
+        first_line = runner.reports()[0][12].splitlines()[0]
+        self.assertEqual(first_line, "config-sync on mac: ~/.config dirty (gemini/GEMINI.md)")
 
     def test_another_branch_is_reported_and_kept(self):
         git(self.repo, "checkout", "-q", "-b", "work")
@@ -187,7 +193,8 @@ class BlockedTests(Sandbox):
         self.advance()
         runner = Runner()
         self.check(runner)
-        self.assert_reported_untouched(runner, before, "off-main")
+        self.assert_reported_untouched(runner, before, "off-main", "config-sync:mac:off-main:work")
+        self.assertEqual(runner.reports()[0][12].splitlines()[0], "config-sync on mac: ~/.config off-main (work)")
         self.assertEqual(git(self.repo, "branch", "--show-current"), "work")
 
     def test_local_commits_are_reported_as_diverged(self):
@@ -228,7 +235,10 @@ class BlockedTests(Sandbox):
         runner = Runner()
         self.check(runner)
         self.assertEqual(self.head(), target)
-        text = runner.reports()[0][12]
+        call = runner.reports()[0]
+        self.assertEqual(call[10], "config-sync:mac:link:~/.codex/AGENTS.md")
+        text = call[12]
+        self.assertEqual(text.splitlines()[0], "config-sync on mac: ~/.config link (~/.codex/AGENTS.md)")
         self.assertIn("- link: ", text)
         self.assertIn("AGENTS.md is a copy, not a link to ", text)
 
@@ -327,6 +337,146 @@ class ReportTests(Sandbox):
         runner = Runner()
         self.check(runner, board=None)
         self.assertEqual([call[0] for call in runner.reports()], ["/usr/bin/osascript"])
+
+    def test_distinct_dirty_files_and_hosts_produce_distinct_signatures_and_titles(self):
+        (self.upstream / "gemini" / "hooks.json").write_text('{"hooks": {}}\n')
+        (self.upstream / ".gitignore").write_text("*.tmp\n")
+        git(self.upstream, "add", "gemini/hooks.json", ".gitignore")
+        git(self.upstream, "commit", "-m", "track hooks and gitignore")
+        git(self.upstream, "push", "origin", "HEAD:main")
+        git(self.repo, "pull", "-q", "--ff-only")
+
+        # Dirty gemini/hooks.json on host "air".
+        (self.repo / "gemini" / "hooks.json").write_text('{"hooks": {"dirty": true}}\n')
+        air_hooks = Runner()
+        self.check(air_hooks, host="air")
+        sig_air_hooks = air_hooks.reports()[0][10]
+        title_air_hooks = air_hooks.reports()[0][12].splitlines()[0]
+        self.assertEqual(sig_air_hooks, "config-sync:air:dirty:gemini/hooks.json")
+        self.assertEqual(title_air_hooks, "config-sync on air: ~/.config dirty (gemini/hooks.json)")
+
+        # Same dirty file on host "pro" produces a distinct host-scoped signature and title.
+        (self.state / "state.json").unlink()
+        pro_hooks = Runner()
+        self.check(pro_hooks, host="pro")
+        sig_pro_hooks = pro_hooks.reports()[0][10]
+        title_pro_hooks = pro_hooks.reports()[0][12].splitlines()[0]
+        self.assertEqual(sig_pro_hooks, "config-sync:pro:dirty:gemini/hooks.json")
+        self.assertEqual(title_pro_hooks, "config-sync on pro: ~/.config dirty (gemini/hooks.json)")
+        self.assertNotEqual(sig_air_hooks, sig_pro_hooks)
+
+        # Distinct dirty file (.gitignore) on the same host ("pro") produces a distinct signature and title.
+        git(self.repo, "checkout", "--", "gemini/hooks.json")
+        (self.repo / ".gitignore").write_text("*.tmp\nlocal\n")
+        pro_gitignore = Runner()
+        self.check(pro_gitignore, host="pro")
+        sig_pro_gitignore = pro_gitignore.reports()[0][10]
+        title_pro_gitignore = pro_gitignore.reports()[0][12].splitlines()[0]
+        self.assertEqual(sig_pro_gitignore, "config-sync:pro:dirty:.gitignore")
+        self.assertEqual(title_pro_gitignore, "config-sync on pro: ~/.config dirty (.gitignore)")
+        self.assertNotEqual(sig_pro_hooks, sig_pro_gitignore)
+
+    def test_feedback_signature_normalizes_host_sorts_paths_and_caps_at_120_chars(self):
+        # Host casing and dirty-path order normalize to identical signatures.
+        sig_a = sync.feedback_signature(
+            "Workstation-Pro",
+            self.repo,
+            [("dirty", "2 tracked file(s) changed: gemini/hooks.json, .gitignore")],
+            dirty_paths=["gemini/hooks.json", ".gitignore"],
+        )
+        sig_b = sync.feedback_signature(
+            "workstation-pro",
+            self.repo,
+            [("dirty", "2 tracked file(s) changed: .gitignore, gemini/hooks.json")],
+            dirty_paths=[".gitignore", "gemini/hooks.json"],
+        )
+        self.assertEqual(sig_a, "config-sync:workstation-pro:dirty:.gitignore,gemini/hooks.json")
+        self.assertEqual(sig_a, sig_b)
+
+        # More than 5 dirty files still distinguish the 6th path even though detail lists only 5.
+        base_five = [f"dir/file_{i}.txt" for i in range(5)]
+        detail = f"6 tracked file(s) changed: {', '.join(base_five)} and 1 more"
+        sig_six_a = sync.feedback_signature("mac", self.repo, [("dirty", detail)], dirty_paths=[*base_five, "dir/file_a.txt"])
+        sig_six_b = sync.feedback_signature("mac", self.repo, [("dirty", detail)], dirty_paths=[*base_five, "dir/file_b.txt"])
+        self.assertNotEqual(sig_six_a, sig_six_b)
+        self.assertLessEqual(len(sig_six_a), sync.MAX_SIGNATURE_LEN)
+        self.assertLessEqual(len(sig_six_b), sync.MAX_SIGNATURE_LEN)
+
+        # Long dirty path lists exceeding 120 chars are capped <= 120 and remain distinct via hash suffix.
+        long_prefix = [f"very/deeply/nested/config/directory/module_{i}/settings.json" for i in range(4)]
+        sig_long_a = sync.feedback_signature(
+            "workstation-pro-01",
+            self.repo,
+            [("dirty", "5 tracked file(s) changed: ...")],
+            dirty_paths=[*long_prefix, "very/deeply/nested/config/directory/tail_a.json"],
+        )
+        sig_long_b = sync.feedback_signature(
+            "workstation-pro-01",
+            self.repo,
+            [("dirty", "5 tracked file(s) changed: ...")],
+            dirty_paths=[*long_prefix, "very/deeply/nested/config/directory/tail_b.json"],
+        )
+        self.assertLessEqual(len(sig_long_a), sync.MAX_SIGNATURE_LEN)
+        self.assertLessEqual(len(sig_long_b), sync.MAX_SIGNATURE_LEN)
+        self.assertNotEqual(sig_long_a, sig_long_b)
+        self.assertTrue(sig_long_a.startswith("config-sync:workstation-pro-01:dirty:"))
+
+        # Very long hostnames also stay <= 120 chars and preserve path separation.
+        long_host = "host-" + ("segment-" * 18)
+        sig_host_a = sync.feedback_signature(long_host, self.repo, [("dirty", "1 tracked file(s) changed: .gitignore")])
+        sig_host_b = sync.feedback_signature(long_host, self.repo, [("dirty", "1 tracked file(s) changed: gemini/hooks.json")])
+        self.assertLessEqual(len(sig_host_a), sync.MAX_SIGNATURE_LEN)
+        self.assertLessEqual(len(sig_host_b), sync.MAX_SIGNATURE_LEN)
+        self.assertNotEqual(sig_host_a, sig_host_b)
+
+        # Distinct broken links on the same host produce distinct signatures.
+        sig_link_a = sync.feedback_signature(
+            "air",
+            self.repo,
+            [("link", "~/.codex/AGENTS.md is a copy, not a link to ~/.config/codex/AGENTS.md")],
+        )
+        sig_link_b = sync.feedback_signature(
+            "air",
+            self.repo,
+            [("link", "~/.gemini/config/hooks.json is missing, not a link to ~/.config/gemini/hooks.json")],
+        )
+        self.assertEqual(sig_link_a, "config-sync:air:link:~/.codex/AGENTS.md")
+        self.assertEqual(sig_link_b, "config-sync:air:link:~/.gemini/config/hooks.json")
+        self.assertNotEqual(sig_link_a, sig_link_b)
+
+    def test_report_text_first_line_stays_within_80_chars_and_identifies_blocking_file(self):
+        # Typical realistic 18-char Mac hostname with a single dirty file fits <= 80 chars verbatim.
+        title_hooks = sync.report_text(
+            "workstation-pro-01",
+            self.repo,
+            [("dirty", "1 tracked file(s) changed: gemini/hooks.json")],
+            dirty_paths=["gemini/hooks.json"],
+        ).splitlines()[0]
+        self.assertEqual(title_hooks, "config-sync on workstation-pro-01: ~/.config dirty (gemini/hooks.json)")
+        self.assertLessEqual(len(title_hooks), sync.MAX_TITLE_LEN)
+
+        # Multiple dirty files compact cleanly to stay <= 80 chars.
+        title_multi = sync.report_text(
+            "workstation-pro-01",
+            self.repo,
+            [("dirty", "2 tracked file(s) changed: .gitignore, gemini/hooks.json")],
+            dirty_paths=[".gitignore", "gemini/hooks.json"],
+        ).splitlines()[0]
+        self.assertEqual(title_multi, "config-sync on workstation-pro-01: ~/.config dirty (.gitignore +1)")
+        self.assertLessEqual(len(title_multi), sync.MAX_TITLE_LEN)
+
+        # Deeply nested single path preserves filename tail inside <= 80 chars.
+        deep_path = "agents/skills/very/deeply/nested/config/directory/hooks.json"
+        title_deep = sync.report_text(
+            "workstation-pro-01",
+            self.repo,
+            [("dirty", f"1 tracked file(s) changed: {deep_path}")],
+            dirty_paths=[deep_path],
+        ).splitlines()[0]
+        self.assertLessEqual(len(title_deep), sync.MAX_TITLE_LEN)
+        self.assertIn("workstation-pro-01", title_deep)
+        self.assertIn("dirty", title_deep)
+        self.assertIn("hooks.json", title_deep)
 
 
 class FetchTests(Sandbox):
@@ -645,7 +795,7 @@ class ExtraReposTests(Sandbox):
         self.assertEqual((rf["checkout"] / "clash.txt").read_text(), "mine")
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][10], "config-sync:research-factory:pull-failed")
+        self.assertEqual(reports[0][10], "config-sync:mac:research-factory:pull-failed")
         self.assertIn("- pull-failed:", reports[0][12])
 
     def test_dirty_extra_checkout_is_left_unchanged_and_reported(self):
@@ -669,7 +819,8 @@ class ExtraReposTests(Sandbox):
         self.assertEqual((extra["checkout"] / "claude" / "settings.json").read_text(), '{"b": 2,\n  "a": 1}\n')
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][10], "config-sync:guwen:dirty")
+        self.assertEqual(reports[0][10], "config-sync:mac:guwen:dirty:claude/settings.json")
+        self.assertIn("claude/settings.json", reports[0][12].splitlines()[0])
         self.assertIn("- dirty:", reports[0][12])
         self.assertIn("claude/settings.json", reports[0][12])
         self.assertIn("Nothing was changed;", reports[0][12])
@@ -686,7 +837,7 @@ class ExtraReposTests(Sandbox):
         self.assertEqual(self.extra_head(extra), before)
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][10], "config-sync:prov:dirty")
+        self.assertEqual(reports[0][10], "config-sync:mac:prov:dirty:README.md")
 
     def test_local_commits_and_diverged_extra_checkout_are_reported_and_kept(self):
         ahead_only = self.make_extra("claimcheck")
@@ -705,9 +856,9 @@ class ExtraReposTests(Sandbox):
         self.assertEqual(self.extra_head(diverged), before_diverged)
         reports = runner.reports()
         self.assertEqual(len(reports), 2)
-        self.assertEqual(reports[0][10], "config-sync:claimcheck:diverged")
+        self.assertEqual(reports[0][10], "config-sync:mac:claimcheck:diverged")
         self.assertIn("1 local commit(s) are not on origin/main", reports[0][12])
-        self.assertEqual(reports[1][10], "config-sync:ireval:diverged")
+        self.assertEqual(reports[1][10], "config-sync:mac:ireval:diverged")
         self.assertIn("1 local commit(s) are not on origin/main", reports[1][12])
 
     def test_off_branch_and_non_main_default_branch_extra_checkouts(self):
@@ -730,9 +881,9 @@ class ExtraReposTests(Sandbox):
         self.assertEqual(self.extra_head(detached), before_detached)
         reports = runner.reports()
         self.assertEqual(len(reports), 2)
-        self.assertEqual(reports[0][10], "config-sync:papers:off-main")
+        self.assertEqual(reports[0][10], "config-sync:mac:papers:off-main:feature")
         self.assertIn("on feature, not main", reports[0][12])
-        self.assertEqual(reports[1][10], "config-sync:agentprof:off-main")
+        self.assertEqual(reports[1][10], "config-sync:mac:agentprof:off-main:detached")
         self.assertIn("on a detached HEAD, not main", reports[1][12])
         # Moving t3code off its `fork` default branch reports `off-branch`.
         git(on_fork["checkout"], "checkout", "-q", "-b", "main")
@@ -742,7 +893,7 @@ class ExtraReposTests(Sandbox):
         self.check(runner2)
         self.assertEqual(self.extra_head(on_fork), before_fork)
         self.assertEqual(len(runner2.reports()), 1)
-        self.assertEqual(runner2.reports()[0][10], "config-sync:t3code:off-branch")
+        self.assertEqual(runner2.reports()[0][10], "config-sync:mac:t3code:off-branch:main")
         self.assertIn("on main, not fork", runner2.reports()[0][12])
 
     def test_extra_checkout_without_origin_head_resolves_default_branch_via_ls_remote(self):
@@ -782,7 +933,7 @@ class ExtraReposTests(Sandbox):
         self.check(runner)
         self.assertEqual(self.extra_head(valid), target)
         sigs = [call[10] for call in runner.reports()]
-        self.assertEqual(sigs, ["config-sync:gone-repo:missing", "config-sync:plain-dir:not-a-repo"])
+        self.assertEqual(sigs, ["config-sync:mac:gone-repo:missing", "config-sync:mac:plain-dir:not-a-repo"])
         # Repeat check deduplicates; removing from repos.txt prunes state.
         self.check(runner, NOW + timedelta(hours=1))
         self.assertEqual(len(runner.reports()), 2)
@@ -803,7 +954,7 @@ class ExtraReposTests(Sandbox):
         self.assertEqual(self.state_json()["repos"][sync.short(extra["checkout"])]["fetch_failing_since"], NOW.isoformat())
         self.check(runner, NOW + timedelta(hours=24))
         self.assertEqual(len(runner.reports()), 1)
-        self.assertEqual(runner.reports()[0][10], "config-sync:papers:fetch-failed")
+        self.assertEqual(runner.reports()[0][10], "config-sync:mac:papers:fetch-failed")
         # Recovery clears fetch_failing_since and reported state.
         git(extra["checkout"], "remote", "set-url", "origin", url)
         self.check(runner, NOW + timedelta(hours=25))
@@ -843,7 +994,7 @@ class ExtraReposTests(Sandbox):
         self.check(runner)
         self.assertEqual(self.head(), target)
         self.assertEqual(len(runner.reports()), 1)
-        self.assertEqual(runner.reports()[0][10], "config-sync:repos-file")
+        self.assertEqual(runner.reports()[0][10], "config-sync:mac:repos-file")
         # Previous extra repo state is preserved across transient read errors.
         self.assertIn(sync.short(extra["checkout"]), self.state_json()["repos"])
 
@@ -954,7 +1105,7 @@ class HeadlessBrowserSyncTests(Sandbox):
         self.check(runner, NOW + timedelta(minutes=30))
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][10], "config-sync:headless-browser-setup")
+        self.assertEqual(reports[0][10], "config-sync:mac:headless-browser-setup")
         self.assertIn("exited 0 but still needs setup", reports[0][12])
 
     def test_failed_setup_sh_deduplicates_varying_output_and_clears_on_recovery(self):
@@ -964,7 +1115,7 @@ class HeadlessBrowserSyncTests(Sandbox):
         self.check(failing, NOW + timedelta(minutes=30))
         reports = failing.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][10], "config-sync:headless-browser-setup")
+        self.assertEqual(reports[0][10], "config-sync:mac:headless-browser-setup")
         self.assertIn("agents/skills/headless-browser/scripts/setup.sh failed (playwright 1.65.2 != 1.66.1, exit 1)", reports[0][12])
 
         recovering = self.syncing_runner(version="1.66.1", revision="1260")
@@ -1222,7 +1373,7 @@ class GeminiMcpSyncTests(Sandbox):
         # Missing
         runner = Runner()
         self.check(runner)
-        self.assertEqual(runner.reports()[0][10], "config-sync:gemini-mcp")
+        self.assertEqual(runner.reports()[0][10], "config-sync:mac:gemini-mcp")
         self.assertIn("mcp_config.json is missing", runner.reports()[0][12])
 
         # Wrong link
@@ -1266,7 +1417,7 @@ class GeminiMcpSyncTests(Sandbox):
         self.write_live("{broken json")
         runner = Runner()
         self.check(runner)
-        self.assertEqual(runner.reports()[0][10], "config-sync:gemini-mcp")
+        self.assertEqual(runner.reports()[0][10], "config-sync:mac:gemini-mcp")
         self.assertIn("is not valid JSON", runner.reports()[0][12])
         self.assertEqual(self.live_mcp.read_text(), "{broken json")
         self.assertIsNone(self.state_json()["gemini_mcp_servers"])
@@ -1287,7 +1438,7 @@ class GeminiMcpSyncTests(Sandbox):
         (self.repo / "gemini" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"dirty-srv": {"command": "x"}}}) + "\n")
         runner = Runner()
         self.check(runner)
-        self.assertEqual(runner.reports()[0][10], "config-sync:dirty")
+        self.assertEqual(runner.reports()[0][10], "config-sync:mac:dirty:gemini/mcp_config.json")
         self.assertNotIn("mcp_config.json is a copy", runner.reports()[0][12])
         self.assertEqual(json.loads(self.live_mcp.read_text())["mcpServers"], {"board": self.BOARD, "t3-code": self.T3_CODE})
         self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board"])
@@ -1296,7 +1447,7 @@ class GeminiMcpSyncTests(Sandbox):
         git(self.repo, "checkout", "-q", "-b", "feature")
         runner2 = Runner()
         self.check(runner2)
-        self.assertEqual(runner2.reports()[0][10], "config-sync:off-main")
+        self.assertEqual(runner2.reports()[0][10], "config-sync:mac:off-main:feature")
         self.assertNotIn("gemini-mcp", runner2.reports()[0][10])
 
     def test_concurrent_write_during_reconcile_is_preserved_and_retries_next_check(self):
@@ -1395,7 +1546,7 @@ class GeminiMcpSyncTests(Sandbox):
         self.check(runner, NOW + timedelta(minutes=30))
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0][10], "config-sync:gemini-mcp")
+        self.assertEqual(reports[0][10], "config-sync:mac:gemini-mcp")
         self.assertIn("could not update ~/.gemini/config/mcp_config.json:", reports[0][12])
         self.assertNotIn(".config-sync.", reports[0][12])
         self.assertIsNone(self.state_json()["gemini_mcp_servers"])
