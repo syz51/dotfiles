@@ -2,11 +2,14 @@
 // Autonomy section: agents merge their pull requests only once the checks pass. Before a
 // `gh pr merge` runs, it reads the pull request with `gh pr view` and refuses --admin, a draft,
 // a branch that is BEHIND its base or DIRTY with conflicts, and a head commit with a pending or
-// failed check, or with no check yet from CI that runs on every pull request: an Actions workflow
+// failed check, or with no check yet from CI that runs on the pull request: an Actions workflow
 // whose pull_request trigger, at the head commit, or pull_request_target trigger, on the base
-// branch, has no branch, path or type filter, and CircleCI where .circleci/config.yml exists at
+// branch, has no path filter, has `types` omitted or including both `opened` and `synchronize`,
+// and either has no branch filter or has a valid `branches`/`branches-ignore` filter matching the
+// PR's base branch, and CircleCI where .circleci/config.yml exists at
 // the head commit unless every workflow is statically gated off under its default parameters;
-// one GraphQL call reads those files. A workflow with a filtered trigger is not
+// one GraphQL call reads those files. A workflow with a path filter, non-matching or unparsable
+// branch filter, or a `types` filter missing `opened` or `synchronize` is not
 // expected, so its check can still arrive after the merge. A workflow that Actions lists as
 // disabled is not expected either. --auto
 // passes when the base branch requires status checks and gh will enable auto-merge rather than
@@ -105,9 +108,11 @@ const PR_EVENTS = ["pull_request", "pull_request_target"];
 const CIRCLECI_RUN = /^https:\/\/(?:[\w-]+\.)*circleci\.com\//;
 const CIRCLECI_PARAM = /^<<\s*pipeline\.parameters\.([A-Za-z0-9_-]+)\s*>>$/;
 const MAX_CIRCLECI_WHEN_DEPTH = 20;
-// A workflow with one of these under its pull request trigger may not run on a given pull
-// request; the guard does not evaluate them, so it does not expect a check from it.
-const PR_FILTERS = ["paths", "paths-ignore", "branches", "branches-ignore", "types"];
+// Path filters depend on the PR's changed files, which the guard does not evaluate; workflows
+// with them stay not expected. Only these keys are recognized under pull_request / pull_request_target.
+const PR_PATH_FILTERS = ["paths", "paths-ignore"];
+const PR_KNOWN_FILTERS = new Set(["paths", "paths-ignore", "branches", "branches-ignore", "types"]);
+const REGEX_META = /[.*+?^${}()|[\]\\]/g;
 const MERGE_ENDPOINT = /(?:^|\/)pulls\/[^/\s]+\/merge(?:$|[/?#\s])/;
 const MERGE_MUTATIONS = /\b(?:mergePullRequest|enablePullRequestAutoMerge)\b/;
 // Each gh call gets at most this long, and the hook stops querying once the budget is spent,
@@ -452,19 +457,153 @@ function billingSkippedJobs(query, dir, api, owner, name, oid) {
   return skipped;
 }
 
+const escapeRegex = (text) => text.replace(REGEX_META, "\\$&");
+
 /**
- * Whether a workflow's `on:` value runs it on every pull request through one of `events`:
- * pull_request or pull_request_target with no branch, path or type filter, in string, list or
- * map form.
+ * Compiles a single positive GitHub Actions branch filter pattern into an anchored case-sensitive
+ * RegExp (`*`, `**`, `?`, `+`, alphanumeric `[...]` ranges, `\` escapes). Returns null for
+ * unparsable or ambiguous patterns so callers leave them not expected.
  */
-export function runsOnEveryPullRequest(on, events = PR_EVENTS) {
+function compileBranchPattern(pattern) {
+  if (typeof pattern !== "string" || pattern.length === 0) return null;
+  let source = "";
+  let canQuantify = false;
+  for (let i = 0; i < pattern.length; ) {
+    const c = pattern[i];
+    if (c === "\\") {
+      if (i + 1 >= pattern.length) return null;
+      source += escapeRegex(pattern[i + 1]);
+      canQuantify = true;
+      i += 2;
+    } else if (c === "*") {
+      if (pattern[i + 1] === "*") {
+        while (pattern[i] === "*") i += 1;
+        source += ".*";
+      } else {
+        source += "[^/]*";
+        i += 1;
+      }
+      canQuantify = false;
+    } else if (c === "?" || c === "+") {
+      if (!canQuantify) return null;
+      source += c;
+      canQuantify = false;
+      i += 1;
+    } else if (c === "[") {
+      const close = pattern.indexOf("]", i + 1);
+      if (close <= i + 1) return null;
+      const body = pattern.slice(i + 1, close);
+      let cls = "";
+      for (let k = 0; k < body.length; ) {
+        const ch = body[k];
+        if (!/[A-Za-z0-9]/.test(ch)) return null;
+        if (k + 1 < body.length && body[k + 1] === "-") {
+          if (k + 2 >= body.length) return null;
+          const end = body[k + 2];
+          const sameRange = (
+            (ch >= "a" && ch <= "z" && end >= "a" && end <= "z")
+            || (ch >= "A" && ch <= "Z" && end >= "A" && end <= "Z")
+            || (ch >= "0" && ch <= "9" && end >= "0" && end <= "9")
+          );
+          if (!sameRange || ch > end) return null;
+          cls += `${ch}-${end}`;
+          k += 3;
+        } else {
+          cls += ch;
+          k += 1;
+        }
+      }
+      source += `[${cls}]`;
+      canQuantify = true;
+      i = close + 1;
+    } else if (c === "]" || c === "{" || c === "}") {
+      return null;
+    } else {
+      source += escapeRegex(c);
+      canQuantify = true;
+      i += 1;
+    }
+  }
+  try {
+    return new RegExp(`^${source}$`);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeBranchPatterns(raw) {
+  if (typeof raw === "string") return raw.length > 0 ? [raw] : null;
+  if (Array.isArray(raw) && raw.length > 0 && raw.every((item) => typeof item === "string" && item.length > 0)) {
+    return raw;
+  }
+  return null;
+}
+
+function matchesBranchFilter(filters, base) {
+  const hasBranches = Object.hasOwn(filters, "branches");
+  const hasBranchesIgnore = Object.hasOwn(filters, "branches-ignore");
+  if (!hasBranches && !hasBranchesIgnore) return true;
+  if (hasBranches && hasBranchesIgnore) return false;
+  if (typeof base !== "string" || base === "") return false;
+  if (hasBranches) {
+    const patterns = normalizeBranchPatterns(filters.branches);
+    if (!patterns) return false;
+    const compiled = [];
+    let hasPositive = false;
+    for (const entry of patterns) {
+      const negated = entry.startsWith("!");
+      const regex = compileBranchPattern(negated ? entry.slice(1) : entry);
+      if (!regex) return false;
+      if (!negated) hasPositive = true;
+      compiled.push({ negated, regex });
+    }
+    if (!hasPositive) return false;
+    let matched = false;
+    for (const { negated, regex } of compiled) {
+      if (regex.test(base)) matched = !negated;
+    }
+    return matched;
+  }
+  const patterns = normalizeBranchPatterns(filters["branches-ignore"]);
+  if (!patterns) return false;
+  const compiled = [];
+  for (const entry of patterns) {
+    if (entry.startsWith("!")) return false;
+    const regex = compileBranchPattern(entry);
+    if (!regex) return false;
+    compiled.push(regex);
+  }
+  return !compiled.some((regex) => regex.test(base));
+}
+
+function matchesPrTypes(filters) {
+  if (!Object.hasOwn(filters, "types")) return true;
+  const { types } = filters;
+  return Array.isArray(types)
+    && types.every((type) => typeof type === "string" && type !== "")
+    && types.includes("opened")
+    && types.includes("synchronize");
+}
+
+/**
+ * Whether a workflow's `on:` value runs it on a pull request targeting `base` through one of
+ * `events` (pull_request or pull_request_target) in string, list or map form: no path filter,
+ * `types` either omitted or including both `opened` and `synchronize`, and any `branches` /
+ * `branches-ignore` filter matching `base` (unparsable patterns or filters without `base` stay
+ * not expected).
+ */
+export function runsOnEveryPullRequest(on, events = PR_EVENTS, base) {
   if (typeof on === "string") return events.includes(on);
   if (Array.isArray(on)) return on.some((event) => events.includes(event));
   if (on === null || typeof on !== "object") return false;
   return events.some((event) => {
     if (!Object.hasOwn(on, event)) return false;
     const filters = on[event];
-    return filters === null || (typeof filters === "object" && !Array.isArray(filters) && !PR_FILTERS.some((filter) => Object.hasOwn(filters, filter)));
+    if (filters === null) return true;
+    if (typeof filters !== "object" || Array.isArray(filters)) return false;
+    if (PR_PATH_FILTERS.some((filter) => Object.hasOwn(filters, filter))) return false;
+    if (Object.keys(filters).some((key) => !PR_KNOWN_FILTERS.has(key))) return false;
+    return matchesPrTypes(filters) && matchesBranchFilter(filters, base);
   });
 }
 
@@ -620,12 +759,14 @@ export function circleciRunsOnPullRequests(blob) {
 
 /**
  * The CI the head commit `oid` should have a check from, but has none in `rollup`: each Actions
- * workflow that runs on every pull request, from the head commit for pull_request and from base
- * branch `base` for pull_request_target, and CircleCI, when .circleci/config.yml exists at the
- * head commit and can run a workflow under its default parameters. A workflow is named by its
- * `name:`, else its path; where several expected workflows share a name, each needs its own
- * workflow run. One GraphQL call reads the files. Only when a workflow is missing, a REST call
- * reads the workflows' states, so one that is disabled in Actions is not expected.
+ * workflow that runs on a pull request targeting `base` (no path filter, `types` omitted or
+ * including both `opened` and `synchronize`, and matching `branches`/`branches-ignore`), from the
+ * head commit for pull_request and from base branch `base` for pull_request_target, and CircleCI,
+ * when .circleci/config.yml exists at the head commit and can run a workflow under its default
+ * parameters. A workflow is named by its `name:`, else its path; where several expected workflows
+ * share a name, each needs its own workflow run. One GraphQL call reads the files. Only when a
+ * workflow is missing, a REST call reads the workflows' states, so one that is disabled in Actions
+ * is not expected.
  */
 function missingCi(query, dir, api, repo, owner, name, oid, base, rollup) {
   const answer = query(dir, [...api, "graphql", "-f", `query=${CI_FILES_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`,
@@ -634,7 +775,7 @@ function missingCi(query, dir, api, repo, owner, name, oid, base, rollup) {
   const repository = answer?.data?.repository;
   // Without the commit, the files read as absent, and nothing would be expected.
   if (repository?.head?.oid !== oid) throw new Refusal(`gh could not find the head commit ${oid} to read its CI configuration.`);
-  const expect = (workflows, event) => workflows.filter(({ workflow }) => runsOnEveryPullRequest(workflow.on, [event]))
+  const expect = (workflows, event) => workflows.filter(({ workflow }) => runsOnEveryPullRequest(workflow.on, [event], base))
     .map(({ path, workflow }) => ({ path, name: typeof workflow.name === "string" && workflow.name !== "" ? workflow.name : path }));
   const expected = [...expect(readWorkflows(repository.workflows, "at the head commit"), "pull_request"),
     ...expect(readWorkflows(repository.baseWorkflows, `on ${base}`), "pull_request_target")];
