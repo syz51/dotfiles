@@ -966,6 +966,332 @@ function pruneOldArtifacts(runDir, keep) {
   }
 }
 
+export function isSafeConversationId(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "." || trimmed === "..") return false;
+  if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("\0")) return false;
+  return true;
+}
+
+export function isSafePathSegment(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "." || trimmed === "..") return false;
+  if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("\0")) return false;
+  return true;
+}
+
+/**
+ * Resolve exact lossless Antigravity CLI transcript paths (`transcript_full.jsonl` / `transcript.jsonl`)
+ * for a conversation_id, preferring `transcript_full.jsonl` when present so audits have zero truncation.
+ */
+export function resolveTranscriptPaths(home, conversationId, explicit = {}) {
+  const pickExisting = (candidate) =>
+    typeof candidate === "string" && candidate.trim() && existsSync(candidate.trim())
+      ? candidate.trim()
+      : null;
+
+  let transcriptFullPath = pickExisting(explicit?.transcript_full_path);
+  let transcriptCompactPath = pickExisting(explicit?.transcript_compact_path);
+  let explicitPrimary =
+    typeof explicit?.transcript_path === "string" && explicit.transcript_path.trim()
+      ? explicit.transcript_path.trim()
+      : null;
+
+  if (home && isSafeConversationId(conversationId)) {
+    const brainRoot = resolve(home, ".gemini", "antigravity-cli", "brain");
+    const sessionDir = resolve(brainRoot, conversationId.trim());
+    if (dirname(sessionDir) === brainRoot) {
+      const logsDir = join(sessionDir, ".system_generated", "logs");
+      const fullCandidate = join(logsDir, "transcript_full.jsonl");
+      const compactCandidate = join(logsDir, "transcript.jsonl");
+      if (!transcriptFullPath && existsSync(fullCandidate)) {
+        transcriptFullPath = fullCandidate;
+      }
+      if (!transcriptCompactPath && existsSync(compactCandidate)) {
+        transcriptCompactPath = compactCandidate;
+      }
+    }
+  }
+
+  if (explicitPrimary) {
+    if (!transcriptFullPath && explicitPrimary.endsWith("transcript_full.jsonl") && existsSync(explicitPrimary)) {
+      transcriptFullPath = explicitPrimary;
+    } else if (!transcriptCompactPath && explicitPrimary.endsWith("transcript.jsonl") && existsSync(explicitPrimary)) {
+      transcriptCompactPath = explicitPrimary;
+    }
+  }
+
+  const transcriptPath =
+    transcriptFullPath ||
+    transcriptCompactPath ||
+    (explicitPrimary && existsSync(explicitPrimary) ? explicitPrimary : explicitPrimary);
+
+  return {
+    transcriptPath: transcriptPath || null,
+    transcriptFullPath: transcriptFullPath || null,
+    transcriptCompactPath: transcriptCompactPath || null,
+  };
+}
+
+export function listJobRuns(stateDir, jobId) {
+  if (!isSafePathSegment(jobId)) {
+    throw new Error(`Invalid job id "${jobId}"`);
+  }
+  const runDir = join(stateDir, "runs", jobId);
+  if (!existsSync(runDir)) return [];
+  return readdirSync(runDir)
+    .filter((f) => f.endsWith(".json") && f !== "latest.json")
+    .map((f) => f.slice(0, -".json".length))
+    .sort()
+    .reverse();
+}
+
+export function loadRunArtifact(stateDir, jobId, runId = null) {
+  if (!isSafePathSegment(jobId)) {
+    throw new Error(`Invalid job id "${jobId}"`);
+  }
+  const runDir = join(stateDir, "runs", jobId);
+  if (!existsSync(runDir)) {
+    throw new Error(`No runs recorded for job "${jobId}" in ${runDir}`);
+  }
+  const availableRuns = listJobRuns(stateDir, jobId);
+
+  let artifactPath = null;
+  if (runId === null || runId === undefined || runId === "" || runId === "latest") {
+    const latest = join(runDir, "latest.json");
+    if (existsSync(latest)) {
+      artifactPath = latest;
+    } else if (availableRuns.length > 0) {
+      artifactPath = join(runDir, `${availableRuns[0]}.json`);
+    } else {
+      throw new Error(`No run artifacts found for job "${jobId}" in ${runDir}`);
+    }
+  } else {
+    const normalized = String(runId).trim().replace(/\.json$/, "");
+    if (!isSafePathSegment(normalized)) {
+      throw new Error(`Invalid run id "${runId}"`);
+    }
+    const exact = join(runDir, `${normalized}.json`);
+    if (existsSync(exact)) {
+      artifactPath = exact;
+    } else {
+      const matches = availableRuns.filter((id) => id.startsWith(normalized));
+      if (matches.length === 1) {
+        artifactPath = join(runDir, `${matches[0]}.json`);
+      } else if (matches.length > 1) {
+        throw new Error(
+          `Ambiguous run id prefix "${runId}" for job "${jobId}": matches ${matches.slice(0, 5).join(", ")}`,
+        );
+      } else {
+        const recent = availableRuns.slice(0, 5).join(", ") || "none";
+        throw new Error(
+          `Run "${runId}" not found for job "${jobId}" in ${runDir} (recent runs: ${recent})`,
+        );
+      }
+    }
+  }
+
+  let record;
+  try {
+    record = JSON.parse(readFileSync(artifactPath, "utf8"));
+  } catch (err) {
+    throw new Error(`Failed to parse run artifact ${artifactPath}: ${err.message}`);
+  }
+  return { artifactPath, record, availableRuns };
+}
+
+export function readTranscriptEntries(transcriptPath) {
+  if (!transcriptPath || !existsSync(transcriptPath)) {
+    return { exists: false, entries: [], parseErrors: 0 };
+  }
+  const raw = readFileSync(transcriptPath, "utf8");
+  const entries = [];
+  let parseErrors = 0;
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      entries.push(JSON.parse(trimmed));
+    } catch {
+      parseErrors += 1;
+    }
+  }
+  return { exists: true, entries, parseErrors };
+}
+
+export function inspectScheduledRun({
+  jobId,
+  runId = null,
+  home = homedir(),
+  env = process.env,
+  stateDir = defaultStateDir(home, env),
+  preferCompact = false,
+}) {
+  const { artifactPath, record, availableRuns } = loadRunArtifact(stateDir, jobId, runId);
+  const rawConvId =
+    (typeof record.conversation_id === "string" && record.conversation_id.trim()) ||
+    (typeof record.session_id === "string" && record.session_id.trim()) ||
+    null;
+  const conversationId = rawConvId || null;
+  const transcripts = resolveTranscriptPaths(home, conversationId, record);
+
+  const selectedTranscriptPath = preferCompact
+    ? transcripts.transcriptCompactPath || transcripts.transcriptPath
+    : transcripts.transcriptFullPath || transcripts.transcriptPath || transcripts.transcriptCompactPath;
+
+  const loaded = readTranscriptEntries(selectedTranscriptPath);
+  const byType = {};
+  let toolCalls = 0;
+  let truncatedSteps = 0;
+  for (const entry of loaded.entries) {
+    const t = typeof entry?.type === "string" ? entry.type : "UNKNOWN";
+    byType[t] = (byType[t] ?? 0) + 1;
+    if (Array.isArray(entry?.tool_calls)) {
+      toolCalls += entry.tool_calls.length;
+    }
+    if (Array.isArray(entry?.truncated_fields) && entry.truncated_fields.length > 0) {
+      truncatedSteps += 1;
+    }
+  }
+
+  const isFullFile = Boolean(
+    selectedTranscriptPath && selectedTranscriptPath.endsWith("transcript_full.jsonl"),
+  );
+  const transcriptLossless = Boolean(loaded.exists && (isFullFile || truncatedSteps === 0));
+
+  return {
+    job_id: record.job_id || jobId,
+    run_id: record.run_id || null,
+    artifact_path: artifactPath,
+    available_runs: availableRuns,
+    record,
+    conversation_id: conversationId,
+    transcript_path: transcripts.transcriptPath,
+    transcript_full_path: transcripts.transcriptFullPath,
+    transcript_compact_path: transcripts.transcriptCompactPath,
+    selected_transcript_path: selectedTranscriptPath,
+    transcript_exists: loaded.exists,
+    transcript_lossless: transcriptLossless,
+    transcript_summary: {
+      total_steps: loaded.entries.length,
+      by_type: byType,
+      tool_calls: toolCalls,
+      truncated_steps: truncatedSteps,
+      parse_errors: loaded.parseErrors,
+    },
+    transcript_entries: loaded.entries,
+  };
+}
+
+export function formatInspectReport(audit, { includeThinking = true } = {}) {
+  const rec = audit.record || {};
+  const lines = [
+    `# Scheduled Run Audit: ${rec.title || audit.job_id} (\`${audit.job_id}\`)`,
+    ``,
+    `- **Run ID:** \`${audit.run_id ?? "n/a"}\``,
+    `- **Status:** \`${rec.status ?? "unknown"}\` (exit \`${rec.exit_code ?? "n/a"}\`)`,
+    `- **Host:** \`${rec.host ?? "n/a"}\` · **Board Agent:** \`${rec.board_agent ?? "n/a"}\``,
+    `- **Started:** \`${rec.started_at ?? "n/a"}\` · **Finished:** \`${rec.finished_at ?? "n/a"}\` · **Duration:** \`${typeof rec.duration_ms === "number" ? `${(rec.duration_ms / 1000).toFixed(1)}s` : "n/a"}\``,
+    `- **Model:** \`${rec.model ?? "n/a"}\` (observed: \`${rec.observed_model ?? "n/a"}\`) · **Effort:** \`${rec.effort ?? "n/a"}\` (${rec.efforts ? JSON.stringify(rec.efforts) : "n/a"})`,
+    `- **Repo:** \`${rec.repo ?? "n/a"}\` · **Base Ref:** \`${rec.base_ref ?? "n/a"}\` · **Commit:** \`${rec.resolved_commit ?? "n/a"}\``,
+    `- **Artifact:** \`${audit.artifact_path}\``,
+    `- **Conversation ID:** \`${audit.conversation_id ?? "n/a"}\``,
+    `- **Transcript Path:** \`${audit.selected_transcript_path ?? audit.transcript_path ?? "n/a"}\` (${audit.transcript_exists ? (audit.transcript_lossless ? "lossless" : `compact, ${audit.transcript_summary.truncated_steps} truncated step(s)`) : "not found on disk"})`,
+  ];
+  if (audit.transcript_compact_path && audit.transcript_compact_path !== audit.selected_transcript_path) {
+    lines.push(`- **Compact Transcript:** \`${audit.transcript_compact_path}\``);
+  }
+  if (rec.usage) {
+    lines.push(`- **Usage:** \`${JSON.stringify(rec.usage)}\``);
+  }
+  if (rec.error) {
+    lines.push(`- **Error:** ${rec.error}`);
+  }
+  if (rec.alert_ask_id) {
+    lines.push(`- **Open Alert Ask:** \`#${rec.alert_ask_id}\``);
+  }
+  if (audit.available_runs.length > 0) {
+    lines.push(`- **Recent Runs (${audit.available_runs.length}):** ${audit.available_runs.slice(0, 5).map((r) => `\`${r}\``).join(", ")}`);
+  }
+
+  lines.push(``, `## Final Output`, ``, rec.stdout_text || "_(no output)_");
+
+  if (rec.stderr_tail) {
+    lines.push(``, `## Stderr Tail`, ``, "```", rec.stderr_tail, "```");
+  }
+
+  lines.push(``, `## Full Transcript`);
+  if (!audit.transcript_exists) {
+    lines.push(
+      ``,
+      audit.conversation_id
+        ? `_(Transcript file not found on disk for conversation \`${audit.conversation_id}\`.)_`
+        : `_(No conversation_id recorded for this run.)_`,
+    );
+    return `${lines.join("\n")}\n`;
+  }
+
+  const s = audit.transcript_summary;
+  lines.push(
+    ``,
+    `Steps: ${s.total_steps} (${Object.entries(s.by_type).map(([k, v]) => `${k}=${v}`).join(", ") || "none"}) · Tool calls: ${s.tool_calls}${s.parse_errors ? ` · Parse errors: ${s.parse_errors}` : ""}`,
+  );
+
+  for (let i = 0; i < audit.transcript_entries.length; i++) {
+    const entry = audit.transcript_entries[i];
+    const idx = entry.step_index ?? i;
+    const type = entry.type || "UNKNOWN";
+    const meta = [entry.created_at, entry.status, entry.model].filter(Boolean).join(" · ");
+    lines.push(``, `### Step ${idx}: ${type}${meta ? ` (${meta})` : ""}`);
+
+    if (entry.truncated_fields?.length) {
+      lines.push(`_[compact transcript truncated fields: ${entry.truncated_fields.join(", ")}]_`);
+    }
+
+    if (type === "PLANNER_RESPONSE") {
+      const tokens = [];
+      if (entry.input_tokens !== undefined) tokens.push(`in=${entry.input_tokens}`);
+      if (entry.output_tokens !== undefined) tokens.push(`out=${entry.output_tokens}`);
+      if (entry.cache_read_tokens !== undefined) tokens.push(`cache_read=${entry.cache_read_tokens}`);
+      if (tokens.length > 0) lines.push(`Tokens: ${tokens.join(", ")}`);
+
+      if (includeThinking && typeof entry.thinking === "string" && entry.thinking.trim()) {
+        lines.push(``, `#### Thinking`, ``, entry.thinking);
+      }
+      if (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) {
+        lines.push(``, `#### Tool Calls`);
+        for (const tc of entry.tool_calls) {
+          const tcName = tc?.name || "unknown";
+          const tcArgs = tc?.args ?? tc?.arguments ?? {};
+          lines.push(``, `- **${tcName}**`, "```json", JSON.stringify(tcArgs, null, 2), "```");
+        }
+      }
+      const body =
+        typeof entry.content === "string"
+          ? entry.content
+          : typeof entry.response === "string"
+            ? entry.response
+            : "";
+      if (body.trim()) {
+        lines.push(``, `#### Response`, ``, body);
+      }
+    } else if (type === "GENERIC") {
+      if (entry.exit_code !== undefined) lines.push(`Exit code: ${entry.exit_code}`);
+      if (typeof entry.content === "string" && entry.content.length > 0) {
+        lines.push(``, "```", entry.content, "```");
+      }
+    } else if (typeof entry.content === "string") {
+      lines.push(``, entry.content);
+    } else {
+      lines.push(``, "```json", JSON.stringify(entry, null, 2), "```");
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
 export async function runScheduledJob({
   config,
   jobId,
@@ -1177,6 +1503,17 @@ export async function runScheduledJob({
     notifyError = alertRes.notifyError;
   }
 
+  const stderrConvMatch = /\(conversation_id=([^)\s]+)\)/.exec(stderrTail);
+  const stderrConvId =
+    stderrConvMatch && isSafeConversationId(stderrConvMatch[1]) ? stderrConvMatch[1] : null;
+  const rawConversationId =
+    (typeof agyParsed?.conversation_id === "string" && agyParsed.conversation_id.trim()) ||
+    (typeof agyParsed?.session_id === "string" && agyParsed.session_id.trim()) ||
+    stderrConvId ||
+    null;
+  const conversationId = rawConversationId || null;
+  const transcripts = resolveTranscriptPaths(home, conversationId, agyParsed || {});
+
   const record = {
     run_id: runId,
     job_id: job.id,
@@ -1195,7 +1532,11 @@ export async function runScheduledJob({
     efforts: agyParsed?.efforts ?? null,
     num_turns: agyParsed?.num_turns ?? null,
     usage: agyParsed?.usage ?? null,
-    session_id: agyParsed?.session_id ?? null,
+    session_id: conversationId,
+    conversation_id: conversationId,
+    transcript_path: transcripts.transcriptPath,
+    transcript_full_path: transcripts.transcriptFullPath,
+    transcript_compact_path: transcripts.transcriptCompactPath,
     repo: job.repo,
     base_ref: job.baseRef,
     resolved_commit: wt?.resolvedCommit ?? null,
@@ -1223,6 +1564,8 @@ export async function runScheduledJob({
     `- **Started:** \`${startedAt}\` · **Duration:** \`${(durationMs / 1000).toFixed(1)}s\``,
     `- **Model:** \`${record.model}\` (observed: \`${record.observed_model ?? "n/a"}\`) · **Effort:** \`${record.effort}\` (${record.efforts ? JSON.stringify(record.efforts) : "n/a"})`,
     `- **Commit:** \`${record.resolved_commit ?? "n/a"}\` · **Board Agent:** \`${boardAgent}\``,
+    `- **Conversation:** \`${record.conversation_id ?? "n/a"}\``,
+    `- **Transcript:** \`${record.transcript_path ?? "n/a"}\``,
     `- **Artifact:** \`${artifactPath}\``,
   ];
   if (errorSummary) mdLines.push(`- **Error:** ${errorSummary}`);
@@ -1248,6 +1591,10 @@ export async function runScheduledJob({
     effort: record.effort,
     efforts: record.efforts,
     num_turns: record.num_turns,
+    conversation_id: record.conversation_id,
+    transcript_path: record.transcript_path,
+    transcript_full_path: record.transcript_full_path,
+    transcript_compact_path: record.transcript_compact_path,
     consecutive_failures: consecutiveFailures,
     artifact: artifactPath,
     error: errorSummary ? errorSummary.slice(0, 300) : null,
@@ -1268,6 +1615,10 @@ export async function runScheduledJob({
     last_observed_model: record.observed_model,
     last_effort: record.effort,
     last_efforts: record.efforts,
+    last_conversation_id: record.conversation_id,
+    last_transcript_path: record.transcript_path,
+    last_transcript_full_path: record.transcript_full_path,
+    last_transcript_compact_path: record.transcript_compact_path,
     last_artifact: artifactPath,
     last_error: errorSummary ? errorSummary.slice(0, 300) : null,
     consecutive_failures: consecutiveFailures,
@@ -1414,6 +1765,8 @@ export function collectStatus({
       lastRunAt: jobState?.last_run_at ?? null,
       lastObservedModel: jobState?.last_observed_model ?? null,
       lastEfforts: jobState?.last_efforts ?? null,
+      lastConversationId: jobState?.last_conversation_id ?? null,
+      lastTranscriptPath: jobState?.last_transcript_path ?? null,
       consecutiveFailures: jobState?.consecutive_failures ?? 0,
       openAskId: jobState?.open_ask_id ?? null,
       lastArtifact: jobState?.last_artifact ?? null,
@@ -1430,11 +1783,15 @@ Commands:
   install                Generate LaunchAgent plists and load enabled jobs with launchctl
   uninstall              Unload and remove LaunchAgent plists
   run <job-id>           Execute one scheduled job in a fresh worktree via agy-run
+  inspect <job-id>       Audit a scheduled run with lossless agy transcript and metadata
 
 Options:
   --config <path>        Path to schedules.toml (default: ~/.local/share/agent-schedules/schedules.toml)
   --state-dir <path>     State/logs directory (default: ~/.local/state/agent-schedules)
   --job <id>             Target specific job id (repeatable for install/uninstall)
+  --run <id>             Run id (or unique prefix) to inspect (default: latest)
+  --compact              For inspect, read compact transcript.jsonl instead of transcript_full.jsonl
+  --no-thinking          For inspect, omit model thinking blocks from human-readable output
   --launcher <path>      Optional launcher executable for plist ProgramArguments
   --prune                During install, uninstall LaunchAgents for enabled=false jobs
   --dry-run              Preview without mutating LaunchAgents or invoking agy-run
@@ -1449,6 +1806,9 @@ async function main() {
       config: { type: "string" },
       "state-dir": { type: "string" },
       job: { type: "string", multiple: true },
+      run: { type: "string" },
+      compact: { type: "boolean", default: false },
+      "no-thinking": { type: "boolean", default: false },
       launcher: { type: "string" },
       prune: { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
@@ -1467,9 +1827,30 @@ async function main() {
   }
 
   const home = homedir();
-  const configPath = values.config ? resolve(expandHome(values.config, home)) : defaultConfigPath(home);
   const stateDir = values["state-dir"] ? resolve(expandHome(values["state-dir"], home)) : defaultStateDir(home);
 
+  if (cmd === "inspect") {
+    const jobId = positionals[1];
+    if (!jobId) {
+      console.error("Missing <job-id>.\n\n" + USAGE);
+      process.exit(2);
+    }
+    const audit = inspectScheduledRun({
+      jobId,
+      runId: values.run ?? null,
+      home,
+      stateDir,
+      preferCompact: values.compact,
+    });
+    if (values.json) {
+      console.log(JSON.stringify(audit, null, 2));
+    } else {
+      process.stdout.write(formatInspectReport(audit, { includeThinking: !values["no-thinking"] }));
+    }
+    process.exit(0);
+  }
+
+  const configPath = values.config ? resolve(expandHome(values.config, home)) : defaultConfigPath(home);
   const config = loadConfig(configPath, { home });
 
   if (cmd === "validate") {

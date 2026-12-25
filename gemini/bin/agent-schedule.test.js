@@ -19,13 +19,18 @@ import {
   buildPlistXml,
   collectStatus,
   defaultProgramArguments,
+  formatInspectReport,
   formatScheduleHuman,
+  inspectScheduledRun,
   installJobs,
+  listJobRuns,
   loadConfig,
+  loadRunArtifact,
   loadState,
   parseCreatedAskId,
   prepareWorktree,
   renderScheduleXml,
+  resolveTranscriptPaths,
   runScheduledJob,
   uninstallJobs,
   validateSchedule,
@@ -666,5 +671,263 @@ minute = 0
     });
     expect(sys).toContain("t3_thread_organize");
     expect(sys).toContain("Extra rule.");
+  });
+});
+
+describe("lossless conversation_id/transcript_path persistence and agent-schedule inspect", () => {
+  function writeBrainTranscript(home, convId, { fullEntries = null, compactEntries = null } = {}) {
+    const logsDir = join(home, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs");
+    mkdirSync(logsDir, { recursive: true });
+    let fullPath = null;
+    let compactPath = null;
+    if (fullEntries) {
+      fullPath = join(logsDir, "transcript_full.jsonl");
+      writeFileSync(fullPath, fullEntries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    }
+    if (compactEntries) {
+      compactPath = join(logsDir, "transcript.jsonl");
+      writeFileSync(compactPath, compactEntries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    }
+    return { logsDir, fullPath, compactPath };
+  }
+
+  test("runScheduledJob persists lossless conversation_id and transcript_path across latest.json, events.jsonl, and state.json", async () => {
+    const tmp = makeTempDir();
+    const { repo } = initGitRepo(join(tmp, "repo"), { withBareOrigin: true });
+    const stateDir = join(tmp, "state");
+    const configPath = join(tmp, "schedules.toml");
+    writeFileSync(
+      configPath,
+      `
+[[job]]
+id = "audit-job"
+title = "Lossless Audit Job"
+enabled = true
+repo = "${repo}"
+worktree = true
+base_ref = "origin/main"
+start_from_origin = true
+prompt = "Audit everything."
+[job.schedule]
+hour = 8
+minute = 0
+`,
+    );
+    const config = loadConfig(configPath, { home: tmp });
+    const convId = "conv-lossless-1234";
+    const fullEntries = [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-12-26T00:00:00Z", content: "Audit everything." },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-26T00:00:02Z",
+        model: "gemini-4-neon-high",
+        input_tokens: 1200,
+        output_tokens: 300,
+        cache_read_tokens: 500,
+        thinking: "Checking git log and full untruncated diff details.",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "git status -sb" } }],
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-26T00:00:03Z",
+        exit_code: 0,
+        content: "FULL_UNTRUNCATED_TOOL_OUTPUT_TOKEN_XYZ",
+      },
+      {
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-26T00:00:05Z",
+        model: "gemini-4-neon-high",
+        content: "Final lossless summary.\nOpen items: none",
+      },
+    ];
+    const compactEntries = [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", content: "Audit everything." },
+      { step_index: 2, type: "GENERIC", status: "DONE", content: "TRUNCATED...", truncated_fields: ["content"] },
+    ];
+    const { fullPath, compactPath } = writeBrainTranscript(tmp, convId, { fullEntries, compactEntries });
+
+    const res = await runScheduledJob({
+      config,
+      jobId: "audit-job",
+      home: tmp,
+      stateDir,
+      env: { ...process.env, FACTORY_HOST: "air" },
+      agyRunOverride: "/fake/agy-run",
+      boardBinOverride: null,
+      osascriptBin: null,
+      spawnAgyImpl: async () => ({
+        code: 0,
+        signal: null,
+        timedOut: false,
+        stderr: "",
+        stdout: JSON.stringify({
+          is_error: false,
+          text: "Final lossless summary.\nOpen items: none",
+          model: "gemini-4-neon",
+          observed_model: "gemini-4-neon-high",
+          effort: "high",
+          efforts: { high: 2 },
+          num_turns: 1,
+          session_id: convId,
+          conversation_id: convId,
+        }),
+      }),
+    });
+
+    expect(res.status).toBe("ok");
+    expect(res.record.conversation_id).toBe(convId);
+    expect(res.record.transcript_path).toBe(fullPath);
+    expect(res.record.transcript_full_path).toBe(fullPath);
+    expect(res.record.transcript_compact_path).toBe(compactPath);
+
+    // Verified in latest.json
+    const latest = JSON.parse(readFileSync(join(stateDir, "runs", "audit-job", "latest.json"), "utf8"));
+    expect(latest.conversation_id).toBe(convId);
+    expect(latest.transcript_path).toBe(fullPath);
+
+    // Verified in latest.md
+    const latestMd = readFileSync(join(stateDir, "runs", "audit-job", "latest.md"), "utf8");
+    expect(latestMd).toContain(convId);
+    expect(latestMd).toContain(fullPath);
+
+    // Verified in events.jsonl
+    const events = readFileSync(join(stateDir, "events.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(events[0].conversation_id).toBe(convId);
+    expect(events[0].transcript_path).toBe(fullPath);
+    expect(events[0].transcript_full_path).toBe(fullPath);
+
+    // Verified in state.json and collectStatus
+    const state = loadState(stateDir);
+    expect(state.jobs["audit-job"].last_conversation_id).toBe(convId);
+    expect(state.jobs["audit-job"].last_transcript_path).toBe(fullPath);
+    const status = collectStatus({
+      config,
+      home: tmp,
+      stateDir,
+      execSyncImpl: () => ({ status: 113, stdout: "", stderr: "" }),
+    });
+    expect(status[0].lastConversationId).toBe(convId);
+    expect(status[0].lastTranscriptPath).toBe(fullPath);
+
+    // inspectScheduledRun reads lossless transcript_full.jsonl by default
+    const audit = inspectScheduledRun({ jobId: "audit-job", home: tmp, stateDir });
+    expect(audit.conversation_id).toBe(convId);
+    expect(audit.transcript_exists).toBe(true);
+    expect(audit.transcript_lossless).toBe(true);
+    expect(audit.selected_transcript_path).toBe(fullPath);
+    expect(audit.transcript_summary.total_steps).toBe(4);
+    expect(audit.transcript_summary.tool_calls).toBe(1);
+
+    const rendered = formatInspectReport(audit);
+    expect(rendered).toContain(convId);
+    expect(rendered).toContain("FULL_UNTRUNCATED_TOOL_OUTPUT_TOKEN_XYZ");
+    expect(rendered).toContain("Checking git log and full untruncated diff details.");
+    expect(rendered).toContain("git status -sb");
+
+    // --no-thinking omits thinking block while keeping tool calls and output
+    const noThinking = formatInspectReport(audit, { includeThinking: false });
+    expect(noThinking).not.toContain("Checking git log and full untruncated diff details.");
+    expect(noThinking).toContain("FULL_UNTRUNCATED_TOOL_OUTPUT_TOKEN_XYZ");
+
+    // --compact reads transcript.jsonl and marks truncated step count
+    const compactAudit = inspectScheduledRun({ jobId: "audit-job", home: tmp, stateDir, preferCompact: true });
+    expect(compactAudit.selected_transcript_path).toBe(compactPath);
+    expect(compactAudit.transcript_lossless).toBe(false);
+    expect(compactAudit.transcript_summary.truncated_steps).toBe(1);
+
+    // CLI `agent-schedule inspect <job> [--run <id>]` works WITHOUT schedules.toml!
+    const scriptPath = join(import.meta.dir, "agent-schedule.js");
+    const cliRun = spawnSync(
+      process.execPath,
+      [scriptPath, "inspect", "audit-job", "--run", res.record.run_id.slice(0, 15), "--state-dir", stateDir, "--json"],
+      { encoding: "utf8", env: { ...process.env, HOME: tmp, AGENT_SCHEDULE_CONFIG: join(tmp, "nonexistent.toml") } },
+    );
+    expect(cliRun.status, cliRun.stderr).toBe(0);
+    const parsedCli = JSON.parse(cliRun.stdout);
+    expect(parsedCli.run_id).toBe(res.record.run_id);
+    expect(parsedCli.conversation_id).toBe(convId);
+    expect(parsedCli.transcript_lossless).toBe(true);
+    expect(parsedCli.transcript_entries).toHaveLength(4);
+  });
+
+  test("failed/timed-out runs still preserve conversation_id and transcript_path, and inspect handles legacy artifacts", async () => {
+    const tmp = makeTempDir();
+    const { repo } = initGitRepo(join(tmp, "repo"), { withBareOrigin: true });
+    const stateDir = join(tmp, "state");
+    const configPath = join(tmp, "schedules.toml");
+    writeFileSync(
+      configPath,
+      `
+[[job]]
+id = "fail-job"
+title = "Failing Job"
+enabled = true
+repo = "${repo}"
+worktree = true
+base_ref = "origin/main"
+start_from_origin = true
+prompt = "Try something."
+[job.schedule]
+hour = 9
+minute = 0
+`,
+    );
+    const config = loadConfig(configPath, { home: tmp });
+    const convId = "conv-failed-9999";
+    const { compactPath } = writeBrainTranscript(tmp, convId, {
+      compactEntries: [{ step_index: 0, type: "USER_INPUT", content: "Try something." }],
+    });
+
+    const failed = await runScheduledJob({
+      config,
+      jobId: "fail-job",
+      home: tmp,
+      stateDir,
+      noAlert: true,
+      agyRunOverride: "/fake/agy-run",
+      boardBinOverride: null,
+      osascriptBin: null,
+      spawnAgyImpl: async () => ({
+        code: AGY_TIMEOUT_EXIT_CODE,
+        signal: null,
+        timedOut: true,
+        stderr: `agy-run error: agy-run timed out after 60000ms (conversation_id=${convId})`,
+        stdout: "",
+      }),
+    });
+    expect(failed.status).toBe("timeout");
+    expect(failed.record.conversation_id).toBe(convId);
+    expect(failed.record.transcript_path).toBe(compactPath);
+
+    // Legacy artifact with only session_id (no conversation_id/transcript_path fields) still resolves live on inspect!
+    const legacyConv = "conv-legacy-42";
+    const { fullPath: legacyFull } = writeBrainTranscript(tmp, legacyConv, {
+      fullEntries: [{ step_index: 0, type: "USER_INPUT", content: "Legacy run prompt" }],
+    });
+    const legacyDir = join(stateDir, "runs", "legacy-job");
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(
+      join(legacyDir, "20261225T183831Z-fa6468.json"),
+      JSON.stringify({ run_id: "20261225T183831Z-fa6468", job_id: "legacy-job", status: "ok", session_id: legacyConv }),
+    );
+    const legacyAudit = inspectScheduledRun({ jobId: "legacy-job", home: tmp, stateDir });
+    expect(legacyAudit.conversation_id).toBe(legacyConv);
+    expect(legacyAudit.selected_transcript_path).toBe(legacyFull);
+    expect(legacyAudit.transcript_lossless).toBe(true);
+    expect(listJobRuns(stateDir, "legacy-job")).toEqual(["20261225T183831Z-fa6468"]);
+
+    // Reject path traversal in job id, run id, and conversation_id
+    expect(() => loadRunArtifact(stateDir, "../evil")).toThrow(/Invalid job id/);
+    expect(() => loadRunArtifact(stateDir, "legacy-job", "../evil")).toThrow(/Invalid run id/);
+    expect(resolveTranscriptPaths(tmp, "../escape").transcriptPath).toBeNull();
   });
 });

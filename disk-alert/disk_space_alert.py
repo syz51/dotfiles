@@ -14,11 +14,13 @@ check retries until the alert gets through, without repeating the macOS notifica
 a timeout or response without an ask id is recorded and not retried so asks are never
 duplicated. Pass `--no-board` to skip board/Telegram alerts.
 
-Optional T3 Code scratch-thread delivery is off by default (`--no-t3`); pass
-`--t3-notify` to opt in. When enabled, the first alert of an episode starts a thread in
-the T3 project at `~/.t3/scratch` ("No project") that asks for a read-only look at
-where the space went; later alerts in the same episode go to that thread, starting a
-new one only when sending fails outright.
+Optional interactive cockpit delivery is off by default (`--no-interactive`); pass
+`--interactive-notify` (or deprecated alias `--t3-notify`) to opt in. When enabled, the
+first alert of an episode calls `board host launch` to start a read-only disk
+investigation chat in whichever Layer-3 interactive host is configured on the device
+(T3Host, OrcaHost, HerdrHost, etc.), persisting `host_session_id` and `host_kind` in
+`state.json`; later alerts in the same episode reuse that session via `board host send`,
+launching a new one only when sending fails outright, and recovery clears the session.
 
 While space is low, each check, after it has alerted, removes the scratch folders of
 idle Claude Code sessions, `/private/tmp/claude-<uid>/<project>/<session id>`: those
@@ -326,9 +328,10 @@ class Config:
     low_gb: float = DEFAULT_LOW_GB
     critical_gb: float = DEFAULT_CRITICAL_GB
     state_dir: Path = DEFAULT_STATE_DIR
-    # Optional legacy T3 Code scratch-thread delivery; disabled by default unless opted in.
-    t3: Optional[str] = None
-    t3_project: str = str(DEFAULT_T3_PROJECT)
+    # Optional Layer-3-agnostic interactive host delivery via `board host launch`/`send`.
+    interactive_notify: bool = False
+    interactive_board: Optional[str] = None
+    interactive_project: Optional[str] = None
     # Native work-board/Telegram alert CLI (`board ask`); resolved automatically by CLI unless --no-board.
     board: Optional[str] = None
     board_slug: str = DEFAULT_BOARD_SLUG
@@ -415,7 +418,8 @@ class ProcessMemory:
 @dataclass(frozen=True)
 class State:
     level: str = "ok"
-    thread_id: Optional[str] = None
+    host_session_id: Optional[str] = None
+    host_kind: Optional[str] = None
     last_alert_at: Optional[str] = None
     pending: bool = False
     ask_id: Optional[int] = None
@@ -467,6 +471,14 @@ def _validate_optional_ask_id(value: object) -> Optional[int]:
     return value
 
 
+def _validate_optional_str(value: object, name: str) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"invalid {name} {value!r}")
+    return value
+
+
 def load_state(path: Path) -> State:
     try:
         data = json.loads(path.read_text())
@@ -476,9 +488,13 @@ def load_state(path: Path) -> State:
         print(f"Ignoring unreadable state {path}: {error}", file=sys.stderr)
         return State()
     try:
+        raw_session = data.get("host_session_id")
+        if raw_session is None and "thread_id" in data:
+            raw_session = data.get("thread_id")
         state = State(
             level=data.get("level", "ok"),
-            thread_id=data.get("thread_id"),
+            host_session_id=_validate_optional_str(raw_session, "host_session_id"),
+            host_kind=_validate_optional_str(data.get("host_kind"), "host_kind"),
             last_alert_at=data.get("last_alert_at"),
             pending=bool(data.get("pending", False)),
             ask_id=_validate_optional_ask_id(data.get("ask_id")),
@@ -2833,7 +2849,7 @@ def thread_title(level: str, free: float) -> str:
 
 def start_message(level: str, free: float, config: Config) -> str:
     return (
-        "This thread was started by the disk space monitor "
+        "This session was started by the disk space monitor "
         f"(`~/.config/disk-alert/disk_space_alert.py`, LaunchAgent `{LABEL}`).\n\n"
         f"Free space on {config.volume} is {free:.1f} GB, {describe(level, config)}. "
         f"The monitor alerts below {config.low_gb:g} GB and again below "
@@ -3069,69 +3085,221 @@ def deliver_board(
 
 
 @dataclass(frozen=True)
-class Delivery:
-    thread_id: Optional[str] = None
+class InteractiveDelivery:
+    session_id: Optional[str] = None
+    host_kind: Optional[str] = None
     error: Optional[str] = None
     retry: bool = False
     delivered: bool = False
 
 
-def started_thread_id(stdout: str) -> Optional[str]:
-    """Return the threadId from the last JSON object line `t3 thread start --json` printed."""
-    for line in reversed(stdout.splitlines()):
+def parse_json_object(stdout: str) -> Optional[dict]:
+    """Return the last JSON object parsed from stdout (handles pretty-printed and NDJSON)."""
+    stripped = (stdout or "").strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    last_obj: Optional[dict] = None
+    pos = 0
+    while True:
+        idx = stdout.find("{", pos)
+        if idx == -1:
+            break
         try:
-            data = json.loads(line)
+            data, end = decoder.raw_decode(stdout, idx)
         except ValueError:
+            pos = idx + 1
             continue
-        if isinstance(data, dict) and isinstance(data.get("threadId"), str):
-            return data["threadId"]
-    return None
+        if isinstance(data, dict):
+            last_obj = data
+        pos = end
+    return last_obj
 
 
-def deliver(
-    run: Runner, config: Config, thread_id: Optional[str], title: str, first: str, update: str
-) -> Delivery:
-    """Message the episode's T3 thread, starting one when needed.
-
-    A send that timed out may have gone through, so it starts no new thread, keeps
-    the existing thread id, records the error, and is not retried. An outright send
-    failure falls back to starting a new thread while still recording the send error.
-    Only a start that failed outright is retried; a start that timed out or printed
-    no thread id may still have created a thread, so retrying it every check could
-    flood T3 with duplicates.
-    """
-    if not config.t3:
-        return Delivery(thread_id=thread_id)
-    errors = []
-    if thread_id:
-        sent = run([config.t3, "thread", "send", "--json", thread_id, "-"], update)
-        if sent.returncode == 0:
-            return Delivery(thread_id=thread_id, delivered=True)
-        send_output = (sent.stderr or sent.stdout).strip()
-        if sent.returncode == TIMEOUT_EXIT:
-            detail = send_output or "timed out"
-            errors.append(
-                f"send {detail}, not starting a new thread or retrying in case it went through"
-            )
-            return Delivery(thread_id=thread_id, error="; ".join(errors))
-        errors.append(f"send exit {sent.returncode}: {send_output}")
-    started = run(
-        [config.t3, "thread", "start", "--json", "--title", title, config.t3_project, "-"],
-        first,
+def _extract_host_session(data: Optional[dict]) -> tuple[Optional[str], Optional[str]]:
+    if not isinstance(data, dict):
+        return None, None
+    raw_id = data.get("session_id")
+    if not isinstance(raw_id, str) or not raw_id.strip() or raw_id.strip() == "?":
+        raw_id = data.get("thread_id")
+    session_id = (
+        raw_id.strip()
+        if isinstance(raw_id, str) and raw_id.strip() and raw_id.strip() != "?"
+        else None
     )
-    output = (started.stderr or started.stdout).strip()
-    if started.returncode == 0:
-        new_id = started_thread_id(started.stdout)
+    raw_kind = data.get("host_kind")
+    if not isinstance(raw_kind, str) or not raw_kind.strip():
+        raw_kind = data.get("kind")
+    host_kind = raw_kind.strip() if isinstance(raw_kind, str) and raw_kind.strip() else None
+    return session_id, host_kind
+
+
+def _extract_host_error(result: subprocess.CompletedProcess) -> tuple[Optional[str], str]:
+    parsed = parse_json_object(result.stdout)
+    if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+        err = parsed["error"]
+        code = err.get("code") if isinstance(err.get("code"), str) else None
+        msg = err.get("message") if isinstance(err.get("message"), str) else ""
+        nxt = err.get("next") if isinstance(err.get("next"), str) else ""
+        parts = [part for part in (code, msg) if part]
+        detail = ": ".join(parts) if parts else (result.stderr or result.stdout).strip()
+        if nxt:
+            detail = f"{detail} (next: {nxt})"
+        return code, detail
+    detail = (result.stderr or result.stdout).strip()
+    return None, detail
+
+
+def _interactive_board_cli(config: Config) -> Optional[str]:
+    return config.interactive_board or config.board
+
+
+def _interactive_project(config: Config) -> str:
+    return config.interactive_project or config.board_slug
+
+
+def query_interactive_host_info(run: Runner, config: Config) -> dict:
+    """Read-only probe of the configured Layer-3 interactive host via `board host info --json`."""
+    project = _interactive_project(config)
+    board_cli = _interactive_board_cli(config)
+    if not board_cli:
+        return {
+            "available": False,
+            "project": project,
+            "error": "board CLI not found for --interactive-notify",
+        }
+    res = run([board_cli, "host", "info", "--json"], None)
+    if res.returncode == 0:
+        parsed = parse_json_object(res.stdout)
+        if isinstance(parsed, dict):
+            return {**parsed, "project": project}
+        return {
+            "available": False,
+            "project": project,
+            "error": f"board host info returned non-JSON output: {res.stdout.strip()[:200]}",
+        }
+    code, detail = _extract_host_error(res)
+    info: dict = {
+        "available": False,
+        "project": project,
+        "error": f"board host info exit {res.returncode}: {detail}",
+    }
+    if code:
+        info["error_code"] = code
+    return info
+
+
+def deliver_interactive(
+    run: Runner,
+    config: Config,
+    session_id: Optional[str],
+    host_kind: Optional[str],
+    title: str,
+    first: str,
+    update: str,
+) -> InteractiveDelivery:
+    """Open or reuse one read-only interactive disk-investigation chat via `board host`.
+
+    Calls `board host send` when an episode session is already persisted, and falls back to
+    `board host launch` (with `--worktree none`) when starting an episode or when sending
+    fails outright. Timeouts and responses lacking a `session_id` are recorded without
+    retrying so interactive sessions are never duplicated; `no_interactive_host` is also
+    recorded without retrying.
+    """
+    if not config.interactive_notify:
+        return InteractiveDelivery(session_id=session_id, host_kind=host_kind)
+    board_cli = _interactive_board_cli(config)
+    if not board_cli:
+        return InteractiveDelivery(
+            session_id=session_id,
+            host_kind=host_kind,
+            error="board CLI not found for --interactive-notify",
+            retry=True,
+        )
+    project = _interactive_project(config)
+    errors = []
+    if session_id:
+        sent = run(
+            [board_cli, "host", "send", "--json", session_id, f"--message={update}"],
+            None,
+        )
+        if sent.returncode == 0:
+            parsed = parse_json_object(sent.stdout)
+            if isinstance(parsed, dict) and parsed.get("delivered") is False:
+                errors.append("send returned delivered=false")
+            else:
+                new_id, new_kind = _extract_host_session(parsed)
+                return InteractiveDelivery(
+                    session_id=new_id or session_id,
+                    host_kind=new_kind or host_kind,
+                    delivered=True,
+                )
+        elif sent.returncode == TIMEOUT_EXIT:
+            send_output = (sent.stderr or sent.stdout).strip() or "timed out"
+            errors.append(
+                f"send {send_output}, not launching a new session or retrying in case it went through"
+            )
+            return InteractiveDelivery(
+                session_id=session_id,
+                host_kind=host_kind,
+                error="; ".join(errors),
+            )
+        else:
+            code, detail = _extract_host_error(sent)
+            errors.append(f"send exit {sent.returncode}: {detail}")
+            if code == "no_interactive_host":
+                return InteractiveDelivery(
+                    session_id=session_id,
+                    host_kind=host_kind,
+                    error="; ".join(errors),
+                    retry=False,
+                )
+
+    launched = run(
+        [
+            board_cli,
+            "host",
+            "launch",
+            "--json",
+            "--project",
+            project,
+            "--worktree",
+            "none",
+            f"--title={title}",
+            f"--prompt={first}",
+        ],
+        None,
+    )
+    if launched.returncode == 0:
+        parsed = parse_json_object(launched.stdout)
+        new_id, new_kind = _extract_host_session(parsed)
         if new_id:
-            return Delivery(thread_id=new_id, error="; ".join(errors) or None, delivered=True)
-        errors.append(f"start printed no thread id, not retrying: {started.stdout.strip()[:200]}")
-        return Delivery(error="; ".join(errors))
-    if started.returncode == TIMEOUT_EXIT:
-        detail = output or "timed out"
-        errors.append(f"start {detail}, not retrying in case it went through")
-        return Delivery(error="; ".join(errors))
-    errors.append(f"start exit {started.returncode}: {output}")
-    return Delivery(error="; ".join(errors), retry=True)
+            return InteractiveDelivery(
+                session_id=new_id,
+                host_kind=new_kind or host_kind,
+                error="; ".join(errors) or None,
+                delivered=True,
+            )
+        errors.append(
+            f"launch printed no session id, not retrying: {launched.stdout.strip()[:200]}"
+        )
+        return InteractiveDelivery(error="; ".join(errors))
+    if launched.returncode == TIMEOUT_EXIT:
+        detail = (launched.stderr or launched.stdout).strip() or "timed out"
+        errors.append(f"launch {detail}, not retrying in case it went through")
+        return InteractiveDelivery(error="; ".join(errors))
+    code, detail = _extract_host_error(launched)
+    errors.append(f"launch exit {launched.returncode}: {detail}")
+    return InteractiveDelivery(
+        error="; ".join(errors),
+        retry=(code != "no_interactive_host"),
+    )
 
 
 def check(
@@ -3162,16 +3330,17 @@ def check(
     title = thread_title(level, free)
     if event == "retry":
         delivery = (
-            deliver(
+            deliver_interactive(
                 run,
                 config,
-                state.thread_id,
+                state.host_session_id,
+                state.host_kind,
                 title,
                 start_message(level, free, config),
                 update_message(level, free, config),
             )
             if state.pending
-            else Delivery(thread_id=state.thread_id)
+            else InteractiveDelivery(session_id=state.host_session_id, host_kind=state.host_kind)
         )
         board_delivery = (
             deliver_board(run, config, state.ask_id, board_disk_message(level, free, config))
@@ -3179,10 +3348,11 @@ def check(
             else BoardDelivery(ask_id=state.ask_id)
         )
     else:
-        delivery = deliver(
+        delivery = deliver_interactive(
             run,
             config,
-            state.thread_id,
+            state.host_session_id,
+            state.host_kind,
             title,
             start_message(level, free, config),
             update_message(level, free, config),
@@ -3191,14 +3361,16 @@ def check(
             run, config, state.ask_id, board_disk_message(level, free, config)
         )
 
-    record["thread_id"] = delivery.thread_id
-    record["t3_error"] = delivery.error
+    record["host_session_id"] = delivery.session_id
+    record["host_kind"] = delivery.host_kind
+    record["host_error"] = delivery.error
     if config.board or state.ask_id is not None or board_delivery.error is not None:
         record["ask_id"] = board_delivery.ask_id
         record["board_error"] = board_delivery.error
     new_state = State(
         level=level,
-        thread_id=state.thread_id if delivery.retry else delivery.thread_id,
+        host_session_id=state.host_session_id if delivery.retry else delivery.session_id,
+        host_kind=state.host_kind if delivery.retry else delivery.host_kind,
         last_alert_at=state.last_alert_at,
         pending=delivery.retry,
         ask_id=state.ask_id if board_delivery.retry else board_delivery.ask_id,
@@ -3213,11 +3385,16 @@ def check(
         elif config.board:
             body += " Sent to board/Telegram."
         if delivery.retry:
-            body += " T3 Code could not be reached; retrying."
+            body += " Interactive host could not be reached; retrying."
         elif delivery.error and not delivery.delivered:
-            body += " T3 Code may not have received it; see events.jsonl."
-        elif config.t3:
-            body += " Details in T3 Code."
+            body += " Interactive host may not have received it; see events.jsonl."
+        elif config.interactive_notify:
+            host_label = (
+                f"interactive host ({delivery.host_kind})"
+                if delivery.host_kind
+                else "interactive host"
+            )
+            body += f" Details in {host_label}."
         record["notify_error"] = notify(run, config, title, body)
         new_state = replace(new_state, last_alert_at=now.isoformat(timespec="seconds"))
     return new_state, record
@@ -3256,12 +3433,12 @@ def run_check(
             "channels": {
                 "notify": bool(config.osascript),
                 "board": bool(config.board),
-                "t3": bool(config.t3),
+                "interactive": bool(config.interactive_notify),
             },
         }
+        prev_disk = load_state(config.state_dir / "state.json") if measure is not None else State()
         if measure is not None:
             free = measure()
-            prev_disk = load_state(config.state_dir / "state.json")
             disk_level = classify(free, prev_disk.level, config.low_gb, config.critical_gb)
             disk_event = plan(prev_disk, disk_level, now)
             summary["disk"] = {
@@ -3277,6 +3454,14 @@ def run_check(
             elif disk_event == "recovered":
                 summary["disk"]["title"] = "Disk space recovered"
                 summary["disk"]["body"] = f"{free:.1f} GB free on {config.volume}; the low-space alert has cleared."
+        if config.interactive_notify:
+            host_info = query_interactive_host_info(run, config)
+            host_info["action"] = "send" if prev_disk.host_session_id else "launch"
+            host_info["existing_session_id"] = prev_disk.host_session_id
+            host_info["existing_host_kind"] = prev_disk.host_kind
+            summary["interactive_host"] = host_info
+            if host_info.get("error"):
+                failed = True
 
         if memory_config_error is not None:
             failed = True
@@ -3320,7 +3505,7 @@ def run_check(
         disk_level = state.level
         if record is not None:
             log(config, record)
-            failed = bool(record.get("t3_error") or record.get("board_error") or record.get("notify_error"))
+            failed = bool(record.get("host_error") or record.get("board_error") or record.get("notify_error"))
 
     if memory_config_error is not None:
         failed = True
@@ -3555,16 +3740,23 @@ def run_prune_branches(config: Config, run: Runner, now: datetime, dry_run: bool
 def run_test(config: Config, run: Runner, now: datetime) -> int:
     free = free_gb(config.volume)
     board_delivery = deliver_board(run, config, None, board_test_message(free, config))
-    delivery = deliver(run, config, None, "Disk space alert test", TEST_MESSAGE, TEST_MESSAGE)
+    delivery = deliver_interactive(
+        run, config, None, None, "Disk space alert test", TEST_MESSAGE, TEST_MESSAGE
+    )
     body = f"Test alert: {free:.1f} GB free on {config.volume}."
     if board_delivery.error:
         body += " Board/Telegram alert failed."
     elif config.board:
         body += " Board/Telegram alert sent."
     if delivery.error:
-        body += " T3 Code did not confirm a thread."
-    elif config.t3:
-        body += " A T3 Code thread was started."
+        body += " Interactive host did not confirm a session."
+    elif config.interactive_notify:
+        host_label = (
+            f"interactive host ({delivery.host_kind})"
+            if delivery.host_kind
+            else "interactive host"
+        )
+        body += f" An {host_label} session was started."
     notify_error = notify(run, config, "Disk space alert test", body)
     record = {
         "at": now.isoformat(timespec="seconds"),
@@ -3572,8 +3764,9 @@ def run_test(config: Config, run: Runner, now: datetime) -> int:
         "free_gb": round(free, 2),
         "ask_id": board_delivery.ask_id,
         "board_error": board_delivery.error,
-        "thread_id": delivery.thread_id,
-        "t3_error": delivery.error,
+        "host_session_id": delivery.session_id,
+        "host_kind": delivery.host_kind,
+        "host_error": delivery.error,
         "notify_error": notify_error,
     }
     append_event(config.state_dir, record)
@@ -3593,6 +3786,8 @@ def launch_agent(
     uv: str, script: Path, state_dir: Path, low_gb: float, critical_gb: float,
     sweep_minutes: float = DEFAULT_SWEEP_MINUTES,
     config_file: Optional[Path] = None,
+    interactive_notify: bool = False,
+    interactive_project: Optional[str] = None,
     t3_notify: bool = False,
 ) -> dict:
     program_args = [
@@ -3615,8 +3810,10 @@ def launch_agent(
     ]
     if config_file is not None:
         program_args.extend(["--config", str(config_file)])
-    if t3_notify:
-        program_args.append("--t3-notify")
+    if interactive_notify or t3_notify:
+        program_args.append("--interactive-notify")
+        if interactive_project:
+            program_args.extend(["--interactive-project", interactive_project])
     return {
         "Label": LABEL,
         "ProgramArguments": program_args,
@@ -3690,6 +3887,8 @@ def install_plist(run: Runner, label: str, target: Path, agent: dict, dry_run: b
 def run_install(
     run: Runner, dry_run: bool, low_gb: float, critical_gb: float, sweep_minutes: float,
     config_file: Optional[Path] = None,
+    interactive_notify: bool = False,
+    interactive_project: Optional[str] = None,
     t3_notify: bool = False,
 ) -> int:
     uv = shutil.which("uv", path=DAILY_SEARCH_PATH) or shutil.which("uv")
@@ -3698,7 +3897,9 @@ def run_install(
         return 1
     agent = launch_agent(
         str(Path(uv).resolve()), Path(__file__).resolve(), DEFAULT_STATE_DIR,
-        low_gb, critical_gb, sweep_minutes, config_file=config_file, t3_notify=t3_notify,
+        low_gb, critical_gb, sweep_minutes, config_file=config_file,
+        interactive_notify=interactive_notify or t3_notify,
+        interactive_project=interactive_project,
     )
     return install_plist(run, LABEL, plist_path(), agent, dry_run)
 
@@ -3748,12 +3949,14 @@ def run_status(
         "channels": {
             "notify": bool(config.osascript),
             "board": bool(config.board),
-            "t3": bool(config.t3),
+            "interactive": bool(config.interactive_notify),
         },
         "state": asdict(state),
         "launch_agent_loaded": loaded,
         "daily_agent_loaded": daily_loaded,
     }
+    if config.interactive_notify:
+        report["interactive_host"] = query_interactive_host_info(run, config)
     if memory_config_error is not None:
         report["memory_error"] = memory_config_error
     elif config.memory is not None:
@@ -3835,12 +4038,33 @@ def parse_args(argv: list) -> argparse.Namespace:
         command.add_argument("--critical-gb", type=float, default=DEFAULT_CRITICAL_GB)
         command.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
         command.add_argument(
-            "--t3-notify", action="store_true",
-            help="opt in to alerting through T3 Code scratch threads (off by default)",
+            "--interactive-notify", action="store_true",
+            help="opt in to opening/reusing a read-only interactive investigation chat via `board host` (off by default)",
         )
-        command.add_argument("--t3", default=str(DEFAULT_T3), help="t3 CLI path (used with --t3-notify)")
-        command.add_argument("--t3-project", default=str(DEFAULT_T3_PROJECT))
-        command.add_argument("--no-t3", action="store_true", help="skip T3 Code (default; overrides --t3-notify)")
+        command.add_argument(
+            "--interactive-project", default=None,
+            help="project name, slug, or path passed to `board host launch --project` (defaults to --board-slug)",
+        )
+        command.add_argument(
+            "--no-interactive", action="store_true",
+            help="skip interactive host chat delivery (default; overrides --interactive-notify / --t3-notify)",
+        )
+        command.add_argument(
+            "--t3-notify", action="store_true",
+            help="deprecated alias for --interactive-notify (routes through `board host`)",
+        )
+        command.add_argument(
+            "--t3", default=None,
+            help="deprecated and ignored; interactive delivery uses `board host`",
+        )
+        command.add_argument(
+            "--t3-project", default=None,
+            help="deprecated alias for --interactive-project",
+        )
+        command.add_argument(
+            "--no-t3", action="store_true",
+            help="deprecated alias for --no-interactive (overrides --interactive-notify / --t3-notify)",
+        )
         command.add_argument(
             "--board", default=None,
             help="board CLI path for board/Telegram alerts (defaults to board on PATH or ~/.cargo/bin/board)",
@@ -3914,8 +4138,16 @@ def parse_args(argv: list) -> argparse.Namespace:
     install.add_argument("--critical-gb", type=float, default=DEFAULT_CRITICAL_GB)
     install.add_argument("--config", dest="config_file", type=Path, default=None)
     install.add_argument(
+        "--interactive-notify", action="store_true",
+        help="opt in to `board host` interactive investigation alerts in the installed LaunchAgent",
+    )
+    install.add_argument(
+        "--interactive-project", default=None,
+        help="optional project name, slug, or path for `--interactive-notify` in the installed LaunchAgent",
+    )
+    install.add_argument(
         "--t3-notify", action="store_true",
-        help="opt in to T3 Code scratch-thread alerts in the installed LaunchAgent",
+        help="deprecated alias for --interactive-notify in the installed LaunchAgent",
     )
     add_sweep_minutes(install)
     commands.add_parser("uninstall", help="unload and remove the LaunchAgent")
@@ -3993,9 +4225,16 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
     args = parse_args(sys.argv[1:] if argv is None else argv)
     now = now or datetime.now(timezone.utc)
     if args.command == "install":
+        if args.t3_notify and not args.interactive_notify:
+            print(
+                "disk-space-alert: --t3-notify is deprecated; use --interactive-notify instead.",
+                file=sys.stderr,
+            )
         return run_install(
             run, args.dry_run, args.low_gb, args.critical_gb, args.sweep_minutes,
-            config_file=args.config_file, t3_notify=args.t3_notify,
+            config_file=args.config_file,
+            interactive_notify=args.interactive_notify or args.t3_notify,
+            interactive_project=args.interactive_project,
         )
     if args.command == "uninstall":
         return run_uninstall(run)
@@ -4141,15 +4380,25 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
             memory_config_error = str(error)
 
     board_config = args.board_config if args.board_config is not None else default_board_config()
-    board_cli = None if args.no_board else resolve_board_cli(args.board)
-    t3_cli = args.t3 if (args.t3_notify and not args.no_t3) else None
+    resolved_board = resolve_board_cli(args.board)
+    board_cli = None if args.no_board else resolved_board
+    if args.t3_notify and not args.interactive_notify:
+        print(
+            "disk-space-alert: --t3-notify is deprecated; use --interactive-notify instead.",
+            file=sys.stderr,
+        )
+    interactive_enabled = bool(
+        (args.interactive_notify or args.t3_notify) and not (args.no_interactive or args.no_t3)
+    )
+    interactive_project = args.interactive_project or args.t3_project or args.board_slug
     config = Config(
         volume=args.volume,
         low_gb=args.low_gb,
         critical_gb=args.critical_gb,
         state_dir=args.state_dir,
-        t3=t3_cli,
-        t3_project=args.t3_project,
+        interactive_notify=interactive_enabled,
+        interactive_board=resolved_board if interactive_enabled else None,
+        interactive_project=interactive_project,
         board=board_cli,
         board_slug=args.board_slug,
         board_config=board_config,

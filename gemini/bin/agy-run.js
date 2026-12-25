@@ -299,6 +299,31 @@ function sanitizeEffortCounts(raw) {
   return Object.keys(counts).length ? counts : null;
 }
 
+export function resolvePersistedTranscriptPaths(home, conversationId, { extraHomes = [] } = {}) {
+  if (!isSafeConversationId(conversationId)) {
+    return { transcriptPath: null, transcriptFullPath: null, transcriptCompactPath: null };
+  }
+  for (const candidateHome of [home, ...extraHomes]) {
+    if (!candidateHome) continue;
+    const brainRoot = resolve(candidateHome, ".gemini", "antigravity-cli", "brain");
+    const sessionDir = resolve(brainRoot, conversationId);
+    if (dirname(sessionDir) !== brainRoot) continue;
+    const logsDir = join(sessionDir, ".system_generated", "logs");
+    const fullFile = join(logsDir, "transcript_full.jsonl");
+    const compactFile = join(logsDir, "transcript.jsonl");
+    const transcriptFullPath = existsSync(fullFile) ? fullFile : null;
+    const transcriptCompactPath = existsSync(compactFile) ? compactFile : null;
+    if (transcriptFullPath || transcriptCompactPath) {
+      return {
+        transcriptPath: transcriptFullPath || transcriptCompactPath,
+        transcriptFullPath,
+        transcriptCompactPath,
+      };
+    }
+  }
+  return { transcriptPath: null, transcriptFullPath: null, transcriptCompactPath: null };
+}
+
 export function readPersistedTranscriptTelemetry(home, conversationId, { extraHomes = [] } = {}) {
   if (!isSafeConversationId(conversationId)) return { efforts: null, model: null };
   for (const candidateHome of [home, ...extraHomes]) {
@@ -708,6 +733,7 @@ export async function runAgyPrompt({
   let procClosed = false;
   let procClosePromise = null;
   let flushStdout = null;
+  let minimalHome = null;
   let resolveObservedTelemetry = () => ({ efforts: null, model: null });
   try {
     const workDir = preflightPolicy.noTools
@@ -734,7 +760,7 @@ export async function runAgyPrompt({
     const isolateGeminiConfig = shouldIsolateGeminiConfig({
       policy: preflightPolicy,
     });
-    const minimalHome = isolateGeminiConfig
+    minimalHome = isolateGeminiConfig
       ? createMinimalGeminiHome({
           tempRoot,
           home,
@@ -1105,6 +1131,12 @@ export async function runAgyPrompt({
     }
 
     const observed = resolveObservedTelemetry({ includeTerminalResult: true });
+    const finalConversationId = conversationId || terminalResult?.conversation_id || "";
+    const transcripts = noSessionPersistence
+      ? { transcriptPath: null, transcriptFullPath: null, transcriptCompactPath: null }
+      : resolvePersistedTranscriptPaths(home, finalConversationId, {
+          extraHomes: minimalHome ? [minimalHome.isolatedHome] : [],
+        });
 
     return {
       text,
@@ -1119,8 +1151,36 @@ export async function runAgyPrompt({
       num_turns: terminalResult?.num_turns ?? 1,
       usage: terminalResult?.usage ?? undefined,
       cost_usd: 0,
-      session_id: conversationId || terminalResult?.conversation_id || "",
+      session_id: finalConversationId,
+      conversation_id: finalConversationId,
+      ...(transcripts.transcriptPath ? { transcript_path: transcripts.transcriptPath } : {}),
+      ...(transcripts.transcriptFullPath ? { transcript_full_path: transcripts.transcriptFullPath } : {}),
+      ...(transcripts.transcriptCompactPath
+        ? { transcript_compact_path: transcripts.transcriptCompactPath }
+        : {}),
     };
+  } catch (err) {
+    if (!toolViolation && !noSessionPersistence && (conversationId || collectedText) && !err.partial) {
+      const observed = resolveObservedTelemetry({ includeTerminalResult: false });
+      const transcripts = resolvePersistedTranscriptPaths(home, conversationId, {
+        extraHomes: minimalHome ? [minimalHome.isolatedHome] : [],
+      });
+      err.partial = {
+        session_id: conversationId || "",
+        conversation_id: conversationId || "",
+        ...(transcripts.transcriptPath ? { transcript_path: transcripts.transcriptPath } : {}),
+        ...(transcripts.transcriptFullPath ? { transcript_full_path: transcripts.transcriptFullPath } : {}),
+        ...(transcripts.transcriptCompactPath
+          ? { transcript_compact_path: transcripts.transcriptCompactPath }
+          : {}),
+        model: activeModel,
+        ...(observed.model ? { observed_model: observed.model } : {}),
+        ...(observed.efforts ? { efforts: observed.efforts } : {}),
+        tools: activeTools,
+        text: collectedText,
+      };
+    }
+    throw err;
   } finally {
     if (timer) clearTimeout(timer);
     if (proc && !procClosed) {
@@ -1149,8 +1209,19 @@ export async function runAgyPrompt({
     }
     if (timeoutError && !toolViolation && (conversationId || collectedText)) {
       const observed = resolveObservedTelemetry({ includeTerminalResult: false });
+      const transcripts = noSessionPersistence
+        ? { transcriptPath: null, transcriptFullPath: null, transcriptCompactPath: null }
+        : resolvePersistedTranscriptPaths(home, conversationId, {
+            extraHomes: minimalHome ? [minimalHome.isolatedHome] : [],
+          });
       timeoutError.partial = {
         session_id: conversationId || "",
+        conversation_id: conversationId || "",
+        ...(transcripts.transcriptPath ? { transcript_path: transcripts.transcriptPath } : {}),
+        ...(transcripts.transcriptFullPath ? { transcript_full_path: transcripts.transcriptFullPath } : {}),
+        ...(transcripts.transcriptCompactPath
+          ? { transcript_compact_path: transcripts.transcriptCompactPath }
+          : {}),
         model: activeModel,
         ...(observed.model ? { observed_model: observed.model } : {}),
         ...(observed.efforts ? { efforts: observed.efforts } : {}),
@@ -1330,6 +1401,10 @@ if (import.meta.main) {
         type: "system",
         subtype: "init",
         session_id: res.session_id,
+        conversation_id: res.conversation_id,
+        ...(res.transcript_path ? { transcript_path: res.transcript_path } : {}),
+        ...(res.transcript_full_path ? { transcript_full_path: res.transcript_full_path } : {}),
+        ...(res.transcript_compact_path ? { transcript_compact_path: res.transcript_compact_path } : {}),
         model: res.model,
         tools: res.tools,
         mcp_servers: [],
@@ -1354,6 +1429,10 @@ if (import.meta.main) {
         ...(res.efforts ? { efforts: res.efforts } : {}),
         total_cost_usd: 0,
         session_id: res.session_id,
+        conversation_id: res.conversation_id,
+        ...(res.transcript_path ? { transcript_path: res.transcript_path } : {}),
+        ...(res.transcript_full_path ? { transcript_full_path: res.transcript_full_path } : {}),
+        ...(res.transcript_compact_path ? { transcript_compact_path: res.transcript_compact_path } : {}),
       };
       process.stdout.write(`${JSON.stringify(init)}\n${JSON.stringify(assistant)}\n${JSON.stringify(final)}\n`);
     } else {
@@ -1366,6 +1445,10 @@ if (import.meta.main) {
         type: "system",
         subtype: "init",
         session_id: err.partial.session_id,
+        conversation_id: err.partial.conversation_id || err.partial.session_id,
+        ...(err.partial.transcript_path ? { transcript_path: err.partial.transcript_path } : {}),
+        ...(err.partial.transcript_full_path ? { transcript_full_path: err.partial.transcript_full_path } : {}),
+        ...(err.partial.transcript_compact_path ? { transcript_compact_path: err.partial.transcript_compact_path } : {}),
         model: err.partial.model,
         tools: err.partial.tools,
         mcp_servers: [],
@@ -1386,7 +1469,11 @@ if (import.meta.main) {
       }
       process.stdout.write(`${lines.join("\n")}\n`);
     }
-    process.stderr.write(`agy-run error: ${err.message}\n`);
+    const convSuffix =
+      err.partial?.session_id && isSafeConversationId(err.partial.session_id)
+        ? ` (conversation_id=${err.partial.session_id})`
+        : "";
+    process.stderr.write(`agy-run error: ${err.message}${convSuffix}\n`);
     process.exit(isTimeout ? AGY_TIMEOUT_EXIT_CODE : 1);
   }
 }
