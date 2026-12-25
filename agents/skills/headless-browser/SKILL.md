@@ -31,7 +31,7 @@ written as given. Without a screenshot step, one viewport shot is taken at the
 end.
 
 The report has `url`, `title`, `status`, `screenshots`, `evals`, `pageErrors`,
-`consoleErrors`, `consoleWarnings`, `failedRequests` and `error`. Check the
+`consoleErrors`, `consoleWarnings`, `failedRequests`, `error` and `failedStep`. Check the
 error fields even when the screenshot looks right. The exit code is 1 when a
 navigation or step failed, or with `--strict` when the page threw or logged an
 error. It is 3 when Playwright or its Chromium binary is not installed.

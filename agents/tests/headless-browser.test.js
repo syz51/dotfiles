@@ -5,7 +5,9 @@ import { join, resolve } from "node:path";
 import {
   ensurePlaywrightSynced,
   findSelectorDelimiter,
+  firstErrorLine,
   formatMissingBrowserError,
+  formatStepError,
   isMissingBrowserError,
   launchBrowser,
   MissingBrowserError,
@@ -599,6 +601,7 @@ EOF
       expect(report.title).toBe("Synthetic");
       expect(report.status).toBe(200);
       expect(report.error).toBeNull();
+      expect(report.failedStep).toBeNull();
       expect(readFileSync(setupLog, "utf8").trim().split("\n")).toEqual(["ran"]);
 
       // 5. Version drift triggers setup.sh once before import, even when browser marker exists.
@@ -612,6 +615,146 @@ EOF
       expect(JSON.parse(drifted.stdout.toString()).title).toBe("Synthetic");
       expect(readFileSync(setupLog, "utf8").trim().split("\n")).toEqual(["ran"]);
       expect(JSON.parse(readFileSync(join(pwDir, "package.json"), "utf8")).version).toBe("1.66.1");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("formatStepError includes 1-based step index, kind, selector, and sanitized first error line", () => {
+    expect(
+      formatStepError(
+        { index: 4, total: 9, kind: "click", arg: "button.save" },
+        new Error("click: Timeout 15000ms exceeded.\nCall log:\n  - waiting for locator('button.save')"),
+      ),
+    ).toBe("step 4/9 --click 'button.save': click: Timeout 15000ms exceeded.");
+
+    expect(
+      formatStepError(
+        { index: 2, total: 2, kind: "shot", arg: null },
+        new Error("\npage.screenshot: Target page closed\nmore detail"),
+      ),
+    ).toBe("step 2/2 --shot: page.screenshot: Target page closed");
+
+    expect(
+      formatStepError(
+        { index: 1, total: 3, kind: "eval", arg: "(() => {\n  return x;\n})()" },
+        new Error("Run npx playwright install\nsecond line"),
+      ),
+    ).toBe("step 1/3 --eval '(() => {   return x; })()': Run bunx playwright install");
+
+    expect(firstErrorLine("  \nfirst real line\nsecond line")).toBe("first real line");
+  });
+
+  test("CLI step failures report index, kind, selector, and failedStep JSON against an offline data: page", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "hb-step-err-")));
+    try {
+      const scriptsDir = join(root, "scripts");
+      const pwDir = join(root, "node_modules", "playwright");
+      const callsLog = join(root, "calls.log");
+      const fakeBrowse = join(scriptsDir, "browse.ts");
+
+      mkdirSync(scriptsDir, { recursive: true });
+      copyFileSync(SCRIPT, fakeBrowse);
+      writeFileSync(join(root, "package.json"), JSON.stringify({ name: "hb", type: "module", dependencies: { playwright: "1.66.1" } }));
+      mkdirSync(pwDir, { recursive: true });
+      writeFileSync(join(pwDir, "package.json"), JSON.stringify({ name: "playwright", version: "1.66.1", type: "module", main: "index.js" }));
+      writeFileSync(
+        join(pwDir, "index.js"),
+        `import { appendFileSync, writeFileSync } from "node:fs";
+const LOG = ${JSON.stringify(callsLog)};
+export const chromium = {
+  async launch() {
+    return {
+      async newPage() {
+        let currentUrl = "";
+        return {
+          setDefaultTimeout() {},
+          on() {},
+          async goto(u) {
+            currentUrl = u;
+            appendFileSync(LOG, "goto:" + u + "\\n");
+            if (u.includes("fail-goto")) throw new Error("page.goto: net::ERR_FAILED\\nCall log:\\n  - navigating");
+            return { status: () => 200 };
+          },
+          async click(sel) {
+            appendFileSync(LOG, "click:" + sel + "\\n");
+            if (sel === "#missing-btn") {
+              throw new Error("page.click: Timeout 500ms exceeded.\\nCall log:\\n  - waiting for locator('#missing-btn')");
+            }
+          },
+          async screenshot({ path }) {
+            appendFileSync(LOG, "shot:" + path + "\\n");
+            if (path.includes("fail-shot")) throw new Error("page.screenshot: disk full\\nstack");
+            writeFileSync(path, "png");
+          },
+          url() { return currentUrl; },
+          async title() { return "Offline Page"; },
+        };
+      },
+      async close() {},
+    };
+  },
+};
+`,
+      );
+
+      const dataUrl = "data:text/html,<button id=one>1</button><button id=two>2</button>";
+
+      // 1. Third step fails clicking a missing selector: exits 1, names step 3, click, selector, and sets failedStep.
+      const failed = Bun.spawnSync(
+        [
+          "bun",
+          fakeBrowse,
+          dataUrl,
+          "--dir",
+          join(root, "shots"),
+          "--click",
+          "#one",
+          "--click",
+          "#two",
+          "--click",
+          "#missing-btn",
+          "--click",
+          "#never-reached",
+          "--shot",
+        ],
+        { stdout: "pipe", stderr: "pipe", env: { ...process.env, HEADLESS_BROWSER_NO_AUTO_SETUP: "1" } },
+      );
+      expect(failed.exitCode).toBe(1);
+      const failedReport = JSON.parse(failed.stdout.toString());
+      expect(failedReport.error).toBe("step 3/5 --click '#missing-btn': page.click: Timeout 500ms exceeded.");
+      expect(failedReport.failedStep).toEqual({ index: 3, total: 5, kind: "click", arg: "#missing-btn" });
+      expect(readFileSync(callsLog, "utf8")).not.toContain("#never-reached");
+
+      // 2. Run with no failed step exits 0 and reports no failed step.
+      const ok = Bun.spawnSync(
+        ["bun", fakeBrowse, dataUrl, "--dir", join(root, "shots"), "--click", "#one", "--click", "#two", "--shot"],
+        { stdout: "pipe", stderr: "pipe", env: { ...process.env, HEADLESS_BROWSER_NO_AUTO_SETUP: "1" } },
+      );
+      expect(ok.exitCode).toBe(0);
+      const okReport = JSON.parse(ok.stdout.toString());
+      expect(okReport.error).toBeNull();
+      expect(okReport.failedStep).toBeNull();
+
+      // 3. Step with no argument (--shot) fails: arg is null and message omits quotes.
+      const shotFail = Bun.spawnSync(
+        ["bun", fakeBrowse, dataUrl, "--dir", join(root, "fail-shot"), "--click", "#one", "--shot"],
+        { stdout: "pipe", stderr: "pipe", env: { ...process.env, HEADLESS_BROWSER_NO_AUTO_SETUP: "1" } },
+      );
+      expect(shotFail.exitCode).toBe(1);
+      const shotFailReport = JSON.parse(shotFail.stdout.toString());
+      expect(shotFailReport.error).toBe("step 2/2 --shot: page.screenshot: disk full");
+      expect(shotFailReport.failedStep).toEqual({ index: 2, total: 2, kind: "shot", arg: null });
+
+      // 4. Initial navigation failure before steps leaves failedStep null.
+      const gotoFail = Bun.spawnSync(
+        ["bun", fakeBrowse, "data:text/html,fail-goto", "--dir", join(root, "shots"), "--click", "#one"],
+        { stdout: "pipe", stderr: "pipe", env: { ...process.env, HEADLESS_BROWSER_NO_AUTO_SETUP: "1" } },
+      );
+      expect(gotoFail.exitCode).toBe(1);
+      const gotoFailReport = JSON.parse(gotoFail.stdout.toString());
+      expect(gotoFailReport.error).toBe("page.goto: net::ERR_FAILED");
+      expect(gotoFailReport.failedStep).toBeNull();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -742,6 +885,7 @@ describe.skipIf(!HAS_PLAYWRIGHT)("browse.ts end-to-end in headless Chromium", ()
     expect(result.exitCode).toBe(0);
     const report = JSON.parse(result.stdout);
     expect(report.error).toBeNull();
+    expect(report.failedStep).toBeNull();
     expect(report.status).toBe(200);
     expect(report.evals).toHaveLength(1);
     expect(report.evals[0].value).toEqual({
@@ -759,7 +903,45 @@ describe.skipIf(!HAS_PLAYWRIGHT)("browse.ts end-to-end in headless Chromium", ()
     const result = await runBrowse([baseUrl, "--dir", scratch, "--fill", "input[name=q]"]);
     expect(result.exitCode).toBe(1);
     const report = JSON.parse(result.stdout);
-    expect(report.error).toBe("--fill takes SEL=TEXT");
+    expect(report.error).toBe("step 1/2 --fill 'input[name=q]': --fill takes SEL=TEXT");
+    expect(report.failedStep).toEqual({ index: 1, total: 2, kind: "fill", arg: "input[name=q]" });
+  }, 30_000);
+
+  test("names step 3, click kind, and missing selector on a local data: page and leaves failedStep null on success", async () => {
+    const dataUrl =
+      "data:text/html," +
+      encodeURIComponent(
+        '<!doctype html><html><head><title>Step Error E2E</title></head><body><button id="first">1</button><button id="second">2</button></body></html>',
+      );
+    const failed = await runBrowse([
+      dataUrl,
+      "--dir",
+      scratch,
+      "--timeout",
+      "500",
+      "--click",
+      "#first",
+      "--click",
+      "#second",
+      "--click",
+      "button.missing-save",
+      "--shot",
+    ]);
+    expect(failed.exitCode).toBe(1);
+    const failedReport = JSON.parse(failed.stdout);
+    expect(failedReport.error).toMatch(/^step 3\/4 --click 'button\.missing-save': .+Timeout 500ms exceeded/);
+    expect(failedReport.failedStep).toEqual({
+      index: 3,
+      total: 4,
+      kind: "click",
+      arg: "button.missing-save",
+    });
+
+    const ok = await runBrowse([dataUrl, "--dir", scratch, "--timeout", "500", "--click", "#first", "--click", "#second", "--shot"]);
+    expect(ok.exitCode).toBe(0);
+    const okReport = JSON.parse(ok.stdout);
+    expect(okReport.error).toBeNull();
+    expect(okReport.failedStep).toBeNull();
   }, 30_000);
 
   test("catches real Playwright missing-browser launch error without leaking npx", async () => {
