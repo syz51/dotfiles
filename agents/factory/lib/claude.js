@@ -194,6 +194,61 @@ function transcriptEfforts(file) {
   return counts;
 }
 
+const EFFORT_SUFFIX = /-(none|low|medium|high|xhigh|max)$/i;
+
+function sanitizeEfforts(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const counts = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof key !== "string" || !key.trim()) continue;
+    const count = Number(value);
+    if (Number.isInteger(count) && count > 0) {
+      const name = key.trim().toLowerCase();
+      counts[name] = (counts[name] ?? 0) + count;
+    }
+  }
+  return Object.keys(counts).length ? counts : null;
+}
+
+// Observed main-thread efforts reported in a stream-json event sequence (e.g. emitted
+// by agy-run from Antigravity's transcript before cleanup). Returns null when no effort
+// was observed so failed, timed-out-before-turn, or unverified runs never fabricate effort.
+function streamEfforts(events) {
+  const final = resultEvent(events);
+  const fromFinal = sanitizeEfforts(final?.efforts);
+  if (fromFinal) return fromFinal;
+
+  for (const event of events) {
+    if (event?.type === "system" && event.subtype === "init") {
+      const fromInit = sanitizeEfforts(event.efforts);
+      if (fromInit) return fromInit;
+    }
+  }
+
+  const byMessage = new Map();
+  let unnamed = 0;
+  for (const event of events) {
+    if (event?.type !== "assistant" || event.parent_tool_use_id) continue;
+    const explicit = typeof event.effort === "string" && event.effort.trim()
+      ? event.effort.trim().toLowerCase()
+      : null;
+    const fromModel = !explicit && typeof event.message?.model === "string"
+      ? EFFORT_SUFFIX.exec(event.message.model.trim())?.[1]?.toLowerCase() ?? null
+      : null;
+    const effort = explicit ?? fromModel;
+    if (!effort) continue;
+    const id = event.message?.id ?? event.uuid ?? `idx:${unnamed++}`;
+    byMessage.set(id, effort);
+  }
+  if (byMessage.size) {
+    const counts = {};
+    for (const effort of byMessage.values()) counts[effort] = (counts[effort] ?? 0) + 1;
+    return counts;
+  }
+
+  return null;
+}
+
 // A task session in cwd with the user's configuration. agent runs the session as that
 // agent; settings is a path or JSON string passed to --settings; tools limits the
 // built-in tools; strictMcp loads no MCP servers (--strict-mcp-config with no
@@ -261,7 +316,7 @@ export async function runTask({
     const final = resultEvent(events);
     return {
       events,
-      ...(readEffort ? { efforts: null } : {}),
+      ...(readEffort ? { efforts: streamEfforts(events) } : {}),
       ok: !timedOut && completed(events),
       timedOut,
       finalText: typeof final?.result === "string" ? final.result : "",

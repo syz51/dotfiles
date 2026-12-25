@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../../cli.js";
@@ -180,6 +180,98 @@ describe("review", () => {
     expect(bad).toMatchObject({ infra: true, findings: null });
     expect(bad.error).toContain("judge:");
   }, 45_000);
+
+  test("under default Antigravity provider, runOne accepts matching observed effort and flags mismatched or missing effort", async () => {
+    const fakeAgy = join(scratch, "fake-agy-review");
+    writeFileSync(
+      fakeAgy,
+      `#!/usr/bin/env bun
+const args = process.argv.slice(2);
+await Bun.stdin.text();
+if (args.includes("--no-tools")) {
+  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "judge-1", model: "gemini-4-neon", tools: [], mcp_servers: [] }));
+  console.log(JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "{}" }] } }));
+  console.log(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    duration_ms: 5,
+    num_turns: 1,
+    result: "{}",
+    structured_output: { findings: [{ summary: "divides by zero", location: "a.js:2", verdict: "matches", reason: "exact" }] },
+    total_cost_usd: 0,
+    session_id: "judge-1",
+  }));
+  process.exit(0);
+}
+const mode = process.env.FAKE_AGY_REVIEW_MODE || "match";
+const efforts = mode === "match" ? { high: 2 } : mode === "mismatch" ? { low: 1 } : undefined;
+const observedModel = mode === "mismatch" ? "gemini-4-neon-low" : mode === "match" ? "gemini-4-neon-high" : "gemini-4-neon";
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "rev-1", model: "gemini-4-neon", tools: ["Read"], mcp_servers: [] }));
+console.log(JSON.stringify({
+  type: "assistant",
+  parent_tool_use_id: null,
+  message: { role: "assistant", model: observedModel, content: [{ type: "tool_use", id: "skill_1", name: "Skill", input: { skill: "code-review", args: "high a...b" } }] },
+}));
+console.log(JSON.stringify({
+  type: "user",
+  parent_tool_use_id: "skill_1",
+  message: { content: [{ type: "text", text: "\`high effort → test recipe\`" }] },
+}));
+console.log(JSON.stringify({
+  type: "user",
+  parent_tool_use_id: null,
+  message: { content: [{ type: "tool_result", tool_use_id: "skill_1", content: "Result:\\n- divides by zero" }] },
+}));
+console.log(JSON.stringify({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  duration_ms: 10,
+  num_turns: 2,
+  result: "done",
+  ...(efforts ? { efforts } : {}),
+  total_cost_usd: 0,
+  session_id: "rev-1",
+}));
+`,
+    );
+    chmodSync(fakeAgy, 0o755);
+    setEnv({
+      CLAUDE_FACTORY_BIN: undefined,
+      CLAUDE_FACTORY_PROVIDER: undefined,
+      CLAUDE_FACTORY_AGY_BIN: fakeAgy,
+      FAKE_AGY_REVIEW_MODE: "match",
+    });
+
+    const agyOptions = { model: "gemini-4-neon", level: "high", trial: 1, batch: "b", judgeModel: "gemini-4-neon", repo };
+    const matched = await runOne(bugCase(), agyOptions);
+    expect(matched).toMatchObject({
+      infra: false,
+      error: null,
+      matched: true,
+      findings: 1,
+      effortObserved: "high",
+      modelObserved: "gemini-4-neon-high",
+      costUSD: 0,
+    });
+
+    setEnv({ FAKE_AGY_REVIEW_MODE: "mismatch" });
+    const mismatched = await runOne(bugCase(), agyOptions);
+    expect(mismatched).toMatchObject({
+      infra: true,
+      effortObserved: "low",
+      error: "requested effort high but the session ran low",
+    });
+
+    setEnv({ FAKE_AGY_REVIEW_MODE: "missing" });
+    const missing = await runOne(bugCase(), agyOptions);
+    expect(missing).toMatchObject({
+      infra: true,
+      effortObserved: null,
+    });
+    expect(missing.error).toContain("recorded no effort");
+  }, REVIEW_TIMEOUT);
 });
 
 describe("report", () => {

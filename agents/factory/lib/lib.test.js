@@ -963,6 +963,166 @@ await new Promise((res) => setTimeout(res, 15_000));
     ]);
     expect(e2e.durationMs).toBeLessThan(10_000);
   }, RUNNER_TIMEOUT);
+
+  test("under useAntigravity(), runTask(..., { readEffort: true }) reports observed efforts without fabricating on missing, failed, or timed-out runs", async () => {
+    const cwd = mkdtempSync(join(scratch, "agy-effort-"));
+    const fakeHome = join(scratch, "agy-effort-home");
+    const brainRoot = join(fakeHome, ".gemini", "antigravity-cli", "brain");
+    mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+    mkdirSync(brainRoot, { recursive: true });
+    mkdirSync(join(fakeHome, ".bun", "bin"), { recursive: true });
+    symlinkSync(process.execPath, join(fakeHome, ".bun", "bin", "bun"));
+
+    const fakeAgyCli = join(scratch, "fake-agy-effort-cli");
+    writeFileSync(
+      fakeAgyCli,
+      `#!/usr/bin/env bun
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const args = process.argv.slice(2);
+if (args[0] === "login" && args[1] === "--status") {
+  process.stdout.write("Signed in\\n");
+  process.exit(0);
+}
+await Bun.stdin.text();
+const convId = process.env.FAKE_CONV_ID || "conv-effort-1";
+const txRecords = process.env.FAKE_TX_RECORDS ? JSON.parse(process.env.FAKE_TX_RECORDS) : null;
+if (txRecords) {
+  const logs = join(process.env.HOME, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs");
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(join(logs, "transcript.jsonl"), txRecords.map((r) => JSON.stringify(r)).join("\\n") + "\\n");
+}
+process.stdout.write(JSON.stringify({ event: "init", conversation_id: convId, init: { model: "gemini-4-neon" } }) + "\\n");
+if (process.env.FAKE_HANG_MS) {
+  if (process.env.FAKE_PARTIAL_TEXT) {
+    process.stdout.write(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_type: "agent_response", text_delta: process.env.FAKE_PARTIAL_TEXT } }) + "\\n");
+  }
+  await new Promise((res) => setTimeout(res, Number(process.env.FAKE_HANG_MS)));
+}
+process.stdout.write(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_type: "agent_response", text_delta: "done" } }) + "\\n");
+process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id: convId, status: "SUCCESS", response: "done", num_turns: 2 } }) + "\\n");
+`,
+    );
+    chmodSync(fakeAgyCli, 0o755);
+    setEnv({ CLAUDE_FACTORY_BIN: undefined, CLAUDE_FACTORY_PROVIDER: undefined, CLAUDE_FACTORY_AGY_BIN: AGY_RUN });
+
+    // 1. Matching observed effort from transcript (and --no-session-persistence cleans up brain/<id>)
+    const matched = await runTask({
+      prompt: "work",
+      cwd,
+      model: "gemini-4-neon",
+      effort: "high",
+      readEffort: true,
+      env: {
+        HOME: fakeHome,
+        AGY_RUN_BIN: fakeAgyCli,
+        FAKE_CONV_ID: "conv-match",
+        FAKE_TX_RECORDS: JSON.stringify([
+          { step_index: 0, type: "USER_INPUT", content: "work" },
+          { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-high" },
+          { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-high" },
+        ]),
+      },
+    });
+    expect(matched).toMatchObject({ ok: true, timedOut: false, efforts: { high: 2 } });
+    expect(existsSync(join(brainRoot, "conv-match"))).toBe(false);
+
+    // 2. Without readEffort, efforts is omitted
+    const plain = await runTask({
+      prompt: "work",
+      cwd,
+      model: "gemini-4-neon",
+      effort: "high",
+      env: {
+        HOME: fakeHome,
+        AGY_RUN_BIN: fakeAgyCli,
+        FAKE_CONV_ID: "conv-plain",
+        FAKE_TX_RECORDS: JSON.stringify([{ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-high" }]),
+      },
+    });
+    expect(plain.efforts).toBeUndefined();
+
+    // 3. Mismatched observed effort is reported verbatim
+    const mismatched = await runTask({
+      prompt: "work",
+      cwd,
+      model: "gemini-4-neon",
+      effort: "high",
+      readEffort: true,
+      env: {
+        HOME: fakeHome,
+        AGY_RUN_BIN: fakeAgyCli,
+        FAKE_CONV_ID: "conv-mismatch",
+        FAKE_TX_RECORDS: JSON.stringify([{ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-low" }]),
+      },
+    });
+    expect(mismatched).toMatchObject({ ok: true, efforts: { low: 1 } });
+
+    // 4. Missing transcript / no effort recorded -> efforts: null (never fabricated)
+    const missing = await runTask({
+      prompt: "work",
+      cwd,
+      model: "gemini-4-neon",
+      effort: "high",
+      readEffort: true,
+      env: { HOME: fakeHome, AGY_RUN_BIN: fakeAgyCli, FAKE_CONV_ID: "conv-missing" },
+    });
+    expect(missing).toMatchObject({ ok: true, efforts: null });
+
+    // 5. Timeout before any assistant turn -> efforts: null; timeout after a turn -> preserves observed efforts
+    const timedOutEarly = await runTask({
+      prompt: "hang",
+      cwd,
+      model: "gemini-4-neon",
+      effort: "high",
+      timeoutMs: 400,
+      readEffort: true,
+      env: { HOME: fakeHome, AGY_RUN_BIN: fakeAgyCli, FAKE_CONV_ID: "conv-to-early", FAKE_HANG_MS: "15000" },
+    });
+    expect(timedOutEarly).toMatchObject({ ok: false, timedOut: true, efforts: null });
+
+    const timedOutAfterTurn = await runTask({
+      prompt: "hang",
+      cwd,
+      model: "gemini-4-neon",
+      effort: "high",
+      timeoutMs: 400,
+      readEffort: true,
+      env: {
+        HOME: fakeHome,
+        AGY_RUN_BIN: fakeAgyCli,
+        FAKE_CONV_ID: "conv-to-after",
+        FAKE_HANG_MS: "15000",
+        FAKE_PARTIAL_TEXT: "working",
+        FAKE_TX_RECORDS: JSON.stringify([{ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-low" }]),
+      },
+    });
+    expect(timedOutAfterTurn).toMatchObject({ ok: false, timedOut: true, efforts: { low: 1 } });
+    expect(existsSync(join(brainRoot, "conv-to-after"))).toBe(false);
+
+    // 6. Failed stream with no assistant turn returns efforts: null; per-assistant fallback skips subagents
+    const fakeStreamAgy = join(scratch, "fake-stream-agy");
+    writeFileSync(
+      fakeStreamAgy,
+      `#!/usr/bin/env bun
+const mode = process.env.FAKE_STREAM_MODE;
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "s1", model: "gemini-4-neon", tools: [], mcp_servers: [] }));
+if (mode === "error-no-turn") {
+  console.log(JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true, result: "boom", total_cost_usd: 0, session_id: "s1" }));
+} else if (mode === "assistant-fallback") {
+  console.log(JSON.stringify({ type: "assistant", parent_tool_use_id: null, message: { id: "m1", role: "assistant", model: "gemini-4-neon-medium", content: [{ type: "text", text: "ok" }] } }));
+  console.log(JSON.stringify({ type: "assistant", parent_tool_use_id: "toolu_sub", message: { id: "s1", role: "assistant", model: "gemini-4-neon-low", content: [] } }));
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok", total_cost_usd: 0, session_id: "s1" }));
+}
+`,
+    );
+    chmodSync(fakeStreamAgy, 0o755);
+    setEnv({ CLAUDE_FACTORY_AGY_BIN: fakeStreamAgy });
+    const failedNoTurn = await runTask({ prompt: "x", cwd, effort: "high", readEffort: true, env: { FAKE_STREAM_MODE: "error-no-turn" } });
+    expect(failedNoTurn).toMatchObject({ ok: false, efforts: null });
+    const fallback = await runTask({ prompt: "x", cwd, effort: "medium", readEffort: true, env: { FAKE_STREAM_MODE: "assistant-fallback" } });
+    expect(fallback).toMatchObject({ ok: true, efforts: { medium: 1 } });
+  }, RUNNER_TIMEOUT);
 });
 
 describe("default binary", () => {
