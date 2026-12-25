@@ -9,6 +9,7 @@ import { Rollout, writeRollouts } from "../lib/testing/codex.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
 import { locate } from "../scoring/review-scope.js";
 import { batchJudgeSchema, batchJudgeSystem, checkBatchFindings, checkFindings, completedTurns, DEFAULT_BATCH_SIZE, DEFAULT_CLI, feedbackText, filedItems, frictionAgent, judgeSchema, judgeSystem, LABEL, liveItems, matchItems, MAX_BATCH_CHARS, parseBatchFindings, planBatches, plist, run, unresolvedItems } from "./cli.js";
+import { expectedFindingReason, expectedRefusalReason } from "./filters.js";
 import { claudeTurns, codexTurns, digest, filedFeedback, resolvedFeedback, signals } from "./turns.js";
 
 const FAKE_CLAUDE = join(import.meta.dir, "..", "lib", "testing", "fake-claude.js");
@@ -1760,4 +1761,287 @@ if (process.env.FAKE_SNAP_FAIL) { console.error("sai offline"); process.exit(1);
     expect(await run(["run", "--batch-size", "1.5"])).toBe(2);
     expect(await run(["run", "--bogus"])).toBe(2);
   });
+});
+
+describe("expected refusal filters", () => {
+  test("expectedRefusalReason allowlists documented parallel_tasks, guard-runtimes, and guard-pr-merge refusals only", () => {
+    // Allowlisted board parallel_tasks capacity refusals (CLI, MCP, Antigravity, Codex).
+    for (const output of [
+      "board: claim_refused: board dotfiles is at its parallel_tasks limit (2/2): dotfiles-1030, dotfiles-1043 hold the slots",
+      "Created At: 2026-12-25T10:00:00Z\nCommand exited with code 1.\n\nCommand output:\nboard: claim_refused: board dotfiles is at its parallel_tasks limit (1/1): dotfiles-1084 holds the slot\r\n",
+      "Encountered error in step execution: error: claim_refused: board dotfiles is at its parallel_tasks limit (2/2): a, b hold the slots",
+      "Script failed: board: claim_refused: board dotfiles is at its parallel_tasks limit (2/2): a, b hold the slots",
+    ]) {
+      expect(expectedRefusalReason(output, { isBoard: true })).toBe("board-parallel-tasks-limit");
+    }
+    // Non-board commands printing a board-like error line stay captured.
+    expect(expectedRefusalReason("board: claim_refused: board dotfiles is at its parallel_tasks limit (2/2)", { isBoard: false })).toBeNull();
+    // Non-allowlisted board refusals and errors stay captured.
+    for (const output of [
+      "board: claim_refused: owned by another agent",
+      "board: claim_refused: you already have x-1 in doing",
+      "board: claim_refused: board dotfiles is at its parallel_tasks limit (0/2): ",
+      "board: internal: panic checking parallel_tasks limit",
+      "error: server answered 502 Bad Gateway",
+    ]) {
+      expect(expectedRefusalReason(output, { isBoard: true })).toBeNull();
+    }
+
+    // Allowlisted guard-runtimes refusals.
+    expect(expectedRefusalReason("tool call denied by pre-tool hook: Blocked by the guard-runtimes hook: `$v1/bin/python -c import foo` runs python directly. Run Python through uv instead: `uv run --no-project python …`")).toBe("guard-runtimes-python");
+    expect(expectedRefusalReason("Blocked by the guard-runtimes hook: `pip install foo` runs pip on the remote host over ssh. Python packaging and test tools run through uv there too: use `uv pip …`")).toBe("guard-runtimes-python");
+    expect(expectedRefusalReason("Blocked by the guard-runtimes hook: `codex exec hi` runs codex. The user has no Codex subscription, so never start the Codex CLI or a gpt-* model.")).toBe("guard-runtimes-codex");
+    expect(expectedRefusalReason("Blocked by the guard-runtimes hook: `agy-run --model claude-sonnet-4` passes --model claude-sonnet-4, which is a disallowed Claude model. Only Opus, Haiku or Fable 5.2 are allowed")).toBe("guard-runtimes-model");
+    expect(expectedRefusalReason("Blocked by the guard-runtimes hook: `npm install` runs npm. Use `bun` or `bunx` instead (`bun install`, `bun run <script>`, `bunx <tool>`)")).toBe("guard-runtimes-js-pm");
+
+    // Allowlisted guard-pr-merge refusals.
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `gh pr merge 12 --squash`: the same command runs another `gh pr merge`, and the first merge can change what the second one merges. Merge each pull request in its own Bash call.")).toBe("guard-pr-merge-multiple");
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `gh pr merge 495 --merge --auto`: the same command also runs `gh pr edit 495 --body-file -`, which may push a new head or change which pull request gh merges.")).toBe("guard-pr-merge-pre-merge-mover");
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `gh pr merge $PR_URL --merge --auto`: the same command also runs `gh pr create --fill`, which may push a new head or change which pull request gh merges.")).toBe("guard-pr-merge-pre-merge-mover");
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `gh pr merge 12 --merge`: the same command also runs `\"$T3_ACP_MCP_NODE\" acp-mcp-call unwatch_pull_request`, which may push a new head or change which pull request gh merges.")).toBe("guard-pr-merge-pre-merge-mover");
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `gh pr merge 12`: the same command also runs `git push` while the merge is inside a loop, function or group whose run order the guard cannot verify, so it may push a new head or change which pull request gh merges.")).toBe("guard-pr-merge-pre-merge-mover");
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `gh pr merge 12`: the same command also runs `gh pr ready 12`. The guard checks PR state before the command runs (refusing drafts), and `gh pr ready` can fire `ready_for_review` checks not caught by `--match-head-commit`.")).toBe("guard-pr-merge-pre-merge-mover");
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `$GH pr merge 12`: the shell fills in the command name `$GH`, so the guard cannot see whether it merges a pull request. Run `gh` by name.")).toBe("guard-pr-merge-shell-expansion");
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `gh pr merge $PR_URL`: the shell fills in `$PR_URL`, so the guard cannot see which pull request it merges or how.")).toBe("guard-pr-merge-shell-expansion");
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `xargs -I{} sh -c 'lsof -p {}'`: xargs runs the words it reads as a command or script the guard cannot see, so it may merge a pull request.")).toBe("guard-pr-merge-opaque-xargs");
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `gh pr merge 12 --admin`: --admin bypasses the repository's merge requirements. Never use it: merge only once the checks pass.")).toBe("guard-pr-merge-policy");
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `gh pr merge 12`: pull request #12 is a draft. Mark it ready with `gh pr ready` only when the work is done and its checks pass.")).toBe("guard-pr-merge-policy");
+    expect(expectedRefusalReason("Blocked by the guard-pr-merge hook: `gh pr merge 12`: the checks passed on pull request #12's head commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa. Pin the merge to that commit, so GitHub refuses it if the head moves: `gh pr merge ...`.")).toBe("guard-pr-merge-policy");
+
+    // Non-allowlisted refusals, genuine hook bugs, and hook crashes MUST return null (stay captured).
+    for (const output of [
+      "Blocked by the guard-pr-merge hook: the guard failed (SyntaxError: Unexpected end of JSON input), so it cannot check this command.",
+      "Blocked by the guard-pr-merge hook: `gh pr merge 12`: gh exited 1: HTTP 502. The guard refuses a merge it cannot check; try again, and if gh keeps failing, report it.",
+      "Blocked by the guard-pr-merge hook: `gh pr merge 12 --new-flag`: the guard does not know the option `--new-flag`, so it cannot tell what this merge does.",
+      "Blocked by the guard-pr-merge hook: `gh pr merge 12`: pull request #12's head commit has no check yet from CI, which run on every pull request, so CI may not have started.",
+      "Blocked by the guard-pr-merge hook: `gh pr merge 12`: checks failed on pull request #12's head commit: build (FAILURE).",
+      "Blocked by the guard-pr-merge hook: `gh pr merge 12`: cannot merge pull request #12: github.com/syz51/dotfiles has an active `main-merge` sentinel lease #9.",
+      "Blocked by the guard-pr-merge hook: `gh pr merge 12`: the guard cannot tell which directory, and so which repository, it runs in.",
+      "Blocked by the guard-pr-merge hook: `gh pr merge 12`: the same command also runs `git status`, which may push a new head or change which pull request gh merges.",
+      "Blocked by the guard-pr-merge hook: `gh pr merge 12 --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`: the same command also runs `gh pr edit 12 --body-file -`, which may push a new head or change which pull request gh merges.",
+      "Blocked by the guard-runtimes hook: `node server.js` runs node. Run JavaScript with `bun <file>` or `bunx <tool>` instead.",
+      "Blocked by the guard-runtimes hook: `vp check` runs the project's package manager through `vp check`, which is pnpm when no lockfile names one.",
+      "tool call denied by pre-tool hook: Blocked by the guard-runtimes hook",
+      "TypeError: Cannot read properties of undefined (reading 'startsWith') in guard-runtimes.js",
+      "Blocked by the guard-asks hook: ask must name Reason: <name>",
+      "Blocked by the guard-main-checkout hook: refused git switch in shared main checkout",
+    ]) {
+      expect(expectedRefusalReason(output)).toBeNull();
+    }
+  });
+
+  test("expectedFindingReason filters real declined refusal findings while keeping hook crashes and false positives", () => {
+    // Exact shapes observed in board-feedback-1687, 1744, 1716, 1764, 1721, 1739.
+    expect(expectedFindingReason({
+      about: "hooks",
+      title: "guard-runtimes blocks invoking a freshly created venv's bin/python",
+      detail: "While verifying requirements installed into a temporary uv venv, guard-runtimes blocked `$v1/bin/python -c ...` and suggested `uv run --no-project python ...`, which does not target the custom venv.",
+      error: "tool call denied by pre-tool hook: Blocked by the guard-runtimes hook: `$v1/bin/python -c import cryptography, ansible;",
+    })).toBe("guard-runtimes-python");
+    expect(expectedFindingReason({
+      about: "board",
+      title: "board claim refused by parallel_tasks limit (2/2)",
+      detail: "board claim failed because the board was at its parallel_tasks limit (2/2).",
+      error: "board: claim_refused: board dotfiles is at its parallel_tasks limit (2/2): dotfiles-1030, dotfiles-1043 hold the slots",
+    })).toBe("board-parallel-tasks-limit");
+    expect(expectedFindingReason({
+      about: "hooks",
+      title: "guard-pr-merge blocks acp-mcp-call unwatch_pull_request before merge",
+      detail: "guard-pr-merge blocked chaining acp-mcp-call unwatch_pull_request before gh pr merge.",
+      error: "the same command also runs ... acp-mcp-call unwatch_pull_request ..., which may push a new head or change which pull request gh merges.",
+    })).toBe("guard-pr-merge-pre-merge-mover");
+    expect(expectedFindingReason({
+      about: "hooks",
+      title: "guard-pr-merge blocks || fallback gh pr merge on the same PR",
+      detail: "Chaining `gh pr merge --auto ... || gh pr merge ...` as a fallback on the same PR was blocked.",
+      error: "the same command runs another `gh pr merge`, and the first merge can change what the second one merges. Merge each pull request in its own Bash call.",
+    })).toBe("guard-pr-merge-multiple");
+    expect(expectedFindingReason({
+      about: "hooks",
+      title: "guard-pr-merge blocks gh pr edit chained before gh pr merge",
+      detail: "The guard-pr-merge hook blocked chaining `gh pr edit --body-file -` before `gh pr merge --merge --auto`.",
+      error: "Blocked by the guard-pr-merge hook: `gh pr merge 495 --merge --auto`: the same command also runs `gh pr edit 495 --body-file -`",
+    })).toBe("guard-pr-merge-pre-merge-mover");
+    expect(expectedFindingReason({
+      about: "hooks",
+      title: "guard-pr-merge blocks gh pr create chained with gh pr merge --auto",
+      detail: "The guard-pr-merge PreToolUse hook blocked chaining `gh pr create` with `gh pr merge $PR_URL --merge --auto`.",
+      error: "Blocked by the guard-pr-merge hook: `gh pr merge $PR_URL --merge --auto`: the same command also runs `gh pr create ...`",
+    })).toBe("guard-pr-merge-pre-merge-mover");
+    // Prose-only fallback when error line was omitted.
+    expect(expectedFindingReason({
+      about: "board",
+      title: "board task_claim refused by parallel_tasks limit (1/1)",
+      detail: "Could not claim because parallel_tasks limit was reached.",
+      error: "",
+    })).toBe("board-parallel-tasks-limit");
+
+    // Genuine hook crashes, false positives, and non-allowlisted refusals MUST NOT be filtered.
+    for (const finding of [
+      {
+        about: "hooks",
+        title: "guard-pr-merge crashed with SyntaxError while checking PR",
+        detail: "The hook failed to parse JSON output and blocked the merge.",
+        error: "Blocked by the guard-pr-merge hook: the guard failed (SyntaxError: Unexpected end of JSON input), so it cannot check this command.",
+      },
+      {
+        about: "hooks",
+        title: "guard-runtimes hook timed out during shell command check",
+        detail: "PreToolUse hook timed out after 5s.",
+        error: "hook timed out while running guard-runtimes.js",
+      },
+      {
+        about: "hooks",
+        title: "guard-runtimes blocks heredoc writing LaunchAgent plist with python3.12",
+        detail: "Writing a LaunchAgent .plist file via cat <<'EOF' was denied by guard-runtimes.",
+        error: "tool call denied by pre-tool hook: Blocked by the guard-runtimes hook",
+      },
+      {
+        about: "hooks",
+        title: "guard-runtimes blocks node in allowlisted node-repos.json checkout",
+        detail: "Running node inside T3 Code checkout was blocked by guard-runtimes.",
+        error: "Blocked by the guard-runtimes hook: `node scripts/dev.js` runs node. Run JavaScript with `bun <file>` or `bunx <tool>` instead.",
+      },
+      {
+        about: "hooks",
+        title: "guard-pr-merge blocks merge claiming missing CircleCI check",
+        detail: "CircleCI workflow is gated off by parameter, yet guard-pr-merge refused.",
+        error: "Blocked by the guard-pr-merge hook: `gh pr merge 12`: pull request #12's head commit has no check yet from CircleCI",
+      },
+      {
+        about: "hooks",
+        title: "guard-pr-merge blocks gh pr edit before pinned --match-head-commit merge",
+        detail: "Metadata-only gh pr edit --body-file - was blocked even with --match-head-commit.",
+        error: "Blocked by the guard-pr-merge hook: `gh pr merge 12 --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`: the same command also runs `gh pr edit 12 --body-file -`",
+      },
+      {
+        about: "board",
+        title: "board claim refused by parallel_tasks limit (0/2) with no doing tasks",
+        detail: "Board reported 0/2 slots in use yet refused claim.",
+        error: "board: claim_refused: board dotfiles is at its parallel_tasks limit (0/2): ",
+      },
+      {
+        about: "board",
+        title: "Claims are refused for a task the agent owns",
+        detail: "The agent retried the claim twice.",
+        error: "claim refused: owned by another agent",
+      },
+    ]) {
+      expect(expectedFindingReason(finding)).toBeNull();
+    }
+  });
+
+  test("signals and digest ignore expected working-as-intended refusals while preserving crashes and non-allowlisted blocks", () => {
+    const expectedCalls = [
+      { name: "run_command", input: { CommandLine: "board claim dotfiles-100" }, ok: false, output: "Command exited with code 1.\n\nCommand output:\nboard: claim_refused: board dotfiles is at its parallel_tasks limit (2/2): dotfiles-1030, dotfiles-1043 hold the slots\r\n" },
+      { name: "run_command", input: { CommandLine: "board claim dotfiles-100" }, ok: false, output: "Command exited with code 1.\n\nCommand output:\nboard: claim_refused: board dotfiles is at its parallel_tasks limit (2/2): dotfiles-1030, dotfiles-1043 hold the slots\r\n" },
+      { name: "run_command", input: { CommandLine: "$v1/bin/python -c 'import foo'" }, ok: false, output: "Encountered error in step execution: tool call denied by pre-tool hook: Blocked by the guard-runtimes hook: `$v1/bin/python -c import foo` runs python directly. Run Python through uv instead: `uv run --no-project python …`" },
+      { name: "run_command", input: { CommandLine: "gh pr merge 1 --auto || gh pr merge 1" }, ok: false, output: "Encountered error in step execution: tool call denied by pre-tool hook: Blocked by the guard-pr-merge hook: `gh pr merge 1`: the same command runs another `gh pr merge`, and the first merge can change what the second one merges. Merge each pull request in its own Bash call." },
+    ];
+    const expectedHook = { event: "PreToolUse", blocking: true, message: "Blocked by the guard-pr-merge hook: `gh pr merge 495 --auto`: the same command also runs `gh pr edit 495 --body-file -`, which may push a new head or change which pull request gh merges." };
+    expect(signals({ prompt: "Work", texts: [], calls: expectedCalls, hooks: [expectedHook] })).toEqual({
+      toolErrors: 0, boardErrors: 0, serverErrors: 0, hookBlocks: 0, retries: 0, phrases: 0, score: 0,
+    });
+    // Pairing an expected refusal with a single unrelated phrase does not inflate score via boardErrors/hookBlocks.
+    expect(signals({ prompt: "Work", texts: ["I had to split the command."], calls: expectedCalls, hooks: [] }).score).toBe(1);
+
+    // Real hook crash and non-allowlisted refusal still score normally.
+    const crashCall = { name: "run_command", input: { CommandLine: "gh pr merge 1" }, ok: false, output: "Blocked by the guard-pr-merge hook: the guard failed (SyntaxError: bad json), so it cannot check this command." };
+    const nonAllowlistedCall = { name: "run_command", input: { CommandLine: "gh pr merge 1" }, ok: false, output: "Blocked by the guard-pr-merge hook: `gh pr merge 1`: pull request #1's head commit has no check yet from CI, which run on every pull request." };
+    expect(signals({ prompt: "Merge", texts: [], calls: [crashCall, nonAllowlistedCall], hooks: [] })).toMatchObject({
+      toolErrors: 2, hookBlocks: 2, retries: 1, score: 2 * 2 + 2 + 2 * 1,
+    });
+
+    // In a clipped digest, real failures stay prioritized while expected refusals do not mark key events.
+    const filler = Array.from({ length: 120 }, (_, i) => ({ name: "Read", input: { file_path: `/repo/f-${i}.js` }, ok: true, output: "" }));
+    const calls = [...filler.slice(0, 10), expectedCalls[2], ...filler.slice(10, 110), crashCall, ...filler.slice(110)];
+    const clipped = digest({ prompt: "Work", texts: [], calls, hooks: [], events: calls.map((call) => ({ call })) }, { maxChars: 1500 });
+    expect(clipped).toContain("the guard failed (SyntaxError: bad json)");
+    expect(clipped).not.toContain("$v1/bin/python");
+  });
+
+  test("friction run skips judging turns with only expected refusals and skips filing filtered findings while capturing genuine errors", async () => {
+    const brain = join(scratch, "agy-filter");
+    // Session 1: ONLY expected working-as-intended refusals (parallel_tasks + guard-runtimes venv python + guard-pr-merge || fallback).
+    writeAntigravity(brain, "only-expected", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:00:00Z", content: "<user_request>Claim and verify</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-01T10:00:01Z",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: JSON.stringify("board claim dotfiles-100") } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("$v1/bin/python -c 'import foo'") } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("gh pr merge 1 --auto || gh pr merge 1") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-01T10:00:02Z", status: "DONE", content: "Command exited with code 1.\n\nCommand output:\nboard: claim_refused: board dotfiles is at its parallel_tasks limit (2/2): dotfiles-1030, dotfiles-1043 hold the slots\r\n" },
+      { type: "GENERIC", created_at: "2026-11-01T10:00:03Z", status: "ERROR", error: "tool call denied by pre-tool hook: Blocked by the guard-runtimes hook: `$v1/bin/python -c import foo` runs python directly. Run Python through uv instead: `uv run --no-project python …`" },
+      { type: "GENERIC", created_at: "2026-11-01T10:00:04Z", status: "ERROR", error: "tool call denied by pre-tool hook: Blocked by the guard-pr-merge hook: `gh pr merge 1`: the same command runs another `gh pr merge`, and the first merge can change what the second one merges. Merge each pull request in its own Bash call." },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:00:05Z", content: "I had to split the command and use uv run." },
+    ]);
+    // Session 2: Genuine hook crash — MUST be judged and filed.
+    writeAntigravity(brain, "real-crash", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:05:00Z", content: "<user_request>Merge PR 42</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-01T10:05:01Z",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: JSON.stringify("gh pr merge 42 --squash") } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("gh pr merge 42 --squash") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-01T10:05:02Z", status: "ERROR", error: "Blocked by the guard-pr-merge hook: the guard failed (SyntaxError: Unexpected end of JSON input), so it cannot check this command." },
+      { type: "GENERIC", created_at: "2026-11-01T10:05:03Z", status: "ERROR", error: "Blocked by the guard-pr-merge hook: the guard failed (SyntaxError: Unexpected end of JSON input), so it cannot check this command." },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:05:05Z", content: "Hook crashed twice." },
+    ]);
+
+    // Judge returns 3 findings on the judged crash turn: 2 expected refusals (one matching a
+    // declined live item, one unmatched) and 1 genuine hook crash. Only the genuine crash must file.
+    setEnv({
+      FAKE_BOARD_TASKS: JSON.stringify({
+        "board-feedback-1687": {
+          id: "board-feedback-1687", board: "board-feedback", title: "guard-runtimes blocks venv bin/python", status: "done",
+          created_at: "2026-10-31T08:00:00Z",
+          feedback: { about: "hooks", source: "capture", signature: "hooks:venv-python", last_reported_at: "2026-10-31T08:00:00Z", reports: 14, resolution: { kind: "declined", at: "2026-10-31T08:00:00Z", by: "triage" } },
+        },
+      }),
+      FAKE_CLAUDE_OUTPUT: JSON.stringify({
+        findings: [
+          { about: "hooks", activity: "build", title: "guard-runtimes blocks invoking a freshly created venv's bin/python", detail: "Blocked $v1/bin/python", error: "Blocked by the guard-runtimes hook: `$v1/bin/python -c import foo;", match: "board-feedback-1687" },
+          { about: "board", activity: "build", title: "board claim refused by parallel_tasks limit (2/2)", detail: "Board was at parallel_tasks limit", error: "board: claim_refused: board dotfiles is at its parallel_tasks limit (2/2): a, b hold the slots", match: "" },
+          { about: "hooks", activity: "operate", title: "guard-pr-merge hook crashed with SyntaxError", detail: "Merge blocked twice by SyntaxError crash.", error: "Blocked by the guard-pr-merge hook: the guard failed (SyntaxError: Unexpected end of JSON input), so it cannot check this command.", match: "" },
+        ],
+      }),
+    });
+
+    const roots = { claudeRoot: join(scratch, "no-c"), codexRoot: join(scratch, "no-x"), antigravityRoots: [brain] };
+    expect(await run(["run"], context(roots))).toBe(0);
+
+    // Only session 2 (real-crash) was sent to the judge; session 1 (only-expected) never woke the judge.
+    const judgedCalls = log("claude.jsonl");
+    expect(judgedCalls).toHaveLength(1);
+    expect(judgedCalls[0].stdin).toContain("Merge PR 42");
+    expect(judgedCalls[0].stdin).not.toContain("Claim and verify");
+    expect(judgedCalls[0].system).toContain("parallel_tasks");
+
+    // Only the genuine hook crash was filed; the 2 expected refusals were filtered without calling board show/feedback.
+    const filed = feedbackCalls();
+    expect(filed).toHaveLength(1);
+    expect(filed[0].at(-1)).toContain("guard-pr-merge hook crashed with SyntaxError");
+    expect(log("board.jsonl").filter((args) => args[0] === "show")).toHaveLength(0);
+
+    const skippedRecords = records().filter((r) => r.kind === "skipped");
+    expect(skippedRecords.map((r) => [r.filing, r.filter])).toEqual([
+      ["capture:real-crash:1:1", "guard-runtimes-python"],
+      ["capture:real-crash:1:2", "board-parallel-tasks-limit"],
+    ]);
+    expect(readJson(join(scratch, "state", "friction-state.json")).lastRun).toMatchObject({ judged: 1, filed: 1, skipped: 2, filtered: 2, errors: 0 });
+    const out = console.log.mock.calls.flat().join("\n");
+    expect(out).toContain("filtered 2 expected refusals");
+    expect(out).toContain("filtered capture:real-crash:1:1: expected refusal (guard-runtimes-python)");
+
+    // Second run does not retry the filtered findings.
+    expect(await run(["run"], context(roots, NOW + 60_000))).toBe(0);
+    expect([log("claude.jsonl").length, feedbackCalls().length]).toEqual([1, 1]);
+  }, FRICTION_TIMEOUT);
 });

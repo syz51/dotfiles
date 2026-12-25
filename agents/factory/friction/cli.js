@@ -21,6 +21,7 @@ import { SNAPSHOT_INTERVAL_MS, storagectlBin } from "../lib/snapshots.js";
 import { acquireLock, appendJsonl, readJson, readJsonl, stateDir, statePath, writeJsonAtomic } from "../lib/state.js";
 import { isAutomation, projectsRoot, sessionFiles } from "../lib/transcripts.js";
 import { loadSetups } from "../setups/cli.js";
+import { expectedFindingReason } from "./filters.js";
 import { claudeTurns, codexTurns, digest, filedFeedback, resolvedFeedback, signals } from "./turns.js";
 
 export const LABEL = "com.syz51.factory.friction";
@@ -297,7 +298,7 @@ ${items.length ? itemLines(items) : "None."}${closedSection}
 
 Friction is a setup making the work harder: a tool, hook or board call that failed or refused where it should have worked; a guard that blocked legitimate work; instructions that were missing, unclear or contradictory for the case; output that was noisy or irrelevant; a workaround the agent needed for a gap in a setup; repeated retries the setup caused.
 
-Not friction: bugs or failing tests in the code the agent is changing; the agent's own mistakes that no setup invited (a typo, a wrong flag it then fixed); a guard or refusal that correctly stopped something the agent should not do; network or service outages outside the setups.
+Not friction: bugs or failing tests in the code the agent is changing; the agent's own mistakes that no setup invited (a typo, a wrong flag it then fixed); a guard or refusal that correctly stopped something the agent should not do — including expected board \`parallel_tasks\` capacity refusals (\`claim_refused\` at limit), documented \`guard-runtimes\` refusals (direct \`python\`/venv \`bin/python\`, \`pip\`, \`pytest\`, \`codex\`, disallowed Claude models, or banned JS package managers), and documented \`guard-pr-merge\` refusals (multiple \`gh pr merge\` / \`||\` fallbacks, chained pre-merge movers such as \`gh pr edit\`/\`gh pr create\`/\`gh pr ready\` or shell-expanded command names/arguments, opaque \`xargs\`, \`--admin\`, API merges, \`stack=true\`, drafts, or missing/short/stale head-commit pins) — though genuine hook crashes, errors, or false positives still count; network or service outages outside the setups.
 
 # Answer
 
@@ -523,6 +524,21 @@ function findLiveRecurrence(live, state) {
 async function file(record, finding, n, filed, live = new Map(), { agent = frictionAgent(), register = false } = {}) {
   const filing = filingOf(record.sessionId, record.turn, n);
   if (filed.has(filing)) return null;
+  const filter = expectedFindingReason(finding);
+  if (filter) {
+    const entry = {
+      kind: "skipped",
+      key: record.key,
+      filing,
+      about: finding.about,
+      ...(finding.match ? { match: finding.match } : {}),
+      filter,
+      at: new Date().toISOString(),
+    };
+    appendJsonl(recordsFile(), entry);
+    filed.add(filing);
+    return entry;
+  }
   let about = finding.about;
   let match = finding.match;
   let sentSignature;
@@ -664,6 +680,7 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
     let judgedCount = 0;
     const filed = [];
     const skippedFixed = [];
+    const skippedFiltered = [];
     // The items the judge may match (id to setup), listed only when a turn is to be judged
     // (or when a pending matched filing will be retried). When the board cannot list its
     // live items, capture's own still count; the findings are judged and filed (or retried)
@@ -688,8 +705,10 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
     const fileOne = async (record, finding, n) => {
       try {
         const entry = await file(record, finding, n, known.filed, live, { agent, register: caps.register });
-        if (entry?.kind === "skipped") skippedFixed.push(entry);
-        else if (entry) {
+        if (entry?.kind === "skipped") {
+          if (entry.filter) skippedFiltered.push(entry);
+          else skippedFixed.push(entry);
+        } else if (entry) {
           filed.push(entry);
           if (!liveMatchable.has(entry.task)) {
             liveMatchable.add(entry.task);
@@ -841,13 +860,22 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
       host,
       cursor: new Date(Math.max(from, resumeAt)).toISOString(),
       ...(lastSnapshotAt ? { lastSnapshotAt } : {}),
-      lastRun: { at: new Date(now).toISOString(), judged: judgedCount, filed: filed.length, skipped: skippedFixed.length, errors, costUSD: spent },
+      lastRun: {
+        at: new Date(now).toISOString(),
+        judged: judgedCount,
+        filed: filed.length,
+        skipped: skippedFixed.length + skippedFiltered.length,
+        ...(skippedFiltered.length ? { filtered: skippedFiltered.length } : {}),
+        errors,
+        costUSD: spent,
+      },
     });
     const duplicates = filed.filter((entry) => entry.duplicate).length;
-    console.log(`Judged ${judgedCount} turns for ${usd(spent)}; filed ${filed.length} findings${duplicates ? ` (${duplicates} added to existing items)` : ""}${skippedFixed.length ? `; skipped ${skippedFixed.length} whose item closed after their turn` : ""}${errors ? `; ${errors} errors` : ""}.`);
+    console.log(`Judged ${judgedCount} turns for ${usd(spent)}; filed ${filed.length} findings${duplicates ? ` (${duplicates} added to existing items)` : ""}${skippedFixed.length ? `; skipped ${skippedFixed.length} whose item closed after their turn` : ""}${skippedFiltered.length ? `; filtered ${skippedFiltered.length} expected refusals` : ""}${errors ? `; ${errors} errors` : ""}.`);
     for (const entry of filed) console.log(`  ${entry.task} about ${entry.about} (${entry.filing})${entry.match ? `, matched ${entry.match}` : ""}`);
     for (const entry of skippedFixed) console.log(`  skipped ${entry.filing}: ${entry.match} closed ${entry.closedAt}, after the turn`);
-    if (!filed.length && !skippedFixed.length && !errors) console.log(candidates.length ? "The judge found no setup friction in the turns it read." : "No turn showed enough friction to judge.");
+    for (const entry of skippedFiltered) console.log(`  filtered ${entry.filing}: expected refusal (${entry.filter})`);
+    if (!filed.length && !skippedFixed.length && !skippedFiltered.length && !errors) console.log(candidates.length ? "The judge found no setup friction in the turns it read." : "No turn showed enough friction to judge.");
     console.log(`Records: ${recordsFile()}`);
     return errors ? 1 : 0;
   } finally {
