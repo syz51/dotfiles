@@ -50,6 +50,7 @@ reported or skipped adds a line to `events.jsonl` there. `status` prints the sta
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import plistlib
@@ -85,6 +86,11 @@ UNKNOWN_REGISTER_RE = re.compile(
     re.IGNORECASE,
 )
 LOCKS = "locks"
+MAX_SIGNATURE_LEN = 120
+MAX_TITLE_LEN = 80
+_DIRTY_TAIL_RE = re.compile(r"\s+and\s+\d+\s+more$")
+_OFF_BRANCH_RE = re.compile(r"^the checkout is on (.+), not .+$")
+_LINK_PATH_RE = re.compile(r"^(.+?) is (?:a wrong link|a broken link|a copy|missing)\b")
 # A live suite rewrites its lock before each session (at most minutes long), so a lock
 # older than this belongs to a killed run whose PID another process now has.
 MAX_HOLD = timedelta(hours=3)
@@ -219,6 +225,7 @@ class Outcome:
     headless_browser_synced: Optional[str] = None  # reason setup.sh ran and succeeded
     gemini_mcp_synced: Optional[str] = None  # summary when ~/.gemini/config/mcp_config.json was updated
     gemini_mcp_servers: Optional[list] = None  # tracked mcpServers keys synced (None keeps prior state)
+    dirty_paths: list = field(default_factory=list)  # all tracked changed paths when dirty
 
 
 @dataclass
@@ -555,7 +562,9 @@ def sync(
     current = git("symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
     head = git("rev-parse", "HEAD").stdout.strip()
     target = git("rev-parse", f"{REMOTE}/{target_branch}").stdout.strip()
-    changed = [line[3:] for line in git("status", "--porcelain", "--untracked-files=no").stdout.splitlines() if line.strip()]
+    changed = sorted(
+        line[3:] for line in git("status", "--porcelain", "--untracked-files=no").stdout.splitlines() if line.strip()
+    )
     if current != target_branch:
         off_kind = "off-main" if target_branch == BRANCH else "off-branch"
         problems.append((off_kind, f"the checkout is on {current or 'a detached HEAD'}, not {target_branch}"))
@@ -629,6 +638,7 @@ def sync(
         headless_browser_synced=headless_browser_synced,
         gemini_mcp_synced=mcp_result.synced,
         gemini_mcp_servers=mcp_result.managed_servers,
+        dirty_paths=changed,
     )
 
 
@@ -651,14 +661,157 @@ def sync_extra(repo: Path, run: Runner) -> Outcome:
     )
 
 
+def _normalize_sig_token(value: str, *, lower: bool = False) -> str:
+    cleaned = "".join(ch for ch in value.strip() if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    if lower:
+        cleaned = cleaned.lower()
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r"[:,+]+", "_", cleaned)
+    return cleaned.strip("_")
+
+
+def _extract_problem_keys(problems: list, dirty_paths: Optional[list] = None) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {}
+    for kind, detail in problems:
+        bucket = grouped.setdefault(kind, [])
+        if kind == "dirty":
+            if dirty_paths:
+                bucket.extend(str(path).strip() for path in dirty_paths if str(path).strip())
+            elif ": " in detail:
+                tail = _DIRTY_TAIL_RE.sub("", detail.split(": ", 1)[1])
+                bucket.extend(part.strip() for part in tail.split(", ") if part.strip())
+        elif kind in ("off-main", "off-branch"):
+            match = _OFF_BRANCH_RE.match(detail)
+            if match:
+                branch = match.group(1).strip()
+                bucket.append("detached" if branch == "a detached HEAD" else branch)
+        elif kind == "link":
+            match = _LINK_PATH_RE.match(detail)
+            if match:
+                bucket.append(match.group(1).strip())
+    return grouped
+
+
+def feedback_signature(
+    host: str,
+    repo: Path,
+    problems: list,
+    *,
+    primary: bool = True,
+    dirty_paths: Optional[list] = None,
+) -> str:
+    """Build a deterministic <= 120-char dedup signature scoped by host, repo, kind, and paths/keys."""
+    host_token = _normalize_sig_token(host, lower=True) or "unknown"
+    grouped = _extract_problem_keys(problems, dirty_paths)
+    parts = []
+    for kind in sorted(grouped):
+        kind_token = _normalize_sig_token(kind, lower=True) or "problem"
+        keys = sorted({token for raw in grouped[kind] if (token := _normalize_sig_token(raw))})
+        parts.append(f"{kind_token}:{','.join(keys)}" if keys else kind_token)
+    problem_part = "+".join(parts) or "unknown"
+    prefix = ["config-sync", host_token]
+    if not primary:
+        prefix.append(_normalize_sig_token(repo.name) or "repo")
+    full = ":".join([*prefix, problem_part])
+    if len(full) <= MAX_SIGNATURE_LEN:
+        return full
+    digest = hashlib.sha256(full.encode("utf-8")).hexdigest()[:12]
+    display_prefix = ["config-sync", host_token[:32]]
+    if not primary:
+        display_prefix.append((_normalize_sig_token(repo.name) or "repo")[:24])
+    display = ":".join([*display_prefix, problem_part])
+    budget = MAX_SIGNATURE_LEN - len(digest) - 1
+    trimmed = display[:budget].rstrip(":,+-/")
+    return f"{trimmed}:{digest}"
+
+
+def _shorten_path_for_title(path: str, max_len: int) -> str:
+    if len(path) <= max_len:
+        return path
+    if max_len <= 3:
+        return path[:max_len]
+    base = path.rsplit("/", 1)[-1]
+    if "/" in path and len(base) + 4 <= max_len:
+        return f".../{base}"
+    return path[: max_len - 3] + "..."
+
+
+def _format_problem_summary(
+    grouped: dict[str, list[str]],
+    *,
+    compact: bool = False,
+    max_key_len: Optional[int] = None,
+) -> str:
+    items = []
+    for kind, raw_keys in grouped.items():
+        keys = sorted({key for key in raw_keys if key})
+        if not keys:
+            items.append(kind)
+            continue
+        if compact or len(keys) > 2:
+            head = _shorten_path_for_title(keys[0], max_key_len) if max_key_len is not None else keys[0]
+            label = f"{head} +{len(keys) - 1}" if len(keys) > 1 else head
+        else:
+            shown = [_shorten_path_for_title(k, max_key_len) if max_key_len is not None else k for k in keys]
+            label = ", ".join(shown)
+        items.append(f"{kind} ({label})")
+    return ", ".join(items)
+
+
+def _format_title(
+    host: str,
+    repo: Path,
+    problems: list,
+    dirty_paths: Optional[list] = None,
+) -> str:
+    grouped = _extract_problem_keys(problems, dirty_paths)
+    if not grouped:
+        return f"config-sync on {host}: {short(repo)} is not kept current"
+    repo_candidates = [short(repo)]
+    if repo.name and repo.name != repo_candidates[0]:
+        repo_candidates.append(repo.name)
+
+    for repo_label in repo_candidates:
+        for compact in (False, True):
+            summary = _format_problem_summary(grouped, compact=compact)
+            candidate = f"config-sync on {host}: {repo_label} {summary}"
+            if len(candidate) <= MAX_TITLE_LEN:
+                return candidate
+
+    for repo_label in repo_candidates:
+        prefix = f"config-sync on {host}: {repo_label} "
+        bare_summary = _format_problem_summary({k: [] for k in grouped})
+        unique_counts = {k: len({item for item in v if item}) for k, v in grouped.items()}
+        overhead = len(prefix) + len(bare_summary) + sum(
+            3 + (len(f" +{count - 1}") if count > 1 else 0)
+            for count in unique_counts.values()
+            if count > 0
+        )
+        keyed_count = sum(1 for count in unique_counts.values() if count > 0)
+        if keyed_count:
+            per_key = (MAX_TITLE_LEN - overhead) // keyed_count
+            if per_key >= 8:
+                summary = _format_problem_summary(grouped, compact=True, max_key_len=per_key)
+                candidate = f"{prefix}{summary}"
+                if len(candidate) <= MAX_TITLE_LEN:
+                    return candidate
+
+    fallback = f"config-sync on {host}: {repo_candidates[-1]} {_format_problem_summary(grouped, compact=True)}"
+    if len(fallback) <= MAX_TITLE_LEN:
+        return fallback
+    return fallback[: MAX_TITLE_LEN - 3].rstrip() + "..."
+
+
 def report_text(
     host: str,
     repo: Path,
     problems: list,
     headless_browser_synced: Optional[str] = None,
     gemini_mcp_synced: Optional[str] = None,
+    *,
+    dirty_paths: Optional[list] = None,
 ) -> str:
-    lines = [f"config-sync on {host}: {short(repo)} is not kept current"]
+    lines = [_format_title(host, repo, problems, dirty_paths=dirty_paths)]
     lines += [f"- {kind}: {detail}" for kind, detail in problems]
     done_parts = []
     if headless_browser_synced:
@@ -741,8 +894,13 @@ def record_outcome(
         event["gemini_mcp_synced"] = outcome.gemini_mcp_synced
     signature = sorted({f"{kind}: {detail}" for kind, detail in problems})
     if signature and signature != entry.get("reported", []):
-        kinds = "+".join(sorted({kind for kind, _ in problems}))
-        feedback_sig = f"config-sync:{kinds}" if primary else f"config-sync:{repo.name}:{kinds}"[:120]
+        feedback_sig = feedback_signature(
+            host,
+            repo,
+            problems,
+            primary=primary,
+            dirty_paths=outcome.dirty_paths,
+        )
         event["reported"] = report(
             run,
             board,
@@ -752,6 +910,7 @@ def record_outcome(
                 problems,
                 outcome.headless_browser_synced,
                 outcome.gemini_mcp_synced,
+                dirty_paths=outcome.dirty_paths,
             ),
             feedback_sig,
         )
