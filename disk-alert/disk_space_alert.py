@@ -186,6 +186,17 @@ PROCESS_SNAPSHOT_SECONDS = 5
 SWEEP_IDLE = timedelta(hours=24)
 SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 DEFAULT_WORKTREES = HOME / ".t3" / "worktrees"
+DEFAULT_COCKPIT_PATHS = HOME / ".config" / "agents" / "cockpit-paths.toml"
+DEFAULT_COCKPIT_PATHS_LOCAL = HOME / ".local" / "state" / "agents" / "cockpit-paths.local.toml"
+DEFAULT_SECRETS_DIR = HOME / ".local" / "state" / "agent-board" / "secrets"
+
+_AGENTS_LIB = Path(__file__).resolve().parent.parent / "agents" / "lib"
+if _AGENTS_LIB.is_dir() and str(_AGENTS_LIB) not in sys.path:
+    sys.path.insert(0, str(_AGENTS_LIB))
+try:
+    import cockpit_paths as _cockpit_paths  # type: ignore[import-not-found]
+except ImportError:
+    _cockpit_paths = None
 TARGET_IDLE = {"low": timedelta(hours=6), "critical": timedelta(hours=1)}
 # The first line of the CACHEDIR.TAG cargo writes into every target folder.
 CARGO_TAG = b"Signature: 8a477f597d28d172789f06886806bc55"
@@ -330,10 +341,13 @@ class Config:
     claude_projects: Path = field(default_factory=lambda: DEFAULT_CLAUDE_PROJECTS)
     claude_sessions: Path = field(default_factory=lambda: DEFAULT_CLAUDE_SESSIONS)
     # Optional T3 worktree folder (`~/.t3/worktrees`) and board daemon worktree folder
-    # (`$BOARD_HOME/worktrees`), whose idle cargo target folders and merged worktrees are swept;
-    # None turns each root off.
+    # (`$BOARD_HOME/worktrees`), plus extra worktree and fail-closed lsof_guard retention roots
+    # from cockpit-paths.toml; None turns each root off.
     worktrees: Optional[Path] = None
     board_worktrees: Optional[Path] = None
+    extra_worktree_roots: tuple = ()
+    retention_roots: tuple = ()
+    secret_excludes: tuple = ()
     sweep_minutes: float = DEFAULT_SWEEP_MINUTES
     # Daily proactive cleanup paths; None leaves each step disabled unless enabled by `daily`.
     board_db: Optional[Path] = None
@@ -1314,13 +1328,111 @@ def main_checkout(worktree: Path) -> Optional[Path]:
     return gitdir.parents[2]
 
 
+def mandatory_secret_excludes(config: Optional[Config] = None) -> tuple:
+    """Paths that must never be swept or pruned (always includes ~/.local/state/agent-board/secrets)."""
+    raw: list[Path] = [DEFAULT_SECRETS_DIR]
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg_state:
+        raw.append(Path(xdg_state).expanduser() / "agent-board" / "secrets")
+    if config is not None:
+        raw.extend(Path(p) for p in config.secret_excludes)
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in raw:
+        try:
+            key = str(p.resolve())
+        except OSError:
+            key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return tuple(out)
+
+
+def is_excluded_path(path: Path, excludes: tuple) -> bool:
+    """True when path equals, sits inside, or encloses any excluded secret directory."""
+    try:
+        resolved = str(path.resolve())
+    except OSError:
+        resolved = str(path)
+    raw = str(path)
+    for exc in excludes:
+        try:
+            exc_res = str(exc.resolve())
+        except OSError:
+            exc_res = str(exc)
+        exc_raw = str(exc)
+        for cand in (resolved, raw):
+            for ex in (exc_res, exc_raw):
+                c_norm = cand.rstrip("/") or "/"
+                e_norm = ex.rstrip("/") or "/"
+                if c_norm == e_norm or c_norm.startswith(e_norm + "/") or e_norm.startswith(c_norm + "/"):
+                    return True
+    return False
+
+
+def load_disk_alert_cockpit_paths(
+    explicit_path: Optional[Path] = None,
+    *,
+    local_path: Optional[Path] = None,
+) -> Optional[dict]:
+    """Load worktree_roots and fail-closed lsof_guard retention roots from cockpit-paths.toml.
+    Returns None when the default registry file is absent (safe fallback)."""
+    if _cockpit_paths is None:
+        if explicit_path is not None:
+            raise ConfigError(f"cockpit_paths parser unavailable for {explicit_path}")
+        return None
+    env_cfg = os.environ.get("COCKPIT_PATHS_CONFIG", "").strip()
+    env_local = os.environ.get("COCKPIT_PATHS_LOCAL", "").strip()
+    chosen_base = explicit_path if explicit_path is not None else (Path(env_cfg).expanduser() if env_cfg else DEFAULT_COCKPIT_PATHS)
+    chosen_local = local_path if local_path is not None else (Path(env_local).expanduser() if env_local else DEFAULT_COCKPIT_PATHS_LOCAL)
+    if explicit_path is None and not env_cfg and not chosen_base.exists() and not chosen_local.exists():
+        return None
+    try:
+        registry = _cockpit_paths.load_cockpit_paths(
+            config_path=chosen_base if chosen_base.exists() or explicit_path is not None or env_cfg else None,
+            local_path=chosen_local if chosen_local.exists() else None,
+            disable_local=not chosen_local.exists(),
+            fallback=(explicit_path is None and not env_cfg),
+        )
+        wt_roots = _cockpit_paths.active_worktree_roots(registry)
+        ret_roots = _cockpit_paths.active_retention_roots(registry)
+        excludes = _cockpit_paths.secret_exclude_paths(registry)
+    except Exception as error:
+        raise ConfigError(f"invalid cockpit-paths registry: {error}") from error
+    enabled = _cockpit_paths.enabled_cockpits(registry)
+    t3_entry = next((c for c in enabled if c.get("id") == "t3"), None)
+    t3_db: Optional[Path] = None
+    if t3_entry is not None:
+        raw_db = (t3_entry.get("profiler") or {}).get("sqlite_db") or (t3_entry.get("backup") or {}).get("sqlite_db")
+        if raw_db:
+            t3_db = _cockpit_paths.expand_cockpit_path(raw_db)
+    return {
+        "worktree_roots": tuple(wt_roots),
+        "retention_roots": tuple(ret_roots),
+        "secret_excludes": tuple(excludes),
+        "t3_enabled": t3_entry is not None,
+        "t3_db": t3_db,
+    }
+
+
 def worktree_roots(config: Config) -> list:
-    """Configured existing worktree roots ($BOARD_HOME/worktrees and optional ~/.t3/worktrees),
-    deduplicated by resolved path."""
+    """Configured existing worktree roots ($BOARD_HOME/worktrees, optional ~/.t3/worktrees,
+    and enabled cockpit-paths.toml worktree_roots), deduplicated by resolved path and
+    excluding agent-board secrets."""
+    excludes = mandatory_secret_excludes(config)
     roots = []
     seen = set()
-    for candidate in (config.board_worktrees, config.worktrees):
+    candidates = [config.board_worktrees, config.worktrees, *config.extra_worktree_roots]
+    for ret in config.retention_roots:
+        if isinstance(ret, dict) and ret.get("kind") == "worktrees" and ret.get("lsof_guard") is True:
+            ret_path = ret.get("path")
+            if isinstance(ret_path, (str, Path)):
+                candidates.append(Path(ret_path))
+    for candidate in candidates:
         if candidate is None or not candidate.is_dir():
+            continue
+        if is_excluded_path(candidate, excludes):
             continue
         try:
             key = str(candidate.resolve())
@@ -2011,7 +2123,7 @@ def sweep_merged_worktrees(
         if loaded is None:
             raise OSError(f"Board daemon database unreadable: {config.board_db}")
         held.update(loaded)
-    if config.t3_db is not None and config.worktrees is not None and config.worktrees.is_dir():
+    if config.t3_db is not None:
         loaded = held_t3_worktrees(config.t3_db, cutoff_dt)
         if loaded is None:
             raise OSError(f"T3 state database unreadable: {config.t3_db}")
@@ -2075,6 +2187,70 @@ def sweep_merged_worktrees(
                 if removed.returncode != 0:
                     error = (removed.stderr or removed.stdout).strip() or f"git worktree remove exit {removed.returncode}"
             swept.append(Swept(str(tree), size, error, "worktree"))
+    return swept
+
+
+def sweep_retention_roots(
+    config: Config, run: Runner, now: datetime, dry_run: bool = False,
+    clock: Callable[[], float] = time.monotonic, limit: Optional[Limit] = None,
+) -> list:
+    """Sweep non-worktree retention roots declared in cockpit-paths.toml under fail-closed
+    lsof_guard. Refuses any root without `lsof_guard is True`, fails closed (removes nothing)
+    when `lsof` or `ps` is unreadable, and never touches excluded secret directories."""
+    limit = limit or Limit()
+    non_wt = [r for r in config.retention_roots if isinstance(r, dict) and r.get("kind") != "worktrees"]
+    if not non_wt:
+        return []
+    global_excludes = mandatory_secret_excludes(config)
+    swept = []
+    processes, held_open, taken = None, None, 0.0
+    for spec in non_wt:
+        if spec.get("lsof_guard") is not True:
+            raise OSError(
+                f"Retention root {spec.get('path')} for cockpit {spec.get('cockpit_id')} "
+                "refused: mandatory lsof_guard is not true"
+            )
+        root_path = Path(spec["path"])
+        spec_excludes = tuple([*global_excludes, *(Path(p) for p in (spec.get("exclude") or ()))])
+        if is_excluded_path(root_path, spec_excludes) or not root_path.is_dir():
+            continue
+        idle_hours = spec.get("idle_hours")
+        if idle_hours is None and spec.get("max_age_days") is not None:
+            idle_hours = float(spec["max_age_days"]) * 24.0
+        if idle_hours is None:
+            idle_hours = config.worktree_idle_hours
+        cutoff = (now - timedelta(hours=float(idle_hours))).timestamp()
+        try:
+            children = sorted(root_path.iterdir())
+        except OSError:
+            continue
+        for entry in children:
+            if limit.passed():
+                return swept
+            if entry.is_symlink() or is_excluded_path(entry, spec_excludes):
+                continue
+            size = idle_size(entry, cutoff)
+            if size is None:
+                continue
+            if processes is None or held_open is None or clock() - taken > PROCESS_SNAPSHOT_SECONDS:
+                processes = running_processes(run, None)
+                held_open = open_paths(run) if processes is not None else None
+                taken = clock()
+                if processes is None or held_open is None:
+                    # Fail closed when lsof or ps cannot be read.
+                    return swept
+            if processes.inside(entry) or path_has_open_handles(entry, held_open):
+                continue
+            error = None
+            if not dry_run:
+                try:
+                    discard([entry], trash_dir(config), limit)
+                except SweepStopped as stop:
+                    swept.append(Swept(str(entry), size, str(stop) if stop.in_place else None, "retention"))
+                    return swept
+                except OSError as failure:
+                    error = str(failure)
+            swept.append(Swept(str(entry), size, error, "retention"))
     return swept
 
 
@@ -3173,7 +3349,7 @@ def run_check(
                 log(config, mem_record)
                 failed = failed or bool(mem_record.get("notify_error") or mem_record.get("board_error"))
 
-    if config.claude_tmp or config.worktrees or config.board_worktrees:
+    if config.claude_tmp or config.worktrees or config.board_worktrees or config.extra_worktree_roots or config.retention_roots:
         # A sweep that fails must not stop the rest of the run. While space is ok it only
         # finishes what an earlier sweep left in the trash.
         with sweep_lock(config.state_dir) as acquired:
@@ -3257,6 +3433,7 @@ def run_daily(
         swept, failures, stopped = sweep(config, run, now, "daily", dry_run, clock=clock, limit=limit)
         for name, step in (
             ("worktrees", lambda: sweep_merged_worktrees(config, run, now, dry_run, clock=clock, limit=limit)),
+            ("retention", lambda: sweep_retention_roots(config, run, now, dry_run, clock=clock, limit=limit)),
             ("playwright", lambda: sweep_playwright_cache(config, run, now, dry_run, clock=clock, limit=limit)),
         ):
             if limit.passed():
@@ -3307,6 +3484,7 @@ def run_daily(
         "sessions": [asdict(item) for item in swept if item.kind == "session"],
         "targets": [asdict(item) for item in swept if item.kind == "target"],
         "worktrees": [asdict(item) for item in swept if item.kind == "worktree"],
+        "retention": [asdict(item) for item in swept if item.kind == "retention"],
         "playwright": [asdict(item) for item in swept if item.kind == "playwright"],
         "branches": branches,
         "caches": caches,
@@ -3688,8 +3866,12 @@ def parse_args(argv: list) -> argparse.Namespace:
             help="board daemon worktree folder (defaults to $BOARD_HOME/worktrees)",
         )
         command.add_argument(
-            "--worktrees", type=Path, default=DEFAULT_WORKTREES,
-            help="optional T3 worktree folder whose idle cargo target folders are swept",
+            "--worktrees", type=Path, default=None,
+            help="optional cockpit worktree folder whose idle cargo target folders are swept (defaults to cockpit-paths.toml or ~/.t3/worktrees)",
+        )
+        command.add_argument(
+            "--cockpit-paths", type=Path, default=None,
+            help="path to cockpit-paths.toml registry (defaults to ~/.config/agents/cockpit-paths.toml when present)",
         )
         command.add_argument(
             "--no-sweep", action="store_true", help="never remove session or target folders"
@@ -3846,9 +4028,37 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
     resolved_board_worktrees = (
         args.board_worktrees if args.board_worktrees is not None else default_board_worktrees()
     )
+    cockpit_registry = None
+    explicit_cockpit_paths = getattr(args, "cockpit_paths", None)
+    try:
+        cockpit_registry = load_disk_alert_cockpit_paths(explicit_cockpit_paths)
+    except ConfigError as error:
+        print(f"disk-space-alert: {error}", file=sys.stderr)
+        return 1
+
+    raw_retention_roots = cockpit_registry["retention_roots"] if cockpit_registry is not None else ()
+    if args.worktrees is not None:
+        resolved_worktrees = args.worktrees
+        extra_worktree_roots: tuple = ()
+        retention_roots = tuple(
+            r for r in raw_retention_roots
+            if not (isinstance(r, dict) and r.get("kind") == "worktrees")
+        )
+    elif cockpit_registry is not None:
+        resolved_worktrees = None
+        extra_worktree_roots = cockpit_registry["worktree_roots"]
+        retention_roots = raw_retention_roots
+    else:
+        resolved_worktrees = DEFAULT_WORKTREES
+        extra_worktree_roots = ()
+        retention_roots = ()
+    secret_excludes = cockpit_registry["secret_excludes"] if cockpit_registry is not None else ()
+
     claude_tmp = None if args.no_sweep or simulated or dry_run else args.claude_tmp
-    worktrees = None if args.no_sweep or simulated or dry_run else args.worktrees
+    worktrees = None if args.no_sweep or simulated or dry_run else resolved_worktrees
     board_worktrees = None if args.no_sweep or simulated or dry_run else resolved_board_worktrees
+    sweep_extra_worktree_roots = () if args.no_sweep or simulated or dry_run else extra_worktree_roots
+    sweep_ret_roots = () if args.no_sweep or simulated or dry_run else retention_roots
     if args.command == "sweep":
         if args.no_sweep:
             return 0
@@ -3859,6 +4069,9 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
             claude_sessions=args.claude_sessions,
             worktrees=worktrees,
             board_worktrees=board_worktrees,
+            extra_worktree_roots=sweep_extra_worktree_roots,
+            retention_roots=sweep_ret_roots,
+            secret_excludes=secret_excludes,
             sweep_minutes=args.sweep_minutes,
         )
         return run_sweep(config, run, now, args.dry_run)
@@ -3877,6 +4090,9 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
                 t3_db = None
             elif args.t3_db is not None:
                 t3_db = args.t3_db
+            elif cockpit_registry is not None:
+                cand_t3 = cockpit_registry["t3_db"]
+                t3_db = cand_t3 if (cockpit_registry["t3_enabled"] and cand_t3 is not None and cand_t3.exists()) else None
             else:
                 t3_db = DEFAULT_T3_DB if DEFAULT_T3_DB.exists() else None
         board_cli = None if args.no_board else resolve_board_cli(args.board)
@@ -3888,8 +4104,11 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
             claude_tmp=None if args.no_sweep else args.claude_tmp,
             claude_projects=args.claude_projects,
             claude_sessions=args.claude_sessions,
-            worktrees=args.worktrees,
+            worktrees=resolved_worktrees,
             board_worktrees=resolved_board_worktrees,
+            extra_worktree_roots=extra_worktree_roots,
+            retention_roots=retention_roots,
+            secret_excludes=secret_excludes,
             sweep_targets_enabled=not args.no_sweep,
             sweep_minutes=args.sweep_minutes,
             board_db=board_db,
@@ -3940,6 +4159,9 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
         claude_sessions=args.claude_sessions,
         worktrees=worktrees,
         board_worktrees=board_worktrees,
+        extra_worktree_roots=sweep_extra_worktree_roots,
+        retention_roots=sweep_ret_roots,
+        secret_excludes=secret_excludes,
         sweep_minutes=args.sweep_minutes,
         memory=memory_config,
     )

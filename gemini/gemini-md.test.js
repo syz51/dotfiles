@@ -516,4 +516,18 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(setupMd).toContain("`commit`, `cherry-pick`, `revert`, `am`");
     expect(setupMd).toContain("`commit --dry-run`");
   });
+
+  test("anchors delegation-and-t3.md on cockpit-neutral primitives with thin per-cockpit appendices (dotfiles-1096)", () => {
+    const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
+    expect(delegationDoc).toContain("## Sovereign Platform Anchors (Cockpit-Neutral)");
+    expect(delegationDoc).toContain("`board` & `board host`");
+    expect(delegationDoc).toContain("`git` & `gh`");
+    expect(delegationDoc).toContain("`headless-browser`");
+    expect(delegationDoc).toContain("`invoke_subagent`");
+    expect(delegationDoc).toContain("~/.config/agents/cockpit-paths.toml");
+    expect(delegationDoc).toContain("~/.config/agents/bin/session-env.js");
+    expect(delegationDoc).toContain("~/.local/state/agent-board/secrets/");
+    expect(delegationDoc).toContain("## Cockpit Appendix: T3 Code");
+    expect(delegationDoc).toContain("## Cockpit Appendix: Orca, Herdr & Future Layer-3 UIs");
+  });
 });

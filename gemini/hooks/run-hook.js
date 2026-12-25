@@ -19,6 +19,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
+import { detectSession } from "../../agents/bin/session-env.js";
 
 const HOOKS_DIR = resolve(dirname(import.meta.path), "..", "..", "agents", "hooks");
 const requireHook = createRequire(import.meta.url);
@@ -915,6 +916,18 @@ export function translateInput(event, hookName, agyInput, { runners = {} } = {})
         tool_input: { file_path: filePath ?? "" },
       };
     }
+    if (hookName === "guard-file-reads") {
+      const toolName = agyInput?.toolCall?.name ?? "";
+      const { isReadFileTool } = loadHookModule("guard-file-reads");
+      if (!isReadFileTool(toolName)) return null;
+      const { extractFilePathArg } = loadHookModule("guard-file-writes");
+      const filePath = extractFilePathArg(agyInput?.toolCall?.args);
+      return {
+        cwd,
+        tool_name: "Read",
+        tool_input: { file_path: filePath ?? "" },
+      };
+    }
     return { cwd, tool_name: "Bash", tool_input: { command: extractCommand(agyInput) } };
   }
   if (event === "post-tool-use") {
@@ -1016,17 +1029,20 @@ function runInProcessPreToolUse(hookName, command, cwd, runners = {}, agyInput =
     if (/git|gh|xargs|[*?[]/i.test(unquoted)) {
       const { defaultTempRoots, findMainCheckoutViolation } = loadHookModule("guard-main-checkout");
       const effectiveEnv = runners.env ?? process.env;
+      const session = detectSession(effectiveEnv, agyInput);
       const worktreeOptions = {
         onWarning: runners.onWarning ?? ((message) => process.stderr.write(`${message}\n`)),
       };
       if (runners.callerThreadId !== undefined) {
         worktreeOptions.callerThreadId = runners.callerThreadId;
-      } else {
-        const inputSessionIds = [agyInput?.threadId, agyInput?.conversationId, agyInput?.sessionId]
-          .filter((id) => typeof id === "string" && id.trim());
-        if (inputSessionIds.length > 0) worktreeOptions.callerSessionIds = inputSessionIds;
+      } else if (session.sessionIds.length > 0) {
+        worktreeOptions.callerSessionIds = session.sessionIds;
       }
-      if (runners.callerRunId !== undefined) worktreeOptions.callerRunId = runners.callerRunId;
+      if (runners.callerRunId !== undefined) {
+        worktreeOptions.callerRunId = runners.callerRunId;
+      } else if (session.runId) {
+        worktreeOptions.callerRunId = session.runId;
+      }
       if (runners.listProcessCwds !== undefined) worktreeOptions.listProcessCwds = runners.listProcessCwds;
       if (runners.listProcessParents !== undefined) worktreeOptions.listProcessParents = runners.listProcessParents;
       if (runners.listBoardActiveWorktrees !== undefined) worktreeOptions.listBoardActiveWorktrees = runners.listBoardActiveWorktrees;
@@ -1128,6 +1144,22 @@ function runInProcessGuardFileWrites(agyInput, cwd, runners = {}) {
   return { decision: "allow" };
 }
 
+function runInProcessGuardFileReads(agyInput, cwd, runners = {}) {
+  const toolName = agyInput?.toolCall?.name ?? "";
+  const { isReadFileTool, findFileReadViolation } = loadHookModule("guard-file-reads");
+  if (!isReadFileTool(toolName)) return { decision: "allow" };
+  const { extractFilePathArg } = loadHookModule("guard-file-writes");
+  const filePath = extractFilePathArg(agyInput?.toolCall?.args);
+  if (!filePath) return { decision: "allow" };
+  const options = {};
+  if (runners.home !== undefined) options.home = runners.home;
+  if (runners.env !== undefined) options.env = runners.env;
+  if (runners.deniedDirs !== undefined) options.deniedDirs = runners.deniedDirs;
+  const violation = findFileReadViolation({ toolName, filePath, cwd }, options);
+  if (violation) return { decision: "deny", reason: `Blocked by the guard-file-reads hook: ${violation}` };
+  return { decision: "allow" };
+}
+
 function runBoardLaunchHook(agyInput, hooksDir, runners = {}) {
   const normalized = normalizeBoardLaunchInput(agyInput);
   if (normalized === null) return { decision: "allow" };
@@ -1168,6 +1200,7 @@ const IN_PROCESS_PRE = new Set([
   "guard-pr-merge",
   "guard-asks",
   "guard-file-writes",
+  "guard-file-reads",
 ]);
 const IN_PROCESS_STOP = new Set(["guard-wakeup", "open-items", "deck-view"]);
 
@@ -1255,6 +1288,11 @@ function evaluatePreToolUseHooks(hookNames, effectiveInput, command, cwd, { useI
           if (res && res.decision === "deny") return res;
           continue;
         }
+        if (hookName === "guard-file-reads") {
+          const res = runInProcessGuardFileReads(effectiveInput, cwd, runners);
+          if (res && res.decision === "deny") return res;
+          continue;
+        }
         if (!command) continue;
         const res = runInProcessPreToolUse(hookName, command, cwd, runners, effectiveInput);
         if (res && res.decision === "deny") return res;
@@ -1281,7 +1319,7 @@ export function runAdaptedHook(
   agyInput,
   { hooksDir = HOOKS_DIR, bunBin = process.execPath, runners = {} } = {},
 ) {
-  if (process.env.AGY_RUN_ACTIVE === "1" && (event === "session-start" || event === "stop")) {
+  if (detectSession(runners.env ?? process.env).headless && (event === "session-start" || event === "stop")) {
     return event === "stop" ? { decision: "allow" } : {};
   }
   if (event === "post-tool-use" && agyInput?.error) {

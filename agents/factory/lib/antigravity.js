@@ -1,13 +1,21 @@
 // Antigravity session transcripts as normalized Session and Turn objects, matching
 // lib/transcripts.js and lib/codex.js with harness "antigravity".
-// Transcripts live under:
-//   ~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/brain/<conv-id>/.system_generated/logs/transcript.jsonl
-//   ~/.gemini/antigravity-cli/brain/<conv-id>/.system_generated/logs/transcript.jsonl
+// Transcript roots, worktree roots, noise path fragments, and cockpit entrypoints are
+// driven by ~/.config/agents/cockpit-paths.toml (+ optional cockpit-paths.local.toml)
+// with safe fallback defaults when the registry file is absent.
 import { Database } from "bun:sqlite";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  activeNoiseFragments,
+  enabledCockpits,
+  loadCockpitPaths,
+  matchTranscriptEntrypoint,
+  matchWorktreeRootFromRegistry,
+  resolveBrainRootsFromRegistry,
+} from "../../lib/cockpit-paths.js";
 import { excerpt, isAgentBrief, isAutomation, mostCommon, priceRequests, TEMP_DIRS, timestamps, topKey } from "./transcripts.js";
 
 const TOOL_ERROR = /^(?:Command exited with code [1-9]\d*|Encountered error in (?:tool|step) execution)/im;
@@ -19,21 +27,39 @@ const CWD_PATTERNS = [
   /^Active Workspaces:\s*\r?\n\s*-\s*(\/[^\r\n]+)/m,
   /<RULE\[(\/[^\]]+?)\/(?:AGENTS|CLAUDE|GEMINI)\.md\]>/,
 ];
-const WORKTREE_ROOT = /^(.+?\/(?:\.t3\/worktrees\/[^/]+\/[^/]+|agent-board\/worktrees\/[^/]+\/[^/]+|\.claude\/worktrees\/[^/]+))(?:\/|$)/;
 const FILE_TOOLS = new Set([
   "read_file", "edit_file", "write_file", "write_to_file", "replace_file_content",
   "multi_replace_file_content", "view_file", "list_dir", "find_by_name", "grep_search",
 ]);
 const FILE_PATH_KEYS = ["Path", "TargetFile", "AbsolutePath", "DirectoryPath", "SearchPath", "file_path"];
-const NOISE_PATH = /\/(?:\.system_generated|antigravity-(?:acp|cli)\/brain|\.t3\/userdata|\.gemini\/(?:config|antigravity-cli))(?:\/|$)/;
 const PR_URL = /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)(?!\d)/g;
 const PR_LINK_TOOL = /(?:^|[_.:/-])link_pull_requests?$/;
 const T3_PROXY_TOOLS = new Set(["mcp_t3-code_tool_call", "mcp__t3-code__tool_call", "mcp_t3_code_tool_call", "mcp__t3_code__tool_call"]);
 const MAX_MCP_PROXY_DEPTH = 4;
 const T3_INSTRUCTIONS_TAG = /<t3_code_instructions>/;
-const T3_PROVIDERS_BRAIN = /(?:^|\/)\.t3\/userdata\/providers\/antigravity\/[^/]+\/antigravity-acp\/brain(?:\/|$)/;
 const ACP_BRAIN = /(?:^|\/)antigravity-acp\/brain(?:\/|$)/;
 const CLI_BRAIN = /(?:^|\/)antigravity-cli\/brain(?:\/|$)/;
+
+function resolveRegistry(env = process.env, registry = null) {
+  if (registry) return registry;
+  return loadCockpitPaths({ env, fallback: true });
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+}
+
+function isNoisePath(filePath, fragments) {
+  if (typeof filePath !== "string" || !filePath) return false;
+  const normalized = filePath.replace(/\\/g, "/");
+  for (const frag of fragments) {
+    if (!frag) continue;
+    const clean = frag.replace(/^\/+|\/+$/g, "");
+    if (!clean) continue;
+    if (new RegExp(`(?:^|/)${escapeRegExp(clean)}(?:/|$)`).test(normalized)) return true;
+  }
+  return false;
+}
 
 const workspaceDbCache = new Map();
 export const FULL_TOOL_ARGS = Symbol("antigravityFullToolArgs");
@@ -239,8 +265,9 @@ function isTempPath(path) {
   return TEMP_DIRS.some((dir) => path === dir || path.startsWith(`${dir}/`));
 }
 
-function inferRootFromFilePath(filePath) {
-  const worktree = WORKTREE_ROOT.exec(filePath)?.[1];
+function inferRootFromFilePath(filePath, { registry = null, env = process.env } = {}) {
+  const reg = resolveRegistry(env, registry);
+  const worktree = matchWorktreeRootFromRegistry(filePath, reg, { env });
   if (worktree) return { root: worktree, strong: true };
   const gitRoot = findGitRoot(filePath);
   if (gitRoot) return { root: gitRoot, strong: true };
@@ -279,7 +306,7 @@ export function extractAntigravityBranch(records) {
   return branch;
 }
 
-export function extractAntigravityCwd(records, { file = null, id = null, workspaces = null } = {}) {
+export function extractAntigravityCwd(records, { file = null, id = null, workspaces = null, env = process.env, registry = null } = {}) {
   const layout = file ? brainRootOfTranscript(file) : null;
   const convId = id ?? layout?.id ?? null;
   if (convId) {
@@ -305,6 +332,8 @@ export function extractAntigravityCwd(records, { file = null, id = null, workspa
     }
   }
 
+  const reg = resolveRegistry(env, registry);
+  const noiseFragments = activeNoiseFragments(reg);
   const fileCandidates = [];
   for (const r of records) {
     if (r?.type !== "PLANNER_RESPONSE" || !Array.isArray(r.tool_calls)) continue;
@@ -316,8 +345,8 @@ export function extractAntigravityCwd(records, { file = null, id = null, workspa
       if (!FILE_TOOLS.has(tc.name)) continue;
       for (const key of FILE_PATH_KEYS) {
         const path = normalizePath(args[key]);
-        if (path && !NOISE_PATH.test(path)) {
-          const inferred = inferRootFromFilePath(path);
+        if (path && !isNoisePath(path, noiseFragments)) {
+          const inferred = inferRootFromFilePath(path, { registry: reg, env });
           if (inferred) fileCandidates.push(inferred);
           break;
         }
@@ -347,28 +376,10 @@ function safeRealpath(path) {
   }
 }
 
-export function antigravityBrainRoots(env = process.env) {
+export function antigravityBrainRoots(env = process.env, { registry = null } = {}) {
   if (env.AGY_BRAIN_ROOT) return [env.AGY_BRAIN_ROOT];
-  const home = env.HOME || homedir();
-  const t3Home = env.T3CODE_HOME || join(home, ".t3");
-  const providersDir = join(t3Home, "userdata", "providers", "antigravity");
-  const roots = [];
-  const seen = new Set();
-  const addRoot = (dir) => {
-    if (!existsSync(dir)) return;
-    const canonical = safeRealpath(dir);
-    if (seen.has(canonical)) return;
-    seen.add(canonical);
-    roots.push(dir);
-  };
-  if (existsSync(providersDir)) {
-    for (const entry of readdirSync(providersDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      addRoot(join(providersDir, entry.name, "antigravity-acp", "brain"));
-    }
-  }
-  addRoot(join(home, ".gemini", "antigravity-cli", "brain"));
-  return roots;
+  const reg = resolveRegistry(env, registry);
+  return resolveBrainRootsFromRegistry(reg, { env });
 }
 
 export function antigravityTranscriptFiles(roots = antigravityBrainRoots()) {
@@ -509,7 +520,7 @@ export function readAntigravityRecords(file) {
   return { records, malformed };
 }
 
-export function extractAntigravityEntrypoint(records, { file = null, env = process.env } = {}) {
+export function extractAntigravityEntrypoint(records, { file = null, env = process.env, registry = null } = {}) {
   const explicit = [];
   let hasT3Instructions = false;
   for (const r of records ?? []) {
@@ -521,19 +532,21 @@ export function extractAntigravityEntrypoint(records, { file = null, env = proce
     }
   }
   if (explicit.length) return mostCommon(explicit);
+
+  const reg = resolveRegistry(env, registry);
+  if (typeof file === "string" && file) {
+    // Check enabled cockpits first so cockpit-specific transcript roots attribute to that cockpit.
+    const cockpitOnlyReg = { core: { transcript_globs: [] }, cockpits: enabledCockpits(reg) };
+    const matchedCockpit = matchTranscriptEntrypoint(file, cockpitOnlyReg, { env });
+    if (matchedCockpit) return matchedCockpit;
+  }
+
   if (hasT3Instructions) return "t3-code";
 
   if (typeof file === "string" && file) {
+    const matchedCore = matchTranscriptEntrypoint(file, { core: reg.core, cockpits: [] }, { env });
+    if (matchedCore) return matchedCore;
     const normalized = file.replace(/\\/g, "/");
-    const t3Home = typeof env?.T3CODE_HOME === "string" && env.T3CODE_HOME.trim()
-      ? env.T3CODE_HOME.trim().replace(/\\/g, "/").replace(/\/+$/, "")
-      : null;
-    if (
-      (t3Home && normalized.startsWith(`${t3Home}/userdata/providers/antigravity/`))
-      || T3_PROVIDERS_BRAIN.test(normalized)
-    ) {
-      return "t3-code";
-    }
     if (ACP_BRAIN.test(normalized)) return "antigravity-acp";
     if (CLI_BRAIN.test(normalized)) return "antigravity-cli";
   }
@@ -541,9 +554,11 @@ export function extractAntigravityEntrypoint(records, { file = null, env = proce
   return "antigravity";
 }
 
-export function loadAntigravitySessions({ since = -Infinity, until = Infinity, roots = antigravityBrainRoots(), env = process.env } = {}) {
+export function loadAntigravitySessions({ since = -Infinity, until = Infinity, roots, env = process.env, registry = null } = {}) {
+  const reg = resolveRegistry(env, registry);
+  const resolvedRoots = roots ?? antigravityBrainRoots(env, { registry: reg });
   const sessions = [];
-  for (const { id, file, mtimeMs } of antigravityTranscriptFiles(roots)) {
+  for (const { id, file, mtimeMs } of antigravityTranscriptFiles(resolvedRoots)) {
     if (mtimeMs < since) continue;
     let parsed;
     try {
@@ -609,9 +624,9 @@ export function loadAntigravitySessions({ since = -Infinity, until = Infinity, r
     for (const call of toolCalls) call.output = excerpt(call.output);
 
     const priced = priceRequests(requests);
-    const cwd = extractAntigravityCwd(records, { file, id });
+    const cwd = extractAntigravityCwd(records, { file, id, env, registry: reg });
     const branch = extractAntigravityBranch(records);
-    const entrypoint = extractAntigravityEntrypoint(records, { file, env });
+    const entrypoint = extractAntigravityEntrypoint(records, { file, env, registry: reg });
     sessions.push({
       harness: "antigravity",
       id,

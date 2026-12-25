@@ -1,0 +1,246 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  activeNoiseFragments,
+  activeWorktreeRoots,
+  CockpitPathsError,
+  enabledCockpits,
+  loadCockpitPaths,
+  MANDATORY_SECRET_EXCLUDES,
+  matchTranscriptEntrypoint,
+  matchWorktreeRootFromRegistry,
+  resolveBrainRootsFromRegistry,
+  SCHEMA_VERSION,
+  secretExcludePaths,
+} from "../lib/cockpit-paths.js";
+
+const REPO_REGISTRY = join(import.meta.dir, "..", "cockpit-paths.toml");
+const root = mkdtempSync(join(tmpdir(), "cockpit-paths-test-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+describe("agents/cockpit-paths.toml schema and parser", () => {
+  test("tracked agents/cockpit-paths.toml validates cleanly with t3 enabled, orca disabled, project backups, and secret excludes", () => {
+    const fakeHome = join(root, "home-tracked");
+    const reg = loadCockpitPaths({
+      configPath: REPO_REGISTRY,
+      localPath: null,
+      home: fakeHome,
+      env: { HOME: fakeHome },
+    });
+    expect(reg.schema_version).toBe(SCHEMA_VERSION);
+    expect(reg.source).toBe("file");
+    expect(reg.core.transcript_globs).toEqual([
+      "~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl",
+      "~/.local/share/agent-board/state/transcripts/**/*.jsonl",
+    ]);
+    expect(reg.core.worktree_roots).toContain("~/.local/share/agent-board/worktrees");
+    expect(reg.core.exclude_paths).toContain("~/.local/state/agent-board/secrets");
+
+    const backupById = Object.fromEntries(reg.project_backups.map((b) => [b.id, b]));
+    expect(backupById.investment).toMatchObject({
+      root: "~/Developer/investment",
+      allowlist: ["sources", ".research"],
+      legacy: false,
+    });
+    expect(backupById["investment-legacy-t3"]).toMatchObject({
+      root: "~/.t3/projects/investment",
+      allowlist: ["sources", ".research"],
+      legacy: true,
+    });
+
+    const cockpitById = Object.fromEntries(reg.cockpits.map((c) => [c.id, c]));
+    expect(cockpitById.t3.enabled).toBe(true);
+    expect(cockpitById.t3.retention.lsof_guard).toBe(true);
+    expect(cockpitById.t3.retention.exclude).toContain("~/.local/state/agent-board/secrets");
+    expect(cockpitById.t3.backup.exclude).toContain("~/.local/state/agent-board/secrets");
+    expect(cockpitById.t3.backup.settings_allowlist.length).toBeGreaterThan(0);
+    expect(cockpitById.t3.backup.scrub_tables).toContain("auth_sessions");
+    expect(cockpitById.t3.profiler.sqlite_db).toBe("~/.t3/userdata/statev2.sqlite");
+
+    expect(cockpitById.orca.enabled).toBe(false);
+    expect(cockpitById.orca.retention.lsof_guard).toBe(true);
+    expect(cockpitById.orca.retention.exclude).toContain("~/.local/state/agent-board/secrets");
+    expect(cockpitById.orca.backup.exclude).toContain("~/.local/state/agent-board/secrets");
+    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["t3"]);
+  });
+
+  test("falls back safely when default cockpit-paths.toml is absent", () => {
+    const emptyHome = join(root, "home-empty");
+    const reg = loadCockpitPaths({ home: emptyHome, env: { HOME: emptyHome } });
+    expect(reg.source).toBe("fallback");
+    expect(reg.schema_version).toBe(1);
+    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["t3"]);
+    expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
+      join(emptyHome, ".local", "state", "agent-board", "secrets"),
+    );
+  });
+
+  test("merges host overlay cockpit-paths.local.toml by id to toggle T3 off and Orca/Herdr on", () => {
+    const fakeHome = join(root, "home-overlay");
+    const overlay = join(root, "cockpit-paths.local.toml");
+    writeFileSync(
+      overlay,
+      [
+        "schema_version = 1",
+        "[[cockpits]]",
+        'id = "t3"',
+        "enabled = false",
+        "[[cockpits]]",
+        'id = "orca"',
+        "enabled = true",
+        "[[cockpits]]",
+        'id = "herdr"',
+        "enabled = true",
+        'entrypoint = "herdr"',
+        'transcript_globs = ["~/.herdr/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl"]',
+        'worktree_roots = ["~/.herdr/worktrees"]',
+        'noise_path_fragments = [".herdr/userdata"]',
+        "[cockpits.retention]",
+        "lsof_guard = true",
+        'roots = [{ path = "~/.herdr/worktrees", kind = "worktrees", idle_hours = 24 }]',
+      ].join("\n"),
+    );
+
+    const reg = loadCockpitPaths({
+      configPath: REPO_REGISTRY,
+      localPath: overlay,
+      home: fakeHome,
+      env: { HOME: fakeHome },
+    });
+    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["orca", "herdr"]);
+    expect(activeWorktreeRoots(reg, { home: fakeHome, env: { HOME: fakeHome } }).map((r) => r.path)).toEqual([
+      join(fakeHome, ".local", "share", "agent-board", "worktrees"),
+      join(fakeHome, ".orca", "worktrees"),
+      join(fakeHome, ".herdr", "worktrees"),
+    ]);
+    expect(activeNoiseFragments(reg)).toContain(".orca/userdata");
+    expect(activeNoiseFragments(reg)).toContain(".herdr/userdata");
+    expect(activeNoiseFragments(reg)).not.toContain(".t3/userdata");
+
+    const orcaBrain = join(fakeHome, ".orca", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain");
+    mkdirSync(orcaBrain, { recursive: true });
+    expect(resolveBrainRootsFromRegistry(reg, { home: fakeHome, env: { HOME: fakeHome } })).toEqual([orcaBrain]);
+
+    expect(
+      matchTranscriptEntrypoint(
+        join(orcaBrain, "conv-1", ".system_generated", "logs", "transcript.jsonl"),
+        reg,
+        { home: fakeHome, env: { HOME: fakeHome } },
+      ),
+    ).toBe("orca");
+    expect(
+      matchTranscriptEntrypoint(
+        join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-2", ".system_generated", "logs", "transcript.jsonl"),
+        reg,
+        { home: fakeHome, env: { HOME: fakeHome } },
+      ),
+    ).toBe("antigravity-cli");
+    expect(
+      matchWorktreeRootFromRegistry(
+        join(fakeHome, ".orca", "worktrees", "dotfiles", "task-1", "agents", "x.js"),
+        reg,
+        { home: fakeHome, env: { HOME: fakeHome } },
+      ),
+    ).toBe(join(fakeHome, ".orca", "worktrees", "dotfiles", "task-1"));
+  });
+
+  test("rejects unsupported schema_version, missing/false lsof_guard, and secret-path overlap", () => {
+    const fakeHome = join(root, "home-bad");
+    const badVersion = join(root, "bad-version.toml");
+    writeFileSync(badVersion, "schema_version = 2\n[core]\ncockpits = []\n");
+    expect(() => loadCockpitPaths({ configPath: badVersion, localPath: null, home: fakeHome })).toThrow(
+      CockpitPathsError,
+    );
+
+    const noLsof = join(root, "no-lsof.toml");
+    writeFileSync(
+      noLsof,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[cockpits]]",
+        'id = "orca"',
+        "enabled = true",
+        "[cockpits.retention]",
+        "lsof_guard = false",
+        'roots = [{ path = "~/.orca/worktrees", kind = "worktrees" }]',
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: noLsof, localPath: null, home: fakeHome })).toThrow(
+      /lsof_guard must be explicitly true/,
+    );
+
+    const secretRetention = join(root, "secret-retention.toml");
+    writeFileSync(
+      secretRetention,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[cockpits]]",
+        'id = "orca"',
+        "enabled = true",
+        "[cockpits.retention]",
+        "lsof_guard = true",
+        `roots = [{ path = "${MANDATORY_SECRET_EXCLUDES[0]}", kind = "dir" }]`,
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: secretRetention, localPath: null, home: fakeHome })).toThrow(
+      /agent-board secrets/,
+    );
+
+    const secretBackup = join(root, "secret-backup.toml");
+    writeFileSync(
+      secretBackup,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[project_backups]]",
+        'id = "oops"',
+        'root = "~/.local/state/agent-board"',
+        'allowlist = ["secrets"]',
+        "cockpits = []",
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: secretBackup, localPath: null, home: fakeHome })).toThrow(
+      /agent-board secrets/,
+    );
+
+    const secretTraversalTilde = join(root, "secret-traversal-tilde.toml");
+    writeFileSync(
+      secretTraversalTilde,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[cockpits]]",
+        'id = "orca"',
+        "enabled = true",
+        "[cockpits.retention]",
+        "lsof_guard = true",
+        'roots = [{ path = "~/.local/state/agent-board/foo/../secrets", kind = "dir" }]',
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: secretTraversalTilde, localPath: null, home: fakeHome })).toThrow(
+      /agent-board secrets/,
+    );
+
+    const secretTraversalAbs = join(root, "secret-traversal-abs.toml");
+    writeFileSync(
+      secretTraversalAbs,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[cockpits]]",
+        'id = "orca"',
+        "enabled = true",
+        "[cockpits.retention]",
+        "lsof_guard = true",
+        `roots = [{ path = "${fakeHome}/.local/state/agent-board/foo/../secrets", kind = "dir" }]`,
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: secretTraversalAbs, localPath: null, home: fakeHome })).toThrow(
+      /agent-board secrets/,
+    );
+  });
+});

@@ -38,6 +38,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
+import { detectSession } from "../bin/session-env.js";
+import { enabledCockpits, expandCockpitPath, loadCockpitPaths } from "../lib/cockpit-paths.js";
 import { parseMerge } from "./guard-pr-merge.js";
 import { expands, ghSubcommands, gitAlias, gitGlobalOptions, GLOB, globMatches, visitCommands } from "./shell.js";
 import { canonicalPath, createWorktreeInUseChecker, parseWorktreeRemoveTargets, resolveWorktreeTarget } from "./worktree-in-use.js";
@@ -320,30 +322,56 @@ function resolveScratchContext(options = {}) {
   const t3Home = typeof env?.T3CODE_HOME === "string" && env.T3CODE_HOME.length > 0
     ? env.T3CODE_HOME
     : undefined;
-  return { home, t3Home };
+  return { home, env, t3Home };
+}
+
+function cockpitUserdataBases(home, env) {
+  const bases = [];
+  try {
+    const reg = loadCockpitPaths({ home, env, fallback: true });
+    for (const cockpit of enabledCockpits(reg)) {
+      for (const glob of cockpit.transcript_globs ?? []) {
+        const expanded = expandCockpitPath(glob, { home, env }).replace(/\\/g, "/");
+        const idx = expanded.indexOf("/providers/");
+        if (idx > 0) {
+          bases.push(expanded.slice(0, idx));
+          continue;
+        }
+        const brainIdx = expanded.indexOf("/brain/");
+        if (brainIdx > 0) bases.push(expanded.slice(0, brainIdx));
+      }
+    }
+  } catch {
+    bases.push(join(home, ".t3", "userdata"));
+  }
+  return bases;
 }
 
 /**
- * Whether `targetPath` lies inside an Antigravity or T3 Code per-conversation `scratch/` folder
- * (`~/.gemini/<app>/brain/<id>/scratch[/...]` or `<t3Home>/userdata/.../brain/<id>/scratch[/...]`).
- * Anchored to the resolved user home / `T3CODE_HOME` so shared repositories containing `.gemini/`
- * or `.t3/` segments, non-scratch `brain/` paths, and symlinks pointing out of `scratch/` are not
- * exempted.
+ * Whether `targetPath` lies inside an Antigravity or enabled Layer-3 cockpit per-conversation
+ * `scratch/` folder (`~/.gemini/<app>/brain/<id>/scratch[/...]` or
+ * `<cockpit-userdata>/.../brain/<id>/scratch[/...]`).
+ * Anchored to the resolved user home / enabled `cockpit-paths.toml` entries so shared
+ * repositories containing `.gemini/` or `.t3/` segments, non-scratch `brain/` paths, and
+ * symlinks pointing out of `scratch/` are not exempted.
  */
 export function isConversationScratchPath(targetPath, options = {}) {
   if (typeof targetPath !== "string" || !targetPath) return false;
   const realTarget = canonicalPath(targetPath);
-  const { home, t3Home } = resolveScratchContext(options);
+  const { home, env, t3Home } = resolveScratchContext(options);
   if (!home) return false;
 
   const nestedBases = [
     canonicalPath(join(home, ".gemini")),
-    canonicalPath(join(home, ".t3", "userdata")),
+    ...cockpitUserdataBases(home, env).map((base) => canonicalPath(base)),
   ];
   if (t3Home) {
     nestedBases.push(canonicalPath(join(t3Home, "userdata")));
   }
+  const seen = new Set();
   for (const base of nestedBases) {
+    if (seen.has(base)) continue;
+    seen.add(base);
     const rel = relativeWithin(realTarget, base);
     if (rel !== undefined && NESTED_BRAIN_SCRATCH_RE.test(rel)) return true;
   }
@@ -757,12 +785,17 @@ if (import.meta.main) {
   // omit word boundaries so env -Sgit / env -Sxargs / env -S 'xargs\_sudo' are not skipped,
   // * ? [ pass glob command names such as [g]it or [g]h through, and xargs may supply git or gh.
   if (typeof command === "string" && /git|gh|xargs|[*?[]/i.test(command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, ""))) {
+    const session = detectSession(process.env, input);
     const violation = findMainCheckoutViolation(
       command,
       typeof input.cwd === "string" ? input.cwd : process.cwd(),
       runGit,
       defaultTempRoots(),
-      { onWarning: (message) => process.stderr.write(`${message}\n`) },
+      {
+        onWarning: (message) => process.stderr.write(`${message}\n`),
+        ...(session.runId ? { callerRunId: session.runId } : {}),
+        ...(session.sessionIds.length > 0 ? { callerSessionIds: session.sessionIds } : {}),
+      },
     );
     if (violation) {
       process.stderr.write(`Blocked by the guard-main-checkout hook: ${violation}\n`);

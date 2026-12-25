@@ -1525,6 +1525,46 @@ describe("antigravity brain roots and deduplication", () => {
     expect(extractAntigravityEntrypoint([plainPrompt], { file: "/opt/host/antigravity-acp/brain/c2/.system_generated/logs/transcript.jsonl" })).toBe("antigravity-acp");
     expect(extractAntigravityEntrypoint([plainPrompt], { file: "/Users/me/.t3/userdata/providers/antigravity/abc/antigravity-acp/brain/c3/.system_generated/logs/transcript.jsonl" })).toBe("t3-code");
   });
+
+  test("antigravity discovery, CWD inference, noise filtering, and entrypoint derive from cockpit-paths.toml overlay (T3 off, Orca on)", () => {
+    const fakeHome = join(scratch, "orca-home");
+    const cfgDir = join(fakeHome, ".config", "agents");
+    const localDir = join(fakeHome, ".local", "state", "agents");
+    const orcaBrain = join(fakeHome, ".orca", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain");
+    const t3Brain = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "h2", "antigravity-acp", "brain");
+    mkdirSync(cfgDir, { recursive: true });
+    mkdirSync(localDir, { recursive: true });
+    mkdirSync(orcaBrain, { recursive: true });
+    mkdirSync(t3Brain, { recursive: true });
+
+    writeFileSync(
+      join(localDir, "cockpit-paths.local.toml"),
+      'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = false\n[[cockpits]]\nid = "orca"\nenabled = true\n',
+    );
+    const env = { HOME: fakeHome };
+    // T3 is disabled by host overlay, so only Orca brain root is discovered.
+    expect(antigravityBrainRoots(env)).toEqual([orcaBrain]);
+
+    const convLogs = join(orcaBrain, "conv-orca-1", ".system_generated", "logs");
+    mkdirSync(convLogs, { recursive: true });
+    const records = [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-25T10:00:00Z", content: "<user_request>Check Orca</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-25T10:00:05Z",
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify(join(fakeHome, ".orca", "userdata", "noise.json")) } },
+          { name: "read_file", args: { Path: JSON.stringify(join(fakeHome, ".orca", "worktrees", "dotfiles", "task-1", "agents", "x.js")) } },
+        ],
+      },
+    ];
+    writeFileSync(join(convLogs, "transcript.jsonl"), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    const sessions = loadAntigravitySessions({ env });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].entrypoint).toBe("orca");
+    expect(sessions[0].cwd).toBe(join(fakeHome, ".orca", "worktrees", "dotfiles", "task-1"));
+  });
 });
 
 describe("hostId", () => {
