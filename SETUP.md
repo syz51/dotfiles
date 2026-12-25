@@ -454,7 +454,9 @@ switch back is `git switch <name>` or `git checkout <name>` (with `-q` at most) 
 `origin/HEAD` names that branch and no tracked file has changes. Neither loses work, so
 agents may update a shared checkout without asking the user again. A main checkout
 is one whose git directory is the common git directory. Repositories in the temporary
-directory or Claude Code's `/tmp/claude-<uid>` scratch folder are a session's own and
+directory, Claude Code's `/tmp/claude-<uid>` scratch folder, or an Antigravity/T3
+per-conversation `scratch/` directory (`~/.gemini/<app>/brain/<id>/scratch/` or
+`~/.t3/userdata/.../brain/<id>/scratch/`, also honoring `T3CODE_HOME`) are a session's own and
 are not guarded for branch switches. When the user asked for such a change in that checkout, the agent
 runs that one git command as `git -c claude.mainCheckout=allow <subcommand> ...`,
 which the guard lets through; the block message tells agents so, and never to hand the
