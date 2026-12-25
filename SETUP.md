@@ -179,16 +179,19 @@ its scripts with `node` directly or with `BUN_OPTIONS= bun run <script>`.
 `~/.zshenv` on each Mac also puts `$HOME/.bun/bin` on `PATH`, so non-interactive shells,
 such as `ssh` commands, find `bun` and `bunx`.
 
-Projects such as the T3 Code fork run their tasks with Vite+ (`vp`), but no global Vite+ is
-installed: its installer needs pnpm or downloads its own Node.js and pnpm. Instead,
-`shell/bin/vp` runs the nearest `node_modules/.bin/vp` above the working directory, so
-each project runs its own lockfile version. A project's `vp` can start `vp` outside the
-project, as T3 Code's desktop build tests do in temporary fixtures. Then the launcher runs
-the `vp` whose absolute path is in an ancestor process's arguments. Otherwise, outside a
-project it exits with status 127 and says to run `bun install`. Link it on each Mac:
+Projects such as the T3 Code fork run their tasks with Vite+ (`vp` and `vpr`), but no global
+Vite+ is installed: its installer needs pnpm or downloads its own Node.js and pnpm. Instead,
+`shell/bin/vp` (and its `shell/bin/vpr` symlink, dispatching by `basename "$0"`) runs the
+nearest `node_modules/.bin/vp` or `node_modules/.bin/vpr` above the working directory, so
+each project runs its own lockfile version. A project's `vp` or `vpr` can start `vp` or
+`vpr` outside the project, as T3 Code's desktop build tests do in temporary fixtures. Then
+the launcher runs the caller's matching CLI beside the `vp`/`vpr` binary whose absolute path
+is in an ancestor process's arguments. Otherwise, outside a project it exits with status 127
+and says to run `bun install`. Link both on each Mac:
 
 ```sh
-ln -s ~/.config/shell/bin/vp ~/.local/bin/vp
+ln -sfn ~/.config/shell/bin/vp ~/.local/bin/vp
+ln -sfn ~/.config/shell/bin/vpr ~/.local/bin/vpr
 ```
 
 Tailscale on macOS installs its CLI inside `/Applications/Tailscale.app/Contents/MacOS/Tailscale`,

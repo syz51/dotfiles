@@ -1,28 +1,39 @@
-"""The vp launcher runs the nearest project's own Vite+ CLI, using fake projects."""
+"""The vp/vpr launcher runs the nearest project's own Vite+ CLI, using fake projects."""
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
-LAUNCHER = Path(__file__).resolve().parent / 'bin' / 'vp'
+BIN_DIR = Path(__file__).resolve().parent / 'bin'
+LAUNCHERS = {
+    'vp': BIN_DIR / 'vp',
+    'vpr': BIN_DIR / 'vpr',
+}
 
 
-def fake_vp(project: Path, name: str) -> Path:
-    bin_dir = project / 'node_modules' / '.bin'
-    bin_dir.mkdir(parents=True)
-    script = bin_dir / 'vp'
-    # With "nested DIR", it starts the launcher in DIR as a child, as a test fixture would.
+def fake_cli(
+    project: Path,
+    name: str,
+    cmd: str = 'vp',
+    *,
+    subdir: tuple[str, ...] = ('node_modules', '.bin'),
+) -> Path:
+    bin_dir = project.joinpath(*subdir)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / cmd
+    # With "nested DIR [LAUNCHER]", it starts that launcher in DIR as a child, as a test fixture would.
     script.write_text(
         '#!/bin/sh\n'
-        f'if [ "$1" = nested ]; then cd "$2" && "{LAUNCHER}" inner; exit $?; fi\n'
-        f'echo "{name} $*"\nexit 3\n'
+        f'if [ "$1" = nested ]; then target="${{3:-{LAUNCHERS[cmd]}}}"; cd "$2" && "$target" inner; exit $?; fi\n'
+        f'echo "{name}:{cmd} $*"\nexit 3\n'
     )
     script.chmod(0o755)
     return script
 
 
-def run(cwd: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([str(LAUNCHER), *args], cwd=cwd, capture_output=True, text=True)
+def run(cwd: Path, *args: str, cmd: str = 'vp', launcher: Path | None = None) -> subprocess.CompletedProcess:
+    exe = launcher if launcher is not None else LAUNCHERS[cmd]
+    return subprocess.run([str(exe), *args], cwd=cwd, capture_output=True, text=True)
 
 
 class VpLauncherTest(unittest.TestCase):
@@ -30,37 +41,113 @@ class VpLauncherTest(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(subprocess.run, ['rm', '-rf', str(self.root)])
 
-    def test_runs_the_nearest_project_vp_with_its_arguments_and_exit_code(self) -> None:
-        fake_vp(self.root, 'outer')
+    def test_runs_the_nearest_project_cli_with_its_arguments_and_exit_code(self) -> None:
+        for cmd in ('vp', 'vpr'):
+            fake_cli(self.root, 'outer', cmd)
         inner = self.root / 'apps' / 'inner'
-        fake_vp(inner, 'inner')
+        for cmd in ('vp', 'vpr'):
+            fake_cli(inner, 'inner', cmd)
         nested = inner / 'src' / 'deep'
         nested.mkdir(parents=True)
-        result = run(nested, 'run', 'check:changed', 'a b')
-        self.assertEqual((result.returncode, result.stdout), (3, 'inner run check:changed a b\n'))
-        self.assertEqual(run(self.root / 'apps').stdout, 'outer \n')
 
-    def test_skips_a_vp_that_is_not_executable(self) -> None:
-        fake_vp(self.root, 'outer')
-        inner = self.root / 'inner'
-        fake_vp(inner, 'inner')
-        (inner / 'node_modules' / '.bin' / 'vp').chmod(0o644)
-        self.assertEqual(run(inner).stdout, 'outer \n')
+        vp_result = run(nested, 'run', 'check:changed', 'a b', cmd='vp')
+        self.assertEqual((vp_result.returncode, vp_result.stdout), (3, 'inner:vp run check:changed a b\n'))
+        self.assertEqual(run(self.root / 'apps', cmd='vp').stdout, 'outer:vp \n')
 
-    def test_outside_a_project_runs_the_vp_of_a_calling_project_vp(self) -> None:
-        caller = fake_vp(self.root / 'project', 'caller')
-        fixture = self.root / 'fixture'
-        fixture.mkdir()
-        result = subprocess.run(
-            [str(caller), 'nested', str(fixture)], capture_output=True, text=True
-        )
-        self.assertEqual((result.returncode, result.stdout), (3, 'caller inner\n'))
+        vpr_result = run(nested, 'check', '--flag', 'a b', cmd='vpr')
+        self.assertEqual((vpr_result.returncode, vpr_result.stdout), (3, 'inner:vpr check --flag a b\n'))
+        self.assertEqual(run(self.root / 'apps', cmd='vpr').stdout, 'outer:vpr \n')
 
-    def test_fails_with_an_install_hint_outside_a_project(self) -> None:
-        result = run(self.root, '--version')
+    def test_skips_a_cli_that_is_not_executable(self) -> None:
+        for cmd in ('vp', 'vpr'):
+            with self.subTest(cmd=cmd):
+                root = self.root / cmd
+                fake_cli(root, 'outer', cmd)
+                inner = root / 'inner'
+                fake_cli(inner, 'inner', cmd)
+                (inner / 'node_modules' / '.bin' / cmd).chmod(0o644)
+                self.assertEqual(run(inner, cmd=cmd).stdout, f'outer:{cmd} \n')
+
+    def test_vpr_does_not_fall_back_to_vp_when_only_vp_is_installed(self) -> None:
+        fake_cli(self.root, 'only-vp', 'vp')
+        result = run(self.root, 'check', cmd='vpr')
         self.assertEqual(result.returncode, 127)
         self.assertEqual(result.stdout, '')
+        self.assertIn('vpr: no node_modules/.bin/vpr', result.stderr)
         self.assertIn('run bun install', result.stderr)
+
+    def test_outside_a_project_runs_the_matching_cli_of_a_calling_project(self) -> None:
+        project = self.root / 'project'
+        caller_vp = fake_cli(project, 'caller', 'vp')
+        caller_vpr = fake_cli(project, 'caller', 'vpr')
+        fixture = self.root / 'fixture'
+        fixture.mkdir()
+
+        cases = [
+            (caller_vp, LAUNCHERS['vp'], 'caller:vp inner\n'),
+            (caller_vpr, LAUNCHERS['vpr'], 'caller:vpr inner\n'),
+            (caller_vp, LAUNCHERS['vpr'], 'caller:vpr inner\n'),
+            (caller_vpr, LAUNCHERS['vp'], 'caller:vp inner\n'),
+        ]
+        for caller, launcher, expected in cases:
+            with self.subTest(caller=caller.name, launcher=launcher.name):
+                result = subprocess.run(
+                    [str(caller), 'nested', str(fixture), str(launcher)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual((result.returncode, result.stdout), (3, expected))
+
+    def test_outside_a_project_runs_the_matching_cli_from_vite_plus_bin(self) -> None:
+        project = self.root / 'pkg-project'
+        subdir = ('node_modules', 'vite-plus', 'bin')
+        caller_vp = fake_cli(project, 'pkg', 'vp', subdir=subdir)
+        fake_cli(project, 'pkg', 'vpr', subdir=subdir)
+        fixture = self.root / 'pkg-fixture'
+        fixture.mkdir()
+
+        result = subprocess.run(
+            [str(caller_vp), 'nested', str(fixture), str(LAUNCHERS['vpr'])],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual((result.returncode, result.stdout), (3, 'pkg:vpr inner\n'))
+
+    def test_outside_a_project_fails_when_caller_lacks_matching_vpr(self) -> None:
+        caller_vp = fake_cli(self.root / 'vp-only-project', 'caller', 'vp')
+        fixture = self.root / 'vp-only-fixture'
+        fixture.mkdir()
+
+        result = subprocess.run(
+            [str(caller_vp), 'nested', str(fixture), str(LAUNCHERS['vpr'])],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 127)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('vpr: no node_modules/.bin/vpr', result.stderr)
+
+    def test_dispatches_via_external_symlink_named_vpr(self) -> None:
+        fake_cli(self.root, 'proj', 'vp')
+        fake_cli(self.root, 'proj', 'vpr')
+        link_dir = self.root / 'local-bin'
+        link_dir.mkdir()
+        for target_name in ('vpr', 'vp'):
+            with self.subTest(target=target_name):
+                link = link_dir / f'link-{target_name}' / 'vpr'
+                link.parent.mkdir()
+                link.symlink_to(LAUNCHERS[target_name])
+                result = run(self.root, 'check', launcher=link)
+                self.assertEqual((result.returncode, result.stdout), (3, 'proj:vpr check\n'))
+
+    def test_fails_with_an_install_hint_outside_a_project(self) -> None:
+        for cmd in ('vp', 'vpr'):
+            with self.subTest(cmd=cmd):
+                result = run(self.root, '--version', cmd=cmd)
+                self.assertEqual(result.returncode, 127)
+                self.assertEqual(result.stdout, '')
+                self.assertIn(f'{cmd}: no node_modules/.bin/{cmd}', result.stderr)
+                self.assertIn('run bun install', result.stderr)
 
 
 if __name__ == '__main__':
