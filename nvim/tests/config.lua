@@ -1,6 +1,7 @@
 -- Headless offline test suite for ~/.config/nvim (run with: nvim --headless -u NONE -l nvim/tests/config.lua).
 local source = debug.getinfo(1, "S").source:sub(2)
 local nvim_root = vim.fn.fnamemodify(source, ":p:h:h")
+vim.opt.rtp:prepend(nvim_root)
 package.path = nvim_root .. "/lua/?.lua;" .. nvim_root .. "/lua/?/init.lua;" .. package.path
 
 local passed = 0
@@ -38,7 +39,20 @@ test("options sets core defaults and templ filetype", function()
   assert_eq(vim.o.swapfile, false, "swapfile")
   assert_eq(vim.o.undofile, true, "undofile")
   assert_eq(vim.filetype.match({ filename = "page.templ" }), "templ", "templ filetype")
+  assert_eq(vim.g.loaded_node_provider, 0, "node provider disabled")
+  assert_eq(vim.g.loaded_perl_provider, 0, "perl provider disabled")
+  assert_eq(vim.g.loaded_python3_provider, 0, "python3 provider disabled")
+  assert_eq(vim.g.loaded_ruby_provider, 0, "ruby provider disabled")
   assert_true(type(options.setup_clipboard) == "function", "setup_clipboard exported")
+end)
+
+test("lazy config disables luarocks and stores lockfile in state dir", function()
+  local lazy_cfg = require("config.lazy")
+  assert_eq(lazy_cfg.opts.rocks.enabled, false, "luarocks disabled")
+  assert_eq(lazy_cfg.opts.defaults.lazy, true, "lazy default true")
+  assert_eq(lazy_cfg.opts.checker.enabled, false, "auto update checker disabled")
+  assert_eq(lazy_cfg.opts.lockfile, vim.fn.stdpath("state") .. "/lazy-lock.json", "lockfile in state dir")
+  assert_true(type(lazy_cfg.setup) == "function", "setup exported")
 end)
 
 test("SSH clipboard uses write-only OSC 52 with local paste cache", function()
