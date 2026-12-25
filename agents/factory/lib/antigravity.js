@@ -3,30 +3,240 @@
 // Transcripts live under:
 //   ~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/brain/<conv-id>/.system_generated/logs/transcript.jsonl
 //   ~/.gemini/antigravity-cli/brain/<conv-id>/.system_generated/logs/transcript.jsonl
+import { Database } from "bun:sqlite";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
-import { excerpt, isAgentBrief, isAutomation, priceRequests, timestamps, topKey } from "./transcripts.js";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { excerpt, isAgentBrief, isAutomation, mostCommon, priceRequests, TEMP_DIRS, timestamps, topKey } from "./transcripts.js";
 
 const TOOL_ERROR = /^(?:Command exited with code [1-9]\d*|Encountered error in (?:tool|step) execution)/im;
 const TURN_OUTPUT = 800;
+const BOARD_TAG = /<board[\s>]/;
+const BOARD_YOU_BRANCH = /^you:\s+\S+\s+\S+\s+·\s+\S+\s+·\s+([^\s·]+)\s+·/m;
+const CWD_PATTERNS = [
+  /^Command Working Directory:\s*(?:\r?\n\s*)?(\/[^\r\n]+)/m,
+  /^Active Workspaces:\s*\r?\n\s*-\s*(\/[^\r\n]+)/m,
+  /<RULE\[(\/[^\]]+?)\/(?:AGENTS|CLAUDE|GEMINI)\.md\]>/,
+];
+const WORKTREE_ROOT = /^(.+?\/(?:\.t3\/worktrees\/[^/]+\/[^/]+|agent-board\/worktrees\/[^/]+\/[^/]+|\.claude\/worktrees\/[^/]+))(?:\/|$)/;
+const FILE_TOOLS = new Set([
+  "read_file", "edit_file", "write_file", "write_to_file", "replace_file_content",
+  "multi_replace_file_content", "view_file", "list_dir", "find_by_name", "grep_search",
+]);
+const FILE_PATH_KEYS = ["Path", "TargetFile", "AbsolutePath", "DirectoryPath", "SearchPath", "file_path"];
+const NOISE_PATH = /\/(?:\.system_generated|antigravity-(?:acp|cli)\/brain|\.t3\/userdata|\.gemini\/(?:config|antigravity-cli))(?:\/|$)/;
+
+const workspaceDbCache = new Map();
+export const FULL_TOOL_ARGS = Symbol("antigravityFullToolArgs");
 
 export function isAntigravityToolError(record) {
   if (!record || typeof record !== "object") return false;
   if (record.status === "ERROR") return true;
+  if (typeof record.exit_code === "number" && record.exit_code !== 0) return true;
   if (typeof record.error === "string" ? record.error.trim().length > 0 : Boolean(record.error)) return true;
   return typeof record.content === "string" && TOOL_ERROR.test(record.content);
 }
 
-function genericOutput(record) {
+export function genericOutput(record) {
   if (typeof record.content === "string" && record.content.length > 0) return record.content;
   if (typeof record.error === "string") return record.error;
   return record.error ? String(record.error) : "";
 }
 
-function parseAntigravityArgs(rawArgs) {
+export function parseAntigravityArgs(rawArgs, { decoded = false } = {}) {
   if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return {};
+  if (decoded) return { ...rawArgs };
   return Object.fromEntries(Object.entries(rawArgs).map(([key, value]) => [key, parseAntigravityArg(value)]));
+}
+
+function normalizePath(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  let path = trimmed;
+  if (trimmed.startsWith("file://")) {
+    try {
+      path = fileURLToPath(trimmed);
+    } catch {
+      return null;
+    }
+  } else if (!trimmed.startsWith("/")) {
+    return null;
+  }
+  return path.length > 1 ? path.replace(/\/+$/, "") : path;
+}
+
+function parseWorkspaceUris(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let list;
+  try {
+    list = JSON.parse(raw);
+  } catch {
+    return normalizePath(raw);
+  }
+  if (!Array.isArray(list)) return null;
+  for (const entry of list) {
+    const path = normalizePath(entry);
+    if (path) return path;
+  }
+  return null;
+}
+
+function statKey(path) {
+  try {
+    const s = statSync(path);
+    return `${s.mtimeMs}:${s.size}`;
+  } catch {
+    return "0:0";
+  }
+}
+
+function readWorkspaceDb(dbPath) {
+  const open = (target) => {
+    const db = new Database(target, { readonly: true });
+    try {
+      const rows = db.query("SELECT conversation_id, workspace_uris FROM conversation_summaries").all();
+      const map = new Map();
+      for (const row of rows) {
+        if (typeof row?.conversation_id !== "string") continue;
+        const cwd = parseWorkspaceUris(row.workspace_uris);
+        if (cwd) map.set(row.conversation_id, cwd);
+      }
+      return map;
+    } finally {
+      db.close();
+    }
+  };
+  try {
+    return open(dbPath);
+  } catch {
+    try {
+      return open(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`);
+    } catch {
+      return new Map();
+    }
+  }
+}
+
+export function conversationWorkspaces(brainRoot) {
+  const dbPath = join(dirname(brainRoot), "conversation_summaries.db");
+  if (!existsSync(dbPath)) return new Map();
+  const key = `${statKey(dbPath)}|${statKey(`${dbPath}-wal`)}`;
+  const cached = workspaceDbCache.get(dbPath);
+  if (cached && cached.key === key) return cached.map;
+  const map = readWorkspaceDb(dbPath);
+  workspaceDbCache.set(dbPath, { key, map });
+  return map;
+}
+
+function findGitRoot(filePath) {
+  const home = homedir();
+  let dir = dirname(filePath);
+  while (dir && dir !== "/" && dir !== home) {
+    const parent = dirname(dir);
+    if (existsSync(join(dir, ".git"))) return dir;
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function isTempPath(path) {
+  return TEMP_DIRS.some((dir) => path === dir || path.startsWith(`${dir}/`));
+}
+
+function inferRootFromFilePath(filePath) {
+  const worktree = WORKTREE_ROOT.exec(filePath)?.[1];
+  if (worktree) return { root: worktree, strong: true };
+  const gitRoot = findGitRoot(filePath);
+  if (gitRoot) return { root: gitRoot, strong: true };
+  const dir = dirname(filePath);
+  return dir && dir !== "/" ? { root: dir, strong: false } : null;
+}
+
+function brainRootOfTranscript(file) {
+  if (typeof file !== "string") return null;
+  const logsDir = dirname(file);
+  if (basename(logsDir) !== "logs") return null;
+  const sysDir = dirname(logsDir);
+  if (basename(sysDir) !== ".system_generated") return null;
+  const convDir = dirname(sysDir);
+  return { brainRoot: dirname(convDir), id: basename(convDir) };
+}
+
+export function boardBranchFromMessage(content) {
+  if (typeof content !== "string" || !BOARD_TAG.test(content)) return null;
+  const candidate = BOARD_YOU_BRANCH.exec(content)?.[1];
+  return candidate && !/^(?:doing|idle)$/i.test(candidate) ? candidate : null;
+}
+
+export function extractAntigravityBranch(records) {
+  let branch = null;
+  for (const r of records) {
+    if (typeof r?.gitBranch === "string" && r.gitBranch.trim()) {
+      branch = r.gitBranch.trim();
+      continue;
+    }
+    if (r?.type === "SYSTEM_MESSAGE") {
+      const candidate = boardBranchFromMessage(r.content);
+      if (candidate) branch = candidate;
+    }
+  }
+  return branch;
+}
+
+export function extractAntigravityCwd(records, { file = null, id = null, workspaces = null } = {}) {
+  const layout = file ? brainRootOfTranscript(file) : null;
+  const convId = id ?? layout?.id ?? null;
+  if (convId) {
+    const dbMap = workspaces ?? (layout ? conversationWorkspaces(layout.brainRoot) : null);
+    const fromDb = dbMap?.get(convId);
+    if (fromDb) return fromDb;
+  }
+
+  for (const r of records) {
+    for (const key of ["cwd", "working_directory", "workspace", "workspace_uri"]) {
+      const path = normalizePath(r?.[key]);
+      if (path) return path;
+    }
+  }
+
+  for (const r of records) {
+    if ((r?.type === "USER_INPUT" || r?.type === "SYSTEM_MESSAGE") && typeof r.content === "string") {
+      for (const pattern of CWD_PATTERNS) {
+        const match = pattern.exec(r.content);
+        const path = normalizePath(match?.[1]);
+        if (path) return path;
+      }
+    }
+  }
+
+  const fileCandidates = [];
+  for (const r of records) {
+    if (r?.type !== "PLANNER_RESPONSE" || !Array.isArray(r.tool_calls)) continue;
+    for (const tc of r.tool_calls) {
+      if (!tc || typeof tc.name !== "string") continue;
+      const args = parseAntigravityArgs(tc.args, { decoded: Boolean(r[FULL_TOOL_ARGS]) });
+      const explicit = normalizePath(args.Cwd ?? args.cwd);
+      if (explicit) return explicit;
+      if (!FILE_TOOLS.has(tc.name)) continue;
+      for (const key of FILE_PATH_KEYS) {
+        const path = normalizePath(args[key]);
+        if (path && !NOISE_PATH.test(path)) {
+          const inferred = inferRootFromFilePath(path);
+          if (inferred) fileCandidates.push(inferred);
+          break;
+        }
+      }
+    }
+  }
+
+  const nonTemp = fileCandidates.filter(({ root }) => !isTempPath(root));
+  if (nonTemp.length) return mostCommon(nonTemp.map(({ root }) => root));
+  const strongTemp = fileCandidates.filter(({ strong }) => strong);
+  if (strongTemp.length) return mostCommon(strongTemp.map(({ root }) => root));
+  return null;
 }
 
 function clipOutput(text, max = TURN_OUTPUT) {
@@ -136,13 +346,83 @@ export function parseAntigravityArg(value) {
   }
 }
 
+function needsFullHydration(record) {
+  const truncated = record?.truncated_fields;
+  if (!Array.isArray(truncated) || !truncated.length) return false;
+  if (record.type === "USER_INPUT" && truncated.includes("content")) return true;
+  if (record.type === "PLANNER_RESPONSE" && truncated.includes("tool_calls")) return true;
+  return false;
+}
+
+// Read an Antigravity transcript.jsonl, hydrating truncated USER_INPUT.content and
+// PLANNER_RESPONSE.tool_calls from the sibling transcript_full.jsonl when present.
+export function readAntigravityRecords(file) {
+  const { records, malformed } = readJsonlRecords(file);
+  const hydrate = [];
+  for (let i = 0; i < records.length; i++) {
+    if (needsFullHydration(records[i])) hydrate.push(i);
+  }
+  if (!hydrate.length || basename(file) !== "transcript.jsonl") return { records, malformed };
+  const fullFile = join(dirname(file), "transcript_full.jsonl");
+  if (!existsSync(fullFile)) return { records, malformed };
+  let fullLines;
+  try {
+    fullLines = readFileSync(fullFile, "utf8").split("\n").filter((line) => line.trim());
+  } catch (error) {
+    if (error.code === "ENOENT") return { records, malformed };
+    throw error;
+  }
+  const parseLine = (line) => {
+    if (!line) return null;
+    try {
+      const rec = JSON.parse(line);
+      return rec && typeof rec === "object" && !Array.isArray(rec) ? rec : null;
+    } catch {
+      return null;
+    }
+  };
+  let byStep = null;
+  const findFull = (index, rec) => {
+    const direct = parseLine(fullLines[index]);
+    if (direct && direct.type === rec.type && (rec.step_index === undefined || direct.step_index === rec.step_index)) {
+      return direct;
+    }
+    if (rec.step_index === undefined) return null;
+    if (!byStep) {
+      byStep = new Map();
+      for (const line of fullLines) {
+        const parsed = parseLine(line);
+        if (parsed && parsed.step_index !== undefined) byStep.set(parsed.step_index, parsed);
+      }
+    }
+    const matched = byStep.get(rec.step_index);
+    return matched && matched.type === rec.type ? matched : null;
+  };
+  for (const idx of hydrate) {
+    const rec = records[idx];
+    const fullRec = findFull(idx, rec);
+    if (!fullRec) continue;
+    const truncated = rec.truncated_fields;
+    const next = { ...rec };
+    if (rec.type === "USER_INPUT" && truncated.includes("content") && typeof fullRec.content === "string") {
+      next.content = fullRec.content;
+    }
+    if (rec.type === "PLANNER_RESPONSE" && truncated.includes("tool_calls") && Array.isArray(fullRec.tool_calls)) {
+      next.tool_calls = fullRec.tool_calls;
+      next[FULL_TOOL_ARGS] = true;
+    }
+    records[idx] = next;
+  }
+  return { records, malformed };
+}
+
 export function loadAntigravitySessions({ since = -Infinity, until = Infinity, roots = antigravityBrainRoots() } = {}) {
   const sessions = [];
   for (const { id, file, mtimeMs } of antigravityTranscriptFiles(roots)) {
     if (mtimeMs < since) continue;
     let parsed;
     try {
-      parsed = readJsonlRecords(file);
+      parsed = readAntigravityRecords(file);
     } catch (error) {
       if (error.code === "ENOENT") continue;
       throw error;
@@ -185,9 +465,10 @@ export function loadAntigravitySessions({ since = -Infinity, until = Infinity, r
           });
         }
         if (Array.isArray(r.tool_calls)) {
+          const decoded = Boolean(r[FULL_TOOL_ARGS]);
           for (const tc of r.tool_calls) {
             if (!tc || typeof tc.name !== "string") continue;
-            const call = { id: null, name: tc.name, input: parseAntigravityArgs(tc.args), at: r.created_at ?? null, ok: null, output: "" };
+            const call = { id: null, name: tc.name, input: parseAntigravityArgs(tc.args, { decoded }), at: r.created_at ?? null, ok: null, output: "" };
             toolCalls.push(call);
             pendingCalls.push(call);
           }
@@ -200,14 +481,15 @@ export function loadAntigravitySessions({ since = -Infinity, until = Infinity, r
     }
 
     const priced = priceRequests(requests);
-    const cwd = null;
+    const cwd = extractAntigravityCwd(records, { file, id });
+    const branch = extractAntigravityBranch(records);
     sessions.push({
       harness: "antigravity",
       id,
       file,
-      project: "antigravity",
+      project: cwd ? cwd.replace(/[^A-Za-z0-9]/g, "-") : "antigravity",
       cwd,
-      branch: null,
+      branch,
       entrypoint: "t3-code",
       title: null,
       startedAt,
@@ -243,7 +525,7 @@ export function loadAntigravitySessions({ since = -Infinity, until = Infinity, r
 }
 
 export function antigravityTurns(file) {
-  const { records } = readJsonlRecords(file);
+  const { records } = readAntigravityRecords(file);
   const turns = [];
   let turn = null;
   let pendingCalls = [];
@@ -279,9 +561,10 @@ export function antigravityTurns(file) {
       }
       let addedCalls = 0;
       if (Array.isArray(r.tool_calls)) {
+        const decoded = Boolean(r[FULL_TOOL_ARGS]);
         for (const tc of r.tool_calls) {
           if (!tc || typeof tc.name !== "string") continue;
-          const call = { name: tc.name, input: parseAntigravityArgs(tc.args), ok: null, output: "" };
+          const call = { name: tc.name, input: parseAntigravityArgs(tc.args, { decoded }), ok: null, output: "" };
           turn.calls.push(call);
           turn.events.push({ call });
           pendingCalls.push(call);
@@ -298,5 +581,7 @@ export function antigravityTurns(file) {
       }
     }
   }
-  return { sessionId: basename(join(file, "..", "..", "..")), cwd: null, turns };
+  const sessionId = basename(join(file, "..", "..", ".."));
+  const cwd = extractAntigravityCwd(records, { file, id: sessionId });
+  return { sessionId, cwd, turns };
 }
