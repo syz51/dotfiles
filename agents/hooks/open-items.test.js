@@ -473,16 +473,24 @@ test("the hook blocks once for a tool-using reply without an Open items label", 
   const claudeBlock = run({ last_assistant_message: "All tests passed." }, { transcript: CLAUDE_TOOL_TURN });
   expect(claudeBlock.code).toBe(2);
   expect(claudeBlock.stderr).toContain("Open items:");
-  expect(claudeBlock.stderr).toContain("Then give the reply again.");
+  expect(claudeBlock.stderr).toContain("short follow-up");
+  expect(claudeBlock.stderr).toContain("do not repeat your previous reply");
+  expect(claudeBlock.stderr).toContain("ask #<n>");
+  expect(claudeBlock.stderr).toContain("no action: <reason>");
+  expect(claudeBlock.stderr).not.toContain("Then give the reply again.");
 
   const agyBlock = run({ last_assistant_message: "All tests passed." }, { transcript: AGY_TOOL_TURN });
   expect(agyBlock.code).toBe(2);
   expect(agyBlock.stderr).toContain("Open items:");
+  expect(agyBlock.stderr).toContain("do not repeat your previous reply");
+  expect(agyBlock.stderr).not.toContain("Then give the reply again.");
 
   // Empty Open items label also blocks.
   const emptyBlock = run({ last_assistant_message: "All tests passed.\n\nOpen items:" }, { transcript: CLAUDE_TOOL_TURN });
   expect(emptyBlock.code).toBe(2);
   expect(emptyBlock.stderr).toContain("empty `Open items:` label");
+  expect(emptyBlock.stderr).toContain("do not repeat your previous reply");
+  expect(emptyBlock.stderr).not.toContain("Then give the reply again.");
 });
 
 test("the hook passes a non-tool-using reply without an Open items label", () => {
@@ -495,7 +503,10 @@ test("the hook blocks once for an Open items entry with no id and no exemption",
   expect(code).toBe(2);
   expect(stderr).toContain("The live suite on the Pro was not run.");
   expect(stderr).toContain("ask #<n>");
-  expect(stderr).toContain("Then give the reply again.");
+  expect(stderr).toContain("no action: <reason>");
+  expect(stderr).toContain("short follow-up");
+  expect(stderr).toContain("do not repeat your previous reply");
+  expect(stderr).not.toContain("Then give the reply again.");
 });
 
 test("the hook passes a stop that continues from a Stop hook, or with board hooks off", () => {
@@ -584,6 +595,16 @@ test("checkOpenItems runs in-process with identical block and pass decisions", (
     );
     expect(missing.block).toBe(true);
     expect(missing.reason).toContain("Open items:");
+    expect(missing.reason).toContain("do not repeat your previous reply");
+    expect(missing.reason).not.toContain("Then give the reply again.");
+
+    const unfiled = checkOpenItems(
+      { cwd: dir, transcript_path, last_assistant_message: UNFILED_REPLY },
+      { boardBin: board, env: { ...process.env, AGENT_BOARD_HOOKS: "" } },
+    );
+    expect(unfiled.block).toBe(true);
+    expect(unfiled.reason).toContain("do not repeat your previous reply");
+    expect(unfiled.reason).not.toContain("Then give the reply again.");
 
     const okRes = checkOpenItems(
       { cwd: dir, transcript_path, last_assistant_message: "Done.\n\nOpen items: none." },

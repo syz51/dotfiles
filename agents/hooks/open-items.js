@@ -430,9 +430,10 @@ export function checkOpenItems(input, { configPath, boardBin, env = process.env 
       block: true,
       reason:
         `${why}\n`
-        + "End the reply with `Open items:` followed by each entry naming its task id or `ask #<n>`, "
-        + "or `none`, or `no action: <reason>` (an agent's cut or verdict is no reason). "
-        + "If the thread is settled, unsettle it first. Then give the reply again.",
+        + "If the thread is settled, unsettle it first. "
+        + "Then send a short follow-up (do not repeat your previous reply) with only `Open items:` "
+        + "listing the filed task ids or `ask #<n>`, `none`, or `no action: <reason>` "
+        + "(an agent's cut or verdict is no reason), on one short line when possible.",
     };
   }
 
@@ -446,9 +447,11 @@ export function checkOpenItems(input, { configPath, boardBin, env = process.env 
       reason:
         `Your reply lists open items that name no task or ask (open-items hook):\n${shown}${more}\n`
         + "Do the item now, or put it on the board (a sub-task, a proposal, or a task blocked on an ask; "
-        + "a note where a task already covers it) and name the task id or `ask #<n>` beside the item. "
-        + "Where an item needs no work, say so in it (\"no action: <reason>\"). "
-        + "If the thread is settled, unsettle it first. Then give the reply again.",
+        + "a note where a task already covers it; batch board commands in one call when possible). "
+        + "If the thread is settled, unsettle it first. "
+        + "Then send a short follow-up (do not repeat your previous reply) with only `Open items:` "
+        + "listing the filed task ids or `ask #<n>`, or `no action: <reason>` where no work is needed, "
+        + "on one short line when possible.",
     };
   }
 
