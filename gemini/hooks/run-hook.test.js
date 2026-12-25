@@ -105,6 +105,45 @@ describe("Antigravity hook adapter", () => {
     expect(res.reason).toContain("guard-git-push");
   });
 
+  test("PreToolUse guard-git-push prefilter passes xargs commands through (dotfiles-760)", () => {
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-pr-merge";
+    for (const [CommandLine, expected] of [
+      ["cat args.txt | xargs git", "xargs adds arguments"],
+      ["xargs sudo < cmds", "xargs runs the words it reads"],
+      ["cat sub.txt | xargs -I{} git {} -f origin main", "the shell fills in the git subcommand"],
+      ["x\\\nargs sudo < cmds", "xargs runs the words it reads"],
+      ["env -Sxargs sudo < cmds", "xargs runs the words it reads"],
+      ["env -S 'xargs\\_sudo' < cmds", "xargs runs the words it reads"],
+      ['x"a"rgs sudo < cmds', "xargs runs the words it reads"],
+      ["x\\args sudo < cmds", "xargs runs the words it reads"],
+    ]) {
+      for (const hook of ["guard-git-push", combined]) {
+        const res = runAdaptedHook("pre-tool-use", hook, {
+          cwd: "/tmp",
+          toolCall: { id: `xargs-deny-${hook}`, name: "run_command", args: { CommandLine } },
+        });
+        expect(res.decision, `${hook}: ${CommandLine}`).toBe("deny");
+        expect(res.reason, `${hook}: ${CommandLine}`).toContain("guard-git-push");
+        expect(res.reason, `${hook}: ${CommandLine}`).toContain(expected);
+      }
+    }
+    for (const CommandLine of [
+      "find . | xargs grep foo",
+      "ls | xargs rm -f",
+      "git ls-files | xargs wc -l",
+      "git ls-files | xargs git add",
+      "xargs < cmds",
+    ]) {
+      expect(
+        runAdaptedHook("pre-tool-use", "guard-git-push", {
+          cwd: "/tmp",
+          toolCall: { id: "xargs-allow", name: "run_command", args: { CommandLine } },
+        }),
+        CommandLine,
+      ).toEqual({ decision: "allow" });
+    }
+  });
+
   test("PreToolUse combined command-guards runs all four guards in-process with identical deny/allow behavior", () => {
     const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-pr-merge";
 

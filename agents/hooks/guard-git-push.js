@@ -269,11 +269,12 @@ function runGit(dir, args) {
 if (import.meta.main) {
   const input = JSON.parse(readFileSync(0, "utf8"));
   const command = input?.tool_input?.command;
-  // A cheap prefilter on the text without quotes and backslashes, as the shell removes them
-  // (g"i"t, g\it), and any case, as macOS volumes run GIT as git. An alias that the command
-  // line sets may push without the word.
-  const text = typeof command === "string" ? command.replace(/["'\\]/g, "") : "";
-  if (/\bgit\b/i.test(text) && /\bpush\b|alias\./i.test(text)) {
+  // A cheap prefilter on the text without line continuations, quotes and backslashes, as the shell
+  // removes them (g"i"t, g\it), and any case, as macOS volumes run GIT as git. An alias that the
+  // command line sets may push without the word, and xargs may supply or extend a command without
+  // naming git or push.
+  const text = typeof command === "string" ? command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, "") : "";
+  if ((/\bgit\b/i.test(text) && /\bpush\b|alias\./i.test(text)) || /xargs/i.test(text)) {
     const cwd = typeof input.cwd === "string" ? input.cwd : process.cwd();
     const violation = findViolation(command, cwd, runGit);
     if (violation) {

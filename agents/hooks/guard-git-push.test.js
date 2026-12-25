@@ -377,6 +377,33 @@ describe("hook process", () => {
     expect(bash("git -c alias.st=status st", join(root, "work")).code).toBe(0);
   });
 
+  // The entry point's text prefilter must pass xargs commands through even without "git" or "push" (dotfiles-760).
+  test.each([
+    ["cat args.txt | xargs git", "xargs adds arguments"],
+    ["xargs sudo < cmds", "xargs runs the words it reads"],
+    ["cat sub.txt | xargs -I{} git {} -f origin main", "the shell fills in the git subcommand"],
+    ["x\\\nargs sudo < cmds", "xargs runs the words it reads"],
+    ["env -Sxargs sudo < cmds", "xargs runs the words it reads"],
+    ["env -S 'xargs\\_sudo' < cmds", "xargs runs the words it reads"],
+    ['x"a"rgs sudo < cmds', "xargs runs the words it reads"],
+    ["x\\args sudo < cmds", "xargs runs the words it reads"],
+  ])("blocks xargs command through prefilter: %s", (command, reason) => {
+    const result = bash(command, join(root, "work"));
+    expect(result.code).toBe(2);
+    expect(result.stderr).toStartWith("Blocked by the guard-git-push hook:");
+    expect(result.stderr).toContain(reason);
+  });
+
+  test.each([
+    ["find . | xargs grep foo"],
+    ["ls | xargs rm -f"],
+    ["git ls-files | xargs wc -l"],
+    ["git ls-files | xargs git add"],
+    ["xargs < cmds"],
+  ])("allows benign xargs command through prefilter: %s", (command) => {
+    expect(bash(command, join(root, "work"))).toEqual({ code: 0, stderr: "" });
+  });
+
   test("follows cd into another checkout", () => {
     git(join(root, "work"), "switch", "-q", "main");
     const result = bash(`cd ${join(root, "work")} && git push --force-with-lease=main:0000000`, root);
