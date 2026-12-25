@@ -26,6 +26,10 @@ const FILE_TOOLS = new Set([
 ]);
 const FILE_PATH_KEYS = ["Path", "TargetFile", "AbsolutePath", "DirectoryPath", "SearchPath", "file_path"];
 const NOISE_PATH = /\/(?:\.system_generated|antigravity-(?:acp|cli)\/brain|\.t3\/userdata|\.gemini\/(?:config|antigravity-cli))(?:\/|$)/;
+const PR_URL = /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)(?!\d)/g;
+const PR_LINK_TOOL = /(?:^|[_.:/-])link_pull_requests?$/;
+const T3_PROXY_TOOLS = new Set(["mcp_t3-code_tool_call", "mcp__t3-code__tool_call", "mcp_t3_code_tool_call", "mcp__t3_code__tool_call"]);
+const MAX_MCP_PROXY_DEPTH = 4;
 
 const workspaceDbCache = new Map();
 export const FULL_TOOL_ARGS = Symbol("antigravityFullToolArgs");
@@ -48,6 +52,91 @@ export function parseAntigravityArgs(rawArgs, { decoded = false } = {}) {
   if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return {};
   if (decoded) return { ...rawArgs };
   return Object.fromEntries(Object.entries(rawArgs).map(([key, value]) => [key, parseAntigravityArg(value)]));
+}
+
+function asObject(value) {
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+function unwrapProxyCall(rawArgs) {
+  let current = rawArgs;
+  for (let depth = 0; depth < MAX_MCP_PROXY_DEPTH; depth++) {
+    const obj = asObject(current);
+    const name = typeof obj?.name === "string" ? obj.name.trim() : "";
+    if (!name) return { name: "", args: null };
+    const nextArgs = obj.arguments !== undefined ? obj.arguments : obj.Arguments;
+    if (name === "tool_call" || T3_PROXY_TOOLS.has(name)) {
+      current = nextArgs;
+      continue;
+    }
+    return { name, args: nextArgs ?? null };
+  }
+  return { name: "", args: null };
+}
+
+function unwrapMcpCall(call) {
+  const name = typeof call?.name === "string" ? call.name.trim() : "";
+  if (!name) return { name: "", args: null };
+  if (name === "call_mcp_tool") {
+    const input = asObject(call.input);
+    const rawTool = input?.ToolName !== undefined ? input.ToolName : input?.toolName;
+    const tool = typeof rawTool === "string" ? rawTool.trim() : "";
+    if (!tool) return { name: "", args: null };
+    const rawArgs = input.Arguments !== undefined ? input.Arguments : input.arguments;
+    if (tool === "tool_call" || T3_PROXY_TOOLS.has(tool)) return unwrapProxyCall(rawArgs);
+    return { name: tool, args: rawArgs ?? null };
+  }
+  if (name === "tool_call" || T3_PROXY_TOOLS.has(name)) return unwrapProxyCall(call.input);
+  return { name, args: call.input ?? null };
+}
+
+function serializeArgText(args) {
+  if (args === null || args === undefined) return "";
+  if (typeof args === "string") {
+    try {
+      const parsed = JSON.parse(args);
+      return typeof parsed === "string" ? parsed : JSON.stringify(parsed);
+    } catch {
+      return args;
+    }
+  }
+  try {
+    return JSON.stringify(args);
+  } catch {
+    return String(args);
+  }
+}
+
+export function extractAntigravityPrLinks(calls) {
+  const links = new Map();
+  const add = (text, at) => {
+    for (const [, owner, repo, number] of String(text ?? "").matchAll(PR_URL)) {
+      const key = `${owner}/${repo}#${number}`.toLowerCase();
+      if (!links.has(key)) {
+        links.set(key, {
+          url: `https://github.com/${owner}/${repo}/pull/${number}`,
+          number: Number(number),
+          repository: `${owner}/${repo}`,
+          at: at ?? null,
+        });
+      }
+    }
+  };
+  for (const call of calls ?? []) {
+    const { name, args } = unwrapMcpCall(call);
+    if (!PR_LINK_TOOL.test(name)) continue;
+    add(call.output, call.at);
+    add(serializeArgText(args), call.at);
+  }
+  return [...links.values()];
 }
 
 function normalizePath(value) {
@@ -476,9 +565,12 @@ export function loadAntigravitySessions({ since = -Infinity, until = Infinity, r
       } else if (r.type === "GENERIC" && pendingCalls.length) {
         const call = pendingCalls.shift();
         call.ok = !isAntigravityToolError(r);
-        call.output = excerpt(genericOutput(r));
+        call.output = genericOutput(r);
       }
     }
+
+    const prLinks = extractAntigravityPrLinks(toolCalls);
+    for (const call of toolCalls) call.output = excerpt(call.output);
 
     const priced = priceRequests(requests);
     const cwd = extractAntigravityCwd(records, { file, id });
@@ -512,7 +604,7 @@ export function loadAntigravitySessions({ since = -Infinity, until = Infinity, r
       linesAdded: null,
       linesRemoved: null,
       assistantMessages: requests.length,
-      prLinks: [],
+      prLinks,
       toolCalls,
       subagents: [],
       apiErrors: {},
