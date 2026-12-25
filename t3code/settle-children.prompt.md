@@ -34,8 +34,10 @@ commits are kept elsewhere. Follow these steps exactly. Start no subagents, and 
    prune, or a failed remote lookup, makes it exit 1 with a `failed:` line on stderr
    naming the repository; everything else is still pruned.
    Delete no branch or worktree yourself.
-5. Report in at most five lines: ids planned, settled, refused or failed with the
-   reasons, ids still listed after verify, branches pruned and any prune failures.
-6. If nothing failed, the prune succeeded and verify listed only refused ids or none,
-   settle this thread by calling `t3_thread_organize` with `action: "settle"` and no
-   `threadId`.
+5. Settle this thread. If nothing failed, the prune succeeded and verify listed only
+   refused ids or none, call `t3_thread_organize` with `action: "settle"` and no
+   `threadId` before writing the final report.
+6. Report. Write the final report as the turn's last message with no trailing tool call,
+   in at most five lines: ids planned, settled, refused or failed with the reasons, ids
+   still listed after verify, branches pruned, any prune failures, and whether this
+   thread was settled.

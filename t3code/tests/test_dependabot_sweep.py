@@ -1052,6 +1052,22 @@ class PlanAndCliTests(unittest.TestCase):
         self.assertIn("Open items:", prompt)
         self.assertNotIn("codex-commit", prompt)
 
+    def test_prompt_settles_before_final_report_without_trailing_tool_call(self):
+        prompt = (SCRIPT.parent / "dependabot-sweep.prompt.md").read_text(encoding="utf-8")
+        verify_pos = prompt.index("6. Verify")
+        settle_pos = prompt.index("7. Settle.")
+        report_pos = prompt.index("8. Report")
+        self.assertLess(verify_pos, settle_pos)
+        self.assertLess(settle_pos, report_pos)
+        self.assertIn("skip to step 7", prompt)
+        settle_step = prompt[settle_pos:report_pos]
+        report_step = prompt[report_pos:]
+        self.assertIn("t3_thread_organize", settle_step)
+        self.assertIn('action: "settle"', settle_step)
+        self.assertIn("before writing the final report", settle_step)
+        self.assertIn("no trailing tool call", report_step)
+        self.assertIn("Open items:", report_step)
+
 
 if __name__ == "__main__":
     unittest.main()

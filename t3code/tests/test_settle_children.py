@@ -252,6 +252,20 @@ class RoutinePromptTest(unittest.TestCase):
             self.assertIn(f"--phase {phase}", prompt)
         self.assertIn('action: "settle"', prompt)
 
+    def test_prompt_settles_self_before_final_report_without_trailing_tool_call(self):
+        prompt = (SCRIPT.parent / "settle-children.prompt.md").read_text()
+        prune_pos = prompt.index("4. Prune.")
+        settle_pos = prompt.index("5. Settle this thread.")
+        report_pos = prompt.index("6. Report.")
+        self.assertLess(prune_pos, settle_pos)
+        self.assertLess(settle_pos, report_pos)
+        settle_step = prompt[settle_pos:report_pos]
+        report_step = prompt[report_pos:]
+        self.assertIn("t3_thread_organize", settle_step)
+        self.assertIn('action: "settle"', settle_step)
+        self.assertIn("before writing the final report", settle_step)
+        self.assertIn("no trailing tool call", report_step)
+
 
 if __name__ == "__main__":
     unittest.main()

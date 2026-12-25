@@ -97,13 +97,14 @@ steps exactly. Start no subagents.
    If 0 PR mutations were performed in steps 3–4, skip this verify step (step 1 already
    logged the current snapshot).
 
-7. Report concisely (at most 12 lines): counts merged, updated/auto-merge enabled, filed
-   on boards (with task ids), already tracked (with task ids), pending/skipped, and any
-   errors or unboarded repos needing attention. End with an `Open items:` line listing
-   any filed or remaining relevant task ids (or `Open items: none` / `Open items: no action: <reason>`)
-   so the `open-items` Stop hook passes without retries.
-
-8. Settle. If step 1 (and step 6, when run) succeeded with no errors and no unboarded repo
+7. Settle. If step 1 (and step 6, when run) succeeded with no errors and no unboarded repo
    requires user action (PRs waiting on CI after `update-branch`/`@dependabot rebase` or
    tracked by a board task do not block settling), call `t3_thread_organize` with
-   `action: "settle"` and no `threadId`.
+   `action: "settle"` and no `threadId` before writing the final report.
+
+8. Report concisely as the turn's last message with no trailing tool call (at most 12
+   lines): counts merged, updated/auto-merge enabled, filed on boards (with task ids),
+   already tracked (with task ids), pending/skipped, any errors or unboarded repos needing
+   attention, and whether this thread was settled. End with an `Open items:` line listing
+   any filed or remaining relevant task ids (or `Open items: none` / `Open items: no action: <reason>`)
+   so the `open-items` Stop hook passes without retries.
