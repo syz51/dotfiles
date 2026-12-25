@@ -1817,14 +1817,75 @@ describe("glob command names matching git or gh (dotfiles-305)", () => {
     try {
       const localDir = join(fakeHome, ".local", "state", "agents");
       mkdirSync(localDir, { recursive: true });
+      const orcaScratch = join(fakeHome, ".orca", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain", "conv-1", "scratch", "repo");
+      const orcaAgyScratch = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "s1", "brain", "c1", "scratch", "repo");
+      const orcaAgyScratchRoot = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "s1", "brain", "c1", "scratch");
+      const orcaAgyNonScratch = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "s1", "brain", "c1", "not-scratch", "repo");
+      const orcaAgyMissingSession = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "brain", "c1", "scratch", "repo");
+      const t3Scratch = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain", "conv-1", "scratch", "repo");
+      const env = { HOME: fakeHome };
+
+      // Before enabling orca, Orca agy-sessions scratch is not exempted.
+      expect(isConversationScratchPath(orcaAgyScratch, { home: fakeHome, env })).toBe(false);
+
       writeFileSync(
         join(localDir, "cockpit-paths.local.toml"),
         'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = false\n[[cockpits]]\nid = "orca"\nenabled = true\n',
       );
-      const orcaScratch = join(fakeHome, ".orca", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain", "conv-1", "scratch", "repo");
-      const t3Scratch = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain", "conv-1", "scratch", "repo");
-      expect(isConversationScratchPath(orcaScratch, { home: fakeHome, env: { HOME: fakeHome } })).toBe(true);
-      expect(isConversationScratchPath(t3Scratch, { home: fakeHome, env: { HOME: fakeHome } })).toBe(false);
+      expect(isConversationScratchPath(orcaScratch, { home: fakeHome, env })).toBe(true);
+      expect(isConversationScratchPath(orcaAgyScratch, { home: fakeHome, env })).toBe(true);
+      expect(isConversationScratchPath(orcaAgyScratch, {
+        home: fakeHome,
+        env: { HOME: fakeHome, COCKPIT_PATHS_CONFIG: join(import.meta.dir, "..", "cockpit-paths.toml") },
+      })).toBe(true);
+      expect(isConversationScratchPath(orcaAgyScratchRoot, { home: fakeHome, env })).toBe(true);
+      expect(isConversationScratchPath(orcaAgyNonScratch, { home: fakeHome, env })).toBe(false);
+      expect(isConversationScratchPath(orcaAgyMissingSession, { home: fakeHome, env })).toBe(false);
+      expect(isConversationScratchPath(t3Scratch, { home: fakeHome, env })).toBe(false);
+
+      const fakeMainGit = (dir, args) => (args[0] === "rev-parse" ? `${dir}/.git\n${dir}/.git\n${dir}` : undefined);
+      expect(findMainCheckoutViolation("git checkout -b feat", orcaAgyScratch, fakeMainGit, [], { home: fakeHome, env })).toBeUndefined();
+      expect(findMainCheckoutViolation("git checkout -b feat", orcaAgyNonScratch, fakeMainGit, [], { home: fakeHome, env })).toContain(
+        "a main checkout other threads share",
+      );
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  test("cockpitUserdataBases strips glob metacharacters before /brain/ and rejects over-broad bases (dotfiles-1102)", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "gmc-glob-home-"));
+    try {
+      const localDir = join(fakeHome, ".local", "state", "agents");
+      mkdirSync(localDir, { recursive: true });
+      writeFileSync(
+        join(localDir, "cockpit-paths.local.toml"),
+        [
+          "schema_version = 1",
+          "[[cockpits]]",
+          'id = "custom"',
+          "enabled = true",
+          'entrypoint = "custom"',
+          "transcript_globs = [",
+          '  "~/custom-partial/sess-*/brain/*/.system_generated/logs/transcript.jsonl",',
+          '  "~/custom-meta/s?/[ab]/brain/*/.system_generated/logs/transcript.jsonl",',
+          '  "~/*/brain/*/.system_generated/logs/transcript.jsonl",',
+          '  "/*/brain/*/.system_generated/logs/transcript.jsonl",',
+          "]",
+          "",
+        ].join("\n"),
+      );
+      const env = { HOME: fakeHome };
+      expect(
+        isConversationScratchPath(join(fakeHome, "custom-partial", "sess-42", "brain", "conv-1", "scratch", "repo"), { home: fakeHome, env }),
+      ).toBe(true);
+      expect(
+        isConversationScratchPath(join(fakeHome, "custom-meta", "s1", "a", "brain", "conv-1", "scratch", "repo"), { home: fakeHome, env }),
+      ).toBe(true);
+      // Wildcards directly under $HOME or / must not widen the base to $HOME or /.
+      expect(
+        isConversationScratchPath(join(fakeHome, "Developer", "project", "brain", "conv-1", "scratch", "repo"), { home: fakeHome, env }),
+      ).toBe(false);
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }

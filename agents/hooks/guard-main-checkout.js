@@ -325,6 +325,37 @@ function resolveScratchContext(options = {}) {
   return { home, env, t3Home };
 }
 
+const COCKPIT_GLOB_META_RE = /[*?[\]{}]/;
+
+function stripGlobPrefix(path, home) {
+  const cleanHome = typeof home === "string" && home.length > 1
+    ? home.replace(/\\/g, "/").replace(/\/+$/, "")
+    : (typeof home === "string" ? home.replace(/\\/g, "/") : "");
+  let prefix = "";
+  let rest = path;
+  if (cleanHome && cleanHome !== "/" && rest.startsWith(`${cleanHome}/`)) {
+    prefix = cleanHome;
+    rest = rest.slice(cleanHome.length + 1);
+  }
+  const parts = rest.split("/");
+  const wildIdx = parts.findIndex((seg) => COCKPIT_GLOB_META_RE.test(seg));
+  const concrete = wildIdx >= 0 ? parts.slice(0, wildIdx) : parts;
+  const joined = concrete.join("/").replace(/\/+$/, "");
+  if (prefix) return joined ? `${prefix}/${joined}` : prefix;
+  return joined;
+}
+
+function isBroadBase(base, home) {
+  if (!base || base === "/") return true;
+  const realBase = canonicalPath(base);
+  if (realBase === "/") return true;
+  if (!home) return false;
+  const realHome = canonicalPath(home);
+  const normBase = CASE_INSENSITIVE ? realBase.toLowerCase() : realBase;
+  const normHome = CASE_INSENSITIVE ? realHome.toLowerCase() : realHome;
+  return normBase === normHome || normHome.startsWith(`${normBase}/`);
+}
+
 function cockpitUserdataBases(home, env) {
   const bases = [];
   try {
@@ -333,12 +364,11 @@ function cockpitUserdataBases(home, env) {
       for (const glob of cockpit.transcript_globs ?? []) {
         const expanded = expandCockpitPath(glob, { home, env }).replace(/\\/g, "/");
         const idx = expanded.indexOf("/providers/");
-        if (idx > 0) {
-          bases.push(expanded.slice(0, idx));
-          continue;
-        }
         const brainIdx = expanded.indexOf("/brain/");
-        if (brainIdx > 0) bases.push(expanded.slice(0, brainIdx));
+        const cut = idx > 0 ? idx : brainIdx;
+        if (cut <= 0) continue;
+        const base = stripGlobPrefix(expanded.slice(0, cut), home);
+        if (!isBroadBase(base, home)) bases.push(base);
       }
     }
   } catch {
