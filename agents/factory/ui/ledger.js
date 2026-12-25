@@ -53,7 +53,7 @@ export function readDecisions(file) {
 export function jobLedger(rounds) {
   const entries = new Map();
   for (const round of rounds) {
-    if (round.pairwise?.shortCircuited) continue;
+    if (round.dirty || round.pairwise?.shortCircuited) continue;
     if (!Array.isArray(round.jobChecks) || !round.jobChecks.length) continue;
     const failedNow = new Set();
     const passedNow = new Set();

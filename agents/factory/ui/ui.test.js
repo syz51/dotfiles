@@ -1201,6 +1201,79 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
     ]);
   });
 
+  test("jobLedger ignores dirty rounds so they cannot resolve issues or pollute settledFixes, while a later clean round resolves", () => {
+    const cleanOpen = {
+      round: 1,
+      sha: "s1",
+      dirty: false,
+      jobChecks: [
+        { id: "a", pass: false, fix: "Fix a" },
+        { id: "b", pass: false, fix: "Fix b" },
+      ],
+    };
+    const dirtyTrial = {
+      round: 2,
+      sha: "s2",
+      dirty: true,
+      jobChecks: [
+        { id: "a", pass: true, fix: "" },
+        { id: "b", pass: false, fix: "Dirty fix b" },
+        { id: "c", pass: false, fix: "Dirty fix c" },
+      ],
+    };
+
+    // Dirty round 2 must not resolve "a", overwrite "b"'s sha/fix, or open phantom "c".
+    const afterDirty = jobLedger([cleanOpen, dirtyTrial]);
+    expect(afterDirty.get("a")).toMatchObject({ state: "open", since: 1, sha: "s1", fix: "Fix a", resolvedIn: null, settled: null });
+    expect(afterDirty.get("b")).toMatchObject({ state: "open", since: 1, sha: "s1", fix: "Fix b", resolvedIn: null, settled: null });
+    expect(afterDirty.has("c")).toBe(false);
+    expect(settledFixes(afterDirty)).toEqual([]);
+    expect(markJobChecks([{ id: "a", pass: false }, { id: "c", pass: false }], afterDirty)).toEqual([
+      { id: "a", pass: false, since: 1 },
+      { id: "c", pass: false },
+    ]);
+
+    // A later clean round on another commit still resolves "a" and "b" (even on s2) and does not settle dirty-only "c".
+    const cleanResolve = {
+      round: 3,
+      sha: "s2",
+      dirty: false,
+      jobChecks: [
+        { id: "a", pass: true, fix: "" },
+        { id: "b", pass: true, fix: "" },
+        { id: "c", pass: true, fix: "" },
+      ],
+    };
+    const afterClean = jobLedger([cleanOpen, dirtyTrial, cleanResolve]);
+    expect(afterClean.get("a")).toMatchObject({ state: "resolved", since: 1, resolvedIn: 3, settled: { round: 3, fix: "Fix a" } });
+    expect(afterClean.get("b")).toMatchObject({ state: "resolved", since: 1, resolvedIn: 3, settled: { round: 3, fix: "Fix b" } });
+    expect(afterClean.has("c")).toBe(false);
+    expect(settledFixes(afterClean)).toEqual([
+      { id: "a", fix: "Fix a" },
+      { id: "b", fix: "Fix b" },
+    ]);
+
+    // A later dirty regression cannot reopen a settled issue to overwrite settledFixes on a subsequent clean pass.
+    const dirtyRegression = {
+      round: 4,
+      sha: "s2",
+      dirty: true,
+      jobChecks: [{ id: "a", pass: false, fix: "Dirty regression fix" }],
+    };
+    const cleanAfterDirtyRegression = {
+      round: 5,
+      sha: "s3",
+      dirty: false,
+      jobChecks: [{ id: "a", pass: true, fix: "" }],
+    };
+    const afterDirtyRegress = jobLedger([cleanOpen, dirtyTrial, cleanResolve, dirtyRegression, cleanAfterDirtyRegression]);
+    expect(afterDirtyRegress.get("a")).toMatchObject({ state: "resolved", resolvedIn: 3, settled: { round: 3, fix: "Fix a" } });
+    expect(settledFixes(afterDirtyRegress)).toEqual([
+      { id: "a", fix: "Fix a" },
+      { id: "b", fix: "Fix b" },
+    ]);
+  });
+
   test("championOf, plateau, structuralTried, and scoreLine track climb progression", () => {
     const run = { baseline: { sha: "000000000000" } };
     const r = (round, sha, promoted, verdict, extra = {}) => ({
