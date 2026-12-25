@@ -24,3 +24,32 @@ id = "container-registry-auth"
 description = "Container registry credentials stored as base64 auth"
 regex = '''(?i)"auth"\s*:\s*"([A-Za-z0-9+/]{12,}={0,2})"'''
 secretGroup = 1
+
+[[rules]]
+id = "rfc1918-ipv4"
+description = "RFC 1918 private IPv4 address"
+regex = '''(?:^|[^0-9.])((?:10\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))(?:$|[^0-9.])'''
+secretGroup = 1
+
+  # SSRF blocklist test fixtures in gnotebook.test.js.
+  [[rules.allowlists]]
+  description = "Placeholder RFC 1918 SSRF test fixtures in gnotebook.test.js"
+  condition = "AND"
+  paths = ['''^gemini/bin/gnotebook\.test\.js$''']
+  regexTarget = "secret"
+  regexes = ['''^(?:10\.0\.0\.1|192\.168\.1\.1)$''']
+
+  # Placeholder SSH destination fixture in historical commits of the retired tuios tests
+  # (scanned by CI's `gitleaks git --log-opts="--all"`).
+  [[rules.allowlists]]
+  description = "Placeholder RFC 1918 SSH test fixture in historical tuios tests"
+  condition = "AND"
+  paths = ['''^tuios/tests/test_dock_machine\.py$''']
+  regexTarget = "secret"
+  regexes = ['''^10\.0\.0\.2$''']
+
+[[rules]]
+id = "tailscale-cgnat-ipv4"
+description = "Tailscale CGNAT (RFC 6598) IPv4 address"
+regex = '''(?:^|[^0-9.])(100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))(?:$|[^0-9.])'''
+secretGroup = 1

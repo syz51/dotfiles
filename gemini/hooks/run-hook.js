@@ -4,14 +4,14 @@
  *
  * Usage: bun run-hook.js <event> <hook-name[,hook-name,...]>
  *   event:     pre-tool-use | post-tool-use | session-start | stop
- *   hook-name: guard-git-push | guard-runtimes | guard-main-checkout | guard-pr-merge |
- *              guard-asks | guard-file-writes | board-launch | auto-merge | stale-base |
- *              open-items | deck-view | guard-wakeup
+ *   hook-name: guard-git-push | guard-runtimes | guard-main-checkout | guard-docker |
+ *              guard-pr-merge | guard-asks | guard-file-writes | board-launch | auto-merge |
+ *              stale-base | open-items | deck-view | guard-wakeup
  *
- * Hot-path guards (guard-git-push, guard-runtimes, guard-main-checkout, guard-pr-merge,
- * guard-asks, guard-file-writes, auto-merge) and Stop hooks (guard-wakeup, open-items,
- * deck-view) execute in-process via lazily loaded exported functions so a single Bun invocation
- * handles combined PreToolUse or Stop guards instead of spawning nested Bun VMs.
+ * Hot-path guards (guard-git-push, guard-runtimes, guard-main-checkout, guard-docker,
+ * guard-pr-merge, guard-asks, guard-file-writes, auto-merge) and Stop hooks (guard-wakeup,
+ * open-items, deck-view) execute in-process via lazily loaded exported functions so a single Bun
+ * invocation handles combined PreToolUse or Stop guards instead of spawning nested Bun VMs.
  * Low-frequency hooks (stale-base) still delegate via spawnSync to share the exact same
  * hook scripts.
  */
@@ -1046,6 +1046,14 @@ function runInProcessPreToolUse(hookName, command, cwd, runners = {}, agyInput =
     }
     return { decision: "allow" };
   }
+  if (hookName === "guard-docker") {
+    if (/(?:docker|podman)/i.test(unquoted)) {
+      const { findDockerViolation } = loadHookModule("guard-docker");
+      const violation = findDockerViolation(command, cwd);
+      if (violation) return { decision: "deny", reason: `Blocked by the guard-docker hook: ${violation}` };
+    }
+    return { decision: "allow" };
+  }
   return null;
 }
 
@@ -1151,6 +1159,7 @@ const IN_PROCESS_PRE = new Set([
   "guard-git-push",
   "guard-runtimes",
   "guard-main-checkout",
+  "guard-docker",
   "guard-pr-merge",
   "guard-asks",
   "guard-file-writes",
