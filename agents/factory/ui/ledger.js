@@ -53,10 +53,16 @@ export function readDecisions(file) {
 export function jobLedger(rounds) {
   const entries = new Map();
   for (const round of rounds) {
+    if (round.pairwise?.shortCircuited) continue;
     if (!Array.isArray(round.jobChecks) || !round.jobChecks.length) continue;
     const failedNow = new Set();
+    const passedNow = new Set();
     for (const check of round.jobChecks) {
-      if (check.pass) continue;
+      if (check.unjudged) continue;
+      if (check.pass) {
+        passedNow.add(check.id);
+        continue;
+      }
       failedNow.add(check.id);
       const prev = entries.get(check.id);
       entries.set(check.id, {
@@ -70,7 +76,7 @@ export function jobLedger(rounds) {
       });
     }
     for (const [id, entry] of entries) {
-      if (entry.state === "open" && !failedNow.has(id) && round.sha !== entry.sha) {
+      if (entry.state === "open" && passedNow.has(id) && !failedNow.has(id) && round.sha !== entry.sha) {
         entries.set(id, {
           ...entry,
           state: "resolved",
@@ -85,7 +91,7 @@ export function jobLedger(rounds) {
 
 export const markJobChecks = (checks, entries) =>
   checks.map((check) => {
-    if (check.pass) return check;
+    if (check.pass || check.unjudged) return check;
     const entry = entries.get(check.id);
     if (!entry) return check;
     return {
