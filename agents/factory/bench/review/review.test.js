@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { main } from "../../cli.js";
 import { readJsonl } from "../../lib/state.js";
 import { matrix } from "./cli.js";
-import { CASES_FILE, aggregate, checkout, judgePrompt, judgeSchema, loadCases, markdown, parseConfigs, recipeOf, reviewPrompt, reviewSession, runOne, verdicts } from "./review.js";
+import { CASES_FILE, DEFAULT_CONFIGS, aggregate, checkout, judgePrompt, judgeSchema, loadCases, markdown, parseConfigs, recipeOf, reviewPrompt, reviewSession, runOne, verdicts } from "./review.js";
 
 const FAKE = join(import.meta.dir, "..", "..", "lib", "testing", "fake-claude.js");
 const SCRIPT = join(import.meta.dir, "testing", "fake-review.js");
@@ -102,8 +102,11 @@ describe("cases", () => {
 
   test("parseConfigs reads model and level pairs", () => {
     expect(parseConfigs("claude-opus-5-5:high, claude-haiku-5-5:xhigh")).toEqual([{ model: "claude-opus-5-5", level: "high" }, { model: "claude-haiku-5-5", level: "xhigh" }]);
+    expect(parseConfigs("gemini-4-neon:high, gemini-2.5-pro:medium")).toEqual([{ model: "gemini-4-neon", level: "high" }, { model: "gemini-2.5-pro", level: "medium" }]);
     expect(() => parseConfigs("opus:high")).toThrow("expected a full model ID");
+    expect(() => parseConfigs("gpt-4:high")).toThrow("expected a full model ID");
     expect(() => parseConfigs("claude-opus-5-5:ultra")).toThrow("expected a full model ID");
+    expect(() => parseConfigs("gemini-4-neon:high:extra")).toThrow("expected a full model ID");
   });
 });
 
@@ -327,9 +330,23 @@ describe("cli", () => {
     expect((await capture(() => main(["bench", "review", "run", "--configs", "opus:high"]))).code).toBe(2);
     expect((await capture(() => main(["bench", "review", "run", "--case", "missing"]))).code).toBe(2);
     expect((await capture(() => main(["bench", "review", "run", "--judge-model", "opus"]))).code).toBe(2);
+    expect((await capture(() => main(["bench", "review", "run", "--judge-model", "gpt-4"]))).code).toBe(2);
     const dry = await capture(() => main(["bench", "review", "run", "--dry-run", "--trials", "3"]));
     expect(dry.code).toBe(0);
-    expect(dry.out).toContain(`${loadCases(CASES_FILE).length * 4 * 3} runs, worst case`);
+    expect(dry.out).toContain("gemini-4-neon high");
+    expect(dry.out).toContain(`${loadCases(CASES_FILE).length * parseConfigs(DEFAULT_CONFIGS).length * 3} runs, worst case`);
     expect(existsSync(process.env.FAKE_REVIEW_LOG)).toBe(false);
+
+    const explicit = await capture(() => main([
+      "bench", "review", "run", "--dry-run", "--trials", "1",
+      "--configs", "gemini-4-neon:high,claude-opus-5-5:xhigh", "--judge-model", "gemini-4-neon",
+    ]));
+    expect(explicit.code).toBe(0);
+    expect(explicit.out).toContain("gemini-4-neon high");
+    expect(explicit.out).toContain("claude-opus-5-5 xhigh");
+
+    const help = await capture(() => main(["bench", "review", "--help"]));
+    expect(help.code).toBe(0);
+    expect(help.out).toContain("Judge model (default gemini-4-neon)");
   }, HOOK_TIMEOUT);
 });

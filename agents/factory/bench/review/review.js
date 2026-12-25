@@ -9,13 +9,13 @@ import { ClaudeCallError, judge, runTask } from "../../lib/claude.js";
 import { claudeTempDir, removeSessionArtifacts } from "../../../tests/lib/cleanup.js";
 import { childEnv, runProcess } from "../../../tests/lib/process.js";
 import { resultEvent } from "../../../tests/lib/stream.js";
-import { benchSettings, configProblem } from "../runner.js";
+import { FULL_MODEL_ID, benchSettings, configProblem } from "../runner.js";
 
 export const CASES_FILE = join(import.meta.dir, "cases.json");
 // The repository the cases come from: the checkout this file is in.
 export const REPO_ROOT = join(import.meta.dir, "..", "..", "..", "..");
 export const LEVELS = ["low", "medium", "high", "xhigh", "max"];
-export const DEFAULT_CONFIGS = "claude-opus-5-5:high,claude-opus-5-5:xhigh,claude-opus-5-5:max,claude-haiku-5-5:xhigh";
+export const DEFAULT_CONFIGS = "gemini-4-neon:medium,gemini-4-neon:high,gemini-4-neon:xhigh";
 // Worst-case spend of one review by level; max starts many reviewer agents.
 export const REVIEW_BUDGETS = { low: 2, medium: 3, high: 4, xhigh: 6, max: 15 };
 export const JUDGE_BUDGET = 0.5;
@@ -50,8 +50,10 @@ export function loadCases(file = CASES_FILE) {
 // "model:level,…" as [{ model, level }].
 export function parseConfigs(text) {
   return text.split(",").map((item) => item.trim()).filter(Boolean).map((item) => {
-    const [model, level] = item.split(":");
-    if (!/^claude-[a-z0-9-]+$/.test(model ?? "") || !LEVELS.includes(level)) throw new Error(`Configuration ${item}: expected a full model ID and a level from ${LEVELS.join(", ")}, such as claude-opus-5-5:xhigh`);
+    const parts = item.split(":");
+    const [model, level] = parts;
+    if (parts.length !== 2 || !FULL_MODEL_ID.test(model ?? "") || !LEVELS.includes(level))
+      throw new Error(`Configuration ${item}: expected a full model ID and a level from ${LEVELS.join(", ")}, such as gemini-4-neon:xhigh`);
     return { model, level };
   });
 }

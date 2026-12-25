@@ -4,7 +4,7 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { ClaudeCallError, claudeBin, runTask } from "../lib/claude.js";
+import { ClaudeCallError, agyBin, claudeBin, runTask, useAntigravity } from "../lib/claude.js";
 import { claudeTempDir, removeSessionArtifacts } from "../../tests/lib/cleanup.js";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { resultEvent } from "../../tests/lib/stream.js";
@@ -31,8 +31,10 @@ export const benchSettings = ({ subagent = false } = {}) => ({
   hooks: { PreToolUse: [{ hooks: [{ type: "command", command: `"${process.execPath}" "${BLOCK_HOOK}"` }] }] },
 });
 
+export const FULL_MODEL_ID = /^(?:claude|gemini)-[a-z0-9.-]+$/;
+
 export async function cliVersion() {
-  const bin = claudeBin();
+  const bin = useAntigravity() ? agyBin() : claudeBin();
   const run = await runProcess([bin, "--version"], { env: childEnv(process.env), timeout: 30_000 });
   return run.stdout.trim().split("\n")[0] || null;
 }
