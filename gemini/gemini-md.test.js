@@ -498,4 +498,13 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
       }
     }
   });
+
+  test("pins shared main checkout commit guard rule in GEMINI.md and SETUP.md (dotfiles-799)", () => {
+    const setupMd = read("SETUP.md");
+    expect(geminiMd).toContain("edit/commit/switch only in worktree");
+    expect(geminiMd).toContain("approved commits");
+    expect(geminiMd).toContain("`guard-main-checkout`");
+    expect(setupMd).toContain("`commit`, `cherry-pick`, `revert`, `am`");
+    expect(setupMd).toContain("`commit --dry-run`");
+  });
 });

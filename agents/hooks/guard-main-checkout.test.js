@@ -132,6 +132,39 @@ describe("in a main checkout it blocks", () => {
     ["git pull --ff-only --rebase=merges"],
     ["git pull --ff-only -r"],
     ["git pull --ff-only --no-ff"],
+    // commits, cherry-picks, reverts, and am move HEAD in a shared main checkout (dotfiles-799)
+    ["git commit"],
+    ["git commit -m x"],
+    ["git commit -am x"],
+    ["git add . && git commit -m x"],
+    ["git commit --amend --no-edit"],
+    ["git commit --allow-empty -m empty"],
+    ["git commit -m --dry-run"],
+    ["git commit -am --dry-run"],
+    ["git commit --message --dry-run"],
+    ["git commit -- --dry-run"],
+    ["git commit --dry-run --no-dry-run -m x"],
+    ["git commit --dry-run=yes -m x"],
+    ["git cherry-pick abc123"],
+    ["git cherry-pick -n abc123"],
+    ["git cherry-pick --continue"],
+    ["git cherry-pick --skip"],
+    ["git cherry-pick -- --abort"],
+    ["git cherry-pick -X --abort abc123"],
+    ["git revert HEAD"],
+    ["git revert -n HEAD"],
+    ["git revert --continue"],
+    ["git revert --skip"],
+    ["git revert -- --abort"],
+    ["git revert --cleanup --quit HEAD"],
+    ["git am patch.mbox"],
+    ["git am --quiet patch.mbox"],
+    ["git am --continue"],
+    ["git am -r"],
+    ["git am --skip"],
+    ["git am -- --abort"],
+    ["git am --directory --abort patch.mbox"],
+    ["git am -p --quit patch.mbox"],
     // a switch that is not to a clean default branch
     ["git switch main", "/dirty"],
     ["git switch main", "/local"],
@@ -308,7 +341,22 @@ describe("it allows", () => {
     ["git log --oneline origin/main..HEAD"],
     ["git diff"],
     ["git fetch origin"],
-    ["git add . && git commit -m x"],
+    ["git add ."],
+    ["git commit --dry-run"],
+    ["git commit --dry"],
+    ["git commit -a --dry-run"],
+    ["git commit --dry-run --short"],
+    ["git commit -mfoo --dry-run"],
+    ["git commit --no-dry-run --dry-run"],
+    ["git commit --dry-run -- file.txt"],
+    ["git cherry-pick --abort"],
+    ["git cherry-pick --quit"],
+    ["git revert --abort"],
+    ["git revert --quit"],
+    ["git am --abort"],
+    ["git am --quit"],
+    ["git am --show-current-patch"],
+    ["git am --show-current-patch=raw"],
     ["git push origin HEAD"],
     ["git restore file.txt"],
     ["git checkout -- file.txt"],
@@ -417,6 +465,10 @@ describe("it allows", () => {
 
   test.each([
     ["git switch feature", "/linked"],
+    ["git commit -m x", "/linked"],
+    ["git cherry-pick abc123", "/linked"],
+    ["git revert HEAD", "/linked"],
+    ["git am patch.mbox", "/linked"],
     ["git reset --hard origin/main", "/linked"],
     ["git rebase origin/main", "/linked"],
     ["git -C /linked stash", "/main"],
@@ -453,6 +505,11 @@ describe("it allows", () => {
     ["git -c claude.mainCheckout=allow stash pop", "/dirty"],
     ["git -c claude.mainCheckout=allow checkout -bfix", "/dirty"],
     ["git -c claude.mainCheckout=allow switch -cfix", "/dirty"],
+    ["git -c claude.mainCheckout=allow commit -m x", "/dirty"],
+    ["git -c claude.mainCheckout=allow commit -am x", "/dirty"],
+    ["git -c claude.mainCheckout=allow cherry-pick abc123", "/dirty"],
+    ["git -c claude.mainCheckout=allow revert HEAD", "/dirty"],
+    ["git -c claude.mainCheckout=allow am patch.mbox", "/dirty"],
   ])("%s: a change the user asked for in this checkout", (...row) => {
     expect(verdict(...row)).toBeUndefined();
   });
@@ -574,9 +631,31 @@ describe("changesBranch", () => {
     expect(changesBranch("checkout", ["--conflict", "diff3"])).toBe(false);
     expect(changesBranch("checkout", ["--conflict", "diff3", "main"])).toBe(true);
   });
+  test("commit, cherry-pick, revert and am change the branch except for safe forms (dotfiles-799)", () => {
+    expect(changesBranch("commit", ["-m", "x"])).toBe(true);
+    expect(changesBranch("commit", ["-am", "x"])).toBe(true);
+    expect(changesBranch("commit", ["--dry-run"])).toBe(false);
+    expect(changesBranch("commit", ["--dry-run", "--no-dry-run"])).toBe(true);
+    expect(changesBranch("commit", ["-m", "--dry-run"])).toBe(true);
+    expect(changesBranch("commit", ["--", "--dry-run"])).toBe(true);
+    expect(changesBranch("cherry-pick", ["abc123"])).toBe(true);
+    expect(changesBranch("cherry-pick", ["--abort"])).toBe(false);
+    expect(changesBranch("cherry-pick", ["--quit"])).toBe(false);
+    expect(changesBranch("cherry-pick", ["--continue"])).toBe(true);
+    expect(changesBranch("revert", ["HEAD"])).toBe(true);
+    expect(changesBranch("revert", ["--abort"])).toBe(false);
+    expect(changesBranch("revert", ["--quit"])).toBe(false);
+    expect(changesBranch("revert", ["--continue"])).toBe(true);
+    expect(changesBranch("am", ["patch.mbox"])).toBe(true);
+    expect(changesBranch("am", ["--abort"])).toBe(false);
+    expect(changesBranch("am", ["--quit"])).toBe(false);
+    expect(changesBranch("am", ["--show-current-patch"])).toBe(false);
+    expect(changesBranch("am", ["--continue"])).toBe(true);
+  });
   test("other subcommands never change the branch", () => {
-    expect(changesBranch("commit", ["-m", "x"])).toBe(false);
-    expect(changesBranch("cherry-pick", ["abc123"])).toBe(false);
+    expect(changesBranch("status", [])).toBe(false);
+    expect(changesBranch("add", ["."])).toBe(false);
+    expect(changesBranch("fetch", ["origin"])).toBe(false);
     expect(changesBranch(undefined, [])).toBe(false);
   });
 });
@@ -611,6 +690,45 @@ describe("hook process", () => {
     const result = run("git switch feature", main);
     expect(result.code).toBe(2);
     expect(result.stderr).toStartWith(`Blocked by the guard-main-checkout hook: \`git switch feature\`: it changes the branch of ${main}, a main checkout`);
+  });
+
+  test("blocks commit, cherry-pick, revert and am in the main checkout unless approved or safe (dotfiles-799)", () => {
+    for (const cmd of [
+      "git commit -m x",
+      "git commit -am x",
+      "git cherry-pick HEAD",
+      "git revert HEAD",
+      "git am patch.mbox",
+    ]) {
+      const blocked = run(cmd, main);
+      expect(blocked.code, cmd).toBe(2);
+      expect(blocked.stderr, cmd).toContain(`it changes the branch of ${main}, a main checkout`);
+      expect(blocked.stderr, cmd).toContain("git -c claude.mainCheckout=allow");
+    }
+    for (const cmd of [
+      "git -c claude.mainCheckout=allow commit -m x",
+      "git -c claude.mainCheckout=allow cherry-pick HEAD",
+      "git -c claude.mainCheckout=allow revert HEAD",
+      "git -c claude.mainCheckout=allow am patch.mbox",
+      "git commit --dry-run",
+      "git cherry-pick --abort",
+      "git cherry-pick --quit",
+      "git revert --abort",
+      "git revert --quit",
+      "git am --abort",
+      "git am --quit",
+      "git am --show-current-patch",
+    ]) {
+      expect(run(cmd, main), cmd).toEqual({ code: 0, stderr: "" });
+    }
+    for (const cmd of [
+      "git commit -m x",
+      "git cherry-pick HEAD",
+      "git revert HEAD",
+      "git am patch.mbox",
+    ]) {
+      expect(run(cmd, linked), cmd).toEqual({ code: 0, stderr: "" });
+    }
   });
 
   test("blocks a branch switch inside a function body", () => {
@@ -1063,6 +1181,11 @@ describe("commands xargs supplies or extends (dotfiles-338)", () => {
     ["echo HEAD~1 | xargs git reset", "xargs adds words"],
     ["echo '-s ours x' | xargs git merge --ff-only", "xargs adds words"],
     ["echo drop | xargs git stash", "xargs adds words"],
+    ["echo '-m x' | xargs git commit", "xargs adds words"],
+    ["echo '--no-dry-run' | xargs git commit --dry-run", "xargs adds words"],
+    ["echo abc123 | xargs git cherry-pick", "xargs adds words"],
+    ["echo HEAD | xargs git revert", "xargs adds words"],
+    ["echo patch.mbox | xargs git am", "xargs adds words"],
     ["echo 'switch feature' | xargs git", "xargs adds the git subcommand"],
     ["echo '-oProxyCommand=git\\ switch\\ feature' | xargs ssh host", "xargs runs the words it reads"],
     ["echo '; git switch x' | xargs ssh host true", "xargs runs the words it reads"],
@@ -1079,7 +1202,7 @@ describe("commands xargs supplies or extends (dotfiles-338)", () => {
 
   test.each([
     ["git ls-files | xargs grep foo"], ["ls | xargs -n1 basename"], ["find . -name x | xargs rm -f"],
-    ["git ls-files -m | xargs git checkout --"], ["git ls-files | xargs git add"], ["echo a | xargs git config --get"], ["echo user.name | xargs git config --global --get"],
+    ["git ls-files -m | xargs git checkout --"], ["git ls-files -m | xargs git commit --dry-run --"], ["git ls-files | xargs git add"], ["echo a | xargs git config --get"], ["echo user.name | xargs git config --global --get"],
     ["git branch --merged | xargs git branch -d"], ["echo 12 | xargs gh pr view"],
     ["ls | xargs -I{} sh -c 'test -s \"$1\" && echo \"$1\"' _ {}"],
     ["git rev-list -n 5 HEAD | xargs -I{} sh -c 'git show --stat \"$1\"' _ {}"],
@@ -1107,6 +1230,8 @@ describe("an alias set on the command line (dotfiles-278)", () => {
   test.each([
     ["git -c alias.sw=switch sw other", "it changes the branch of /main"],
     ["git -c alias.co=checkout co feature", "it changes the branch of /main"],
+    ["git -c alias.ci=commit ci -m x", "it changes the branch of /main"],
+    ["git -c alias.cp=cherry-pick cp abc123", "it changes the branch of /main"],
     ["git -c alias.c=config c claude.mainCheckout allow", "only the user sets it"],
     ["git -c alias.b=sw -c alias.sw=switch b other", "it changes the branch of /main"],
     ["git --config-env=alias.sw=V sw other", "alias the guard cannot read"],
@@ -1321,6 +1446,10 @@ describe("tracked pushd/popd, cd -, and fail-closed unknown local directories (d
     ['sudo -D "$DIR" git switch feature', "/linked"],
     ["find /tmp -execdir git reset --hard HEAD~1 \\;", "/linked"],
     ["cd $D && git switch main", "/linked"],
+    ["cd $D && git add . && git commit -m x", "/main"],
+    ["cd $D && git cherry-pick abc123", "/linked"],
+    ["cd $D && git revert HEAD", "/linked"],
+    ["cd $D && git am patch.mbox", "/linked"],
     ["cd $D && git -c claude.mainCheckout=allow reset --hard", "/linked"],
     ["cd $D && git -c merge.autostash=true merge --ff-only origin/main", "/linked"],
     ["cd $D && git -c 'alias.sw=!git switch x' sw", "/linked"],
@@ -1377,7 +1506,11 @@ describe("tracked pushd/popd, cd -, and fail-closed unknown local directories (d
     ["cd $D && git log --oneline -5", "/main"],
     ["cd $D && git diff", "/main"],
     ["cd $D && git fetch origin", "/main"],
-    ["cd $D && git add . && git commit -m x", "/main"],
+    ["cd $D && git add .", "/main"],
+    ["cd $D && git commit --dry-run", "/main"],
+    ["cd $D && git cherry-pick --abort", "/main"],
+    ["cd $D && git revert --quit", "/main"],
+    ["cd $D && git am --abort", "/main"],
     ["cd $D && git checkout -- file.txt", "/main"],
     ["cd $D && git reset -- file.txt", "/main"],
     ["cd $D && git merge --ff-only origin/main", "/main"],

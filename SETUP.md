@@ -454,13 +454,15 @@ would refuse the mutation from a Bash call. It never blocks: it reports each pul
 as additional context and exits 0. Each gh call gets 10 seconds, and all of them 45, within
 its 60-second `settings.json` timeout. The user chose this hook over a GitHub workflow
 (dotfiles-350), so a pull request opened on the web gets no auto-merge.
-guard-main-checkout (Claude Code and Antigravity via `gemini/hooks/run-hook.js`) blocks commands that switch, move or reset a main
+guard-main-checkout (Claude Code and Antigravity via `gemini/hooks/run-hook.js`) blocks commands that switch, move, commit to or reset a main
 checkout's branch or set its work aside: git `switch`, `checkout` of a branch,
 `checkout -f`, `reset` to another commit or with `--hard`, `--keep`, `--merge` or
-`--soft`, `merge`, `rebase`, `pull`, `stash`, `bisect`, `gh pr checkout`, and `gh pr merge` without an explicit literal `-R`/`--repo` flag before any shell-expanded arguments (with `-R`/`--repo`, `gh` sets `CanDeleteLocalBranch` to false and leaves the local checkout untouched; neither `GH_REPO` nor a full PR URL alone sets the `--repo` flag, so both stay blocked). Their
-continue, abort, list and show forms, file restores (`git checkout -- <path>`,
-`git reset -- <path>`), fast-forwards, a clean switch back to the default branch and
-branch-changing commands in a linked worktree still run. A fast-forward is a `merge` or `pull` whose
+`--soft`, `commit`, `cherry-pick`, `revert`, `am`, `merge`, `rebase`, `pull`, `stash`, `bisect`, `gh pr checkout`, and `gh pr merge` without an explicit literal `-R`/`--repo` flag before any shell-expanded arguments (with `-R`/`--repo`, `gh` sets `CanDeleteLocalBranch` to false and leaves the local checkout untouched; neither `GH_REPO` nor a full PR URL alone sets the `--repo` flag, so both stay blocked). Safe
+non-mutating or ending forms still run: `--abort` and `--quit` (plus `--continue` for
+`merge`/`rebase`, `--skip`/`--edit-todo`/`--show-current-patch` for `rebase`, and
+`--show-current-patch` for `am`), `commit --dry-run`, `stash`/`bisect` read forms, file
+restores (`git checkout -- <path>`, `git reset -- <path>`), fast-forwards, a clean switch
+back to the default branch and branch-changing commands in a linked worktree. A fast-forward is a `merge` or `pull` whose
 last of `--ff`, `--no-ff` and `--ff-only` is `--ff-only`, with only output options,
 `--no-edit`, `--no-autostash`, `--no-rebase` or `--rebase=false` beside it, spelled out,
 no refspec that forces (`+a`) or names a destination (`a:b`), and no global `-c`. Any
@@ -488,8 +490,8 @@ boundary: it follows an alias that `-c` sets on the git command and, in a main c
 blocks one it cannot read, but it does not see aliases in config files, scripts or direct
 edits of `.git/config`. In a main
 checkout it also refuses a git command that `xargs` adds words to when those words could
-change the branch, as `echo feature | xargs git checkout` can, but not file restores after
-`--`, aborts, continues and stash or bisect reads. Anywhere, it refuses a bare `git` that
+change the branch, as `echo feature | xargs git checkout` or `echo -m x | xargs git commit` can, but not file restores or `commit --dry-run` after
+`--`, safe abort/quit/continue forms, and stash or bisect reads. Anywhere, it refuses a bare `git` that
 `xargs` supplies the subcommand to, since the added words can hold `-C <path>`, and
 `git config` with added words unless it only reads. It also refuses `gh` when `xargs` supplies its subcommand, and an
 opaque command, in a main checkout. Everywhere (main checkouts, linked worktrees, and
