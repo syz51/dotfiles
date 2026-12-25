@@ -42,6 +42,14 @@ SEARCH_PATH = (
     "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 )
 
+_AGENTS_LIB = Path(__file__).resolve().parent.parent / "agents" / "lib"
+if _AGENTS_LIB.is_dir() and str(_AGENTS_LIB) not in sys.path:
+    sys.path.insert(0, str(_AGENTS_LIB))
+try:
+    import cockpit_paths as _cockpit_paths  # type: ignore[import-not-found]
+except ImportError:
+    _cockpit_paths = None
+
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 TRACE_ROTATED_RE = re.compile(r"^server\.trace\.ndjson\.(\d+)$")
@@ -287,6 +295,9 @@ class ProfilerConfig:
     local_clean_checkouts: list[str] = field(default_factory=lambda: ["~/.config"])
     peer_macs: list[PeerMacConfig] = field(default_factory=list)
     thresholds: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_THRESHOLDS))
+    cockpit_paths_file: Optional[Path] = None
+    cockpit_paths_local_file: Optional[Path] = None
+    cockpit_specs: Optional[list[dict[str, Any]]] = None
 
 
 def default_runner(
@@ -421,7 +432,78 @@ def load_config(config_path: Optional[Path]) -> ProfilerConfig:
         merged = dict(DEFAULT_THRESHOLDS)
         merged.update(data["thresholds"])
         cfg.thresholds = merged
+    if data.get("cockpit_paths"):
+        cfg.cockpit_paths_file = Path(str(data["cockpit_paths"])).expanduser()
+    if data.get("cockpit_paths_local"):
+        cfg.cockpit_paths_local_file = Path(str(data["cockpit_paths_local"])).expanduser()
     return cfg
+
+
+def _t3_spec_for_dir(t3_dir_str: str) -> dict[str, Any]:
+    t3_dir = Path(t3_dir_str).expanduser()
+    db_path = t3_dir / "userdata" / "statev2.sqlite"
+    return {
+        "id": "t3",
+        "owner_board": "t3code",
+        "db_warn_mb": DEFAULT_THRESHOLDS["t3_db_warn_mb"],
+        "db_red_mb": DEFAULT_THRESHOLDS["t3_db_red_mb"],
+        "wal_warn_mb": DEFAULT_THRESHOLDS["t3_wal_warn_mb"],
+        "wal_red_mb": DEFAULT_THRESHOLDS["t3_wal_red_mb"],
+        "sqlite_db_raw": f"{t3_dir_str.rstrip('/')}/userdata/statev2.sqlite",
+        "sqlite_wal_raw": f"{t3_dir_str.rstrip('/')}/userdata/statev2.sqlite-wal",
+        "sqlite_db": db_path,
+        "sqlite_wal": Path(f"{db_path}-wal"),
+        "trace_logs_dir_raw": f"{t3_dir_str.rstrip('/')}/userdata/logs",
+        "trace_logs_dir": t3_dir / "userdata" / "logs",
+        "trace_basename": "server.trace.ndjson",
+        "worktree_root_raw": f"{t3_dir_str.rstrip('/')}/worktrees",
+        "worktree_root": t3_dir / "worktrees",
+        "auth_sessions_table": "auth_sessions",
+        "threads_table": "orchestration_v2_projection_threads",
+    }
+
+
+def resolve_cockpit_profiler_specs(
+    cfg: ProfilerConfig,
+    *,
+    t3_dir_override: Optional[str] = None,
+    home: Optional[Path] = None,
+    env: Optional[dict[str, str]] = None,
+) -> list[dict[str, Any]]:
+    """Resolve enabled [cockpits.profiler] specs from cockpit-paths.toml (with safe fallback)."""
+    if cfg.cockpit_specs is not None:
+        return [dict(s) for s in cfg.cockpit_specs]
+
+    t3_override = t3_dir_override if t3_dir_override is not None else cfg.local_t3_dir
+    if _cockpit_paths is None:
+        return [_t3_spec_for_dir(t3_override)]
+
+    registry = _cockpit_paths.load_cockpit_paths(
+        config_path=cfg.cockpit_paths_file,
+        local_path=cfg.cockpit_paths_local_file,
+        home=home,
+        env=env,
+        fallback=True,
+    )
+    specs = _cockpit_paths.active_profiler_specs(registry, home=home, env=env)
+    custom_t3 = bool(t3_override) and t3_override != "~/.t3"
+    if custom_t3:
+        found_t3 = False
+        for spec in specs:
+            if spec.get("id") == "t3":
+                found_t3 = True
+                t3_base = Path(t3_override).expanduser()
+                spec["sqlite_db_raw"] = f"{t3_override.rstrip('/')}/userdata/statev2.sqlite"
+                spec["sqlite_wal_raw"] = f"{t3_override.rstrip('/')}/userdata/statev2.sqlite-wal"
+                spec["sqlite_db"] = t3_base / "userdata" / "statev2.sqlite"
+                spec["sqlite_wal"] = t3_base / "userdata" / "statev2.sqlite-wal"
+                spec["trace_logs_dir_raw"] = f"{t3_override.rstrip('/')}/userdata/logs"
+                spec["trace_logs_dir"] = t3_base / "userdata" / "logs"
+                spec["worktree_root_raw"] = f"{t3_override.rstrip('/')}/worktrees"
+                spec["worktree_root"] = t3_base / "worktrees"
+        if not found_t3 and cfg.cockpit_paths_file is None:
+            specs.append(_t3_spec_for_dir(t3_override))
+    return specs
 
 
 def _extract_span_label(obj: dict[str, Any]) -> str:
@@ -615,54 +697,77 @@ def _parse_df_avail_gib(output: str) -> Optional[float]:
         return None
 
 
-def probe_local_mac(cfg: ProfilerConfig, runner: Runner, now_utc: dt.datetime) -> dict[str, Any]:
-    t3_dir = Path(cfg.local_t3_dir).expanduser()
-    board_home = Path(cfg.local_board_home).expanduser()
-    repos_dir = Path(cfg.local_repos_dir).expanduser()
-    out: dict[str, Any] = {"name": cfg.local_name, "status": "ok", "local": True}
+def _probe_local_cockpit(spec: dict[str, Any], runner: Runner, now_utc: dt.datetime) -> dict[str, Any]:
+    cid = str(spec["id"])
+    entry: dict[str, Any] = {
+        "id": cid,
+        "owner_board": spec.get("owner_board", "dotfiles"),
+        "db_warn_mb": spec.get("db_warn_mb"),
+        "db_red_mb": spec.get("db_red_mb"),
+        "wal_warn_mb": spec.get("wal_warn_mb"),
+        "wal_red_mb": spec.get("wal_red_mb"),
+    }
 
-    # 1. T3 statev2.sqlite (fast read-only query, busy_timeout 5000ms)
-    t3_db = t3_dir / "userdata" / "statev2.sqlite"
-    t3_wal = t3_dir / "userdata" / "statev2.sqlite-wal"
-    if t3_db.exists():
-        out["t3_db_mb"] = round(t3_db.stat().st_size / 1_048_576.0, 1)
-        out["t3_wal_mb"] = round(t3_wal.stat().st_size / 1_048_576.0, 1) if t3_wal.exists() else 0.0
-        cutoff_iso = (now_utc - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        try:
-            con = sqlite3.connect(f"file:{t3_db}?mode=ro", uri=True, timeout=5.0)
-            con.execute("PRAGMA busy_timeout = 5000")
+    db_path = spec.get("sqlite_db")
+    if isinstance(db_path, str):
+        db_path = Path(db_path).expanduser()
+    wal_path = spec.get("sqlite_wal")
+    if isinstance(wal_path, str):
+        wal_path = Path(wal_path).expanduser()
+    elif db_path is not None:
+        wal_path = Path(f"{db_path}-wal")
+
+    if db_path is not None and db_path.exists():
+        entry["db_mb"] = round(db_path.stat().st_size / 1_048_576.0, 1)
+        entry["wal_mb"] = round(wal_path.stat().st_size / 1_048_576.0, 1) if wal_path and wal_path.exists() else 0.0
+        auth_table = spec.get("auth_sessions_table")
+        threads_table = spec.get("threads_table")
+        if auth_table or threads_table:
+            cutoff_iso = (now_utc - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
             try:
-                out["auth_sessions_total"] = con.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0]
-                out["auth_sessions_24h"] = con.execute(
-                    "SELECT COUNT(*) FROM auth_sessions WHERE issued_at >= ?", (cutoff_iso,)
-                ).fetchone()[0]
-                out["threads_total"] = con.execute(
-                    "SELECT COUNT(*) FROM orchestration_v2_projection_threads"
-                ).fetchone()[0]
-            finally:
-                con.close()
-        except sqlite3.Error as exc:
-            out["t3_db_error"] = sanitize_untrusted(str(exc), 120)
-
-    # 2. T3 server.trace.ndjson* rate & top spans
-    logs_dir = t3_dir / "userdata" / "logs"
-    if logs_dir.is_dir():
-        files_meta: list[tuple[str, int, float]] = []
-        for entry in logs_dir.iterdir():
-            if entry.name == "server.trace.ndjson" or TRACE_ROTATED_RE.match(entry.name):
+                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+                con.execute("PRAGMA busy_timeout = 5000")
                 try:
-                    st = entry.stat()
-                    files_meta.append((entry.name, st.st_size, st.st_mtime))
+                    tables = {
+                        row[0]
+                        for row in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+                    }
+                    if auth_table and auth_table in tables:
+                        entry["auth_sessions_total"] = con.execute(f'SELECT COUNT(*) FROM "{auth_table}"').fetchone()[0]
+                        cols = {row[1] for row in con.execute(f'PRAGMA table_info("{auth_table}")').fetchall()}
+                        if "issued_at" in cols:
+                            entry["auth_sessions_24h"] = con.execute(
+                                f'SELECT COUNT(*) FROM "{auth_table}" WHERE issued_at >= ?', (cutoff_iso,)
+                            ).fetchone()[0]
+                    if threads_table and threads_table in tables:
+                        entry["threads_total"] = con.execute(f'SELECT COUNT(*) FROM "{threads_table}"').fetchone()[0]
+                finally:
+                    con.close()
+            except sqlite3.Error as exc:
+                entry["db_error"] = sanitize_untrusted(str(exc), 120)
+
+    logs_dir = spec.get("trace_logs_dir")
+    if isinstance(logs_dir, str):
+        logs_dir = Path(logs_dir).expanduser()
+    if logs_dir is not None and logs_dir.is_dir():
+        trace_base = str(spec.get("trace_basename") or "server.trace.ndjson")
+        rotated_re = re.compile(rf"^{re.escape(trace_base)}\.(\d+)$")
+        files_meta: list[tuple[str, int, float]] = []
+        for fentry in logs_dir.iterdir():
+            if fentry.name == trace_base or rotated_re.match(fentry.name):
+                try:
+                    st = fentry.stat()
+                    files_meta.append((fentry.name, st.st_size, st.st_mtime))
                 except OSError:
                     continue
         sample_lines: list[str] = []
-        sample_target = logs_dir / "server.trace.ndjson"
+        sample_target = logs_dir / trace_base
         try:
             st_size = sample_target.stat().st_size
         except OSError:
             st_size = 0
         if st_size < 10_000:
-            alt = logs_dir / "server.trace.ndjson.1"
+            alt = logs_dir / f"{trace_base}.1"
             if alt.exists():
                 sample_target = alt
         if sample_target.exists():
@@ -675,9 +780,70 @@ def probe_local_mac(cfg: ProfilerConfig, runner: Runner, now_utc: dt.datetime) -
                 sample_lines = chunk.splitlines()[-2000:]
             except OSError:
                 pass
-        out["trace"] = compute_trace_metrics(files_meta, sample_lines)
+        entry["trace"] = compute_trace_metrics(files_meta, sample_lines)
 
-    # 3. board watch.log (last 2 MiB, last 24h)
+    wt_dir = spec.get("worktree_root")
+    if isinstance(wt_dir, str):
+        wt_dir = Path(wt_dir).expanduser()
+    if wt_dir is not None and wt_dir.is_dir():
+        try:
+            du = runner(["du", "-sk", str(wt_dir)], timeout=15)
+            if du.returncode == 0 and du.stdout.strip():
+                kb = int(du.stdout.strip().split()[0])
+                entry["worktrees_gib"] = round(kb / 1_048_576.0, 2)
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+            entry["worktrees_error"] = sanitize_untrusted(str(exc), 100)
+        wt_count = 0
+        try:
+            for proj in wt_dir.iterdir():
+                try:
+                    if proj.is_dir():
+                        wt_count += sum(1 for c in proj.iterdir() if c.is_dir())
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        entry["worktrees_count"] = wt_count
+
+    return entry
+
+
+def probe_local_mac(cfg: ProfilerConfig, runner: Runner, now_utc: dt.datetime) -> dict[str, Any]:
+    board_home = Path(cfg.local_board_home).expanduser()
+    repos_dir = Path(cfg.local_repos_dir).expanduser()
+    out: dict[str, Any] = {"name": cfg.local_name, "status": "ok", "local": True}
+
+    # 1. Enabled Layer-3 cockpit SQLite DBs, traces, and worktrees from cockpit-paths.toml
+    specs = resolve_cockpit_profiler_specs(cfg)
+    cockpits_out: dict[str, dict[str, Any]] = {}
+    for spec in specs:
+        centry = _probe_local_cockpit(spec, runner, now_utc)
+        cid = centry["id"]
+        cockpits_out[cid] = centry
+        if cid == "t3":
+            if "db_mb" in centry:
+                out["t3_db_mb"] = centry["db_mb"]
+                out["t3_wal_mb"] = centry.get("wal_mb", 0.0)
+            if "db_error" in centry:
+                out["t3_db_error"] = centry["db_error"]
+            if "auth_sessions_total" in centry:
+                out["auth_sessions_total"] = centry["auth_sessions_total"]
+            if "auth_sessions_24h" in centry:
+                out["auth_sessions_24h"] = centry["auth_sessions_24h"]
+            if "threads_total" in centry:
+                out["threads_total"] = centry["threads_total"]
+            if "trace" in centry:
+                out["trace"] = centry["trace"]
+            if "worktrees_gib" in centry:
+                out["worktrees_gib"] = centry["worktrees_gib"]
+            if "worktrees_count" in centry:
+                out["worktrees_count"] = centry["worktrees_count"]
+            if "worktrees_error" in centry:
+                out["worktrees_error"] = centry["worktrees_error"]
+    if cockpits_out:
+        out["cockpits"] = cockpits_out
+
+    # 2. board watch.log (last 2 MiB, last 24h)
     watch_log = board_home / "watch.log"
     if watch_log.exists():
         try:
@@ -690,7 +856,7 @@ def probe_local_mac(cfg: ProfilerConfig, runner: Runner, now_utc: dt.datetime) -
         except OSError as exc:
             out["watch_log_error"] = sanitize_untrusted(str(exc), 100)
 
-    # 4. Git repos (branches + dirty checkouts)
+    # 3. Git repos (branches + dirty checkouts)
     repo_paths: list[Path] = []
     seen_real: set[Path] = set()
     if repos_dir.is_dir():
@@ -734,29 +900,7 @@ def probe_local_mac(cfg: ProfilerConfig, runner: Runner, now_utc: dt.datetime) -
         )
     out["repos"] = repos_info
 
-    # 5. ~/.t3/worktrees size & count
-    wt_dir = t3_dir / "worktrees"
-    if wt_dir.is_dir():
-        try:
-            du = runner(["du", "-sk", str(wt_dir)], timeout=15)
-            if du.returncode == 0 and du.stdout.strip():
-                kb = int(du.stdout.strip().split()[0])
-                out["worktrees_gib"] = round(kb / 1_048_576.0, 2)
-        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
-            out["worktrees_error"] = sanitize_untrusted(str(exc), 100)
-        wt_count = 0
-        try:
-            for proj in wt_dir.iterdir():
-                try:
-                    if proj.is_dir():
-                        wt_count += sum(1 for c in proj.iterdir() if c.is_dir())
-                except OSError:
-                    continue
-        except OSError:
-            pass
-        out["worktrees_count"] = wt_count
-
-    # 6. APFS /System/Volumes/Data (fallback /)
+    # 4. APFS /System/Volumes/Data (fallback /)
     df_target = "/System/Volumes/Data" if Path("/System/Volumes/Data").exists() else "/"
     try:
         df_res = runner(["df", "-k", df_target], timeout=10)
@@ -776,47 +920,104 @@ def _expand_remote_tilde(path_str: str) -> str:
     return shlex.quote(path_str)
 
 
-def build_peer_mac_script(peer: PeerMacConfig, cutoff_iso: str, nonce: str) -> str:
-    t3 = _expand_remote_tilde(peer.t3_dir)
+def build_peer_mac_script(
+    peer: PeerMacConfig,
+    cutoff_iso: str,
+    nonce: str,
+    cockpit_specs: Optional[list[dict[str, Any]]] = None,
+) -> str:
     bh = _expand_remote_tilde(peer.board_home)
     rd = _expand_remote_tilde(peer.repos_dir)
     extras = " ".join(_expand_remote_tilde(p) for p in peer.extra_repos)
     cleans = " ".join(_expand_remote_tilde(p) for p in peer.clean_checkouts)
     m = f"===FP_{nonce}_"
 
-    return f"""
-T3={t3}
-BH={bh}
-RD={rd}
-printf '\\n{m}DISK===\\n'
-df -k /System/Volumes/Data 2>/dev/null || df -k / || true
+    specs = cockpit_specs if cockpit_specs is not None else [_t3_spec_for_dir(peer.t3_dir)]
+    cockpit_blocks: list[str] = []
+    for spec in specs:
+        cid = re.sub(r"[^A-Za-z0-9_-]", "", str(spec["id"]))
+        if not cid:
+            continue
+        db_raw = spec.get("sqlite_db_raw")
+        wal_raw = spec.get("sqlite_wal_raw") or (f"{db_raw}-wal" if db_raw else None)
+        wt_raw = spec.get("worktree_root_raw")
+        logs_raw = spec.get("trace_logs_dir_raw")
+        if cid == "t3" and peer.t3_dir and peer.t3_dir != "~/.t3":
+            base = peer.t3_dir.rstrip("/")
+            db_raw = f"{base}/userdata/statev2.sqlite"
+            wal_raw = f"{base}/userdata/statev2.sqlite-wal"
+            wt_raw = f"{base}/worktrees"
+            logs_raw = f"{base}/userdata/logs"
+
+        if cid == "t3":
+            t3_db_q = _expand_remote_tilde(db_raw) if db_raw else '""'
+            t3_wal_q = _expand_remote_tilde(wal_raw) if wal_raw else '""'
+            t3_logs_q = _expand_remote_tilde(logs_raw) if logs_raw else '""'
+            t3_wt_q = _expand_remote_tilde(wt_raw) if wt_raw else '""'
+            cockpit_blocks.append(
+                f"""
 printf '\\n{m}T3DB===\\n'
-DB="$T3/userdata/statev2.sqlite"
-WAL="$T3/userdata/statev2.sqlite-wal"
-if [ -f "$DB" ]; then
+DB={t3_db_q}
+WAL={t3_wal_q}
+if [ -n "$DB" ] && [ -f "$DB" ]; then
   stat -f '%z' "$DB" 2>/dev/null || echo 0
   stat -f '%z' "$WAL" 2>/dev/null || echo 0
   sqlite3 -readonly -cmd '.timeout 5000' -noheader -list "$DB" "SELECT json_object('auth_total', (SELECT COUNT(*) FROM auth_sessions), 'auth_24h', (SELECT COUNT(*) FROM auth_sessions WHERE issued_at >= '{cutoff_iso}'), 'threads', (SELECT COUNT(*) FROM orchestration_v2_projection_threads));" 2>/dev/null || echo '{{}}'
 fi
 printf '\\n{m}TRACEMETA===\\n'
-if [ -d "$T3/userdata/logs" ]; then
-  for f in "$T3/userdata/logs"/server.trace.ndjson "$T3/userdata/logs"/server.trace.ndjson.*; do
+LOGS={t3_logs_q}
+if [ -n "$LOGS" ] && [ -d "$LOGS" ]; then
+  for f in "$LOGS"/server.trace.ndjson "$LOGS"/server.trace.ndjson.*; do
     if [ -f "$f" ]; then
       meta=$(stat -f '%z %m' "$f" 2>/dev/null) && printf '%s %s\\n' "$(basename "$f")" "$meta"
     fi
   done
 fi
 printf '\\n{m}TRACESAMPLE===\\n'
-ST="$T3/userdata/logs/server.trace.ndjson"
-if [ ! -f "$ST" ] || [ "$(stat -f '%z' "$ST" 2>/dev/null || echo 0)" -lt 10000 ]; then
-  [ -f "$T3/userdata/logs/server.trace.ndjson.1" ] && ST="$T3/userdata/logs/server.trace.ndjson.1"
+ST="$LOGS/server.trace.ndjson"
+if [ -n "$LOGS" ]; then
+  if [ ! -f "$ST" ] || [ "$(stat -f '%z' "$ST" 2>/dev/null || echo 0)" -lt 10000 ]; then
+    [ -f "$LOGS/server.trace.ndjson.1" ] && ST="$LOGS/server.trace.ndjson.1"
+  fi
+  if [ -f "$ST" ]; then tail -n 1000 "$ST" 2>/dev/null || true; fi
 fi
-if [ -f "$ST" ]; then tail -n 1000 "$ST" 2>/dev/null || true; fi
 printf '\\n{m}WORKTREES===\\n'
-if [ -d "$T3/worktrees" ]; then
-  du -sk "$T3/worktrees" 2>/dev/null | awk '{{print $1}}'
-  find "$T3/worktrees" -mindepth 2 -maxdepth 2 -type d 2>/dev/null | wc -l | tr -d ' '
+WT={t3_wt_q}
+if [ -n "$WT" ] && [ -d "$WT" ]; then
+  du -sk "$WT" 2>/dev/null | awk '{{print $1}}'
+  find "$WT" -mindepth 2 -maxdepth 2 -type d 2>/dev/null | wc -l | tr -d ' '
 fi
+""".strip()
+            )
+        else:
+            db_q = _expand_remote_tilde(db_raw) if db_raw else '""'
+            wal_q = _expand_remote_tilde(wal_raw) if wal_raw else '""'
+            wt_q = _expand_remote_tilde(wt_raw) if wt_raw else '""'
+            cockpit_blocks.append(
+                f"""
+printf '\\n{m}COCKPIT_{cid}===\\n'
+CDB={db_q}
+CWAL={wal_q}
+CWT={wt_q}
+if [ -n "$CDB" ] && [ -f "$CDB" ]; then
+  printf 'db_bytes\\t%s\\n' "$(stat -f '%z' "$CDB" 2>/dev/null || echo 0)"
+  printf 'wal_bytes\\t%s\\n' "$(stat -f '%z' "$CWAL" 2>/dev/null || echo 0)"
+fi
+if [ -n "$CWT" ] && [ -d "$CWT" ]; then
+  printf 'wt_kb\\t%s\\n' "$(du -sk "$CWT" 2>/dev/null | awk '{{print $1}}')"
+  printf 'wt_count\\t%s\\n' "$(find "$CWT" -mindepth 2 -maxdepth 2 -type d 2>/dev/null | wc -l | tr -d ' ')"
+fi
+""".strip()
+            )
+
+    cockpit_section = "\n".join(cockpit_blocks)
+
+    return f"""
+BH={bh}
+RD={rd}
+printf '\\n{m}DISK===\\n'
+df -k /System/Volumes/Data 2>/dev/null || df -k / || true
+{cockpit_section}
 printf '\\n{m}REPOS===\\n'
 for r in "$RD"/* {extras}; do
   if [ -d "$r/.git" ] || [ -f "$r/.git" ]; then
@@ -838,11 +1039,16 @@ exit 0
 """.strip()
 
 
-def probe_peer_mac(peer: PeerMacConfig, runner: Runner, now_utc: dt.datetime) -> dict[str, Any]:
+def probe_peer_mac(
+    peer: PeerMacConfig,
+    runner: Runner,
+    now_utc: dt.datetime,
+    cockpit_specs: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
     """Collect read-only runtime metrics from a peer macOS host in one bounded SSH call (zero remote Python)."""
     cutoff_iso = (now_utc - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
     nonce = secrets.token_hex(6)
-    remote_sh = build_peer_mac_script(peer, cutoff_iso, nonce)
+    remote_sh = build_peer_mac_script(peer, cutoff_iso, nonce, cockpit_specs=cockpit_specs)
 
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", peer.ssh, "sh", "-s"]
     try:
@@ -854,11 +1060,22 @@ def probe_peer_mac(peer: PeerMacConfig, runner: Runner, now_utc: dt.datetime) ->
         err = sanitize_untrusted(res.stderr or f"exit {res.returncode}", 120)
         return {"name": peer.name, "status": "asleep_or_unreachable", "local": False, "reason": err}
 
-    return parse_peer_mac_output(peer.name, res.stdout, now_utc, marker_prefix=f"===FP_{nonce}_")
+    return parse_peer_mac_output(
+        peer.name,
+        res.stdout,
+        now_utc,
+        marker_prefix=f"===FP_{nonce}_",
+        cockpit_specs=cockpit_specs,
+    )
 
 
 def parse_peer_mac_output(
-    name: str, stdout: str, now_utc: dt.datetime, *, marker_prefix: str = "==="
+    name: str,
+    stdout: str,
+    now_utc: dt.datetime,
+    *,
+    marker_prefix: str = "===",
+    cockpit_specs: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     sections: dict[str, list[str]] = collections.defaultdict(list)
     cur: Optional[str] = None
@@ -873,23 +1090,42 @@ def parse_peer_mac_output(
     if sections["DISK"]:
         out["disk_avail_gib"] = _parse_df_avail_gib("\n".join(sections["DISK"]))
 
+    spec_by_id = {str(s["id"]): s for s in (cockpit_specs or []) if isinstance(s, dict) and s.get("id")}
+    cockpits_out: dict[str, dict[str, Any]] = {}
+
     t3_lines = [ln.strip() for ln in sections["T3DB"] if ln.strip()]
     if len(t3_lines) >= 3:
+        t3_entry: dict[str, Any] = {
+            "id": "t3",
+            "owner_board": spec_by_id.get("t3", {}).get("owner_board", "t3code"),
+            "db_warn_mb": spec_by_id.get("t3", {}).get("db_warn_mb"),
+            "db_red_mb": spec_by_id.get("t3", {}).get("db_red_mb"),
+            "wal_warn_mb": spec_by_id.get("t3", {}).get("wal_warn_mb"),
+            "wal_red_mb": spec_by_id.get("t3", {}).get("wal_red_mb"),
+        }
         if t3_lines[0].isdigit():
-            out["t3_db_mb"] = round(int(t3_lines[0]) / 1_048_576.0, 1)
+            val = round(int(t3_lines[0]) / 1_048_576.0, 1)
+            out["t3_db_mb"] = val
+            t3_entry["db_mb"] = val
         if t3_lines[1].isdigit():
-            out["t3_wal_mb"] = round(int(t3_lines[1]) / 1_048_576.0, 1)
+            val = round(int(t3_lines[1]) / 1_048_576.0, 1)
+            out["t3_wal_mb"] = val
+            t3_entry["wal_mb"] = val
         try:
             j = json.loads(t3_lines[2])
             if isinstance(j, dict):
                 if "auth_total" in j:
                     out["auth_sessions_total"] = int(j["auth_total"])
+                    t3_entry["auth_sessions_total"] = int(j["auth_total"])
                 if "auth_24h" in j:
                     out["auth_sessions_24h"] = int(j["auth_24h"])
+                    t3_entry["auth_sessions_24h"] = int(j["auth_24h"])
                 if "threads" in j:
                     out["threads_total"] = int(j["threads"])
+                    t3_entry["threads_total"] = int(j["threads"])
         except json.JSONDecodeError:
             pass
+        cockpits_out["t3"] = t3_entry
 
     files_meta: list[tuple[str, int, float]] = []
     for ln in sections["TRACEMETA"]:
@@ -900,13 +1136,52 @@ def parse_peer_mac_output(
             except ValueError:
                 continue
     if files_meta or sections["TRACESAMPLE"]:
-        out["trace"] = compute_trace_metrics(files_meta, sections["TRACESAMPLE"])
+        trace = compute_trace_metrics(files_meta, sections["TRACESAMPLE"])
+        out["trace"] = trace
+        cockpits_out.setdefault("t3", {"id": "t3", "owner_board": "t3code"})["trace"] = trace
 
     wt_lines = [ln.strip() for ln in sections["WORKTREES"] if ln.strip()]
     if len(wt_lines) >= 1 and wt_lines[0].isdigit():
-        out["worktrees_gib"] = round(int(wt_lines[0]) / 1_048_576.0, 2)
+        val = round(int(wt_lines[0]) / 1_048_576.0, 2)
+        out["worktrees_gib"] = val
+        cockpits_out.setdefault("t3", {"id": "t3", "owner_board": "t3code"})["worktrees_gib"] = val
     if len(wt_lines) >= 2 and wt_lines[1].isdigit():
-        out["worktrees_count"] = int(wt_lines[1])
+        cnt = int(wt_lines[1])
+        out["worktrees_count"] = cnt
+        cockpits_out.setdefault("t3", {"id": "t3", "owner_board": "t3code"})["worktrees_count"] = cnt
+
+    for sec_name, sec_lines in sections.items():
+        if not sec_name.startswith("COCKPIT_"):
+            continue
+        cid = sec_name[len("COCKPIT_") :]
+        if not cid:
+            continue
+        spec = spec_by_id.get(cid, {})
+        centry: dict[str, Any] = {
+            "id": cid,
+            "owner_board": spec.get("owner_board", "dotfiles"),
+            "db_warn_mb": spec.get("db_warn_mb"),
+            "db_red_mb": spec.get("db_red_mb"),
+            "wal_warn_mb": spec.get("wal_warn_mb"),
+            "wal_red_mb": spec.get("wal_red_mb"),
+        }
+        for ln in sec_lines:
+            if "\t" not in ln:
+                continue
+            k, v = ln.split("\t", 1)
+            v = v.strip()
+            if k == "db_bytes" and v.isdigit():
+                centry["db_mb"] = round(int(v) / 1_048_576.0, 1)
+            elif k == "wal_bytes" and v.isdigit():
+                centry["wal_mb"] = round(int(v) / 1_048_576.0, 1)
+            elif k == "wt_kb" and v.isdigit():
+                centry["worktrees_gib"] = round(int(v) / 1_048_576.0, 2)
+            elif k == "wt_count" and v.isdigit():
+                centry["worktrees_count"] = int(v)
+        cockpits_out[cid] = centry
+
+    if cockpits_out:
+        out["cockpits"] = cockpits_out
 
     dirty_map: dict[str, list[str]] = {}
     for ln in sections["DIRTY"]:
@@ -1143,39 +1418,99 @@ def evaluate_anomalies(
             )
             continue
 
-        t3_mb = h.get("t3_db_mb")
-        if t3_mb is not None:
-            if t3_mb >= th["t3_db_red_mb"]:
-                anomalies.append(Anomaly("RED", "t3_sqlite_bloat", hname, "t3code", f"statev2.sqlite is {t3_mb:.0f} MB (wal {h.get('t3_wal_mb', 0):.1f} MB)"))
-            elif t3_mb >= th["t3_db_warn_mb"]:
-                anomalies.append(Anomaly("YELLOW", "t3_sqlite_bloat", hname, "t3code", f"statev2.sqlite is {t3_mb:.0f} MB (wal {h.get('t3_wal_mb', 0):.1f} MB)"))
+        cockpits_map = h.get("cockpits") if isinstance(h.get("cockpits"), dict) else {}
+        evaluated_t3 = False
+        for cid, cdata in cockpits_map.items():
+            if not isinstance(cdata, dict):
+                continue
+            is_t3 = cid == "t3"
+            if is_t3:
+                evaluated_t3 = True
+            owner = str(cdata.get("owner_board") or ("t3code" if is_t3 else "dotfiles"))
+            target = hname if is_t3 else f"{hname}:{sanitize_untrusted(cid, 24)}"
+            db_warn = float(cdata.get("db_warn_mb") if cdata.get("db_warn_mb") is not None else th["t3_db_warn_mb"])
+            db_red = float(cdata.get("db_red_mb") if cdata.get("db_red_mb") is not None else th["t3_db_red_mb"])
+            wal_warn = float(cdata.get("wal_warn_mb") if cdata.get("wal_warn_mb") is not None else th["t3_wal_warn_mb"])
+            wal_red = float(cdata.get("wal_red_mb") if cdata.get("wal_red_mb") is not None else th["t3_wal_red_mb"])
 
-        wal_mb = h.get("t3_wal_mb") or 0.0
-        if wal_mb >= th["t3_wal_red_mb"]:
-            anomalies.append(Anomaly("RED", "t3_wal_stuck", hname, "t3code", f"statev2.sqlite-wal is {wal_mb:.1f} MB"))
-        elif wal_mb >= th["t3_wal_warn_mb"]:
-            anomalies.append(Anomaly("YELLOW", "t3_wal_large", hname, "t3code", f"statev2.sqlite-wal is {wal_mb:.1f} MB"))
+            db_mb = cdata.get("db_mb")
+            if db_mb is not None:
+                code = "t3_sqlite_bloat" if is_t3 else "cockpit_sqlite_bloat"
+                label = "statev2.sqlite" if is_t3 else f"{cid} sqlite DB"
+                if db_mb >= db_red:
+                    anomalies.append(Anomaly("RED", code, target, owner, f"{label} is {db_mb:.0f} MB (wal {cdata.get('wal_mb', 0):.1f} MB)"))
+                elif db_mb >= db_warn:
+                    anomalies.append(Anomaly("YELLOW", code, target, owner, f"{label} is {db_mb:.0f} MB (wal {cdata.get('wal_mb', 0):.1f} MB)"))
 
-        auth_tot = h.get("auth_sessions_total")
-        auth_24 = h.get("auth_sessions_24h")
-        if auth_tot is not None:
-            if auth_tot >= th["auth_sessions_red"] or (auth_24 is not None and auth_24 >= th["auth_sessions_24h_red"]):
-                anomalies.append(Anomaly("RED", "auth_sessions_leak", hname, "t3code", f"auth_sessions={auth_tot:,} (+{auth_24 or 0:,}/24h)"))
-            elif auth_tot >= th["auth_sessions_warn"] or (auth_24 is not None and auth_24 >= th["auth_sessions_24h_warn"]):
-                anomalies.append(Anomaly("YELLOW", "auth_sessions_leak", hname, "t3code", f"auth_sessions={auth_tot:,} (+{auth_24 or 0:,}/24h)"))
+            wal_mb = cdata.get("wal_mb") or 0.0
+            if wal_mb >= wal_red:
+                anomalies.append(Anomaly("RED", "t3_wal_stuck" if is_t3 else "cockpit_wal_stuck", target, owner, f"{cid} sqlite WAL is {wal_mb:.1f} MB" if not is_t3 else f"statev2.sqlite-wal is {wal_mb:.1f} MB"))
+            elif wal_mb >= wal_warn:
+                anomalies.append(Anomaly("YELLOW", "t3_wal_large" if is_t3 else "cockpit_wal_large", target, owner, f"{cid} sqlite WAL is {wal_mb:.1f} MB" if not is_t3 else f"statev2.sqlite-wal is {wal_mb:.1f} MB"))
 
-        tr = h.get("trace") or {}
-        rate = tr.get("rate_mb_hr")
-        top_spans = tr.get("top_spans") or []
-        if rate is not None:
-            dom = top_spans[0] if top_spans else None
-            dom_s = f" (top: {dom['name']} {dom['pct']}%)" if dom else ""
-            if rate >= th["trace_rate_red_mb_hr"] or (
-                rate >= th["trace_rate_warn_mb_hr"] and dom and dom["pct"] >= th["trace_dominant_span_pct"]
-            ):
-                anomalies.append(Anomaly("RED", "t3_trace_log_storm", hname, "t3code", f"server.trace.ndjson writing {rate} MB/hr{dom_s}"))
-            elif rate >= th["trace_rate_warn_mb_hr"]:
-                anomalies.append(Anomaly("YELLOW", "t3_trace_log_high", hname, "t3code", f"server.trace.ndjson writing {rate} MB/hr{dom_s}"))
+            auth_tot = cdata.get("auth_sessions_total")
+            auth_24 = cdata.get("auth_sessions_24h")
+            if auth_tot is not None:
+                if auth_tot >= th["auth_sessions_red"] or (auth_24 is not None and auth_24 >= th["auth_sessions_24h_red"]):
+                    anomalies.append(Anomaly("RED", "auth_sessions_leak", target, owner, f"auth_sessions={auth_tot:,} (+{auth_24 or 0:,}/24h)"))
+                elif auth_tot >= th["auth_sessions_warn"] or (auth_24 is not None and auth_24 >= th["auth_sessions_24h_warn"]):
+                    anomalies.append(Anomaly("YELLOW", "auth_sessions_leak", target, owner, f"auth_sessions={auth_tot:,} (+{auth_24 or 0:,}/24h)"))
+
+            tr = cdata.get("trace") or {}
+            rate = tr.get("rate_mb_hr")
+            top_spans = tr.get("top_spans") or []
+            if rate is not None:
+                dom = top_spans[0] if top_spans else None
+                dom_s = f" (top: {dom['name']} {dom['pct']}%)" if dom else ""
+                if rate >= th["trace_rate_red_mb_hr"] or (
+                    rate >= th["trace_rate_warn_mb_hr"] and dom and dom["pct"] >= th["trace_dominant_span_pct"]
+                ):
+                    anomalies.append(Anomaly("RED", "t3_trace_log_storm" if is_t3 else "cockpit_trace_log_storm", target, owner, f"server.trace.ndjson writing {rate} MB/hr{dom_s}"))
+                elif rate >= th["trace_rate_warn_mb_hr"]:
+                    anomalies.append(Anomaly("YELLOW", "t3_trace_log_high" if is_t3 else "cockpit_trace_log_high", target, owner, f"server.trace.ndjson writing {rate} MB/hr{dom_s}"))
+
+            wt_gib = cdata.get("worktrees_gib")
+            if wt_gib is not None:
+                wt_label = "~/.t3/worktrees" if is_t3 else f"{cid} worktrees"
+                if wt_gib >= th["worktrees_red_gib"]:
+                    anomalies.append(Anomaly("RED", "t3_worktrees_bloat" if is_t3 else "cockpit_worktrees_bloat", target, owner, f"{wt_label} is {wt_gib:.1f} GiB ({cdata.get('worktrees_count', 0)} dirs)"))
+                elif wt_gib >= th["worktrees_warn_gib"]:
+                    anomalies.append(Anomaly("YELLOW", "t3_worktrees_large" if is_t3 else "cockpit_worktrees_large", target, owner, f"{wt_label} is {wt_gib:.1f} GiB ({cdata.get('worktrees_count', 0)} dirs)"))
+
+        if not evaluated_t3:
+            t3_mb = h.get("t3_db_mb")
+            if t3_mb is not None:
+                if t3_mb >= th["t3_db_red_mb"]:
+                    anomalies.append(Anomaly("RED", "t3_sqlite_bloat", hname, "t3code", f"statev2.sqlite is {t3_mb:.0f} MB (wal {h.get('t3_wal_mb', 0):.1f} MB)"))
+                elif t3_mb >= th["t3_db_warn_mb"]:
+                    anomalies.append(Anomaly("YELLOW", "t3_sqlite_bloat", hname, "t3code", f"statev2.sqlite is {t3_mb:.0f} MB (wal {h.get('t3_wal_mb', 0):.1f} MB)"))
+
+            wal_mb = h.get("t3_wal_mb") or 0.0
+            if wal_mb >= th["t3_wal_red_mb"]:
+                anomalies.append(Anomaly("RED", "t3_wal_stuck", hname, "t3code", f"statev2.sqlite-wal is {wal_mb:.1f} MB"))
+            elif wal_mb >= th["t3_wal_warn_mb"]:
+                anomalies.append(Anomaly("YELLOW", "t3_wal_large", hname, "t3code", f"statev2.sqlite-wal is {wal_mb:.1f} MB"))
+
+            auth_tot = h.get("auth_sessions_total")
+            auth_24 = h.get("auth_sessions_24h")
+            if auth_tot is not None:
+                if auth_tot >= th["auth_sessions_red"] or (auth_24 is not None and auth_24 >= th["auth_sessions_24h_red"]):
+                    anomalies.append(Anomaly("RED", "auth_sessions_leak", hname, "t3code", f"auth_sessions={auth_tot:,} (+{auth_24 or 0:,}/24h)"))
+                elif auth_tot >= th["auth_sessions_warn"] or (auth_24 is not None and auth_24 >= th["auth_sessions_24h_warn"]):
+                    anomalies.append(Anomaly("YELLOW", "auth_sessions_leak", hname, "t3code", f"auth_sessions={auth_tot:,} (+{auth_24 or 0:,}/24h)"))
+
+            tr = h.get("trace") or {}
+            rate = tr.get("rate_mb_hr")
+            top_spans = tr.get("top_spans") or []
+            if rate is not None:
+                dom = top_spans[0] if top_spans else None
+                dom_s = f" (top: {dom['name']} {dom['pct']}%)" if dom else ""
+                if rate >= th["trace_rate_red_mb_hr"] or (
+                    rate >= th["trace_rate_warn_mb_hr"] and dom and dom["pct"] >= th["trace_dominant_span_pct"]
+                ):
+                    anomalies.append(Anomaly("RED", "t3_trace_log_storm", hname, "t3code", f"server.trace.ndjson writing {rate} MB/hr{dom_s}"))
+                elif rate >= th["trace_rate_warn_mb_hr"]:
+                    anomalies.append(Anomaly("YELLOW", "t3_trace_log_high", hname, "t3code", f"server.trace.ndjson writing {rate} MB/hr{dom_s}"))
 
         wl = h.get("watch_log") or {}
         w_cnt = int(wl.get("warns_24h", 0)) + int(wl.get("errors_24h", 0))
@@ -1202,12 +1537,13 @@ def evaluate_anomalies(
             if dirty:
                 anomalies.append(Anomaly("YELLOW", "dirty_clean_checkout", f"{hname}:{rname}", "dotfiles", f"{len(dirty)} dirty tracked file(s): {', '.join(dirty[:2])}"))
 
-        wt_gib = h.get("worktrees_gib")
-        if wt_gib is not None:
-            if wt_gib >= th["worktrees_red_gib"]:
-                anomalies.append(Anomaly("RED", "t3_worktrees_bloat", hname, "t3code", f"~/.t3/worktrees is {wt_gib:.1f} GiB ({h.get('worktrees_count', 0)} dirs)"))
-            elif wt_gib >= th["worktrees_warn_gib"]:
-                anomalies.append(Anomaly("YELLOW", "t3_worktrees_large", hname, "t3code", f"~/.t3/worktrees is {wt_gib:.1f} GiB ({h.get('worktrees_count', 0)} dirs)"))
+        if not evaluated_t3:
+            wt_gib = h.get("worktrees_gib")
+            if wt_gib is not None:
+                if wt_gib >= th["worktrees_red_gib"]:
+                    anomalies.append(Anomaly("RED", "t3_worktrees_bloat", hname, "t3code", f"~/.t3/worktrees is {wt_gib:.1f} GiB ({h.get('worktrees_count', 0)} dirs)"))
+                elif wt_gib >= th["worktrees_warn_gib"]:
+                    anomalies.append(Anomaly("YELLOW", "t3_worktrees_large", hname, "t3code", f"~/.t3/worktrees is {wt_gib:.1f} GiB ({h.get('worktrees_count', 0)} dirs)"))
 
         avail = h.get("disk_avail_gib")
         if avail is not None:
@@ -1284,7 +1620,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("")
 
     lines.append("## Hosts")
-    lines.append("| Host | Status | Free GiB | T3 DB (WAL) | auth_sessions (+24h) | Trace MB/hr | watch.log W/E | Worktrees |")
+    lines.append("| Host | Status | Free GiB | Cockpit DB (WAL) | auth_sessions (+24h) | Trace MB/hr | watch.log W/E | Worktrees |")
     lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
     for h in report.get("hosts") or []:
         hname = sanitize_untrusted(h.get("name"), 24)
@@ -1293,13 +1629,42 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"| {hname} | {st} | — | — | — | — | — | — |")
             continue
         free = f"{h['disk_avail_gib']:.1f}" if h.get("disk_avail_gib") is not None else "—"
-        t3s = f"{h['t3_db_mb']:.0f}M ({h.get('t3_wal_mb',0):.0f}M)" if h.get("t3_db_mb") is not None else "—"
+        cockpits_map = h.get("cockpits") if isinstance(h.get("cockpits"), dict) else {}
+        db_parts = [
+            f"{cid}:{c['db_mb']:.0f}M ({c.get('wal_mb', 0):.0f}M)"
+            for cid, c in cockpits_map.items()
+            if isinstance(c, dict) and c.get("db_mb") is not None
+        ]
+        if db_parts:
+            if len(db_parts) == 1 and "t3" in cockpits_map and cockpits_map["t3"].get("db_mb") is not None:
+                c = cockpits_map["t3"]
+                t3s = f"{c['db_mb']:.0f}M ({c.get('wal_mb',0):.0f}M)"
+            else:
+                t3s = ", ".join(db_parts)
+        elif h.get("t3_db_mb") is not None:
+            t3s = f"{h['t3_db_mb']:.0f}M ({h.get('t3_wal_mb',0):.0f}M)"
+        else:
+            t3s = "—"
         auths = f"{h['auth_sessions_total']:,} (+{h.get('auth_sessions_24h',0):,})" if h.get("auth_sessions_total") is not None else "—"
         tr = h.get("trace") or {}
         trs = f"{tr['rate_mb_hr']}" if tr.get("rate_mb_hr") is not None else "—"
         wl = h.get("watch_log") or {}
         wls = f"{wl.get('warns_24h',0)}/{wl.get('errors_24h',0)}" if wl else "—"
-        wts = f"{h['worktrees_gib']:.1f}G ({h.get('worktrees_count',0)})" if h.get("worktrees_gib") is not None else "—"
+        wt_parts = [
+            f"{cid}:{c['worktrees_gib']:.1f}G ({c.get('worktrees_count', 0)})"
+            for cid, c in cockpits_map.items()
+            if isinstance(c, dict) and c.get("worktrees_gib") is not None
+        ]
+        if wt_parts:
+            if len(wt_parts) == 1 and "t3" in cockpits_map and cockpits_map["t3"].get("worktrees_gib") is not None:
+                c = cockpits_map["t3"]
+                wts = f"{c['worktrees_gib']:.1f}G ({c.get('worktrees_count',0)})"
+            else:
+                wts = ", ".join(wt_parts)
+        elif h.get("worktrees_gib") is not None:
+            wts = f"{h['worktrees_gib']:.1f}G ({h.get('worktrees_count',0)})"
+        else:
+            wts = "—"
         lines.append(f"| {hname} | ok | {free} | {t3s} | {auths} | {trs} | {wls} | {wts} |")
 
     return "\n".join(lines) + "\n"
@@ -1389,7 +1754,11 @@ def run_profile(
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             f_local = pool.submit(probe_local_mac, cfg, runner, now_dt)
             f_board = None if local_only else pool.submit(probe_board_db, cfg, runner)
-            f_peers = [] if local_only else [pool.submit(probe_peer_mac, p, runner, now_dt) for p in cfg.peer_macs]
+            f_peers = []
+            if not local_only:
+                for p in cfg.peer_macs:
+                    peer_specs = resolve_cockpit_profiler_specs(cfg, t3_dir_override=p.t3_dir)
+                    f_peers.append(pool.submit(probe_peer_mac, p, runner, now_dt, peer_specs))
 
             hosts_res.append(f_local.result())
             if f_board is not None:
@@ -1542,6 +1911,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Run all configured fleet probes and write latest.md/latest.json.")
     p_run.add_argument("--config", default=None, help="Path to fleet-profiler.toml.")
+    p_run.add_argument("--cockpit-paths", default=None, help="Path to cockpit-paths.toml registry.")
     p_run.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="State directory.")
     p_run.add_argument("--local-only", action="store_true", help="Skip SSH board.db and peer Mac probes.")
     p_run.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of Markdown.")
@@ -1579,6 +1949,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     except (FileNotFoundError, OSError, tomllib.TOMLDecodeError) as exc:
         print(f"fleet-profiler: {exc}", file=sys.stderr)
         return 1
+    if getattr(args, "cockpit_paths", None):
+        cfg.cockpit_paths_file = Path(args.cockpit_paths).expanduser()
     state_dir = Path(args.state_dir).expanduser()
     wait = 0.0 if args.no_wait else args.lock_wait
     rc, report = run_profile(cfg, state_dir, local_only=args.local_only, lock_wait=wait)

@@ -560,6 +560,137 @@ repo-a\t M config.toml;
             rc1 = fp.main(["run", "--config", str(root / "does-not-exist.toml"), "--state-dir", str(root / "st4")])
             self.assertEqual(rc1, 1)
 
+    def test_cockpit_paths_generic_non_t3_cockpit_probing_and_validation(self) -> None:
+        cp = fp._cockpit_paths
+        assert cp is not None
+        repo_registry = Path(__file__).resolve().parents[2] / "agents" / "cockpit-paths.toml"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Tracked registry validates cleanly in Python
+            reg = cp.load_cockpit_paths(config_path=repo_registry, disable_local=True, home=root, env={"HOME": str(root)})
+            self.assertEqual(reg["schema_version"], 1)
+            self.assertEqual([c["id"] for c in cp.enabled_cockpits(reg)], ["t3"])
+
+            # 2. Invalid retention (lsof_guard = false) and secret overlap fail closed
+            bad_lsof = root / "bad-lsof.toml"
+            bad_lsof.write_text(
+                'schema_version = 1\n[core]\n[[cockpits]]\nid = "orca"\nenabled = true\n'
+                '[cockpits.retention]\nlsof_guard = false\nroots = [{ path = "~/.orca/worktrees" }]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(cp.CockpitPathsError):
+                cp.load_cockpit_paths(config_path=bad_lsof, disable_local=True, home=root, env={"HOME": str(root)})
+
+            # 3. Toggle T3 off and Orca on via custom registry; probe Orca SQLite + worktrees generically
+            orca_dir = root / ".orca"
+            (orca_dir / "userdata").mkdir(parents=True)
+            (orca_dir / "worktrees" / "dotfiles" / "task-1").mkdir(parents=True)
+            orca_db = orca_dir / "userdata" / "state.sqlite"
+            con = sqlite3.connect(orca_db)
+            con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)")
+            con.commit()
+            con.close()
+            # Pad DB > 2 MB to trigger low custom threshold
+            with orca_db.open("ab") as fh:
+                fh.write(b"\x00" * (2 * 1_048_576))
+            orca_wal = Path(f"{orca_db}-wal")
+            orca_wal.write_bytes(b"\x00" * (2 * 1_048_576))
+
+            custom_reg = root / "cockpit-paths.toml"
+            custom_reg.write_text(
+                "\n".join([
+                    "schema_version = 1",
+                    "[core]",
+                    "[[cockpits]]",
+                    'id = "t3"',
+                    "enabled = false",
+                    "[[cockpits]]",
+                    'id = "orca"',
+                    "enabled = true",
+                    "[cockpits.profiler]",
+                    f'sqlite_db = "{orca_db}"',
+                    "db_warn_mb = 1.0",
+                    "db_red_mb = 10.0",
+                    "wal_warn_mb = 1.0",
+                    "wal_red_mb = 10.0",
+                    'owner_board = "dotfiles"',
+                    f'worktree_root = "{orca_dir / "worktrees"}"',
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            cfg = fp.ProfilerConfig(
+                local_name="mac-orca",
+                local_board_home=str(root / "no-board"),
+                local_repos_dir=str(root / "no-repos"),
+                local_extra_repos=[],
+                local_clean_checkouts=[],
+                cockpit_paths_file=custom_reg,
+            )
+
+            def fake_runner(cmd, **_kw):
+                if cmd[0] == "du":
+                    return _cp("1048576\t" + cmd[-1] + "\n")
+                if cmd[0] == "df":
+                    return _cp("Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/disk 100000000 50000000 52428800 50% /\n")
+                return _cp()
+
+            now = dt.datetime(2026, 12, 25, 19, 0, tzinfo=dt.timezone.utc)
+            host = fp.probe_local_mac(cfg, fake_runner, now)
+            self.assertNotIn("t3_db_mb", host)
+            self.assertIn("orca", host["cockpits"])
+            self.assertGreaterEqual(host["cockpits"]["orca"]["db_mb"], 2.0)
+            self.assertGreaterEqual(host["cockpits"]["orca"]["wal_mb"], 2.0)
+            self.assertEqual(host["cockpits"]["orca"]["worktrees_count"], 1)
+
+            anoms, _ = fp.evaluate_anomalies(
+                {"status": "skipped"},
+                [host],
+                fp.DEFAULT_THRESHOLDS,
+                int(now.timestamp() * 1000),
+            )
+            codes = {(a.severity, a.code, a.target, a.owner_board) for a in anoms}
+            self.assertIn(("YELLOW", "cockpit_sqlite_bloat", "mac-orca:orca", "dotfiles"), codes)
+            self.assertIn(("YELLOW", "cockpit_wal_large", "mac-orca:orca", "dotfiles"), codes)
+
+            md = fp.render_markdown({
+                "overall_status": "YELLOW",
+                "generated_at": "2026-12-25T19:00:00Z",
+                "duration_secs": 0.1,
+                "anomalies": [fp.asdict(a) for a in anoms],
+                "derived": {},
+                "board": {"status": "skipped"},
+                "hosts": [host],
+            })
+            self.assertIn("orca:", md)
+
+            # Peer script/parser round-trip for non-T3 cockpit
+            specs = fp.resolve_cockpit_profiler_specs(cfg)
+            peer = fp.PeerMacConfig(name="peer-orca", ssh="peer-orca")
+            script = fp.build_peer_mac_script(peer, "2026-12-24T19:00:00Z", "abc123", cockpit_specs=specs)
+            self.assertIn("===FP_abc123_COCKPIT_orca===", script)
+            self.assertNotIn("===FP_abc123_T3DB===", script)
+            parsed = fp.parse_peer_mac_output(
+                "peer-orca",
+                "\n".join([
+                    "===FP_abc123_DISK===",
+                    "Filesystem 1024-blocks Used Available Capacity Mounted",
+                    "/dev/disk 100 50 52428800 50% /",
+                    "===FP_abc123_COCKPIT_orca===",
+                    "db_bytes\t3145728",
+                    "wal_bytes\t2097152",
+                    "wt_kb\t1048576",
+                    "wt_count\t2",
+                ]),
+                now,
+                marker_prefix="===FP_abc123_",
+                cockpit_specs=specs,
+            )
+            self.assertEqual(parsed["cockpits"]["orca"]["db_mb"], 3.0)
+            self.assertEqual(parsed["cockpits"]["orca"]["wal_mb"], 2.0)
+            self.assertEqual(parsed["cockpits"]["orca"]["worktrees_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

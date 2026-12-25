@@ -1811,4 +1811,22 @@ describe("glob command names matching git or gh (dotfiles-305)", () => {
   ])("allows %s (from %s)", (command, cwd) => {
     expect(verdict(command, cwd)).toBeUndefined();
   });
+
+  test("isConversationScratchPath recognizes enabled cockpit scratch paths via cockpit-paths.toml overlay", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "gmc-orca-home-"));
+    try {
+      const localDir = join(fakeHome, ".local", "state", "agents");
+      mkdirSync(localDir, { recursive: true });
+      writeFileSync(
+        join(localDir, "cockpit-paths.local.toml"),
+        'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = false\n[[cockpits]]\nid = "orca"\nenabled = true\n',
+      );
+      const orcaScratch = join(fakeHome, ".orca", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain", "conv-1", "scratch", "repo");
+      const t3Scratch = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain", "conv-1", "scratch", "repo");
+      expect(isConversationScratchPath(orcaScratch, { home: fakeHome, env: { HOME: fakeHome } })).toBe(true);
+      expect(isConversationScratchPath(t3Scratch, { home: fakeHome, env: { HOME: fakeHome } })).toBe(false);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
 });

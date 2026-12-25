@@ -4338,4 +4338,52 @@ esac
 
     expect(runCli("uv run --no-project \\\npython -c 1")).toEqual({ decision: "allow" });
   });
+
+  test("gemini/hooks.json wires guard-file-reads and run-hook denies reading ~/.local/state/agent-board/secrets/* (dotfiles-1096)", () => {
+    const hooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "hooks.json"), "utf8"));
+    const readEntry = hooksJson["command-guards"].PreToolUse.find((g) => g.matcher.includes("read_file"));
+    expect(readEntry).toBeDefined();
+    expect(readEntry.matcher).toContain("view_file");
+    expect(readEntry.hooks.some((h) => h.command.includes("guard-file-reads"))).toBe(true);
+
+    const tmpHome = mkdtempSync(join(tmpdir(), "run-hook-read-guard-"));
+    try {
+      const secretDir = join(tmpHome, ".local", "state", "agent-board", "secrets");
+      mkdirSync(secretDir, { recursive: true });
+      const secretFile = join(secretDir, "sudo-pw");
+      const safeFile = join(tmpHome, "notes.txt");
+      const linkFile = join(tmpHome, "link.txt");
+      writeFileSync(secretFile, "secret\n", { mode: 0o600 });
+      writeFileSync(safeFile, "ok\n");
+      symlinkSync(secretFile, linkFile);
+
+      const env = { HOME: tmpHome };
+      const deniedDirect = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-reads",
+        { cwd: tmpHome, toolCall: { id: "r1", name: "read_file", args: { Path: secretFile } } },
+        { runners: { home: tmpHome, env } },
+      );
+      expect(deniedDirect.decision).toBe("deny");
+      expect(deniedDirect.reason).toContain("guard-file-reads");
+
+      const deniedLink = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-reads",
+        { cwd: tmpHome, toolCall: { id: "r2", name: "view_file", args: { AbsolutePath: linkFile } } },
+        { runners: { home: tmpHome, env } },
+      );
+      expect(deniedLink.decision).toBe("deny");
+
+      const allowed = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-reads",
+        { cwd: tmpHome, toolCall: { id: "r3", name: "read_file", args: { Path: safeFile } } },
+        { runners: { home: tmpHome, env } },
+      );
+      expect(allowed).toEqual({ decision: "allow" });
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

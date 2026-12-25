@@ -1,0 +1,155 @@
+# Declarative Layer-3 cockpit & sovereign platform path registry (Contracts B & C).
+# Host-local overrides live in ~/.local/state/agents/cockpit-paths.local.toml
+# (merged by cockpit/project_backup `id` — e.g. toggle `enabled = false` on `t3`
+# and `enabled = true` on `orca` without code edits).
+
+schema_version = 1
+
+[core]
+# Always-on non-cockpit transcripts (standalone Antigravity CLI + agent-board transcripts)
+transcript_globs = [
+  "~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl",
+  "~/.local/share/agent-board/state/transcripts/**/*.jsonl",
+]
+worktree_roots = [
+  "~/.local/share/agent-board/worktrees",
+]
+noise_path_fragments = [
+  ".system_generated",
+  "antigravity-cli/brain",
+  "antigravity-acp/brain",
+  ".gemini/config",
+  ".gemini/antigravity-cli",
+]
+# Always excluded from backups and retention across all core/cockpit entries,
+# and blocked from agent read-file / proposer context (agent-board-1065).
+exclude_paths = [
+  "~/.local/state/agent-board/secrets",
+]
+
+[[project_backups]]
+id = "investment"
+root = "~/Developer/investment"
+allowlist = [
+  "sources",
+  ".research",
+]
+exclude = [
+  "~/.local/state/agent-board/secrets",
+]
+
+[[project_backups]]
+id = "investment-legacy-t3"
+root = "~/.t3/projects/investment"
+allowlist = [
+  "sources",
+  ".research",
+]
+legacy = true
+exclude = [
+  "~/.local/state/agent-board/secrets",
+]
+
+[[cockpits]]
+id = "t3"
+enabled = true
+entrypoint = "t3-code"
+transcript_globs = [
+  "~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl",
+]
+worktree_roots = [
+  "~/.t3/worktrees",
+]
+noise_path_fragments = [
+  ".t3/userdata",
+]
+
+[cockpits.retention]
+lsof_guard = true
+roots = [
+  { path = "~/.t3/worktrees", kind = "worktrees", idle_hours = 48 },
+]
+exclude = [
+  "~/.local/state/agent-board/secrets",
+]
+
+[cockpits.profiler]
+sqlite_db = "~/.t3/userdata/statev2.sqlite"
+db_warn_mb = 2048.0
+db_red_mb = 4096.0
+wal_warn_mb = 128.0
+wal_red_mb = 512.0
+owner_board = "t3code"
+trace_logs_dir = "~/.t3/userdata/logs"
+trace_basename = "server.trace.ndjson"
+worktree_root = "~/.t3/worktrees"
+auth_sessions_table = "auth_sessions"
+threads_table = "orchestration_v2_projection_threads"
+
+[cockpits.backup]
+settings_allowlist = [
+  "~/.t3/userdata/settings.json",
+  "~/.t3/userdata/keybindings.json",
+]
+sqlite_db = "~/.t3/userdata/statev2.sqlite"
+scrub_tables = [
+  "auth_sessions",
+]
+scrub_columns = [
+  "auth_sessions.token",
+  "auth_sessions.secret",
+  "auth_sessions.refresh_token",
+]
+exclude = [
+  "~/.local/state/agent-board/secrets",
+]
+
+[[cockpits]]
+id = "orca"
+enabled = false
+entrypoint = "orca"
+transcript_globs = [
+  "~/.orca/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl",
+  "~/.orca/sessions/**/*.jsonl",
+]
+worktree_roots = [
+  "~/.orca/worktrees",
+]
+noise_path_fragments = [
+  ".orca/userdata",
+]
+
+[cockpits.retention]
+lsof_guard = true
+roots = [
+  { path = "~/.orca/worktrees", kind = "worktrees", idle_hours = 48 },
+]
+exclude = [
+  "~/.local/state/agent-board/secrets",
+]
+
+[cockpits.profiler]
+sqlite_db = "~/.orca/userdata/state.sqlite"
+db_warn_mb = 2048.0
+db_red_mb = 4096.0
+wal_warn_mb = 128.0
+wal_red_mb = 512.0
+owner_board = "dotfiles"
+worktree_root = "~/.orca/worktrees"
+
+[cockpits.backup]
+settings_allowlist = [
+  "~/.orca/config.toml",
+  "~/.orca/settings.json",
+]
+sqlite_db = "~/.orca/userdata/state.sqlite"
+scrub_tables = [
+  "auth_sessions",
+]
+scrub_columns = [
+  "auth_sessions.token",
+  "auth_sessions.secret",
+]
+exclude = [
+  "~/.local/state/agent-board/secrets",
+]

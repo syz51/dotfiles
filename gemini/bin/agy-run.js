@@ -78,8 +78,12 @@ function cleanBaseEnv(env = process.env) {
     "SSH_TTY",
     "AGY_RUN_POLICY_FILE",
     "AGY_RUN_ACTIVE",
+    "ORCA_AGENT_SESSION_ID",
+    "ORCA_STRUCTURED_SESSION",
+    "ORCA_ENVIRONMENT",
+    "ORCA_PAIRING_CODE",
   ]);
-  const dropPrefix = ["CLAUDE_", "T3CODE_", "T3_", "AGY_ACP_"];
+  const dropPrefix = ["CLAUDE_", "T3CODE_", "T3_", "AGY_ACP_", "HERDR_"];
   const out = {};
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) continue;
@@ -742,6 +746,9 @@ export async function runAgyPrompt({
     const customGeminiConfigDir = env.GEMINI_CONFIG_DIR?.trim()
       ? resolve(callerBase, expandHome(env.GEMINI_CONFIG_DIR.trim(), home))
       : null;
+    const customBoardSecretsDir = env.XDG_STATE_HOME?.trim()
+      ? join(resolve(callerBase, expandHome(env.XDG_STATE_HOME.trim(), home)), "agent-board", "secrets")
+      : null;
 
     const internalDenyPaths = [
       policyPath,
@@ -760,6 +767,8 @@ export async function runAgyPrompt({
       join(home, ".config", "zenodo"),
       join(home, ".local", "share", "vps-infra", "recovery"),
       join(home, ".local", "share", "vps-infra", "secrets"),
+      join(home, ".local", "state", "agent-board", "secrets"),
+      ...(customBoardSecretsDir ? [customBoardSecretsDir] : []),
     ];
 
     const policy = buildAgyPolicy({

@@ -8,6 +8,7 @@
 // It fails open when the transcript cannot be read or GUARD_WAKEUP=off is set.
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { detectSession } from "../bin/session-env.js";
 import { visitCommands } from "./shell.js";
 
 const HEADING = /^\s*#{1,6}\s+(.*)$/;
@@ -1915,9 +1916,11 @@ export function activeWakeups(transcriptPath) {
 }
 
 /** Evaluates a Stop hook payload. Returns `{ block: boolean, reason?: string }`. */
-export function checkStopWakeup(input) {
+export function checkStopWakeup(input, env = process.env) {
   if (!input || input.stop_hook_active) return { block: false };
-  if (process.env.GUARD_WAKEUP === "off") return { block: false };
+  if (env?.GUARD_WAKEUP === "off") return { block: false };
+  const session = detectSession(env, input);
+  if (session.headless) return { block: false };
   const message = input.last_assistant_message;
   if (typeof message !== "string" || !message.trim()) return { block: false };
 

@@ -44,6 +44,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "read_file|view_file|view_file_outline|view_code_item",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" pre-tool-use guard-file-reads",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PostToolUse": [

@@ -27,6 +27,9 @@ alert.DEFAULT_CLAUDE_TMP = Path(SANDBOX.name) / "claude-tmp"
 alert.DEFAULT_CLAUDE_PROJECTS = Path(SANDBOX.name) / "projects"
 alert.DEFAULT_CLAUDE_SESSIONS = Path(SANDBOX.name) / "sessions"
 alert.DEFAULT_WORKTREES = Path(SANDBOX.name) / "worktrees"
+alert.DEFAULT_COCKPIT_PATHS = Path(SANDBOX.name) / "cockpit-paths.toml"
+alert.DEFAULT_COCKPIT_PATHS_LOCAL = Path(SANDBOX.name) / "cockpit-paths.local.toml"
+alert.DEFAULT_SECRETS_DIR = Path(SANDBOX.name) / "agent-board-secrets"
 alert.DEFAULT_T3_DB = Path(SANDBOX.name) / "statev2.sqlite"
 alert.DEFAULT_BOARD_HOME = Path(SANDBOX.name) / "agent-board"
 alert.DEFAULT_BOARD_WORKTREES = alert.DEFAULT_BOARD_HOME / "worktrees"
@@ -3539,6 +3542,105 @@ class BoardWorktreeSweepTest(unittest.TestCase):
             self.assertEqual([c[0] for c in board_calls], ["osascript", "board"])
             self.assertIn("worktrees", board_calls[1][-1])
             self.assertTrue(t3_wt.exists())
+
+
+class CockpitPathsRetentionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.now = datetime.now(timezone.utc) + timedelta(hours=72)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_loads_worktree_and_retention_roots_from_cockpit_paths_and_enforces_lsof_guard(self):
+        orca_wt = self.root / ".orca" / "worktrees"
+        orca_cache = self.root / ".orca" / "cache"
+        secrets_dir = self.root / ".local" / "state" / "agent-board" / "secrets"
+        orca_wt.mkdir(parents=True)
+        orca_cache.mkdir(parents=True)
+        secrets_dir.mkdir(parents=True)
+
+        old_entry = orca_cache / "stale.log"
+        open_entry = orca_cache / "active.log"
+        old_entry.write_text("old data\n")
+        open_entry.write_text("active data\n")
+        old_ts = (self.now - timedelta(hours=72)).timestamp()
+        os.utime(old_entry, (old_ts, old_ts))
+        os.utime(open_entry, (old_ts, old_ts))
+
+        reg_file = self.root / "cockpit-paths.toml"
+        reg_file.write_text(
+            textwrap.dedent(
+                f"""
+                schema_version = 1
+                [core]
+                worktree_roots = ["{self.root / 'board-wt'}"]
+                [[cockpits]]
+                id = "t3"
+                enabled = false
+                worktree_roots = ["{self.root / '.t3' / 'worktrees'}"]
+                [[cockpits]]
+                id = "orca"
+                enabled = true
+                worktree_roots = ["{orca_wt}"]
+                [cockpits.retention]
+                lsof_guard = true
+                roots = [
+                  {{ path = "{orca_wt}", kind = "worktrees", idle_hours = 48 }},
+                  {{ path = "{orca_cache}", kind = "dir", idle_hours = 24 }},
+                ]
+                """
+            ).strip()
+            + "\n",
+            encoding="utf-8",
+        )
+
+        loaded = alert.load_disk_alert_cockpit_paths(reg_file)
+        assert loaded is not None
+        self.assertFalse(loaded["t3_enabled"])
+        self.assertIn(orca_wt, loaded["worktree_roots"])
+
+        config = alert.Config(
+            state_dir=self.root / "state",
+            extra_worktree_roots=loaded["worktree_roots"],
+            retention_roots=loaded["retention_roots"],
+            secret_excludes=(secrets_dir,),
+        )
+        self.assertIn(orca_wt, alert.worktree_roots(config))
+
+        # 1. Fail closed when lsof fails (empty stdout): nothing removed
+        failing_lsof = FakeRunner(lsof="")
+        swept_fail = alert.sweep_retention_roots(config, failing_lsof, self.now, dry_run=False)
+        self.assertEqual(swept_fail, [])
+        self.assertTrue(old_entry.exists())
+
+        # 2. Succeeds when lsof works, skipping open_entry while removing old_entry
+        open_lsof = FakeRunner(lsof=f"p10\nn{open_entry.resolve()}\n")
+        swept_ok = alert.sweep_retention_roots(config, open_lsof, self.now, dry_run=False)
+        self.assertEqual([item.path for item in swept_ok], [str(old_entry)])
+        self.assertFalse(old_entry.exists())
+        self.assertTrue(open_entry.exists())
+
+        # 3. Direct call with lsof_guard = False refuses (fail-closed)
+        bad_cfg = alert.Config(
+            state_dir=self.root / "state",
+            retention_roots=({"cockpit_id": "orca", "path": orca_cache, "kind": "dir", "lsof_guard": False},),
+        )
+        with self.assertRaises(OSError):
+            alert.sweep_retention_roots(bad_cfg, open_lsof, self.now, dry_run=False)
+
+        # 4. Secret directory is unconditionally excluded even if passed in retention_roots
+        secret_file = secrets_dir / "sudo-pw"
+        secret_file.write_text("top-secret\n")
+        os.utime(secret_file, (old_ts, old_ts))
+        sec_cfg = alert.Config(
+            state_dir=self.root / "state",
+            retention_roots=({"cockpit_id": "orca", "path": secrets_dir, "kind": "dir", "lsof_guard": True, "idle_hours": 1},),
+            secret_excludes=(secrets_dir,),
+        )
+        self.assertEqual(alert.sweep_retention_roots(sec_cfg, open_lsof, self.now, dry_run=False), [])
+        self.assertTrue(secret_file.exists())
 
 
 if __name__ == "__main__":
