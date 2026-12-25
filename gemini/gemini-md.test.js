@@ -499,6 +499,15 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     }
   });
 
+  test("requires calling t3_thread_organize(settle) before the final report with no trailing tool call (dotfiles-511)", () => {
+    const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
+    expect(delegationDoc).toContain("and *before* writing the final report");
+    expect(delegationDoc).toContain("as the turn's last message with no tool call after it");
+    expect(delegationDoc).toContain('folds earlier text under "Worked for');
+    expect(delegationDoc).not.toContain("as a separate final step *after* any `task_done`");
+    expect(geminiMd).toContain("before final report (no tool after)");
+  });
+
   test("pins shared main checkout commit guard rule in GEMINI.md and SETUP.md (dotfiles-799)", () => {
     const setupMd = read("SETUP.md");
     expect(geminiMd).toContain("edit/commit/switch only in worktree");
