@@ -368,7 +368,7 @@ async function captureCommand(config, values) {
           gates,
           shots,
         },
-        sync: !values["no-sync"],
+        sync: values["no-sync"] ? false : "background",
       });
     }
     console.log(`Run ${run.id} · baseline ${short(run.baseline.sha)} (${run.baseline.rev})`);
@@ -643,7 +643,7 @@ async function roundCommand(config, values) {
       note: result.note,
     });
 
-    const pub = await refreshObservatory(config, run, { baseline, sync: !values["no-sync"] });
+    const pub = await refreshObservatory(config, run, { baseline, sync: values["no-sync"] ? false : "background" });
 
     printRound(result, config, run, values.json, pub);
     if (result.stage === "budget") return 3;

@@ -5,11 +5,29 @@
 //     with explicit `keep_assets` (baseline + champion) vs `intermediate_assets` for safe pruning.
 //   - Unified top-level `hub/index.html` listing all UI, kb-eval, and kb-bench climbs newest-first.
 //   - `decision.tsv` interactive SVG progress chart publisher (`eval` / `bench`).
-//   - Fail-safe incremental `rsync -az --timeout=15` auto-sync hook (warns and continues if offline).
+//   - Fail-safe two-phase incremental rsync auto-sync (`assets/` uncompressed with
+//     `--ignore-existing`; `runs/` + `index.html` compressed with `--skip-compress` when
+//     supported), SSH `BatchMode=yes` / `ConnectTimeout=5` for remote targets, configurable
+//     `CLIMB_HUB_SYNC_TIMEOUT_MS` safety cap, and coalesced/locked background sync for
+//     `ui capture` / `ui round` (while `climb-publish` awaits completion).
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { runProcess } from "../../tests/lib/process.js";
 import { stateDir, writeJsonAtomic } from "../lib/state.js";
 import { money } from "./council.js";
@@ -23,8 +41,18 @@ export class HubError extends Error {}
 
 const SAFE_SEGMENT = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const VALID_TSV_KINDS = new Set(["eval", "bench"]);
-const RSYNC_TIMEOUT_SECS = 15;
-const RSYNC_KILL_MS = 25_000;
+export const RSYNC_TIMEOUT_SECS = 15;
+export const DEFAULT_SYNC_TIMEOUT_MS = 600_000;
+export const SYNC_SSH_COMMAND = "ssh -o BatchMode=yes -o ConnectTimeout=5";
+export const SYNC_SKIP_COMPRESS = "webp/png/jpg/jpeg";
+export const SYNC_LOCK_FILE = ".climb-hub-sync.lock";
+export const SYNC_DIRTY_FILE = ".climb-hub-sync.dirty";
+export const SYNC_LOG_FILE = ".climb-hub-sync.log";
+export const SYNC_STATE_FILE = ".climb-hub-sync.state.json";
+const SYNC_LOG_MAX_BYTES = 64 * 1024;
+const LOCK_INIT_GRACE_MS = 5_000;
+const MAX_COALESCE_PASSES = 10;
+const HUB_MODULE_PATH = fileURLToPath(import.meta.url);
 
 export function assertSafeSegment(value, label) {
   if (typeof value !== "string" || !SAFE_SEGMENT.test(value) || value === "." || value === "..") {
@@ -146,33 +174,440 @@ async function mapWithConcurrency(items, limit, fn) {
   return results;
 }
 
-export async function syncHub(hubRoot, { env = process.env, log = () => {}, runCmd = runProcess } = {}) {
+export function isRemoteSshTarget(target) {
+  if (typeof target !== "string") return false;
+  const trimmed = target.trim();
+  if (!trimmed || trimmed.startsWith("rsync://")) return false;
+  if (/^\[[^\]]+\]:([^:]|$)/.test(trimmed)) return true;
+  const colon = trimmed.indexOf(":");
+  if (colon <= 0) return false;
+  if (trimmed[colon + 1] === ":") return false;
+  const slash = trimmed.indexOf("/");
+  return slash === -1 || colon < slash;
+}
+
+export function resolveSyncTimeoutMs(env = process.env) {
+  const raw = env?.CLIMB_HUB_SYNC_TIMEOUT_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return DEFAULT_SYNC_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_SYNC_TIMEOUT_MS;
+  return Math.floor(parsed);
+}
+
+const skipCompressCache = new Map();
+
+export function rsyncSupportsSkipCompress({ env = process.env, spawnSync = Bun.spawnSync } = {}) {
+  const useCache = spawnSync === Bun.spawnSync;
+  const pathKey = String(env?.PATH ?? process.env.PATH ?? "");
+  if (useCache && skipCompressCache.has(pathKey)) {
+    return skipCompressCache.get(pathKey);
+  }
+  let supported = false;
+  try {
+    const probeEnv = env?.PATH ? env : { ...env, PATH: process.env.PATH ?? "/usr/bin:/bin" };
+    const res = spawnSync(["rsync", "--help"], { env: probeEnv, stdout: "pipe", stderr: "pipe" });
+    const out = `${res?.stdout ? Buffer.from(res.stdout).toString("utf8") : ""}\n${res?.stderr ? Buffer.from(res.stderr).toString("utf8") : ""}`;
+    supported = out.includes("--skip-compress");
+  } catch {
+    supported = false;
+  }
+  if (useCache) skipCompressCache.set(pathKey, supported);
+  return supported;
+}
+
+function normalizeRsyncDst(target) {
+  const trimmed = target.trim();
+  if (trimmed.endsWith(":")) return trimmed;
+  return `${trimmed.replace(/\/+$/, "")}/`;
+}
+
+export function buildSyncArgvs(hubRoot, target, { supportsSkipCompress = false, includeAssets } = {}) {
+  const dst = normalizeRsyncDst(target);
+  const srcRoot = `${hubRoot.replace(/\/+$/, "")}/`;
+  const assetsDir = join(hubRoot, "assets");
+  const hasAssets = includeAssets ?? existsSync(assetsDir);
+  const remoteFlags = isRemoteSshTarget(target) ? ["-e", SYNC_SSH_COMMAND] : [];
+  const commonExcludes = [
+    "--exclude=*.tmp",
+    "--exclude=.*.tmp",
+    "--exclude=.*.tmp.*",
+    "--exclude=.climb-hub-sync.*",
+  ];
+
+  const phases = [];
+  if (hasAssets) {
+    // Phase 1: content-addressed immutable images in assets/ (no -z compression, --ignore-existing)
+    phases.push({
+      name: "assets",
+      argv: [
+        "rsync",
+        "-a",
+        "--ignore-existing",
+        `--timeout=${RSYNC_TIMEOUT_SECS}`,
+        ...remoteFlags,
+        ...commonExcludes,
+        "--",
+        assetsDir,
+        dst,
+      ],
+    });
+  }
+  // Phase 2: runs/<project>/<run-id>/ + index.html (compressed text; checksum ensures same-second updates sync)
+  phases.push({
+    name: "metadata",
+    argv: [
+      "rsync",
+      "-az",
+      "--checksum",
+      ...(supportsSkipCompress ? [`--skip-compress=${SYNC_SKIP_COMPRESS}`] : []),
+      `--timeout=${RSYNC_TIMEOUT_SECS}`,
+      ...remoteFlags,
+      "--exclude=/assets/",
+      ...commonExcludes,
+      "--",
+      srcRoot,
+      dst,
+    ],
+  });
+  return phases;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function readLockInfo(lockPath) {
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function readFileSafe(path) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function isLockStale(lockPath, maxAgeMs) {
+  let st;
+  try {
+    st = statSync(lockPath);
+  } catch {
+    return false;
+  }
+  const ageMs = Date.now() - st.mtimeMs;
+  const info = readLockInfo(lockPath);
+  if (info && Number.isInteger(info.pid)) {
+    if (!isPidAlive(info.pid)) return true;
+    return ageMs > maxAgeMs;
+  }
+  return ageMs > LOCK_INIT_GRACE_MS;
+}
+
+export function isSyncLockHeld(hubRoot, { timeoutMs = DEFAULT_SYNC_TIMEOUT_MS } = {}) {
+  const lockPath = join(hubRoot, SYNC_LOCK_FILE);
+  if (!existsSync(lockPath)) return false;
+  const maxAgeMs = Math.max(timeoutMs + 60_000, DEFAULT_SYNC_TIMEOUT_MS);
+  return !isLockStale(lockPath, maxAgeMs);
+}
+
+function tryAcquireSyncLock(hubRoot, { target, timeoutMs = DEFAULT_SYNC_TIMEOUT_MS } = {}) {
+  mkdirSync(hubRoot, { recursive: true });
+  const lockPath = join(hubRoot, SYNC_LOCK_FILE);
+  const maxAgeMs = Math.max(timeoutMs + 60_000, DEFAULT_SYNC_TIMEOUT_MS);
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const payload = JSON.stringify({ pid: process.pid, token, target, startedAt: new Date().toISOString() }) + "\n";
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fd = openSync(lockPath, "wx");
+      try {
+        writeSync(fd, payload, null, "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        try {
+          const cur = readLockInfo(lockPath);
+          if (!cur || cur.token === token) rmSync(lockPath, { force: true });
+        } catch {
+          // Ignore teardown races.
+        }
+      };
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      if (isLockStale(lockPath, maxAgeMs)) {
+        try {
+          rmSync(lockPath, { force: true });
+        } catch {
+          // Another process may have already removed the stale lock.
+        }
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+async function acquireSyncLock(hubRoot, { target, timeoutMs = DEFAULT_SYNC_TIMEOUT_MS, waitMs = timeoutMs, pollMs = 100 } = {}) {
+  const deadline = Date.now() + Math.max(0, waitMs);
+  while (true) {
+    const unlock = tryAcquireSyncLock(hubRoot, { target, timeoutMs });
+    if (unlock) return unlock;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, Math.max(10, deadline - Date.now()))));
+  }
+}
+
+function writeSyncState(hubRoot, state) {
+  try {
+    if (!existsSync(hubRoot)) return;
+    writeJsonAtomic(join(hubRoot, SYNC_STATE_FILE), state);
+  } catch {
+    // Ignore teardown races when a scratch hub is removed in tests.
+  }
+}
+
+function appendSyncLog(hubRoot, msg) {
+  try {
+    if (!existsSync(hubRoot)) return;
+    const logPath = join(hubRoot, SYNC_LOG_FILE);
+    if (existsSync(logPath) && statSync(logPath).size > SYNC_LOG_MAX_BYTES) {
+      const tail = readFileSync(logPath, "utf8").slice(-Math.floor(SYNC_LOG_MAX_BYTES / 4));
+      writeFileAtomic(logPath, tail);
+    }
+    writeFileSync(logPath, `[${new Date().toISOString()}] ${msg}\n`, { flag: "a" });
+  } catch {
+    // Ignore teardown races.
+  }
+}
+
+async function syncHubUnlocked(
+  hubRoot,
+  { env = process.env, log = () => {}, runCmd = runProcess, supportsSkipCompress, cfg = null } = {},
+) {
+  const resolvedCfg = cfg ?? loadHubConfig(env, { log });
+  if (!resolvedCfg.target) {
+    return { synced: false, skipped: true, ok: true, target: null, url: resolvedCfg.url, reason: "no target configured" };
+  }
+  const timeoutMs = resolveSyncTimeoutMs(env);
+  const deadline = Date.now() + timeoutMs;
+  const skipCompress = supportsSkipCompress ?? rsyncSupportsSkipCompress({ env });
+  const phases = buildSyncArgvs(hubRoot, resolvedCfg.target, { supportsSkipCompress: skipCompress });
+
+  try {
+    for (const phase of phases) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        const detail = `timed out after ${timeoutMs} ms before ${phase.name} sync`;
+        log(`Climb hub sync warning (continuing offline): rsync to ${resolvedCfg.target} failed (${detail})`);
+        return { synced: false, skipped: false, ok: false, target: resolvedCfg.target, url: resolvedCfg.url, error: detail };
+      }
+      const res = await runCmd(phase.argv, {
+        cwd: hubRoot,
+        env,
+        timeout: remaining,
+      });
+      if (res.code !== 0) {
+        const detail = (res.stderr || res.stdout || `exit ${res.code}`).trim().split("\n")[0];
+        log(`Climb hub sync warning (continuing offline): rsync to ${resolvedCfg.target} failed (${detail})`);
+        return { synced: false, skipped: false, ok: false, target: resolvedCfg.target, url: resolvedCfg.url, error: detail };
+      }
+    }
+    return { synced: true, skipped: false, ok: true, target: resolvedCfg.target, url: resolvedCfg.url };
+  } catch (err) {
+    const detail = err?.message || String(err);
+    log(`Climb hub sync warning (continuing offline): rsync to ${resolvedCfg.target} failed (${detail})`);
+    return { synced: false, skipped: false, ok: false, target: resolvedCfg.target, url: resolvedCfg.url, error: detail };
+  }
+}
+
+export async function syncHub(
+  hubRoot,
+  { env = process.env, log = () => {}, runCmd = runProcess, supportsSkipCompress, lockWaitMs } = {},
+) {
   const cfg = loadHubConfig(env, { log });
   if (!cfg.target) {
     return { synced: false, skipped: true, ok: true, target: null, url: cfg.url, reason: "no target configured" };
   }
-  const src = `${hubRoot.replace(/\/+$/, "")}/`;
-  const dst = `${cfg.target.replace(/\/+$/, "")}/`;
-  try {
-    const res = await runCmd(
-      ["rsync", "-az", `--timeout=${RSYNC_TIMEOUT_SECS}`, "--exclude=*.tmp", "--exclude=.*.tmp", "--exclude=.*.tmp.*", "--", src, dst],
-      {
-        cwd: hubRoot,
-        env,
-        timeout: RSYNC_KILL_MS,
-      },
-    );
-    if (res.code === 0) {
-      return { synced: true, skipped: false, ok: true, target: cfg.target, url: cfg.url };
-    }
-    const detail = (res.stderr || res.stdout || `exit ${res.code}`).trim().split("\n")[0];
-    log(`Climb hub sync warning (continuing offline): rsync to ${cfg.target} failed (${detail})`);
-    return { synced: false, skipped: false, ok: false, target: cfg.target, url: cfg.url, error: detail };
-  } catch (err) {
-    const detail = err?.message || String(err);
+  const timeoutMs = resolveSyncTimeoutMs(env);
+  const unlock = await acquireSyncLock(hubRoot, {
+    target: cfg.target,
+    timeoutMs,
+    waitMs: lockWaitMs ?? timeoutMs,
+  });
+  if (!unlock) {
+    const detail = `timed out waiting for active hub sync lock (${join(hubRoot, SYNC_LOCK_FILE)})`;
     log(`Climb hub sync warning (continuing offline): rsync to ${cfg.target} failed (${detail})`);
     return { synced: false, skipped: false, ok: false, target: cfg.target, url: cfg.url, error: detail };
   }
+  const dirtyFile = join(hubRoot, SYNC_DIRTY_FILE);
+  const seenDirty = readFileSafe(dirtyFile);
+  try {
+    const result = await syncHubUnlocked(hubRoot, { env, log, runCmd, supportsSkipCompress, cfg });
+    writeSyncState(hubRoot, {
+      at: new Date().toISOString(),
+      pid: process.pid,
+      mode: "foreground",
+      ok: result.ok,
+      synced: result.synced,
+      target: result.target,
+      ...(result.error ? { error: result.error } : {}),
+    });
+    if (seenDirty && readFileSafe(dirtyFile) === seenDirty) {
+      rmSync(dirtyFile, { force: true });
+    }
+    return result;
+  } finally {
+    unlock();
+  }
+}
+
+export function scheduleHubSync(hubRoot, { env = process.env, log = () => {}, spawnWorker } = {}) {
+  const cfg = loadHubConfig(env, { log });
+  if (!cfg.target) {
+    return { synced: false, skipped: true, ok: true, target: null, url: cfg.url, reason: "no target configured" };
+  }
+  mkdirSync(hubRoot, { recursive: true });
+  const timeoutMs = resolveSyncTimeoutMs(env);
+  const logFile = join(hubRoot, SYNC_LOG_FILE);
+  const dirtyToken = `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  writeFileAtomic(join(hubRoot, SYNC_DIRTY_FILE), dirtyToken);
+
+  if (isSyncLockHeld(hubRoot, { timeoutMs })) {
+    log(`Climb hub sync: coalesced into active background sync -> ${cfg.target}`);
+    return {
+      synced: false,
+      skipped: false,
+      background: true,
+      coalesced: true,
+      ok: true,
+      target: cfg.target,
+      url: cfg.url,
+      logFile,
+    };
+  }
+
+  const workerEnv = env?.PATH ? env : { ...env, PATH: process.env.PATH ?? "/usr/bin:/bin" };
+  try {
+    let pid = null;
+    if (spawnWorker) {
+      const spawned = spawnWorker([process.execPath, HUB_MODULE_PATH, "--sync-worker", hubRoot], {
+        cwd: hubRoot,
+        env: workerEnv,
+      });
+      pid = spawned?.pid ?? null;
+    } else {
+      const child = spawn(process.execPath, [HUB_MODULE_PATH, "--sync-worker", hubRoot], {
+        cwd: hubRoot,
+        env: workerEnv,
+        detached: true,
+        stdio: "ignore",
+      });
+      child.on("error", () => {});
+      child.unref();
+      pid = child.pid ?? null;
+    }
+    log(`Climb hub sync: running in background -> ${cfg.target}`);
+    return {
+      synced: false,
+      skipped: false,
+      background: true,
+      coalesced: false,
+      ok: true,
+      target: cfg.target,
+      url: cfg.url,
+      pid,
+      logFile,
+    };
+  } catch (err) {
+    const detail = err?.message || String(err);
+    log(`Climb hub sync warning (continuing offline): failed to start background sync (${detail})`);
+    return {
+      synced: false,
+      skipped: false,
+      background: true,
+      coalesced: false,
+      ok: false,
+      target: cfg.target,
+      url: cfg.url,
+      error: detail,
+      logFile,
+    };
+  }
+}
+
+export async function runBackgroundSyncWorker(
+  hubRoot,
+  { env = process.env, runCmd = runProcess, supportsSkipCompress } = {},
+) {
+  if (!hubRoot || !existsSync(hubRoot)) {
+    return { synced: false, skipped: true, ok: true, passes: 0 };
+  }
+  const cfg = loadHubConfig(env);
+  if (!cfg.target) {
+    return { synced: false, skipped: true, ok: true, passes: 0, target: null, url: cfg.url };
+  }
+  const timeoutMs = resolveSyncTimeoutMs(env);
+  const dirtyFile = join(hubRoot, SYNC_DIRTY_FILE);
+  const log = (msg) => appendSyncLog(hubRoot, msg);
+
+  let passes = 0;
+  let lastResult = { synced: false, skipped: true, ok: true, target: cfg.target, url: cfg.url };
+
+  while (passes < MAX_COALESCE_PASSES) {
+    if (!existsSync(hubRoot)) break;
+    const unlock = tryAcquireSyncLock(hubRoot, { target: cfg.target, timeoutMs });
+    if (!unlock) {
+      return { ...lastResult, coalesced: true, passes };
+    }
+    let seenDirty = null;
+    try {
+      while (passes < MAX_COALESCE_PASSES) {
+        if (!existsSync(hubRoot)) break;
+        seenDirty = readFileSafe(dirtyFile);
+        passes++;
+        lastResult = await syncHubUnlocked(hubRoot, { env, log, runCmd, supportsSkipCompress, cfg });
+        writeSyncState(hubRoot, {
+          at: new Date().toISOString(),
+          pid: process.pid,
+          mode: "background",
+          passes,
+          ok: lastResult.ok,
+          synced: lastResult.synced,
+          target: lastResult.target,
+          ...(lastResult.error ? { error: lastResult.error } : {}),
+        });
+        const afterDirty = readFileSafe(dirtyFile);
+        if (!afterDirty || afterDirty === seenDirty) {
+          if (seenDirty && readFileSafe(dirtyFile) === seenDirty) {
+            rmSync(dirtyFile, { force: true });
+          }
+          break;
+        }
+      }
+    } finally {
+      unlock();
+    }
+    // Re-check after releasing lock to close the enqueue-vs-unlock race window.
+    const postUnlockDirty = readFileSafe(dirtyFile);
+    if (!postUnlockDirty || postUnlockDirty === seenDirty) {
+      break;
+    }
+  }
+  return { ...lastResult, passes };
 }
 
 export async function publishUiRun({
@@ -315,7 +750,12 @@ export async function publishUiRun({
   writeJsonAtomic(manifestFile, manifest);
 
   const indexFile = rebuildHubIndex(hubRoot, { env, log });
-  const syncResult = sync ? await syncHub(hubRoot, { env, log, runCmd }) : { synced: false, skipped: true, ok: true };
+  const syncResult =
+    sync === "background"
+      ? scheduleHubSync(hubRoot, { env, log })
+      : sync
+        ? await syncHub(hubRoot, { env, log, runCmd })
+        : { synced: false, skipped: true, ok: true };
   const hubCfg = loadHubConfig(env);
   const publicUrl = hubCfg.url ? `${hubCfg.url}/runs/${encodeURIComponent(project)}/${encodeURIComponent(runId)}/report.html` : null;
 
@@ -801,7 +1241,12 @@ export async function publishTsvRun({
   writeJsonAtomic(manifestFile, manifest);
 
   const indexFile = rebuildHubIndex(hubRoot, { env, log });
-  const syncResult = sync ? await syncHub(hubRoot, { env, log, runCmd }) : { synced: false, skipped: true, ok: true };
+  const syncResult =
+    sync === "background"
+      ? scheduleHubSync(hubRoot, { env, log })
+      : sync
+        ? await syncHub(hubRoot, { env, log, runCmd })
+        : { synced: false, skipped: true, ok: true };
   const hubCfg = loadHubConfig(env);
   const publicUrl = hubCfg.url ? `${hubCfg.url}/runs/${encodeURIComponent(project)}/${encodeURIComponent(runId)}/report.html` : null;
 
@@ -989,4 +1434,11 @@ export function rebuildHubIndex(hubRoot) {
   const indexFile = join(hubRoot, "index.html");
   writeFileAtomic(indexFile, renderHubIndex(manifests));
   return indexFile;
+}
+
+if (import.meta.main && process.argv[2] === "--sync-worker") {
+  const targetHubRoot = process.argv[3];
+  if (targetHubRoot) {
+    await runBackgroundSyncWorker(targetHubRoot).catch(() => {});
+  }
 }

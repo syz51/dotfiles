@@ -800,3 +800,15 @@ coordination). This file keeps the goal, evidence, decisions and log.
   `ui capture`, `ui round`, and `ui verify-judge`; `ui/cli.js` passes `{ only: values.only }`
   only for `ui capture --only`. Added unit and end-to-end regression tests in
   `claude/factory/ui/ui.test.js`.
+- 2026-12-25: Fix Climb Observatory hub rsync 25s timeout and non-blocking sync (`dotfiles-998`).
+  `ui/hub.js` splits `syncHub` into two phases—uncompressed `assets/` with `--ignore-existing`
+  followed by compressed metadata (`runs/` + `index.html`, passing
+  `--skip-compress=webp/png/jpg/jpeg` when supported by `rsync` and omitting it on macOS
+  `openrsync`)—passes `-e "ssh -o BatchMode=yes -o ConnectTimeout=5"` for remote SSH targets,
+  replaces the 25s wall-clock kill with a 600s default cap configurable via
+  `CLIMB_HUB_SYNC_TIMEOUT_MS` (relying on `rsync --timeout=15` for I/O stalls), and adds
+  coalesced, lock-coordinated background syncing (`scheduleHubSync` / `runBackgroundSyncWorker`
+  via `.climb-hub-sync.{lock,dirty,log,state.json}`). `ui capture` and `ui round` in `ui/cli.js`
+  now trigger non-blocking background sync, while `climb-publish` (`ui/hub-cli.js`) awaits
+  foreground `syncHub` completion under the same lock. Added unit and integration tests in
+  `agents/factory/ui/ui.test.js`.

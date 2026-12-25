@@ -12,8 +12,9 @@ import { findRun, RunError } from "./run.js";
 const USAGE = `Usage: bun ~/.config/agents/factory/cli.js climb-publish [options]
 
 Publish a UI climb or kb-eval/kb-bench decision.tsv climb to the Climb Observatory hub
-(~/.local/share/claude-factory/hub/) and incrementally rsync to the configured target
-(CLIMB_HUB_TARGET or ~/.config/agents/factory/climb-hub.json; warns and exits 0 if offline).
+(~/.local/share/claude-factory/hub/) and incrementally rsync to the configured target,
+awaiting sync completion (CLIMB_HUB_TARGET or ~/.config/agents/factory/climb-hub.json;
+warns and exits 0 if offline).
 
 Modes:
   TSV mode      --project <name> --run <id> --kind eval|bench --tsv <path> [--title T]
