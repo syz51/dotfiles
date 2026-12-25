@@ -567,10 +567,81 @@ repo-a\t M config.toml;
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # 1. Tracked registry validates cleanly in Python
+            # 1. Tracked registry validates cleanly in Python with full backup parity
             reg = cp.load_cockpit_paths(config_path=repo_registry, disable_local=True, home=root, env={"HOME": str(root)})
             self.assertEqual(reg["schema_version"], 1)
             self.assertEqual([c["id"] for c in cp.enabled_cockpits(reg)], ["t3"])
+
+            expected_t3_settings = [
+                "~/.t3/userdata/settings.json",
+                "~/.t3/userdata/client-settings.json",
+                "~/.t3/userdata/desktop-settings.json",
+                "~/.t3/userdata/keybindings.json",
+                "~/.t3/userdata/environment-id",
+                "~/.t3/userdata/anonymous-id",
+                "~/.t3/userdata/themes",
+            ]
+            expected_t3_scrub_tables = [
+                "auth_pairing_links",
+                "auth_sessions",
+                "auth_connect_devices",
+                "workflow_waits",
+                "workflow_hooks",
+                "scheduled_task_webhook_deliveries",
+                "scheduled_task_webhook_pending",
+                "scheduled_task_webhook_relay_deliveries",
+                "scheduled_task_webhook_replay_keys",
+            ]
+            expected_t3_scrub_columns = [
+                "scheduled_tasks.webhook_token",
+                "scheduled_tasks.webhook_secret",
+                "auth_sessions.token",
+                "auth_sessions.secret",
+                "auth_sessions.refresh_token",
+            ]
+            for loaded in (
+                reg,
+                cp.load_cockpit_paths(disable_local=True, home=root / "empty-home", env={"HOME": str(root / "empty-home")}),
+            ):
+                pb_by_id = {b["id"]: b for b in loaded["project_backups"]}
+                self.assertEqual(
+                    set(pb_by_id.keys()),
+                    {"investment", "investment-legacy-t3", "investment-state", "chess"},
+                )
+                self.assertEqual(pb_by_id["investment-state"]["root"], "~/.local/state/investment")
+                self.assertEqual(pb_by_id["investment-state"]["allowlist"], ["portfolio", "reports"])
+                self.assertFalse(pb_by_id["investment-state"]["legacy"])
+                self.assertEqual(pb_by_id["chess"]["root"], "~/.t3/projects")
+                self.assertEqual(pb_by_id["chess"]["allowlist"], ["chess"])
+                self.assertFalse(pb_by_id["chess"]["legacy"])
+                t3_backup = next(c["backup"] for c in loaded["cockpits"] if c["id"] == "t3")
+                self.assertEqual(t3_backup["settings_allowlist"], expected_t3_settings)
+                self.assertEqual(t3_backup["attachments_allowlist"], ["~/.t3/userdata/attachments"])
+                self.assertEqual(t3_backup["scrub_tables"], expected_t3_scrub_tables)
+                self.assertEqual(t3_backup["scrub_columns"], expected_t3_scrub_columns)
+
+            # 1b. attachments_allowlist secret overlap and invalid SQL scrub rules fail closed
+            for fname, body in (
+                (
+                    "bad-attach-secret.toml",
+                    'schema_version = 1\n[core]\n[[cockpits]]\nid = "t3"\nenabled = true\n'
+                    '[cockpits.backup]\nattachments_allowlist = ["~/.local/state/agent-board/foo/../secrets"]\n',
+                ),
+                (
+                    "bad-scrub-table.toml",
+                    'schema_version = 1\n[core]\n[[cockpits]]\nid = "t3"\nenabled = true\n'
+                    '[cockpits.backup]\nscrub_tables = ["auth_sessions; DROP TABLE x"]\n',
+                ),
+                (
+                    "bad-scrub-col.toml",
+                    'schema_version = 1\n[core]\n[[cockpits]]\nid = "t3"\nenabled = true\n'
+                    '[cockpits.backup]\nscrub_columns = ["webhook_token"]\n',
+                ),
+            ):
+                bad_file = root / fname
+                bad_file.write_text(body, encoding="utf-8")
+                with self.assertRaises(cp.CockpitPathsError):
+                    cp.load_cockpit_paths(config_path=bad_file, disable_local=True, home=root, env={"HOME": str(root)})
 
             # 2. Invalid retention (lsof_guard = false) and secret overlap fail closed
             bad_lsof = root / "bad-lsof.toml"

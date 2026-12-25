@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any, Mapping, Optional
 SCHEMA_VERSION = 1
 MANDATORY_SECRET_EXCLUDES: tuple[str, ...] = ("~/.local/state/agent-board/secrets",)
 CASE_INSENSITIVE = sys.platform == "darwin"
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class CockpitPathsError(ValueError):
@@ -56,6 +58,20 @@ def default_fallback_registry() -> dict[str, Any]:
                 "legacy": True,
                 "exclude": list(MANDATORY_SECRET_EXCLUDES),
             },
+            {
+                "id": "investment-state",
+                "root": "~/.local/state/investment",
+                "allowlist": ["portfolio", "reports"],
+                "legacy": False,
+                "exclude": list(MANDATORY_SECRET_EXCLUDES),
+            },
+            {
+                "id": "chess",
+                "root": "~/.t3/projects",
+                "allowlist": ["chess"],
+                "legacy": False,
+                "exclude": list(MANDATORY_SECRET_EXCLUDES),
+            },
         ],
         "cockpits": [
             {
@@ -88,11 +104,31 @@ def default_fallback_registry() -> dict[str, Any]:
                 "backup": {
                     "settings_allowlist": [
                         "~/.t3/userdata/settings.json",
+                        "~/.t3/userdata/client-settings.json",
+                        "~/.t3/userdata/desktop-settings.json",
                         "~/.t3/userdata/keybindings.json",
+                        "~/.t3/userdata/environment-id",
+                        "~/.t3/userdata/anonymous-id",
+                        "~/.t3/userdata/themes",
+                    ],
+                    "attachments_allowlist": [
+                        "~/.t3/userdata/attachments",
                     ],
                     "sqlite_db": "~/.t3/userdata/statev2.sqlite",
-                    "scrub_tables": ["auth_sessions"],
+                    "scrub_tables": [
+                        "auth_pairing_links",
+                        "auth_sessions",
+                        "auth_connect_devices",
+                        "workflow_waits",
+                        "workflow_hooks",
+                        "scheduled_task_webhook_deliveries",
+                        "scheduled_task_webhook_pending",
+                        "scheduled_task_webhook_relay_deliveries",
+                        "scheduled_task_webhook_replay_keys",
+                    ],
                     "scrub_columns": [
+                        "scheduled_tasks.webhook_token",
+                        "scheduled_tasks.webhook_secret",
                         "auth_sessions.token",
                         "auth_sessions.secret",
                         "auth_sessions.refresh_token",
@@ -393,14 +429,37 @@ def _validate_backup(
                 f"{source}: cockpits[{cockpit_id}].backup.settings_allowlist ({item}) "
                 "must not target or enclose agent-board secrets"
             )
+    attachments_allowlist = _assert_string_list(
+        backup.get("attachments_allowlist"), f"cockpits[{cockpit_id}].backup.attachments_allowlist", source
+    )
+    for item in attachments_allowlist:
+        if _overlaps_secrets(item, home=home, env=env):
+            raise CockpitPathsError(
+                f"{source}: cockpits[{cockpit_id}].backup.attachments_allowlist ({item}) "
+                "must not target or enclose agent-board secrets"
+            )
+    scrub_tables = _assert_string_list(
+        backup.get("scrub_tables"), f"cockpits[{cockpit_id}].backup.scrub_tables", source
+    )
+    for table in scrub_tables:
+        if not _SQL_IDENT_RE.fullmatch(table):
+            raise CockpitPathsError(
+                f"{source}: cockpits[{cockpit_id}].backup.scrub_tables contains invalid SQL identifier {table!r}"
+            )
+    scrub_columns = _assert_string_list(
+        backup.get("scrub_columns"), f"cockpits[{cockpit_id}].backup.scrub_columns", source
+    )
+    for spec in scrub_columns:
+        parts = spec.split(".")
+        if len(parts) != 2 or not _SQL_IDENT_RE.fullmatch(parts[0]) or not _SQL_IDENT_RE.fullmatch(parts[1]):
+            raise CockpitPathsError(
+                f"{source}: cockpits[{cockpit_id}].backup.scrub_columns entry {spec!r} must be valid table.column"
+            )
     out: dict[str, Any] = {
         "settings_allowlist": allowlist,
-        "scrub_tables": _assert_string_list(
-            backup.get("scrub_tables"), f"cockpits[{cockpit_id}].backup.scrub_tables", source
-        ),
-        "scrub_columns": _assert_string_list(
-            backup.get("scrub_columns"), f"cockpits[{cockpit_id}].backup.scrub_columns", source
-        ),
+        "attachments_allowlist": attachments_allowlist,
+        "scrub_tables": scrub_tables,
+        "scrub_columns": scrub_columns,
         "exclude": _union_strings(
             _assert_string_list(backup.get("exclude"), f"cockpits[{cockpit_id}].backup.exclude", source),
             core_excludes,
