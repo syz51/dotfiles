@@ -70,5 +70,8 @@ end, { desc = "Toggle diagnostics" })
 map("n", "[q", "<cmd>cprev<cr>", { desc = "Prev quickfix" })
 map("n", "]q", "<cmd>cnext<cr>", { desc = "Next quickfix" })
 
+-- Quit
+map("n", "<leader>qq", "<cmd>qa<cr>", { desc = "Quit all" })
+
 -- Escape terminal mode cleanly
 map("t", "<Esc><Esc>", "<C-\\><C-n>", { desc = "Exit terminal mode" })

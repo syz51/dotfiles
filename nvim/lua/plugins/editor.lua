@@ -11,6 +11,7 @@ return {
         { "<leader>f", group = "find" },
         { "<leader>g", group = "git" },
         { "<leader>gh", group = "hunks" },
+        { "<leader>q", group = "quit" },
         { "<leader>s", group = "search" },
         { "<leader>u", group = "toggles" },
       },
