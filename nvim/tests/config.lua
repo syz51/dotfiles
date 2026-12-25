@@ -131,6 +131,9 @@ test("keymaps and autocmds load cleanly", function()
   assert_true(save and save.rhs ~= nil, "<C-s> mapped in normal mode")
   local comment = vim.fn.maparg("<C-/>", "n", false, true)
   assert_eq(comment.rhs, "gcc", "<C-/> mapped to gcc")
+  local lazy_ui = vim.fn.maparg(" l", "n", false, true)
+  assert_eq(lazy_ui.rhs, "<cmd>Lazy<cr>", "<leader>l mapped to Lazy")
+  assert_eq(lazy_ui.desc, "Lazy", "<leader>l desc")
   local quit_all = vim.fn.maparg(" qq", "n", false, true)
   assert_eq(quit_all.rhs, "<cmd>qa<cr>", "<leader>qq mapped to quit all")
   assert_eq(quit_all.desc, "Quit all", "<leader>qq desc")
@@ -316,6 +319,8 @@ test("plugin specs are valid tables with expected architecture invariants", func
     "syz51/go-mod.nvim",
     "lervag/vimtex",
     "iamcco/markdown-preview.nvim",
+    "folke/flash.nvim",
+    "nvim-mini/mini.ai",
   }) do
     assert_eq(plugins[excluded], nil, "excluded plugin should not be present: " .. excluded)
   end
@@ -332,7 +337,7 @@ test("plugin specs are valid tables with expected architecture invariants", func
   assert_eq(plugins["MeanderingProgrammer/render-markdown.nvim"].opts.latex.enabled, false, "render-markdown disables latex")
   assert_eq(plugins["catppuccin/nvim"].opts.auto_integrations, false, "catppuccin disables auto_integrations to avoid vim.pack.get()")
   assert_eq(plugins["catppuccin/nvim"].opts.integrations.mason, true, "catppuccin enables mason integration explicitly")
-  assert_eq(plugins["nvim-mini/mini.ai"].enabled, false, "mini.ai disabled")
+  assert_eq(plugins["catppuccin/nvim"].opts.integrations.flash, nil, "catppuccin omits removed flash integration")
   local has_quit_group = false
   for _, entry in ipairs(plugins["folke/which-key.nvim"].opts.spec) do
     if entry[1] == "<leader>q" and entry.group == "quit" then

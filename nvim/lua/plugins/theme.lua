@@ -16,7 +16,6 @@ return {
       end,
       integrations = {
         blink_cmp = true,
-        flash = true,
         gitsigns = true,
         mason = true,
         mini = { enabled = true },

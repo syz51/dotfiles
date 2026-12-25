@@ -18,15 +18,6 @@ return {
     },
   },
   {
-    "folke/flash.nvim",
-    keys = {
-      { "s", mode = { "n", "x", "o" }, function() require("flash").jump() end, desc = "Flash jump" },
-      { "S", mode = { "n", "x", "o" }, function() require("flash").treesitter() end, desc = "Flash treesitter" },
-      { "r", mode = "o", function() require("flash").remote() end, desc = "Remote flash" },
-    },
-    opts = {},
-  },
-  {
     "nvim-mini/mini.icons",
     lazy = true,
     opts = {},
@@ -41,11 +32,5 @@ return {
     "nvim-mini/mini.pairs",
     event = "InsertEnter",
     opts = {},
-  },
-  {
-    "nvim-mini/mini.ai",
-    enabled = false,
-    event = "VeryLazy",
-    opts = { n_lines = 500 },
   },
 }
