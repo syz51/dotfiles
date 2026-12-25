@@ -153,10 +153,13 @@ describe("in a main checkout it blocks", () => {
     ["gh pr merge 12 --squash"],
     ["gh pr merge 12 --squash --delete-branch"],
     ["gh pr merge 12 --auto --squash"],
-    // GH_REPO alone does not set gh's --repo flag (CanDeleteLocalBranch stays true)
+    // GH_REPO or a full PR URL alone does not set gh's --repo flag (CanDeleteLocalBranch stays true)
     ["GH_REPO=owner/repo gh pr merge 12 --squash"],
     ["env GH_REPO=owner/repo gh pr merge 12 --squash --delete-branch"],
     ["export GH_REPO=owner/repo; gh pr merge 12 --squash"],
+    ["gh pr merge https://github.com/owner/repo/pull/12 --squash"],
+    ["gh pr merge https://github.com/owner/repo/pull/12 --squash --delete-branch --match-head-commit abc123"],
+    ["GH_REPO=owner/repo gh pr merge https://github.com/owner/repo/pull/12 --squash --delete-branch"],
     // -R/--repo after `--`, consumed as another flag's value, missing/empty, or after an unknown flag
     ["gh pr merge 12 -- -R owner/repo"],
     ["gh pr merge 12 -- --repo=owner/repo"],
@@ -174,12 +177,18 @@ describe("in a main checkout it blocks", () => {
     ["gh pr merge 12 --unknown -R owner/repo"],
     ["gh pr merge 12 -R owner/repo --unknown"],
     ["gh pr merge 12 -xR owner/repo"],
-    // shell expansions or globs can drop/shift words or turn -R into another flag's value
+    // shell expansions or globs before or inside -R/--repo can drop/shift words or turn -R into another flag's value
     ["gh pr merge -b $BODY -R 12 --squash"],
     ["gh pr merge $FLAG -R 12 --squash"],
     ["gh pr merge {-s,-b} -R 12"],
+    ["gh pr merge 377 --merge --match-head-commit \"$HEAD_SHA\" -R syz51/dotfiles"],
+    ["gh pr merge --body * -R owner/repo 12"],
     ["gh pr merge 12 -R \"$REPO\""],
+    ["gh pr merge 12 -R \"$REPO\" -R owner/repo"],
+    ["gh pr merge 12 -R owner/repo --repo=\"$REPO\""],
+    ["gh pr merge 12 -R '' --match-head-commit \"$HEAD_SHA\" -R owner/repo"],
     ["gh -R \"$REPO\" pr merge 12"],
+    ["gh -R \"$REPO\" -R owner/repo pr merge 12"],
     ["gh pr merge 12 -R owner/repo*"],
     ["gh -R owner/repo* pr merge 12 -R owner/repo"],
     // gh reads -R and other options before the subcommand; checkout stays blocked and unknown leading flags fail closed
@@ -257,12 +266,20 @@ describe("in a main checkout it blocks", () => {
   });
 
   test("sends gh pr merge to the agent's own worktree or the -R route", () => {
-    const reason = verdict("gh pr merge 12 --squash");
-    expect(reason).toStartWith("`gh pr merge 12 --squash`: it merges a pull request from /main, a main checkout other threads share");
-    expect(reason).toContain("Run it from your own worktree");
-    expect(reason).toContain("-R OWNER/REPO");
-    expect(reason).toContain("--repo");
-    expect(reason).not.toContain("claude.mainCheckout=allow");
+    for (const command of [
+      "gh pr merge 12 --squash",
+      "gh pr merge https://github.com/owner/repo/pull/12 --squash --delete-branch",
+    ]) {
+      const reason = verdict(command);
+      expect(reason).toStartWith(`\`${command}\`: it merges a pull request from /main, a main checkout other threads share`);
+      expect(reason).toContain("Run it from your own worktree");
+      expect(reason).toContain("-R OWNER/REPO");
+      expect(reason).toContain("--repo");
+      expect(reason).toContain("full PR URL");
+      expect(reason).toContain("GH_REPO");
+      expect(reason).toContain("before any shell-expanded arguments");
+      expect(reason).not.toContain("claude.mainCheckout=allow");
+    }
   });
 
   test("gives gh pr checkout its route through git", () => {
@@ -366,6 +383,16 @@ describe("it allows", () => {
     ["gh --repo=owner/repo pr merge 12"],
     ["GH_REPO=other/repo gh pr merge 12 -R owner/repo --squash"],
     ["cd /main && gh pr merge 12 -R owner/repo --squash --delete-branch", "/elsewhere"],
+    // full PR URL paired with explicit -R/--repo, or literal -R/--repo before later shell expansions (dotfiles-1046)
+    ["gh pr merge https://github.com/owner/repo/pull/12 -R owner/repo --squash --delete-branch"],
+    ["gh pr merge --repo owner/repo https://github.com/owner/repo/pull/12 --squash --delete-branch"],
+    ["gh -R owner/repo pr merge https://github.com/owner/repo/pull/12 --squash"],
+    ["gh pr merge 377 -R syz51/dotfiles --merge --match-head-commit \"$HEAD_SHA\""],
+    ["gh pr merge 377 --repo=syz51/dotfiles --squash --body \"$BODY\""],
+    ["gh -R syz51/dotfiles pr merge 377 --merge --match-head-commit \"$HEAD_SHA\""],
+    ["gh pr -R syz51/dotfiles merge 377 --merge --body \"$BODY\""],
+    ["gh pr merge 12 -sRowner/repo --match-head-commit \"$HEAD_SHA\""],
+    ["gh pr merge 12 -R owner/repo --body \"fix foo*\""],
     ["git config --get claude.mainCheckout"],
     ["git config get claude.mainCheckout"],
     ["git config --get-all claude.mainCheckout"],
@@ -708,15 +735,23 @@ describe("hook process", () => {
     }
   });
 
-  test("allows gh pr merge with explicit -R/--repo in the main checkout, and blocks plain or GH_REPO merges (dotfiles-310)", () => {
+  test("allows gh pr merge with explicit -R/--repo in the main checkout, and blocks plain, full-URL, or GH_REPO merges (dotfiles-310, dotfiles-1046)", () => {
     const plain = run("gh pr merge 12 --squash", main);
     expect(plain.code).toBe(2);
     expect(plain.stderr).toContain("-R OWNER/REPO");
+    expect(plain.stderr).toContain("full PR URL");
+    const urlOnly = run("gh pr merge https://github.com/owner/repo/pull/12 --squash --delete-branch", main);
+    expect(urlOnly.code).toBe(2);
+    expect(urlOnly.stderr).toContain("-R OWNER/REPO");
+    expect(urlOnly.stderr).toContain("full PR URL");
     expect(run("GH_REPO=owner/repo gh pr merge 12 --squash", main).code).toBe(2);
     expect(run("gh pr merge 12 -R owner/repo --squash", main)).toEqual({ code: 0, stderr: "" });
     expect(run("gh pr merge 12 -R owner/repo --squash --delete-branch", main)).toEqual({ code: 0, stderr: "" });
     expect(run("gh pr merge 12 --repo owner/repo --auto", main)).toEqual({ code: 0, stderr: "" });
     expect(run("gh pr merge 12 --repo=owner/repo --delete-branch", main)).toEqual({ code: 0, stderr: "" });
+    expect(run("gh pr merge https://github.com/owner/repo/pull/12 -R owner/repo --squash --delete-branch", main)).toEqual({ code: 0, stderr: "" });
+    expect(run("gh pr merge 377 -R syz51/dotfiles --merge --match-head-commit \"$HEAD_SHA\"", main)).toEqual({ code: 0, stderr: "" });
+    expect(run("gh pr merge 377 --merge --match-head-commit \"$HEAD_SHA\" -R syz51/dotfiles", main).code).toBe(2);
   });
 
   test("blocks git reset --hard after cd into main checkout via eval, source, or piped loop (dotfiles-306)", () => {
