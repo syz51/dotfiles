@@ -227,9 +227,15 @@ def _actions_run_id(item: dict[str, Any]) -> str | None:
 
 
 def _started_sort_key(item: dict[str, Any]) -> str:
-    """Return a comparable start-time key; missing or zero startedAt sorts newest."""
+    """Return a comparable start-time key; only unfinished unstarted checks sort newest."""
     ts = _normalize_timestamp(item.get("startedAt"))
-    return ts if ts else "9999"
+    if ts:
+        return ts
+    status = str(item.get("status") or "").strip().upper()
+    conclusion = str(item.get("conclusion") or "").strip().upper()
+    if not conclusion and status != "COMPLETED":
+        return "9999"
+    return _normalize_timestamp(item.get("completedAt"))
 
 
 def _dedupe_check_runs(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
