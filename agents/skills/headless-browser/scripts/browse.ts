@@ -3,9 +3,10 @@
 // and report what the page logged. Prints one JSON object on stdout.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const HELP = `usage: browse.ts <url> [options] [steps...]
 
@@ -172,27 +173,246 @@ export function formatMissingBrowserError(
   return lines.join('\n');
 }
 
-export function readPlaywrightVersionDrift(skillDir: string): { declared: string; installed: string } | null {
-  const readObject = (file: string): Record<string, unknown> | null => {
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
-      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
-    }
-  };
-  const pkg = readObject(join(skillDir, 'package.json'));
+function readJsonObject(file: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readDeclaredPlaywrightVersion(skillDir: string): string | null {
+  const pkg = readJsonObject(join(skillDir, 'package.json'));
   const deps = pkg && typeof pkg.dependencies === 'object' && pkg.dependencies !== null && !Array.isArray(pkg.dependencies)
     ? (pkg.dependencies as Record<string, unknown>)
     : null;
   const declared = typeof deps?.playwright === 'string' ? deps.playwright.trim() : '';
-  if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(declared)) return null;
-  const installedPkg = readObject(join(skillDir, 'node_modules', 'playwright', 'package.json'));
+  return /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(declared) ? declared : null;
+}
+
+export function readInstalledPlaywrightVersion(skillDir: string): string | null {
+  const installedPkg = readJsonObject(join(skillDir, 'node_modules', 'playwright', 'package.json'));
   const installed = typeof installedPkg?.version === 'string' ? installedPkg.version.trim() : '';
+  return installed || null;
+}
+
+export function readPlaywrightVersionDrift(skillDir: string): { declared: string; installed: string } | null {
+  const declared = readDeclaredPlaywrightVersion(skillDir);
+  if (!declared) return null;
+  const installed = readInstalledPlaywrightVersion(skillDir);
   if (!installed || installed === declared) return null;
   return { declared, installed };
+}
+
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+export function findWorktreeMainSkillDir(skillDir: string): string | null {
+  const absSkillDir = resolve(skillDir);
+  let dir = absSkillDir;
+  while (true) {
+    const dotGit = join(dir, '.git');
+    let st;
+    try {
+      st = statSync(dotGit);
+    } catch {
+      const parent = dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+      continue;
+    }
+    if (!st.isFile()) return null;
+    try {
+      const gitFile = readFileSync(dotGit, 'utf8');
+      const match = /^gitdir:\s*(.+)$/m.exec(gitFile);
+      if (!match) return null;
+      const gitDir = resolve(dir, match[1].trim());
+      const commonDirRel = readFileSync(join(gitDir, 'commondir'), 'utf8').trim();
+      if (!commonDirRel) return null;
+      const commonGitDir = resolve(gitDir, commonDirRel);
+      if (basename(commonGitDir) !== '.git') return null;
+      const mainRoot = dirname(commonGitDir);
+      const rel = relative(dir, absSkillDir);
+      if (rel.startsWith('..') || isAbsolute(rel)) return null;
+      return rel ? join(mainRoot, rel) : mainRoot;
+    } catch {
+      return null;
+    }
+  }
+}
+
+export function defaultFallbackSkillDirs(skillDir: string, homeDir?: string): string[] {
+  const selfReal = safeRealpath(skillDir);
+  const candidates: string[] = [];
+  const worktreeMain = findWorktreeMainSkillDir(skillDir);
+  if (worktreeMain) candidates.push(worktreeMain);
+  const home = homeDir !== undefined ? homeDir : (process.env.HOME || homedir());
+  if (home) {
+    candidates.push(
+      join(home, '.config', 'agents', 'skills', 'headless-browser'),
+      join(home, '.gemini', 'config', 'skills', 'headless-browser'),
+    );
+  }
+  const seen = new Set<string>([selfReal]);
+  const out: string[] = [];
+  for (const candidate of candidates) {
+    const key = safeRealpath(candidate);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(candidate);
+  }
+  return out;
+}
+
+export function resolvePlaywrightEntry(skillDir: string): string {
+  const pwDir = safeRealpath(join(skillDir, 'node_modules', 'playwright'));
+  const entry = Bun.resolveSync('playwright', skillDir);
+  const entryReal = safeRealpath(entry);
+  if (entryReal !== pwDir && !entryReal.startsWith(pwDir + sep)) {
+    throw new Error(`Resolved playwright outside ${pwDir}: ${entry}`);
+  }
+  return entry;
+}
+
+function tryResolvePlaywrightEntry(skillDir: string): string | null {
+  if (!existsSync(join(skillDir, 'node_modules', 'playwright'))) return null;
+  try {
+    return resolvePlaywrightEntry(skillDir);
+  } catch {
+    return null;
+  }
+}
+
+export function findMatchingFallbackSkillDir(
+  skillDir: string,
+  fallbackDirs: string[] = defaultFallbackSkillDirs(skillDir),
+): string | null {
+  const declared = readDeclaredPlaywrightVersion(skillDir);
+  if (!declared) return null;
+  const selfReal = safeRealpath(skillDir);
+  for (const candidate of fallbackDirs) {
+    if (safeRealpath(candidate) === selfReal) continue;
+    if (readInstalledPlaywrightVersion(candidate) !== declared) continue;
+    if (tryResolvePlaywrightEntry(candidate)) return candidate;
+  }
+  return null;
+}
+
+export type PlaywrightResolution =
+  | {
+      ok: true;
+      skillDir: string;
+      entry: string;
+      source: 'local' | 'fallback' | 'installed';
+      setupScript: string;
+      setupAttempted: boolean;
+      setupDetail?: string;
+    }
+  | {
+      ok: false;
+      message: string;
+    };
+
+export function resolvePlaywrightInstall(
+  skillDir: string,
+  setupScript: string,
+  opts: {
+    autoSetup?: boolean;
+    fallbackDirs?: string[];
+    runSetup?: SetupRunner;
+  } = {},
+): PlaywrightResolution {
+  if (existsSync(join(skillDir, 'node_modules', 'playwright'))) {
+    const preSync = ensurePlaywrightSynced(skillDir, setupScript, {
+      autoSetup: opts.autoSetup,
+      runSetup: opts.runSetup,
+    });
+    const localEntry = tryResolvePlaywrightEntry(skillDir);
+    if (localEntry) {
+      return {
+        ok: true,
+        skillDir,
+        entry: localEntry,
+        source: 'local',
+        setupScript,
+        setupAttempted: preSync.attempted,
+        setupDetail: preSync.detail,
+      };
+    }
+    if (preSync.attempted) {
+      const detail = sanitizePlaywrightError(
+        preSync.detail || 'setup.sh completed, but playwright could not be resolved',
+      );
+      return {
+        ok: false,
+        message: `playwright is not installed. Run: sh ${setupScript}\nAuto-setup failed: ${detail}`,
+      };
+    }
+  }
+
+  const fallbackDirs = opts.fallbackDirs ?? defaultFallbackSkillDirs(skillDir);
+  const fallbackDir = findMatchingFallbackSkillDir(skillDir, fallbackDirs);
+  if (fallbackDir) {
+    const fallbackEntry = tryResolvePlaywrightEntry(fallbackDir);
+    if (fallbackEntry) {
+      const declared = readDeclaredPlaywrightVersion(skillDir);
+      const fallbackSetup = join(fallbackDir, 'scripts', 'setup.sh');
+      const effectiveSetupScript =
+        declared && existsSync(fallbackSetup) && readDeclaredPlaywrightVersion(fallbackDir) === declared
+          ? fallbackSetup
+          : setupScript;
+      return {
+        ok: true,
+        skillDir: fallbackDir,
+        entry: fallbackEntry,
+        source: 'fallback',
+        setupScript: effectiveSetupScript,
+        setupAttempted: false,
+      };
+    }
+  }
+
+  if (opts.autoSetup === false) {
+    return {
+      ok: false,
+      message: `playwright is not installed. Run: sh ${setupScript}`,
+    };
+  }
+
+  const runSetup = opts.runSetup ?? runSetupScript;
+  const setup = runSetup(setupScript);
+  if (!setup.ok) {
+    const detail = sanitizePlaywrightError(setup.detail || `exit ${setup.exitCode ?? 'unknown'}`);
+    return {
+      ok: false,
+      message: `playwright is not installed. Run: sh ${setupScript}\nAuto-setup failed: ${detail}`,
+    };
+  }
+
+  const installedEntry = tryResolvePlaywrightEntry(skillDir);
+  if (!installedEntry) {
+    return {
+      ok: false,
+      message: `playwright is not installed. Run: sh ${setupScript}\nAuto-setup failed: setup.sh completed, but playwright is still not installed`,
+    };
+  }
+
+  return {
+    ok: true,
+    skillDir,
+    entry: installedEntry,
+    source: 'installed',
+    setupScript,
+    setupAttempted: true,
+  };
 }
 
 export function runSetupScript(setupScript: string, timeoutMs = 90_000): SetupResult {
@@ -293,13 +513,6 @@ async function main(): Promise<void> {
   const skillDir = resolve(import.meta.dir, '..');
   const setupScript = join(import.meta.dir, 'setup.sh');
 
-  // Check for the pinned install first: without node_modules, Bun would quietly
-  // auto-install an unpinned Playwright whose browser build may not be present.
-  if (!existsSync(join(skillDir, 'node_modules', 'playwright'))) {
-    console.error(`playwright is not installed. Run: sh ${setupScript}`);
-    process.exit(3);
-  }
-
   const opts = { width: 1280, height: 900, scale: 1, scheme: undefined as 'light' | 'dark' | undefined, reducedMotion: false, timeout: 15000, strict: false, dir: join(process.env.TMPDIR ?? tmpdir(), 'headless-browser') };
   const steps: Step[] = [];
   let url = '';
@@ -367,17 +580,24 @@ async function main(): Promise<void> {
     failedStep: null as FailedStep | null,
   };
 
+  // Resolve the pinned install first (local node_modules, a version-matching
+  // installed skill fallback, or auto-setup) so Bun never quietly auto-installs
+  // an unpinned Playwright whose browser build may not be present.
   const autoSetup = process.env.HEADLESS_BROWSER_NO_AUTO_SETUP !== '1';
-  const preSync = ensurePlaywrightSynced(skillDir, setupScript, { autoSetup });
-  const playwright = await import('playwright');
+  const resolved = resolvePlaywrightInstall(skillDir, setupScript, { autoSetup });
+  if (!resolved.ok) {
+    console.error(resolved.message);
+    process.exit(3);
+  }
+  const playwright = await import(pathToFileURL(resolved.entry).href);
 
   let browser;
   try {
     browser = await launchBrowser(() => playwright.chromium.launch(), {
-      setupScript,
+      setupScript: resolved.setupScript,
       autoSetup,
-      setupAlreadyAttempted: preSync.attempted,
-      priorSetupDetail: preSync.detail,
+      setupAlreadyAttempted: resolved.setupAttempted,
+      priorSetupDetail: resolved.setupDetail,
     });
   } catch (e) {
     if (e instanceof MissingBrowserError) {

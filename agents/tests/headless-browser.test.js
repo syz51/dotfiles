@@ -1,10 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  defaultFallbackSkillDirs,
   ensurePlaywrightSynced,
+  findMatchingFallbackSkillDir,
   findSelectorDelimiter,
+  findWorktreeMainSkillDir,
   firstErrorLine,
   formatMissingBrowserError,
   formatStepError,
@@ -13,15 +16,21 @@ import {
   MissingBrowserError,
   parseElementArg,
   parseFillArg,
+  readDeclaredPlaywrightVersion,
+  readInstalledPlaywrightVersion,
   readPlaywrightVersionDrift,
+  resolvePlaywrightInstall,
   resolveShotPath,
   runSetupScript,
   sanitizePlaywrightError,
   splitFillArg,
 } from "../skills/headless-browser/scripts/browse.ts";
 
-const SCRIPT = join(import.meta.dir, "..", "skills", "headless-browser", "scripts", "browse.ts");
-const HAS_PLAYWRIGHT = existsSync(join(import.meta.dir, "..", "skills", "headless-browser", "node_modules", "playwright"));
+const SKILL_DIR = join(import.meta.dir, "..", "skills", "headless-browser");
+const SCRIPT = join(SKILL_DIR, "scripts", "browse.ts");
+const HAS_PLAYWRIGHT =
+  existsSync(join(SKILL_DIR, "node_modules", "playwright")) ||
+  findMatchingFallbackSkillDir(SKILL_DIR) !== null;
 
 describe("browse.ts --fill selector/value splitting", () => {
   test.each([
@@ -350,7 +359,7 @@ describe("browse.ts missing-browser handling and npx sanitization", () => {
 
   test("launchBrowser sanitizes non-missing-browser launch errors without running setup", async () => {
     let setups = 0;
-    const depErr = await captureError(() =>
+      const depErr = await captureError(() =>
       launchBrowser(
         async () => {
           throw new Error("Missing system deps. Run: sudo npx playwright install-deps chromium");
@@ -368,6 +377,333 @@ describe("browse.ts missing-browser handling and npx sanitization", () => {
     expect(depErr.message).toContain("sudo bunx playwright install-deps chromium");
     expect(depErr.message).not.toMatch(/\bnpx\b/i);
     expect(setups).toBe(0);
+  });
+});
+
+describe("browse.ts worktree fallback and missing-node_modules auto-setup", () => {
+  function writeFakePlaywright(skillDir, version, title = "Fallback") {
+    const pwDir = join(skillDir, "node_modules", "playwright");
+    mkdirSync(pwDir, { recursive: true });
+    writeFileSync(
+      join(pwDir, "package.json"),
+      JSON.stringify({ name: "playwright", version, type: "module", main: "index.js" }),
+    );
+    writeFileSync(
+      join(pwDir, "index.js"),
+      `import { writeFileSync } from "node:fs";
+export const chromium = {
+  async launch() {
+    return {
+      async newPage() {
+        return {
+          setDefaultTimeout() {},
+          on() {},
+          async goto() { return { status: () => 200 }; },
+          async screenshot({ path }) { writeFileSync(path, "png"); },
+          url() { return "http://127.0.0.1:1/"; },
+          async title() { return ${JSON.stringify(title)}; },
+        };
+      },
+      async close() {},
+    };
+  },
+};
+`,
+    );
+  }
+
+  test("findWorktreeMainSkillDir resolves linked worktree main checkout and ignores main/submodule repos", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "hb-wt-")));
+    try {
+      const mainRepo = join(root, "main-repo");
+      const mainSkill = join(mainRepo, "agents", "skills", "headless-browser");
+      const worktreeMeta = join(mainRepo, ".git", "worktrees", "task-1");
+      const linkedRepo = join(root, "linked-wt");
+      const linkedSkill = join(linkedRepo, "agents", "skills", "headless-browser");
+
+      mkdirSync(mainSkill, { recursive: true });
+      mkdirSync(worktreeMeta, { recursive: true });
+      mkdirSync(linkedSkill, { recursive: true });
+      writeFileSync(join(worktreeMeta, "commondir"), "../..\n");
+      writeFileSync(join(linkedRepo, ".git"), `gitdir: ${worktreeMeta}\n`);
+
+      expect(findWorktreeMainSkillDir(linkedSkill)).toBe(mainSkill);
+      expect(findWorktreeMainSkillDir(mainSkill)).toBeNull();
+
+      // Submodule-like .git file without commondir stops walking and returns null.
+      const subRepo = join(linkedRepo, "sub");
+      const subSkill = join(subRepo, "agents", "skills", "headless-browser");
+      const subMeta = join(mainRepo, ".git", "modules", "sub");
+      mkdirSync(subSkill, { recursive: true });
+      mkdirSync(subMeta, { recursive: true });
+      writeFileSync(join(subRepo, ".git"), `gitdir: ${subMeta}\n`);
+      expect(findWorktreeMainSkillDir(subSkill)).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("defaultFallbackSkillDirs deduplicates symlinks and excludes self", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "hb-fb-dirs-")));
+    try {
+      const home = join(root, "home");
+      const cfgSkill = join(home, ".config", "agents", "skills", "headless-browser");
+      const gemSkillsDir = join(home, ".gemini", "config", "skills");
+      const gemSkill = join(gemSkillsDir, "headless-browser");
+      const otherSkill = join(root, "other", "headless-browser");
+
+      mkdirSync(cfgSkill, { recursive: true });
+      mkdirSync(gemSkillsDir, { recursive: true });
+      mkdirSync(otherSkill, { recursive: true });
+      symlinkSync(cfgSkill, gemSkill);
+
+      expect(defaultFallbackSkillDirs(cfgSkill, home)).toEqual([]);
+      expect(defaultFallbackSkillDirs(gemSkill, home)).toEqual([]);
+      expect(defaultFallbackSkillDirs(otherSkill, home)).toEqual([cfgSkill]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("resolvePlaywrightInstall falls back on version match, skips on mismatch, and auto-runs setup.sh", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "hb-resolve-")));
+    try {
+      const wtSkill = join(root, "wt-skill");
+      const wtSetup = join(wtSkill, "scripts", "setup.sh");
+      const installedSkill = join(root, "installed-skill");
+      const installedSetup = join(installedSkill, "scripts", "setup.sh");
+
+      mkdirSync(join(wtSkill, "scripts"), { recursive: true });
+      mkdirSync(join(installedSkill, "scripts"), { recursive: true });
+      writeFileSync(join(wtSkill, "package.json"), JSON.stringify({ dependencies: { playwright: "1.66.1" } }));
+      writeFileSync(join(installedSkill, "package.json"), JSON.stringify({ dependencies: { playwright: "1.66.1" } }));
+      writeFileSync(installedSetup, "#!/bin/sh\nexit 0\n");
+      writeFakePlaywright(installedSkill, "1.66.1");
+
+      expect(readDeclaredPlaywrightVersion(wtSkill)).toBe("1.66.1");
+      expect(readInstalledPlaywrightVersion(installedSkill)).toBe("1.66.1");
+
+      // 1. Version matches: falls back without calling setup even when autoSetup is false.
+      let setupCalls = 0;
+      const runSetup = () => {
+        setupCalls++;
+        return { ok: true, exitCode: 0, detail: "" };
+      };
+      const matched = resolvePlaywrightInstall(wtSkill, wtSetup, {
+        autoSetup: false,
+        fallbackDirs: [installedSkill],
+        runSetup,
+      });
+      expect(matched.ok).toBe(true);
+      if (matched.ok) {
+        expect(matched.source).toBe("fallback");
+        expect(matched.skillDir).toBe(installedSkill);
+        expect(matched.setupScript).toBe(installedSetup);
+        expect(matched.setupAttempted).toBe(false);
+      }
+      expect(setupCalls).toBe(0);
+
+      // 2. Version mismatch: skips fallback; with autoSetup=false returns error naming setup.sh.
+      writeFileSync(join(wtSkill, "package.json"), JSON.stringify({ dependencies: { playwright: "1.67.0" } }));
+      expect(findMatchingFallbackSkillDir(wtSkill, [installedSkill])).toBeNull();
+      const mismatchedNoAuto = resolvePlaywrightInstall(wtSkill, wtSetup, {
+        autoSetup: false,
+        fallbackDirs: [installedSkill],
+        runSetup,
+      });
+      expect(mismatchedNoAuto.ok).toBe(false);
+      if (!mismatchedNoAuto.ok) {
+        expect(mismatchedNoAuto.message).toContain(`sh ${wtSetup}`);
+      }
+      expect(setupCalls).toBe(0);
+
+      // 3. Auto-setup failure sanitizes npx and reports detail.
+      const failedAuto = resolvePlaywrightInstall(wtSkill, wtSetup, {
+        autoSetup: true,
+        fallbackDirs: [installedSkill],
+        runSetup: () => {
+          setupCalls++;
+          return { ok: false, exitCode: 1, detail: "failed: npx playwright install" };
+        },
+      });
+      expect(failedAuto.ok).toBe(false);
+      if (!failedAuto.ok) {
+        expect(failedAuto.message).toContain(`sh ${wtSetup}`);
+        expect(failedAuto.message).toContain("Auto-setup failed: failed: bunx playwright install");
+        expect(failedAuto.message).not.toMatch(/\bnpx\b/i);
+      }
+      expect(setupCalls).toBe(1);
+
+      // 4. Auto-setup exits 0 without installing playwright reports clear failure.
+      const noopAuto = resolvePlaywrightInstall(wtSkill, wtSetup, {
+        autoSetup: true,
+        fallbackDirs: [installedSkill],
+        runSetup: () => {
+          setupCalls++;
+          return { ok: true, exitCode: 0, detail: "" };
+        },
+      });
+      expect(noopAuto.ok).toBe(false);
+      if (!noopAuto.ok) {
+        expect(noopAuto.message).toContain("setup.sh completed, but playwright is still not installed");
+      }
+      expect(setupCalls).toBe(2);
+
+      // 5. Auto-setup installs playwright and succeeds with source='installed'.
+      const installedAuto = resolvePlaywrightInstall(wtSkill, wtSetup, {
+        autoSetup: true,
+        fallbackDirs: [installedSkill],
+        runSetup: () => {
+          setupCalls++;
+          writeFakePlaywright(wtSkill, "1.67.0", "Installed");
+          return { ok: true, exitCode: 0, detail: "" };
+        },
+      });
+      expect(installedAuto.ok).toBe(true);
+      if (installedAuto.ok) {
+        expect(installedAuto.source).toBe("installed");
+        expect(installedAuto.skillDir).toBe(wtSkill);
+        expect(installedAuto.setupAttempted).toBe(true);
+      }
+      expect(setupCalls).toBe(3);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("CLI resolves fallback in a linked worktree and auto-installs via setup.sh when no fallback matches", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "hb-wt-cli-")));
+    try {
+      const emptyHome = join(root, "empty-home");
+      const mainRepo = join(root, "main-repo");
+      const mainSkill = join(mainRepo, "agents", "skills", "headless-browser");
+      const worktreeMeta = join(mainRepo, ".git", "worktrees", "task-wt");
+      const linkedRepo = join(root, "linked-wt");
+      const linkedSkill = join(linkedRepo, "agents", "skills", "headless-browser");
+      const linkedBrowse = join(linkedSkill, "scripts", "browse.ts");
+      const linkedSetup = join(linkedSkill, "scripts", "setup.sh");
+      const setupLog = join(root, "setup.log");
+      const shotDir = join(root, "shots");
+
+      mkdirSync(emptyHome, { recursive: true });
+      mkdirSync(join(mainSkill, "scripts"), { recursive: true });
+      mkdirSync(worktreeMeta, { recursive: true });
+      mkdirSync(join(linkedSkill, "scripts"), { recursive: true });
+      writeFileSync(join(worktreeMeta, "commondir"), "../..\n");
+      writeFileSync(join(linkedRepo, ".git"), `gitdir: ${worktreeMeta}\n`);
+
+      copyFileSync(SCRIPT, linkedBrowse);
+      writeFileSync(join(mainSkill, "package.json"), JSON.stringify({ name: "hb", type: "module", dependencies: { playwright: "1.66.1" } }));
+      writeFileSync(join(linkedSkill, "package.json"), JSON.stringify({ name: "hb", type: "module", dependencies: { playwright: "1.66.1" } }));
+      writeFakePlaywright(mainSkill, "1.66.1", "FromMainWorktree");
+
+      // Setup script that installs local fake playwright if invoked.
+      writeFileSync(
+        linkedSetup,
+        `#!/bin/sh
+set -eu
+echo "noisy install stdout"
+echo "ran" >> ${JSON.stringify(setupLog)}
+if [ "\${FAIL_SETUP:-0}" = "1" ]; then
+  echo "network down: npx playwright install" >&2
+  exit 1
+fi
+mkdir -p ${JSON.stringify(join(linkedSkill, "node_modules", "playwright"))}
+cat > ${JSON.stringify(join(linkedSkill, "node_modules", "playwright", "package.json"))} <<'EOF'
+{"name":"playwright","version":"1.67.0","type":"module","main":"index.js"}
+EOF
+cat > ${JSON.stringify(join(linkedSkill, "node_modules", "playwright", "index.js"))} <<'EOF'
+import { writeFileSync } from "node:fs";
+export const chromium = {
+  async launch() {
+    return {
+      async newPage() {
+        return {
+          setDefaultTimeout() {},
+          on() {},
+          async goto() { return { status: () => 200 }; },
+          async screenshot({ path }) { writeFileSync(path, "png"); },
+          url() { return "http://127.0.0.1:1/"; },
+          async title() { return "FromAutoSetup"; },
+        };
+      },
+      async close() {},
+    };
+  },
+};
+EOF
+`,
+      );
+      chmodSync(linkedSetup, 0o755);
+
+      const isolatedEnv = { ...process.env, HOME: emptyHome };
+
+      // 1. Linked worktree without local node_modules falls back to main checkout's matching node_modules
+      //    without calling setup.sh, even when HEADLESS_BROWSER_NO_AUTO_SETUP=1.
+      const wtFallback = Bun.spawnSync(["bun", linkedBrowse, "http://127.0.0.1:1", "--dir", shotDir], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...isolatedEnv, HEADLESS_BROWSER_NO_AUTO_SETUP: "1" },
+      });
+      expect(wtFallback.exitCode).toBe(0);
+      expect(JSON.parse(wtFallback.stdout.toString()).title).toBe("FromMainWorktree");
+      expect(existsSync(setupLog)).toBe(false);
+      expect(existsSync(join(linkedSkill, "node_modules"))).toBe(false);
+
+      // 2. When worktree bumps Playwright version, mismatched main fallback is skipped:
+      //    HEADLESS_BROWSER_NO_AUTO_SETUP=1 exits 3 without running setup.sh.
+      writeFileSync(join(linkedSkill, "package.json"), JSON.stringify({ name: "hb", type: "module", dependencies: { playwright: "1.67.0" } }));
+      const mismatchedNoAuto = Bun.spawnSync(["bun", linkedBrowse, "http://127.0.0.1:1", "--dir", shotDir], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...isolatedEnv, HEADLESS_BROWSER_NO_AUTO_SETUP: "1" },
+      });
+      expect(mismatchedNoAuto.exitCode).toBe(3);
+      expect(mismatchedNoAuto.stderr.toString()).toContain(`sh ${linkedSetup}`);
+      expect(existsSync(setupLog)).toBe(false);
+
+      // 3. With auto-setup enabled and failing setup.sh, exits 3 with sanitized detail.
+      const failAuto = Bun.spawnSync(["bun", linkedBrowse, "http://127.0.0.1:1", "--dir", shotDir], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...isolatedEnv, FAIL_SETUP: "1" },
+      });
+      expect(failAuto.exitCode).toBe(3);
+      expect(failAuto.stderr.toString()).toContain("Auto-setup failed:");
+      expect(failAuto.stderr.toString()).toContain("bunx playwright install");
+      expect(failAuto.stderr.toString()).not.toMatch(/\bnpx\b/i);
+
+      // 4. With auto-setup enabled and succeeding setup.sh, installs locally and prints clean JSON.
+      rmSync(setupLog, { force: true });
+      const autoInstalled = Bun.spawnSync(["bun", linkedBrowse, "http://127.0.0.1:1", "--dir", shotDir], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: isolatedEnv,
+      });
+      expect(autoInstalled.exitCode).toBe(0);
+      expect(JSON.parse(autoInstalled.stdout.toString()).title).toBe("FromAutoSetup");
+      expect(readFileSync(setupLog, "utf8").trim().split("\n")).toEqual(["ran"]);
+
+      // 5. Non-worktree checkout falls back to $HOME/.config/agents/skills/headless-browser when versions match.
+      const homeWithInstall = join(root, "home-with-install");
+      const homeSkill = join(homeWithInstall, ".config", "agents", "skills", "headless-browser");
+      const standaloneSkill = join(root, "standalone");
+      const standaloneBrowse = join(standaloneSkill, "scripts", "browse.ts");
+      mkdirSync(join(standaloneSkill, "scripts"), { recursive: true });
+      copyFileSync(SCRIPT, standaloneBrowse);
+      writeFileSync(join(standaloneSkill, "package.json"), JSON.stringify({ name: "hb", type: "module", dependencies: { playwright: "1.66.1" } }));
+      writeFakePlaywright(homeSkill, "1.66.1", "FromHomeConfig");
+
+      const homeFallback = Bun.spawnSync(["bun", standaloneBrowse, "http://127.0.0.1:1", "--dir", shotDir], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, HOME: homeWithInstall, HEADLESS_BROWSER_NO_AUTO_SETUP: "1" },
+      });
+      expect(homeFallback.exitCode).toBe(0);
+      expect(JSON.parse(homeFallback.stdout.toString()).title).toBe("FromHomeConfig");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -510,12 +846,18 @@ export const chromium = {
       const fakeBrowse = join(scriptsDir, "browse.ts");
       const fakeSetup = join(scriptsDir, "setup.sh");
 
+      const emptyHome = join(root, "empty-home");
+      mkdirSync(emptyHome, { recursive: true });
       mkdirSync(scriptsDir, { recursive: true });
       copyFileSync(SCRIPT, fakeBrowse);
       writeFileSync(join(root, "package.json"), JSON.stringify({ name: "hb", type: "module", dependencies: { playwright: "1.66.1" } }));
 
-      // 1. Missing node_modules/playwright exits 3 naming setup.sh.
-      const missingPkg = Bun.spawnSync(["bun", fakeBrowse, "http://127.0.0.1:1"], { stdout: "pipe", stderr: "pipe" });
+      // 1. Missing node_modules/playwright with no fallback and auto-setup disabled exits 3 naming setup.sh.
+      const missingPkg = Bun.spawnSync(["bun", fakeBrowse, "http://127.0.0.1:1"], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, HOME: emptyHome, HEADLESS_BROWSER_NO_AUTO_SETUP: "1" },
+      });
       expect(missingPkg.exitCode).toBe(3);
       expect(missingPkg.stderr.toString()).toContain(`sh ${fakeSetup}`);
       expect(missingPkg.stderr.toString()).not.toMatch(/\bnpx\b/i);
