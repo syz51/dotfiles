@@ -93,6 +93,7 @@ export async function judge({ prompt, content, system, schema, model, effort = "
       const argv = [
         agyBin(),
         "--no-tools",
+        "--no-session-persistence",
         "--model", model || "gemini-4-neon",
         "--effort", agyEffortFor(model, effort),
         "--output-format", "stream-json",
@@ -218,6 +219,7 @@ export async function runTask({
     const argv = [
       agyBin(),
       "--cwd", cwd,
+      "--no-session-persistence",
       "--model", model || "gemini-4-neon",
       "--effort", agyEffortFor(model, effort || "high"),
       "--output-format", "stream-json",

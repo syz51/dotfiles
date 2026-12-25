@@ -753,13 +753,23 @@ const args = process.argv.slice(2);
 const stdin = await Bun.stdin.text();
 appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, stdin }) + "\\n");
 const tools = process.env.FAKE_AGY_TOOLS ? JSON.parse(process.env.FAKE_AGY_TOOLS) : ["Read", "Edit", "Write"];
+const structured = process.env.FAKE_AGY_STRUCTURED ? JSON.parse(process.env.FAKE_AGY_STRUCTURED) : undefined;
 console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "s1", model: "gemini-4-neon", tools, mcp_servers: [] }));
 console.log(JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } }));
-console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, duration_ms: 5, result: "ok", total_cost_usd: 0, session_id: "s1" }));
+console.log(JSON.stringify({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  duration_ms: 5,
+  result: "ok",
+  ...(structured !== undefined ? { structured_output: structured } : {}),
+  total_cost_usd: 0,
+  session_id: "s1",
+}));
 `,
     );
     chmodSync(fakeAgy, 0o755);
-    setEnv({ CLAUDE_FACTORY_BIN: undefined, CLAUDE_FACTORY_PROVIDER: undefined, CLAUDE_FACTORY_AGY_BIN: fakeAgy, FAKE_AGY_TOOLS: undefined });
+    setEnv({ CLAUDE_FACTORY_BIN: undefined, CLAUDE_FACTORY_PROVIDER: undefined, CLAUDE_FACTORY_AGY_BIN: fakeAgy, FAKE_AGY_TOOLS: undefined, FAKE_AGY_STRUCTURED: undefined });
 
     const cwd = mkdtempSync(join(scratch, "agy-task-"));
     const settings = JSON.stringify({ permissions: { deny: ["Read(~/.ssh/**)"] } });
@@ -780,6 +790,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
     expect(first.args).not.toContain("--full-access");
     expect(first.args).toEqual(
       expect.arrayContaining([
+        "--no-session-persistence",
         "--permission-mode", "acceptEdits",
         "--tools", "Read,Edit,Write,Glob,Grep",
         "--strict-mcp-config",
@@ -788,11 +799,22 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
       ]),
     );
 
-    // tools: [] maps to --no-tools without --full-access
+    // tools: [] maps to --no-tools without --full-access, still passing --no-session-persistence
     await runTask({ prompt: "report", cwd, tools: [], strictMcp: true });
     const second = agyCalls()[1];
     expect(second.args).not.toContain("--full-access");
-    expect(second.args).toEqual(expect.arrayContaining(["--no-tools", "--tools", "", "--strict-mcp-config"]));
+    expect(second.args).toEqual(
+      expect.arrayContaining(["--no-session-persistence", "--no-tools", "--tools", "", "--strict-mcp-config"]),
+    );
+
+    // judge() under useAntigravity() passes --no-tools and --no-session-persistence
+    setEnv({ FAKE_AGY_TOOLS: JSON.stringify([]), FAKE_AGY_STRUCTURED: JSON.stringify({ verdict: "pass" }) });
+    const judged = await judge({ prompt: "grade", schema, model: "gemini-4-neon" });
+    expect(judged.output).toEqual({ verdict: "pass" });
+    expect(judged.costUSD).toBe(0);
+    const judgeCall = agyCalls().at(-1);
+    expect(judgeCall.args).toEqual(expect.arrayContaining(["--no-tools", "--no-session-persistence"]));
+    setEnv({ FAKE_AGY_TOOLS: undefined, FAKE_AGY_STRUCTURED: undefined });
 
     // Unsupported restrictions fail closed before spawning agy-run
     const beforeCount = agyCalls().length;

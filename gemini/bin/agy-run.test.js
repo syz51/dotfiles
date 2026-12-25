@@ -24,6 +24,7 @@ import {
 import {
   createMinimalGeminiHome,
   extractJsonFromText,
+  isSafeConversationId,
   runAgyPrompt,
   shouldIsolateGeminiConfig,
   verifyAgySignedIn,
@@ -58,7 +59,7 @@ function createFakeAgyCli(behavior = {}) {
     bin,
     `#!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const behavior = ${JSON.stringify(behavior)};
@@ -195,16 +196,30 @@ if (behavior.checkAttachmentExists) {
 
 writeFileSync(${JSON.stringify(logFile)}, JSON.stringify(log, null, 2));
 
+const convId = behavior.conversationId ?? "conv-test-1";
+if (behavior.persistBrain && childHome) {
+  const brainLogs = join(childHome, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs");
+  mkdirSync(brainLogs, { recursive: true });
+  writeFileSync(
+    join(brainLogs, "transcript.jsonl"),
+    JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-25T00:00:00Z", content: "hi" }) + "\\n",
+  );
+}
+
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 send({
   event: "init",
-  conversation_id: "conv-test-1",
+  conversation_id: convId,
   init: { model: flagVal("--model") || "gemini-4-neon", cwd: process.cwd(), permission_mode: "strict" },
 });
 
+if (behavior.hangMs) {
+  await new Promise((res) => setTimeout(res, behavior.hangMs));
+}
+
 if (Array.isArray(behavior.steps)) {
   for (const step of behavior.steps) {
-    send({ event: "step_update", step_update: { conversation_id: "conv-test-1", ...step } });
+    send({ event: "step_update", step_update: { conversation_id: convId, ...step } });
   }
 }
 
@@ -212,7 +227,7 @@ const reply = behavior.reply ?? "ok";
 send({
   event: "step_update",
   step_update: {
-    conversation_id: "conv-test-1",
+    conversation_id: convId,
     step_index: 1,
     state: "DONE",
     step_type: "agent_response",
@@ -222,7 +237,7 @@ send({
 
 if (!behavior.omitResult) {
   const resultPayload = {
-    conversation_id: "conv-test-1",
+    conversation_id: convId,
     status: behavior.status ?? "SUCCESS",
     response: reply,
     num_turns: 1,
@@ -1571,6 +1586,171 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       const log = JSON.parse(readFileSync(logFile, "utf8"));
       expect(log.env.HOME, extraArgs.join(" ")).toBe(home);
       expect(log.args, extraArgs.join(" ")).not.toContain("--no-server");
+    }
+  });
+
+  test("isSafeConversationId accepts single-segment ids and rejects empty, dot, separator, and NUL values", () => {
+    expect(isSafeConversationId("conv-test-1")).toBe(true);
+    expect(isSafeConversationId("a1b2c3d4-e5f6-4789-abcd-ef0123456789")).toBe(true);
+    for (const bad of [
+      "",
+      "   ",
+      ".",
+      "..",
+      "../victim",
+      "sub/dir",
+      "sub\\dir",
+      "..\\victim",
+      "/tmp/victim",
+      "conv\0id",
+      null,
+      undefined,
+      123,
+    ]) {
+      expect(isSafeConversationId(bad), String(bad)).toBe(false);
+    }
+  });
+
+  test("--no-session-persistence removes brain/<conversationId> on success, error, timeout, and --no-tools symlink mode, preserves when omitted, and refuses traversal", () => {
+    const home = createTestHome("persist-home");
+    const work = join(scratch, "work");
+    const cliDir = join(home, ".gemini", "antigravity-cli");
+    const brainDir = join(cliDir, "brain");
+    const siblingDir = join(brainDir, "conv-sibling");
+    const victimDir = join(cliDir, "victim");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(join(siblingDir, ".system_generated", "logs"), { recursive: true });
+    mkdirSync(victimDir, { recursive: true });
+    writeFileSync(join(siblingDir, ".system_generated", "logs", "transcript.jsonl"), "{}\n");
+    writeFileSync(join(victimDir, "keep.txt"), "safe");
+
+    // 1. Success with --no-session-persistence (tool-enabled mode) removes brain/<id> and keeps sibling
+    {
+      const { bin } = createFakeAgyCli({
+        conversationId: "conv-success-1",
+        persistBrain: true,
+        reply: "done",
+      });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--no-session-persistence", "--output-format", "stream-json"],
+        { input: "hi", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(existsSync(join(brainDir, "conv-success-1"))).toBe(false);
+      expect(existsSync(siblingDir)).toBe(true);
+    }
+
+    // 2. --no-tools (minimal HOME symlink to ~/.gemini/antigravity-cli) removes brain/<id> from real home
+    {
+      const { bin, logFile } = createFakeAgyCli({
+        conversationId: "conv-notools-1",
+        persistBrain: true,
+        structuredOutput: { ok: true },
+        reply: '{"ok":true}',
+      });
+      const run = spawnSync(
+        process.execPath,
+        [
+          AGY_RUN,
+          "--cwd", work,
+          "--no-tools",
+          "--no-session-persistence",
+          "--json-schema", '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}',
+          "--output-format", "stream-json",
+        ],
+        { input: "grade", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      const log = JSON.parse(readFileSync(logFile, "utf8"));
+      expect(log.geminiConfig.cliDir).toEqual({ symlink: true, target: cliDir });
+      expect(existsSync(join(brainDir, "conv-notools-1"))).toBe(false);
+      expect(existsSync(siblingDir)).toBe(true);
+      expect(existsSync(cliDir)).toBe(true);
+    }
+
+    // 3. Error after init removes brain/<id>
+    {
+      const { bin } = createFakeAgyCli({
+        conversationId: "conv-error-1",
+        persistBrain: true,
+        status: "ERROR",
+        error: "boom",
+        exitCode: 1,
+      });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--no-tools", "--no-session-persistence", "--output-format", "stream-json"],
+        { input: "fail", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status).toBe(1);
+      expect(existsSync(join(brainDir, "conv-error-1"))).toBe(false);
+      expect(existsSync(siblingDir)).toBe(true);
+    }
+
+    // 4. Timeout after init removes brain/<id>
+    {
+      const { bin } = createFakeAgyCli({
+        conversationId: "conv-timeout-1",
+        persistBrain: true,
+        hangMs: 10_000,
+      });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--no-tools", "--no-session-persistence", "--timeout", "350", "--output-format", "stream-json"],
+        { input: "hang", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain("timed out");
+      expect(existsSync(join(brainDir, "conv-timeout-1"))).toBe(false);
+      expect(existsSync(siblingDir)).toBe(true);
+    }
+
+    // 5. Omitting --no-session-persistence preserves brain/<id> (both tool-enabled and --no-tools modes)
+    {
+      const { bin: binFull } = createFakeAgyCli({
+        conversationId: "conv-keep-full",
+        persistBrain: true,
+        reply: "kept",
+      });
+      const r1 = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--output-format", "stream-json"],
+        { input: "keep", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: binFull } },
+      );
+      expect(r1.status, r1.stderr).toBe(0);
+      expect(existsSync(join(brainDir, "conv-keep-full", ".system_generated", "logs", "transcript.jsonl"))).toBe(true);
+
+      const { bin: binNoTools } = createFakeAgyCli({
+        conversationId: "conv-keep-notools",
+        persistBrain: true,
+        reply: "kept",
+      });
+      const r2 = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--no-tools", "--output-format", "stream-json"],
+        { input: "keep", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: binNoTools } },
+      );
+      expect(r2.status, r2.stderr).toBe(0);
+      expect(existsSync(join(brainDir, "conv-keep-notools", ".system_generated", "logs", "transcript.jsonl"))).toBe(true);
+    }
+
+    // 6. Invalid / traversal conversation_id values never delete brain/ or anything outside brain/
+    for (const badId of ["..", ".", "../victim", "..\\victim", "conv-sibling/nested", victimDir]) {
+      const { bin } = createFakeAgyCli({
+        conversationId: badId,
+        persistBrain: false,
+        reply: "ok",
+      });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--no-session-persistence", "--output-format", "stream-json"],
+        { input: "check", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status, `${badId}: ${run.stderr}`).toBe(0);
+      expect(existsSync(brainDir), `brainDir after ${badId}`).toBe(true);
+      expect(existsSync(siblingDir), `siblingDir after ${badId}`).toBe(true);
+      expect(existsSync(join(victimDir, "keep.txt")), `victimDir after ${badId}`).toBe(true);
     }
   });
 });
