@@ -420,4 +420,16 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(boardDoc).toContain("Board record");
     expect(boardDoc).toContain("Durable docs");
   });
+
+  test("counts read-only/audit tracks writing probe or scratch files inside a repo as editing tracks needing an isolated workspace (dotfiles-549)", () => {
+    const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
+    expect(delegationDoc).toContain("strictly read-only tracks that write no repo files");
+    expect(delegationDoc).toContain("audit tracks that write probe tests or scratch files inside a repo");
+    expect(delegationDoc).toContain("any read-only or audit track that writes probe tests, scratch tests, or any other file inside a repository counts as an editing track");
+    expect(delegationDoc).toContain('`Workspace: "share"`/`"branch"`');
+    expect(delegationDoc).toContain('`isolation: "worktree"`');
+    expect(delegationDoc).toContain("`t3_thread_launch`");
+    expect(delegationDoc).toContain('never `TypeName: "research"` or `Workspace: "inherit"`');
+    expect(delegationDoc).toContain("must run in its own isolated workspace/worktree rather than `inherit`");
+  });
 });
