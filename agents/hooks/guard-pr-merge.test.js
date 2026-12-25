@@ -2862,3 +2862,122 @@ describe("read-only gh api with replace-only xargs -I (dotfiles-979)", () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+// `gh pr merge --disable-auto` (without `--auto`) only turns auto-merge off and does not merge the PR,
+// so chaining it with git/gh mutations is allowed while malformed, --auto, --admin, unresolved,
+// xargs, and real-merge combinations stay fail-closed (dotfiles-830).
+describe("gh pr merge --disable-auto chaining (dotfiles-830)", () => {
+  test.each([
+    "gh pr merge 256 --repo syz51/dotfiles --disable-auto && git merge --no-edit origin/main && git push origin HEAD",
+    "git push && gh pr merge 256 --repo syz51/dotfiles --disable-auto",
+    "gh pr merge 12 --disable-auto && gh pr merge 13 --disable-auto",
+    "gh -R syz51/dotfiles pr merge 256 --disable-auto && git push origin HEAD",
+    "gh pr merge 12 --disable-auto=true && git push",
+    "gh pr merge 12 --disable-auto=1 && git push",
+    "gh pr merge 12 --disable-auto=false --disable-auto && git push",
+    "gh pr merge 12 --auto=false --disable-auto && git push",
+    "(gh pr merge 12 --disable-auto && git push)",
+    "gh pr merge 12 --disable-auto | cat && git push",
+    "gh pr merge 12 --disable-auto & git push",
+  ])("allows %s without querying GitHub", (command) => {
+    const calls = [];
+    expect(verdict(command, { view: { isDraft: true }, calls })).toBeUndefined();
+    expect(calls).toHaveLength(0);
+  });
+
+  test("never bypasses checks on a real gh pr merge in the same command", () => {
+    // `--disable-auto` before a real merge still counts as a mover (fail-closed)
+    expect(verdict(`gh pr merge 12 --disable-auto && gh pr merge 13 --squash --match-head-commit ${HEAD}`))
+      .toContain("also runs `gh pr merge 12 --disable-auto`");
+    expect(verdict("gh pr merge 12 --disable-auto && gh pr merge 13 --squash"))
+      .toContain("also runs `gh pr merge 12 --disable-auto`");
+    // piped, backgrounded, or grouped with a real merge stays refused
+    expect(verdict(`gh pr merge 13 --squash --match-head-commit ${HEAD} & gh pr merge 12 --disable-auto`))
+      .toContain("in a pipeline or background job");
+    expect(verdict(`(gh pr merge 13 --squash --match-head-commit ${HEAD} && gh pr merge 12 --disable-auto)`))
+      .toContain("inside a loop, function or group");
+    // strictly after a top-level real merge: the real merge still runs full GitHub checks
+    expect(verdict("gh pr merge 13 --squash && gh pr merge 12 --disable-auto"))
+      .toContain("Pin the merge to that commit");
+    expect(verdict(`gh pr merge 13 --squash --match-head-commit ${HEAD} && gh pr merge 12 --disable-auto`, { view: { isDraft: true } }))
+      .toContain("is a draft");
+    const calls = [];
+    expect(verdict(`gh pr merge 13 --squash --match-head-commit ${HEAD} && gh pr merge 12 --disable-auto`, { calls }))
+      .toBeUndefined();
+    expect(calls.length).toBeGreaterThan(0);
+    // invalid `--disable-auto --auto` beside a real merge is still a second merge
+    expect(verdict(`gh pr merge 12 --disable-auto --auto && gh pr merge 13 --squash --match-head-commit ${HEAD}`))
+      .toContain("runs another `gh pr merge`");
+  });
+
+  test.each([
+    // combined with --auto
+    ["git push && gh pr merge 12 --disable-auto --auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 --auto --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 --disable-auto --auto=true", "also runs `git push`"],
+    ["gh pr merge 12 --disable-auto --auto && git push", "Pin the merge to that commit"],
+    // combined with --admin
+    ["gh pr merge 12 --disable-auto --admin", "--admin bypasses"],
+    ["gh pr merge 12 --disable-auto --admin=true", "--admin bypasses"],
+    ["gh pr merge 12 --disable-auto --admin && git push", "--admin bypasses"],
+    ["git push && gh pr merge 12 --admin --disable-auto", "also runs `git push`"],
+    // false or invalid --disable-auto=value spellings
+    ["git push && gh pr merge 12 --disable-auto=false", "also runs `git push`"],
+    ["git push && gh pr merge 12 --disable-auto=0", "also runs `git push`"],
+    ["git push && gh pr merge 12 --disable-auto=f", "also runs `git push`"],
+    ["git push && gh pr merge 12 --disable-auto=F", "also runs `git push`"],
+    ["git push && gh pr merge 12 --disable-auto=FALSE", "also runs `git push`"],
+    ["git push && gh pr merge 12 --disable-auto=False", "also runs `git push`"],
+    ["git push && gh pr merge 12 --disable-auto --disable-auto=false", "also runs `git push`"],
+    ["git push && gh pr merge 12 --disable-auto=", "also runs `git push`"],
+    ["git push && gh pr merge 12 --disable-auto=invalid", "also runs `git push`"],
+    ["gh pr merge 12 --disable-auto=false && git push", "Pin the merge to that commit"],
+    ["gh pr merge 12 --disable-auto=invalid && git push", "Pin the merge to that commit"],
+    // value flag consuming --disable-auto
+    ["git push && gh pr merge 12 -b --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 --body --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 -t --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 --subject --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 -F --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 --body-file --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 -A --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 --author-email --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 -R --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 --repo --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge 12 --match-head-commit --disable-auto", "--match-head-commit --disable-auto is not pull request #12's head commit"],
+    ["git push && gh pr merge 12 -sb --disable-auto", "also runs `git push`"],
+    ["gh pr merge 12 -b --disable-auto && git push", "Pin the merge to that commit"],
+    // -- stops flag parsing so --disable-auto is positional
+    ["git push && gh pr merge 12 -- --disable-auto", "also runs `git push`"],
+    ["git push && gh pr merge -- --disable-auto", "also runs `git push`"],
+    ["gh pr merge 12 -- --disable-auto && git push", "Pin the merge to that commit"],
+    // unresolved shell expansion or glob in selector, extra positional, or repo
+    ["gh pr merge $PR --disable-auto && git push", "the shell fills in `$PR`"],
+    ["gh pr merge 12 --repo $REPO --disable-auto && git push", "the shell fills in `$REPO`"],
+    ["gh -R $REPO pr merge 12 --disable-auto && git push", "the shell fills in the repository `$REPO`"],
+    ["gh pr merge 12 --disable-auto $OPT && git push", "the shell fills in `$OPT`"],
+    ["gh pr merge 12 --disable-auto \"$(cmd)\" && git push", "the shell fills in"],
+    ["gh pr merge 1? --disable-auto && git push", "the shell fills in `1?`"],
+    ["gh pr merge --disable-auto '1*' && git push", "the shell fills in `1*`"],
+    ["gh pr merge 12 --repo 'o/*' --disable-auto && git push", "the shell fills in `o/*`"],
+    ["gh -R 'o/*' pr merge 12 --disable-auto && git push", "the shell fills in `o/*`"],
+    ["gh pr merge 12 --disable-auto * && git push", "the shell fills in `*`"],
+    // unknown option or option before subcommand
+    ["gh pr merge 12 --disable-auto --unknown-flag && git push", "does not know the option `--unknown-flag`"],
+    ["gh pr merge 12 --disable-auto -x && git push", "does not know the option `-x`"],
+    ["gh pr --foo merge 12 --disable-auto && git push", "before the subcommand"],
+    ["gh --admin=true pr merge 12 --disable-auto && git push", "before the subcommand"],
+    // xargs appended arguments
+    ["echo --auto | xargs gh pr merge 12 --disable-auto", "xargs adds arguments"],
+    ["echo 12 | xargs gh pr merge --disable-auto", "xargs adds arguments"],
+    ["echo 12 | xargs -I{} gh pr merge {} --disable-auto", "xargs adds arguments"],
+    ["echo --admin | xargs gh pr merge 12 --disable-auto && git push", "xargs adds arguments"],
+    // out of scope (cut -> dotfiles-832): chained --help stays refused
+    ["git push && gh pr merge --help", "also runs `git push`"],
+    ["gh pr merge --help | cat && git push", "in a pipeline or background job"],
+  ])("refuses %s", (command, reason) => {
+    const violation = verdict(command);
+    expect(violation).toBeString();
+    expect(violation).toContain(reason);
+  });
+});
