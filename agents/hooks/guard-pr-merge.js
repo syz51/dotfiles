@@ -1313,6 +1313,24 @@ function isPreMergeAllowed(words, appended) {
   return false;
 }
 
+/**
+ * Whether `words` is a `gh pr ready` command (excluding `--undo`, which converts back to draft),
+ * kept out of `isPreMergeAllowed` (dotfiles-756) so it gets a targeted refusal explaining the
+ * pre-command draft check and `ready_for_review` checks instead of the generic head-mover message.
+ */
+function isGhPrReady(words, appended) {
+  if (appended || words.length === 0 || unsure(words[0])) return false;
+  if (basename(words[0]).toLowerCase() !== "gh") return false;
+  const { path: [group, subcommand], next, other } = ghSubcommands(words, 2);
+  if (other !== undefined || group !== "pr" || subcommand !== "ready") return false;
+  for (let i = next; i < words.length; i += 1) {
+    const arg = words[i];
+    if (arg === "--") break;
+    if (arg === "--undo" || arg.startsWith("--undo=")) return false;
+  }
+  return true;
+}
+
 /** Whether parsed `merge` names its pull request by number or URL and literally pins --match-head-commit. */
 function isPinnedExplicitMerge(merge) {
   return merge.unresolved === undefined
@@ -1437,6 +1455,11 @@ export function findMergeViolation(command, cwd, run, { budgetMs = BUDGET_MS } =
         + "Run that command in its own Bash call, or chain it after a top-level merge in an `&&` or `;` list.";
     }
     if (pinnedExplicit && isPreMergeAllowed(mover.words, mover.appended)) continue;
+    if (isGhPrReady(mover.words, mover.appended)) {
+      return `${quoted(entry.words)}: the same command also runs ${quoted(mover.words)}. `
+        + "The guard checks PR state before the command runs (refusing drafts), and `gh pr ready` can fire `ready_for_review` checks not caught by `--match-head-commit`. "
+        + "Run `gh pr ready` in its own shell call first, confirm checks pass, then merge in a separate call.";
+    }
     return `${quoted(entry.words)}: the same command also runs ${quoted(mover.words)}, which may push a new head or change which pull request gh merges. `
       + "The guard checks the pull request once, before the whole command runs, so it would read one head's checks and merge another. "
       + "Run that command in its own Bash call, wait for the head's checks to pass, then merge in a separate call.";

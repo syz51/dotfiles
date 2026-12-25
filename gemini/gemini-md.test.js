@@ -463,4 +463,10 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(geminiMd).toContain('`t3_thread_organize` (`action: "settle"`, no `threadId`)');
     expect(geminiMd).not.toContain("after `task_done`/board calls return, call `t3_thread_organize`");
   });
+
+  test("instructs agents to run gh pr ready in its own shell call before gh pr merge (dotfiles-1069)", () => {
+    const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
+    expect(delegationDoc).toContain("Run `gh pr ready` in its own shell call before `gh pr merge`");
+    expect(delegationDoc).toContain("ready_for_review");
+  });
 });
