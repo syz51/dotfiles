@@ -963,10 +963,21 @@ test("pushd/popd stack and cd - track directory transitions and leave untracked 
   expect(lastMake("cd /other; cd $X; cd -; make")).toStrictEqual({ dir: undefined, dirs: ["/other", "/repo"] });
   expect(lastMake("cd $X; cd -; make")).toStrictEqual({ dir: undefined, dirs: ["/repo", undefined] });
   expect(lastMake("pushd $X; popd; make")).toStrictEqual({ dir: undefined, dirs: ["/repo", undefined] });
-  // unsupported flags, numeric stack indices, 2-arg cd, tilde-user, and brace expansions stay unknown
+  // unknown-target pushd with non-empty dirStack collapses pre-desync entries so later popd/pushd cannot pop a stale entry
+  expect(lastMake("cd /a; pushd /b; pushd /c; pushd $X; popd; make")).toStrictEqual({ dir: undefined, dirs: ["/a", "/b", "/c", undefined] });
+  expect(lastMake("cd /a; pushd /b; pushd /c; pushd $X; popd; popd; make")).toStrictEqual({ dir: undefined, dirs: undefined });
+  expect(lastMake("pushd /b; pushd /c; pushd $X; popd; pushd; make", "/a")).toStrictEqual({ dir: undefined, dirs: undefined });
+  expect(lastMake("cd /a; pushd /b; pushd /c; pushd $X; pushd; make")).toStrictEqual({ dir: undefined, dirs: ["/a", "/b", "/c", undefined] });
+  expect(lastMake("cd /a; pushd /b; pushd /c; pushd -- -; popd; popd; make")).toStrictEqual({ dir: undefined, dirs: undefined });
+  expect(lastMake("cd $X; pushd /b; pushd -; popd; popd; make", "/a")).toStrictEqual({ dir: undefined, dirs: undefined });
+  expect(lastMake("cd $X; pushd /b; pushd ~-; popd; popd; make", "/a")).toStrictEqual({ dir: undefined, dirs: undefined });
+  // unsupported flags, numeric stack indices (including after --), 2-arg cd, tilde-user, and brace expansions stay unknown
   for (const source of [
-    "cd +1; make", "cd -1; make", "cd a b; make", "cd -z /tmp; make",
-    "cd ~other/repo; make", "cd {/a,/b}; make", "pushd +1; make",
+    "cd +1; make", "cd -1; make", "cd -- +1; make", "cd -- -0; make",
+    "cd a b; make", "cd -z /tmp; make",
+    "cd ~other/repo; make", "cd {/a,/b}; make",
+    "pushd +1; make", "pushd -- +1; make", "pushd -- -0; make",
+    "pushd /b; pushd -- +1; popd; make",
     "pushd -n /tmp; popd; make", "popd +1; make", "popd -n; make",
   ]) {
     expect(commands(source), source).toEqual([["make", undefined]]);

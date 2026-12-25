@@ -1678,7 +1678,8 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
               if (!afterDash && (word === "-" || word === "~-")) {
                 state.dir = prevEntry.dir;
                 state.dirs = prevEntry.dirs;
-              } else if (!afterDash && /^[+-]\d+$/.test(word)) {
+              } else if (/^[+-]\d+$/.test(word)) {
+                // zsh treats +N/-N as directory-stack indices even after `--`.
                 state.dir = undefined;
                 state.dirs = undefined;
               } else {
@@ -1703,25 +1704,31 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
               }
             } else {
               const { word, afterDash } = parsed.args[0];
-              if (!afterDash && /^[+-]\d+$/.test(word)) {
+              if (/^[+-]\d+$/.test(word)) {
+                // zsh treats +N/-N as directory-stack indices even after `--`.
                 state.dirStack = [];
                 state.dir = undefined;
                 state.dirs = undefined;
-              } else if (!afterDash && (word === "-" || word === "~-")) {
-                state.dir = prevEntry.dir;
-                state.dirs = prevEntry.dirs;
-                const hasUnknown = state.dir === undefined && (state.dirs === undefined || state.dirs.includes(undefined));
-                const pushed = hasUnknown
-                  ? simplifyCandidates([...candidatesOf(currentEntry.dir, currentEntry.dirs), undefined])
-                  : currentEntry;
-                state.dirStack.push(pushed);
               } else {
-                ({ dir: state.dir, dirs: state.dirs } = moveDir(before, beforeDirs, word, false));
+                if (!afterDash && (word === "-" || word === "~-")) {
+                  state.dir = prevEntry.dir;
+                  state.dirs = prevEntry.dirs;
+                } else {
+                  ({ dir: state.dir, dirs: state.dirs } = moveDir(before, beforeDirs, word, false));
+                }
                 const hasUnknown = state.dir === undefined && (state.dirs === undefined || state.dirs.includes(undefined));
-                const pushed = hasUnknown
-                  ? simplifyCandidates([...candidatesOf(currentEntry.dir, currentEntry.dirs), undefined])
-                  : currentEntry;
-                state.dirStack.push(pushed);
+                if (hasUnknown) {
+                  // When pushd's target is unknown it may fail at runtime and push nothing, leaving
+                  // stack depth 1 smaller than modeled; collapse existing stack entries so neither
+                  // the next nor any later popd/pushd can silently pop a pre-desync entry.
+                  state.dirStack = [simplifyCandidates([
+                    ...state.dirStack.flatMap((entry) => candidatesOf(entry.dir, entry.dirs)),
+                    ...candidatesOf(currentEntry.dir, currentEntry.dirs),
+                    undefined,
+                  ])];
+                } else {
+                  state.dirStack.push(currentEntry);
+                }
               }
             }
           } else {
