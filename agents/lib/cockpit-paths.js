@@ -3,7 +3,7 @@
 // ~/.local/state/agents/cockpit-paths.local.toml (schema_version = 1).
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, normalize, resolve } from "node:path";
 
 export const SCHEMA_VERSION = 1;
 export const MANDATORY_SECRET_EXCLUDES = Object.freeze(["~/.local/state/agent-board/secrets"]);
@@ -171,7 +171,7 @@ export function expandCockpitPath(rawPath, { home, env = process.env } = {}) {
     : null;
   if (t3Home && (trimmed === "~/.t3" || trimmed.startsWith("~/.t3/"))) {
     const suffix = trimmed.slice("~/.t3".length);
-    return stripTrailingSlashes(`${t3Home}${suffix}`);
+    return stripTrailingSlashes(normalize(`${t3Home}${suffix}`));
   }
 
   const boardHome = typeof env?.BOARD_HOME === "string" && env.BOARD_HOME.trim()
@@ -179,12 +179,12 @@ export function expandCockpitPath(rawPath, { home, env = process.env } = {}) {
     : null;
   if (boardHome && (trimmed === "~/.local/share/agent-board" || trimmed.startsWith("~/.local/share/agent-board/"))) {
     const suffix = trimmed.slice("~/.local/share/agent-board".length);
-    return stripTrailingSlashes(`${boardHome}${suffix}`);
+    return stripTrailingSlashes(normalize(`${boardHome}${suffix}`));
   }
 
-  if (trimmed === "~") return resolvedHome;
+  if (trimmed === "~") return stripTrailingSlashes(normalize(resolvedHome));
   if (trimmed.startsWith("~/")) return stripTrailingSlashes(join(resolvedHome, trimmed.slice(2)));
-  return stripTrailingSlashes(trimmed);
+  return stripTrailingSlashes(normalize(trimmed));
 }
 
 /** Returns all expanded mandatory + configured secret exclusion directories. */

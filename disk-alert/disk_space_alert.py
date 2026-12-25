@@ -2123,7 +2123,7 @@ def sweep_merged_worktrees(
         if loaded is None:
             raise OSError(f"Board daemon database unreadable: {config.board_db}")
         held.update(loaded)
-    if config.t3_db is not None and config.worktrees is not None and config.worktrees.is_dir():
+    if config.t3_db is not None:
         loaded = held_t3_worktrees(config.t3_db, cutoff_dt)
         if loaded is None:
             raise OSError(f"T3 state database unreadable: {config.t3_db}")
@@ -3349,7 +3349,7 @@ def run_check(
                 log(config, mem_record)
                 failed = failed or bool(mem_record.get("notify_error") or mem_record.get("board_error"))
 
-    if config.claude_tmp or config.worktrees or config.board_worktrees:
+    if config.claude_tmp or config.worktrees or config.board_worktrees or config.extra_worktree_roots or config.retention_roots:
         # A sweep that fails must not stop the rest of the run. While space is ok it only
         # finishes what an earlier sweep left in the trash.
         with sweep_lock(config.state_dir) as acquired:
@@ -4036,16 +4036,22 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
         print(f"disk-space-alert: {error}", file=sys.stderr)
         return 1
 
+    raw_retention_roots = cockpit_registry["retention_roots"] if cockpit_registry is not None else ()
     if args.worktrees is not None:
         resolved_worktrees = args.worktrees
         extra_worktree_roots: tuple = ()
+        retention_roots = tuple(
+            r for r in raw_retention_roots
+            if not (isinstance(r, dict) and r.get("kind") == "worktrees")
+        )
     elif cockpit_registry is not None:
         resolved_worktrees = None
         extra_worktree_roots = cockpit_registry["worktree_roots"]
+        retention_roots = raw_retention_roots
     else:
         resolved_worktrees = DEFAULT_WORKTREES
         extra_worktree_roots = ()
-    retention_roots = cockpit_registry["retention_roots"] if cockpit_registry is not None else ()
+        retention_roots = ()
     secret_excludes = cockpit_registry["secret_excludes"] if cockpit_registry is not None else ()
 
     claude_tmp = None if args.no_sweep or simulated or dry_run else args.claude_tmp

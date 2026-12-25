@@ -206,5 +206,41 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(() => loadCockpitPaths({ configPath: secretBackup, localPath: null, home: fakeHome })).toThrow(
       /agent-board secrets/,
     );
+
+    const secretTraversalTilde = join(root, "secret-traversal-tilde.toml");
+    writeFileSync(
+      secretTraversalTilde,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[cockpits]]",
+        'id = "orca"',
+        "enabled = true",
+        "[cockpits.retention]",
+        "lsof_guard = true",
+        'roots = [{ path = "~/.local/state/agent-board/foo/../secrets", kind = "dir" }]',
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: secretTraversalTilde, localPath: null, home: fakeHome })).toThrow(
+      /agent-board secrets/,
+    );
+
+    const secretTraversalAbs = join(root, "secret-traversal-abs.toml");
+    writeFileSync(
+      secretTraversalAbs,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[cockpits]]",
+        'id = "orca"',
+        "enabled = true",
+        "[cockpits.retention]",
+        "lsof_guard = true",
+        `roots = [{ path = "${fakeHome}/.local/state/agent-board/foo/../secrets", kind = "dir" }]`,
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: secretTraversalAbs, localPath: null, home: fakeHome })).toThrow(
+      /agent-board secrets/,
+    );
   });
 });

@@ -176,20 +176,24 @@ def expand_cockpit_path(
     t3_home = (effective_env.get("T3CODE_HOME") or "").strip()
     if t3_home and (trimmed == "~/.t3" or trimmed.startswith("~/.t3/")):
         suffix = trimmed[len("~/.t3") :].lstrip("/")
-        return Path(t3_home) / suffix if suffix else Path(t3_home)
+        expanded = Path(t3_home) / suffix if suffix else Path(t3_home)
+        return Path(os.path.normpath(str(expanded)))
 
     board_home = (effective_env.get("BOARD_HOME") or "").strip()
     if board_home and (
         trimmed == "~/.local/share/agent-board" or trimmed.startswith("~/.local/share/agent-board/")
     ):
         suffix = trimmed[len("~/.local/share/agent-board") :].lstrip("/")
-        return Path(board_home) / suffix if suffix else Path(board_home)
+        expanded = Path(board_home) / suffix if suffix else Path(board_home)
+        return Path(os.path.normpath(str(expanded)))
 
     if trimmed == "~":
-        return resolved_home
-    if trimmed.startswith("~/"):
-        return resolved_home / trimmed[2:]
-    return Path(trimmed)
+        expanded = resolved_home
+    elif trimmed.startswith("~/"):
+        expanded = resolved_home / trimmed[2:]
+    else:
+        expanded = Path(trimmed)
+    return Path(os.path.normpath(str(expanded)))
 
 
 def _mandatory_secret_dirs(

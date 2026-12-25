@@ -582,6 +582,31 @@ repo-a\t M config.toml;
             with self.assertRaises(cp.CockpitPathsError):
                 cp.load_cockpit_paths(config_path=bad_lsof, disable_local=True, home=root, env={"HOME": str(root)})
 
+            # 2b. Dot-dot traversal toward agent-board secrets is normalized and rejected
+            self.assertTrue(
+                cp._overlaps_secrets(
+                    "~/.local/state/agent-board/foo/../secrets",
+                    home="/home/me",
+                    env={"HOME": "/home/me"},
+                )
+            )
+            self.assertTrue(
+                cp._overlaps_secrets(
+                    "/home/me/.local/state/agent-board/foo/../secrets",
+                    home="/home/me",
+                    env={"HOME": "/home/me"},
+                )
+            )
+            bad_traversal = root / "bad-traversal.toml"
+            bad_traversal.write_text(
+                'schema_version = 1\n[core]\n[[cockpits]]\nid = "orca"\nenabled = true\n'
+                '[cockpits.retention]\nlsof_guard = true\n'
+                'roots = [{ path = "~/.local/state/agent-board/foo/../secrets", kind = "dir" }]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(cp.CockpitPathsError):
+                cp.load_cockpit_paths(config_path=bad_traversal, disable_local=True, home=root, env={"HOME": str(root)})
+
             # 3. Toggle T3 off and Orca on via custom registry; probe Orca SQLite + worktrees generically
             orca_dir = root / ".orca"
             (orca_dir / "userdata").mkdir(parents=True)
