@@ -432,4 +432,35 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(delegationDoc).toContain('never `TypeName: "research"` or `Workspace: "inherit"`');
     expect(delegationDoc).toContain("must run in its own isolated workspace/worktree rather than `inherit`");
   });
+
+  test("clarifies PR-watch, filing, and settle ownership across T3 thread/subagent types including non-board wakes (dotfiles-928)", () => {
+    const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
+
+    // Tightened settle precondition (no bare "open PR to merge or fix")
+    expect(delegationDoc).toContain("open PR this thread must still merge or fix");
+    expect(delegationDoc).not.toContain("open PR to merge or fix");
+
+    // Three-way distinction in delegation-and-t3.md
+    expect(delegationDoc).toContain("`t3_thread_launch` top-level threads");
+    expect(delegationDoc).toContain("top-level PR owners");
+    expect(delegationDoc).toContain("[T3 Code: the agent in T3 thread ... sent this message, not the user.]");
+    expect(delegationDoc).toContain("`watch_pull_request` until merge");
+    expect(delegationDoc).toContain("after a PR-watch merge wake with no board task");
+
+    expect(delegationDoc).toContain("`delegate_task` child threads");
+    expect(delegationDoc).toContain("never watch PRs");
+    expect(delegationDoc).toContain("hand PR ownership back to the parent");
+    expect(delegationDoc).toContain("file their own board tasks and feedback directly");
+    expect(delegationDoc).toContain("settle immediately after handback");
+
+    expect(delegationDoc).toContain("In-process subagents (`invoke_subagent`)");
+    expect(delegationDoc).toContain("never watch PRs, never file board tasks or feedback, and never settle");
+
+    // Non-board settle clarification in both delegation-and-t3.md and GEMINI.md core
+    expect(delegationDoc).toContain("board-backed or non-board, including after a PR merge wake");
+    expect(geminiMd).toContain("`t3_thread_launch`/`delegate_task`");
+    expect(geminiMd).toContain("non-board/PR-merge wakes");
+    expect(geminiMd).toContain('`t3_thread_organize` (`action: "settle"`, no `threadId`)');
+    expect(geminiMd).not.toContain("after `task_done`/board calls return, call `t3_thread_organize`");
+  });
 });
