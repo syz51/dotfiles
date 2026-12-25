@@ -795,7 +795,8 @@ describe("full stop and ui-climb", () => {
     expect(body).toContain("Open the pull request with `gh pr create --draft`.");
     expect(body).toContain("turn auto-merge off with `gh pr merge <n> --disable-auto`, then make it a draft with `gh pr ready <n> --undo`");
     expect(body).toContain("When GitHub refuses a draft, open it without `--draft`, then at once run `gh pr merge <n> --disable-auto`");
-    expect(body).toContain("Never run `gh pr ready`, merge, turn on auto-merge, push to the default branch, or ask another agent to do one of these, until the user releases it.");
+    expect(body).toContain("Never mark it ready (`gh pr ready` without `--undo`), merge, turn on auto-merge, push to the default branch, or ask another agent to do one of these, until the user releases it.");
+    expect(body).not.toContain("Never run `gh pr ready`,");
     expect(body).toContain("When the user says to merge, run `gh pr ready <n>`, then merge it as `~/.config/gemini/docs/delegation-and-t3.md` says.");
     expect(read("agents/hooks/auto-merge.js")).toContain("if (view.isDraft) return");
     expect(read("agents/hooks/guard-pr-merge.js")).toContain("if (view.isDraft) return");

@@ -23,8 +23,9 @@ merge one, so no agent can merge it by mistake.
   `gh pr create`. Say in the hand-over that only its first line holds it.
 - Start its body with this line: `Held for the owner's merge (full stop). Agents: do not
   mark it ready or merge it.`
-- Never run `gh pr ready`, merge, turn on auto-merge, push to the default branch, or ask
-  another agent to do one of these, until the user releases it.
+- Never mark it ready (`gh pr ready` without `--undo`), merge, turn on auto-merge,
+  push to the default branch, or ask another agent to do one of these, until the user
+  releases it.
 - Before each push, check that it is still a draft without auto-merge:
   `gh pr view <n> --json isDraft,autoMergeRequest`.
 
