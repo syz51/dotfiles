@@ -222,6 +222,7 @@ test("plugin specs are valid tables with expected architecture invariants", func
   assert_eq(plugins["stevearc/conform.nvim"].opts.format_on_save, nil, "conform must stay format-on-demand")
   assert_eq(plugins["folke/snacks.nvim"].opts.dashboard.enabled, false, "snacks dashboard disabled")
   assert_eq(plugins["folke/snacks.nvim"].opts.notifier.enabled, false, "snacks notifier disabled")
+  assert_eq(plugins["nvim-mini/mini.ai"].enabled, false, "mini.ai disabled")
 end)
 
 print(string.format("\n%d passed, %d failed", passed, failed))
