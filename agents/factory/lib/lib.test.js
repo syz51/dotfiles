@@ -765,6 +765,7 @@ console.log(JSON.stringify({
   duration_ms: 5,
   result: "ok",
   ...(structured !== undefined ? { structured_output: structured } : {}),
+  ...(process.env.FAKE_AGY_USAGE ? { usage: JSON.parse(process.env.FAKE_AGY_USAGE) } : {}),
   total_cost_usd: 0,
   session_id: "s1",
 }));
@@ -809,14 +810,19 @@ console.log(JSON.stringify({
       expect.arrayContaining(["--no-session-persistence", "--no-tools", "--tools", "", "--strict-mcp-config"]),
     );
 
-    // judge() under useAntigravity() passes --no-tools and --no-session-persistence
-    setEnv({ FAKE_AGY_TOOLS: JSON.stringify([]), FAKE_AGY_STRUCTURED: JSON.stringify({ verdict: "pass" }) });
+    // judge() under useAntigravity() passes --no-tools and --no-session-persistence and returns usage when present
+    setEnv({
+      FAKE_AGY_TOOLS: JSON.stringify([]),
+      FAKE_AGY_STRUCTURED: JSON.stringify({ verdict: "pass" }),
+      FAKE_AGY_USAGE: JSON.stringify({ input_tokens: 12000, output_tokens: 200, cache_read_tokens: 0, total_tokens: 12200 }),
+    });
     const judged = await judge({ prompt: "grade", schema, model: "gemini-4-neon" });
     expect(judged.output).toEqual({ verdict: "pass" });
     expect(judged.costUSD).toBe(0);
+    expect(judged.usage).toEqual({ input_tokens: 12000, output_tokens: 200, cache_read_tokens: 0, total_tokens: 12200 });
     const judgeCall = agyCalls().at(-1);
     expect(judgeCall.args).toEqual(expect.arrayContaining(["--no-tools", "--no-session-persistence"]));
-    setEnv({ FAKE_AGY_TOOLS: undefined, FAKE_AGY_STRUCTURED: undefined });
+    setEnv({ FAKE_AGY_TOOLS: undefined, FAKE_AGY_STRUCTURED: undefined, FAKE_AGY_USAGE: undefined });
 
     // Unsupported restrictions fail closed before spawning agy-run
     const beforeCount = agyCalls().length;

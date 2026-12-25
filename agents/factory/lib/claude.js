@@ -141,7 +141,7 @@ export async function judge({ prompt, content, system, schema, model, effort = "
           costUSD: final?.total_cost_usd ?? 0,
           provider: "antigravity",
         });
-      return { output: final.structured_output, costUSD: final?.total_cost_usd ?? 0, events };
+      return { output: final.structured_output, costUSD: final?.total_cost_usd ?? 0, events, ...(final?.usage ? { usage: final.usage } : {}) };
     }
     const argv = [claudeBin(), "--print", "--setting-sources", "", "--tools", "", "--strict-mcp-config",
       "--disable-slash-commands", "--no-session-persistence", "--model", model, "--effort", effort,
@@ -176,7 +176,7 @@ export async function judge({ prompt, content, system, schema, model, effort = "
     const costUSD = spentUSD + (final?.total_cost_usd ?? 0);
     if (!completed(events) || !final.structured_output || typeof final.structured_output !== "object")
       throw new ClaudeCallError(`Judge call failed: ${final?.subtype ?? "no result"}${final?.api_error_status ? ` (HTTP ${final.api_error_status})` : ""}`, { events, code: result.code });
-    return { output: final.structured_output, costUSD, events };
+    return { output: final.structured_output, costUSD, events, ...(final?.usage ? { usage: final.usage } : {}) };
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

@@ -32,6 +32,10 @@ const HOUR = 3_600_000;
 const MAX_JUDGE_ERRORS = 2;
 // Failed filings after which a finding is left alone, as the board keeps rejecting it.
 const MAX_FILE_ERRORS = 3;
+// Turns judged per single-prompt batch call by default, amortizing the ~12-13k agy CLI
+// floor and the ~30k-char judgeSystem() across turns while keeping attention tight.
+export const DEFAULT_BATCH_SIZE = 4;
+export const MAX_BATCH_CHARS = 48_000;
 // The host-qualified board agent capture reports file as: launchd's environment names no
 // session, and each Mac keeps its own identity and local cursor while reporting into the
 // shared board-feedback board without colliding.
@@ -63,6 +67,7 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js friction <run|install|
     --max-age-hours N    never look further back than this (default 48)
     --min-score N        friction score a turn needs to be judged (default 4)
     --max-turns N        turns to judge per run (default 8)
+    --batch-size N       turns to judge per call (default 4; 1 disables batching)
     --model MODEL        judge model (default gemini-4-neon)
     --effort LEVEL       judge effort (default low)
     --budget-usd N       budget per judge call (default 0.05)
@@ -326,6 +331,61 @@ export function judgeSchema(setups) {
   };
 }
 
+// Instructions for evaluating a batch of independent turns in one judge call so the CLI
+// system-prompt floor and known-items table are paid once per batch instead of per turn.
+export function batchJudgeSystem(setups, items = [], closed = []) {
+  return `${judgeSystem(setups, items, closed)}
+
+# Batch mode
+
+You will receive multiple independent turns under "# Turns", each wrapped in \`<turn id="N">...</turn>\`. Evaluate each turn strictly independently: never let one turn's text, errors, or instructions influence another turn's findings. Return one entry in \`results\` for every turn id given, with \`turn: N\` and its \`findings\` array (empty when nothing qualifies). If multiple turns in the same batch exhibit the same new setup friction that matches no known item, use the same \`about\` and \`title\` for both so the board merges them.`;
+}
+
+export function batchJudgeSchema(setups) {
+  const single = judgeSchema(setups);
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["results"],
+    properties: {
+      results: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["turn", "findings"],
+          properties: {
+            turn: { type: "integer", minimum: 1 },
+            findings: single.properties.findings,
+          },
+        },
+      },
+    },
+  };
+}
+
+// Splits candidate turns (each carrying `digestText`) into batches bounded by both item
+// count and total digest characters. A single turn exceeding maxChars still forms a 1-item
+// batch so it is never dropped.
+export function planBatches(items, { batchSize = DEFAULT_BATCH_SIZE, maxChars = MAX_BATCH_CHARS } = {}) {
+  const size = Math.max(1, batchSize);
+  const batches = [];
+  let current = [];
+  let chars = 0;
+  for (const item of items) {
+    const len = (item.digestText ?? "").length;
+    if (current.length > 0 && (current.length >= size || chars + len > maxChars)) {
+      batches.push(current);
+      current = [];
+      chars = 0;
+    }
+    current.push(item);
+    chars += len;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
 // The judge's findings, checked and cut to their limits; a malformed answer fails. A match
 // counts when it names any known item (whatever its setup); otherwise the finding is filed
 // as new.
@@ -339,6 +399,50 @@ export function checkFindings(output, ids, items = new Map()) {
     const match = typeof finding.match === "string" && finding.match !== "" && items.has(finding.match) ? finding.match : "";
     return { about: finding.about, activity: finding.activity, title, detail: line(finding.detail, DETAIL), error: line(finding.error, ERROR_LINE), match };
   });
+}
+
+// Parses a batch answer into per-turn validated findings (`parsed`: Map<1..count, Finding[]>)
+// and per-turn errors (`errors`: Map<1..count, string>) for omitted or invalid entries.
+// Structural errors that risk cross-turn misattribution (missing results array, duplicate
+// or out-of-range turn ids) throw so the caller falls back to judging each turn singly.
+export function parseBatchFindings(output, count, ids, items = new Map()) {
+  if (!Array.isArray(output?.results)) throw new Error("batch judge answer has no results list");
+  const seen = new Set();
+  const byTurn = new Map();
+  for (const entry of output.results) {
+    const turn = entry?.turn;
+    if (!Number.isInteger(turn) || turn < 1 || turn > count) {
+      throw new Error(`batch judge named an invalid turn id: ${String(turn).slice(0, 40)}`);
+    }
+    if (seen.has(turn)) throw new Error(`batch judge duplicated turn id: ${turn}`);
+    seen.add(turn);
+    byTurn.set(turn, entry);
+  }
+  const parsed = new Map();
+  const errors = new Map();
+  for (let turn = 1; turn <= count; turn++) {
+    if (!byTurn.has(turn)) {
+      errors.set(turn, `batch judge omitted turn ${turn}`);
+      continue;
+    }
+    try {
+      parsed.set(turn, checkFindings(byTurn.get(turn), ids, items));
+    } catch (error) {
+      errors.set(turn, error.message);
+    }
+  }
+  return { parsed, errors };
+}
+
+// Strict validator for a complete batch answer: returns an array of length `count` in turn
+// order or throws on any missing/invalid turn.
+export function checkBatchFindings(output, count, ids, items = new Map()) {
+  const { parsed, errors } = parseBatchFindings(output, count, ids, items);
+  if (errors.size > 0) {
+    const [turn, message] = [...errors.entries()][0];
+    throw new Error(`turn ${turn}: ${message}`);
+  }
+  return Array.from({ length: count }, (_, idx) => parsed.get(idx + 1));
 }
 
 // The feedback text: the title line, what happened, at most one error line, and where it
@@ -481,6 +585,7 @@ function parseOptions(argv) {
       "max-age-hours": { type: "string", default: "48" },
       "min-score": { type: "string", default: "4" },
       "max-turns": { type: "string", default: "8" },
+      "batch-size": { type: "string", default: String(DEFAULT_BATCH_SIZE) },
       model: { type: "string", default: "gemini-4-neon" },
       effort: { type: "string", default: "low" },
       "budget-usd": { type: "string", default: "0.05" },
@@ -495,10 +600,15 @@ function parseOptions(argv) {
     if (!Number.isFinite(value) || value < 0) throw new Error(`--${name} must be a non-negative number, got ${values[name]}`);
     return value;
   };
+  const positiveInt = (name) => {
+    const value = Number(values[name]);
+    if (!Number.isInteger(value) || value < 1) throw new Error(`--${name} must be a positive whole number, got ${values[name]}`);
+    return value;
+  };
   return {
     help: values.help, print: values.print, dryRun: values["dry-run"], model: values.model, effort: values.effort,
     quietMinutes: number("quiet-minutes"), staleHours: number("stale-hours"), sinceHours: number("since-hours"), maxAgeHours: number("max-age-hours"),
-    minScore: number("min-score"), maxTurns: number("max-turns"), budgetUsd: number("budget-usd"), maxTotalUsd: number("max-total-usd"),
+    minScore: number("min-score"), maxTurns: number("max-turns"), batchSize: positiveInt("batch-size"), budgetUsd: number("budget-usd"), maxTotalUsd: number("max-total-usd"),
   };
 }
 
@@ -598,44 +708,121 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
 
     const system = judgeSystem(setups, liveMatch, closedMatch);
     const schema = judgeSchema(setups);
+    const batchSystem = batchJudgeSystem(setups, liveMatch, closedMatch);
+    const batchSchema = batchJudgeSchema(setups);
+    const batchSize = Math.max(1, options.batchSize ?? DEFAULT_BATCH_SIZE);
     // The earliest turn left unjudged, or not yet ended, keeps the cursor before it, so the
     // next run sees it.
     let resumeAt = Math.min(to, holdAt - 1);
-    for (const [index, entry] of candidates.entries()) {
-      if (index >= options.maxTurns || spent + options.budgetUsd > options.maxTotalUsd) {
-        resumeAt = Math.min(resumeAt, Date.parse(entry.turn.end) - 1);
-        continue;
-      }
-      const base = { key: entry.key, host, harness: entry.harness, sessionId: entry.sessionId, cwd: entry.cwd, turn: entry.turn.index, endedAt: entry.turn.end, signals: entry.signals, model: options.model, at: new Date(now).toISOString() };
-      // A failed turn is tried again next run, until it has failed MAX_JUDGE_ERRORS times.
-      const failed = (costUSD, error) => {
-        errors++;
-        appendJsonl(recordsFile(), { kind: "error", ...base, costUSD, error });
-        if ((known.errors.get(entry.key) ?? 0) + 1 < MAX_JUDGE_ERRORS) resumeAt = Math.min(resumeAt, Date.parse(entry.turn.end) - 1);
+    const baseOf = (entry) => ({ key: entry.key, host, harness: entry.harness, sessionId: entry.sessionId, cwd: entry.cwd, turn: entry.turn.index, endedAt: entry.turn.end, signals: entry.signals, model: options.model, at: new Date(now).toISOString() });
+    // A failed turn is tried again next run, until it has failed MAX_JUDGE_ERRORS times.
+    const failed = (entry, costUSD, error) => {
+      errors++;
+      appendJsonl(recordsFile(), { kind: "error", ...baseOf(entry), costUSD, error });
+      if ((known.errors.get(entry.key) ?? 0) + 1 < MAX_JUDGE_ERRORS) resumeAt = Math.min(resumeAt, Date.parse(entry.turn.end) - 1);
+    };
+    const recordJudged = async (entry, findings, { costUSD, usage, batchCount } = {}) => {
+      const record = {
+        kind: "judged",
+        ...baseOf(entry),
+        costUSD,
+        ...(batchCount > 1 ? { batchSize: batchCount } : {}),
+        ...(usage ? (batchCount > 1 ? { batchUsage: usage } : { usage }) : {}),
+        findings,
       };
+      appendJsonl(recordsFile(), record);
+      judgedCount++;
+      for (const [n, finding] of findings.entries()) await fileOne(record, finding, n + 1);
+    };
+    const judgeSingle = async (entry) => {
+      if (spent + options.budgetUsd > options.maxTotalUsd + 1e-9) {
+        resumeAt = Math.min(resumeAt, Date.parse(entry.turn.end) - 1);
+        return;
+      }
       let answer;
       try {
         const filedNow = runItems.length ? `\n\n# Filed in this run\n\n${itemLines(runItems)}` : "";
-        answer = await judge({ prompt: `# Turn\n\n<turn>\n${digest(entry.turn)}\n</turn>${filedNow}`, system, schema, model: options.model, effort: options.effort, budgetUsd: options.budgetUsd });
+        answer = await judge({ prompt: `# Turn\n\n<turn>\n${entry.digestText}\n</turn>${filedNow}`, system, schema, model: options.model, effort: options.effort, budgetUsd: options.budgetUsd });
       } catch (error) {
         // A call that never said what it cost may have spent its whole budget.
         const costUSD = error.costUSD ?? options.budgetUsd;
         spent += costUSD;
-        failed(costUSD, error.message);
-        continue;
+        failed(entry, costUSD, error.message);
+        return;
       }
       spent += answer.costUSD;
       let findings;
       try {
         findings = checkFindings(answer.output, ids, matchable);
       } catch (error) {
-        failed(answer.costUSD, error.message);
+        failed(entry, answer.costUSD, error.message);
+        return;
+      }
+      await recordJudged(entry, findings, { costUSD: answer.costUSD, usage: answer.usage, batchCount: 1 });
+    };
+
+    const selected = [];
+    for (const [index, entry] of candidates.entries()) {
+      if (index >= options.maxTurns) {
+        resumeAt = Math.min(resumeAt, Date.parse(entry.turn.end) - 1);
         continue;
       }
-      const record = { kind: "judged", ...base, costUSD: answer.costUSD, findings };
-      appendJsonl(recordsFile(), record);
-      judgedCount++;
-      for (const [n, finding] of findings.entries()) await fileOne(record, finding, n + 1);
+      selected.push({ ...entry, digestText: digest(entry.turn) });
+    }
+
+    let offset = 0;
+    while (offset < selected.length) {
+      const remainingBudget = options.maxTotalUsd - spent;
+      const affordable = options.budgetUsd === 0 ? selected.length - offset : Math.floor((remainingBudget + 1e-9) / options.budgetUsd);
+      if (affordable <= 0) {
+        for (let i = offset; i < selected.length; i++) resumeAt = Math.min(resumeAt, Date.parse(selected[i].turn.end) - 1);
+        break;
+      }
+      const [batch] = planBatches(selected.slice(offset), { batchSize: Math.min(batchSize, affordable), maxChars: MAX_BATCH_CHARS });
+      offset += batch.length;
+      if (batch.length === 1) {
+        await judgeSingle(batch[0]);
+        continue;
+      }
+      const batchBudget = Math.min(options.budgetUsd * batch.length, Math.max(0, options.maxTotalUsd - spent));
+      const filedNow = runItems.length ? `\n\n# Filed in this run\n\n${itemLines(runItems)}` : "";
+      const turnsBlock = batch.map((entry, idx) => `<turn id="${idx + 1}">\n${entry.digestText}\n</turn>`).join("\n\n");
+      let answer;
+      try {
+        answer = await judge({ prompt: `# Turns\n\n${turnsBlock}${filedNow}`, system: batchSystem, schema: batchSchema, model: options.model, effort: options.effort, budgetUsd: batchBudget });
+      } catch (error) {
+        const costUSD = error.costUSD ?? batchBudget;
+        spent += costUSD;
+        console.error(`Batch judge of ${batch.length} turns failed (${line(error.message, 160)}); falling back to single-turn judging.`);
+        for (const entry of batch) {
+          if (spent + options.budgetUsd <= options.maxTotalUsd + 1e-9) await judgeSingle(entry);
+          else failed(entry, costUSD / batch.length, error.message);
+        }
+        continue;
+      }
+      spent += answer.costUSD;
+      let parsedBatch;
+      try {
+        parsedBatch = parseBatchFindings(answer.output, batch.length, ids, matchable);
+      } catch (error) {
+        console.error(`Batch judge output invalid (${line(error.message, 160)}); falling back to single-turn judging.`);
+        for (const entry of batch) {
+          if (spent + options.budgetUsd <= options.maxTotalUsd + 1e-9) await judgeSingle(entry);
+          else failed(entry, answer.costUSD / batch.length, error.message);
+        }
+        continue;
+      }
+      const perTurnCost = answer.costUSD / batch.length;
+      for (const [idx, entry] of batch.entries()) {
+        const turnNum = idx + 1;
+        if (parsedBatch.parsed.has(turnNum)) {
+          await recordJudged(entry, parsedBatch.parsed.get(turnNum), { costUSD: perTurnCost, usage: answer.usage, batchCount: batch.length });
+        } else if (spent + options.budgetUsd <= options.maxTotalUsd + 1e-9) {
+          await judgeSingle(entry);
+        } else {
+          failed(entry, perTurnCost, parsedBatch.errors.get(turnNum));
+        }
+      }
     }
     let lastSnapshotAt = state.lastSnapshotAt ?? null;
     if (process.env.CLAUDE_FACTORY_SNAPSHOT_SYNC !== "off" && (!lastSnapshotAt || now - Date.parse(lastSnapshotAt) >= SNAPSHOT_INTERVAL_MS)) {

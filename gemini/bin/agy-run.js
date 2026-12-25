@@ -6,9 +6,8 @@
  * Uses `agy`'s own native sign-in (macOS Keychain / native CLI auth) — never extracts or
  * copies OAuth tokens from T3 Code or any other application, and never wraps `agy acp`.
  *
- * Provides Claude-CLI-compatible flags and stream-json output for:
+ * Provides CLI compatibility flags and stream-json output for:
  *   - agents/factory (friction capture, scoring, proposals, weekly reviews, ui-climb judges)
- *   - agent-skills (extract, verify, correct, weekly maintainer review)
  *   - ad-hoc headless prompts
  */
 import { spawn } from "node:child_process";
@@ -1013,7 +1012,7 @@ if (import.meta.main) {
       "no-tools": { type: "boolean", default: false },
       "full-access": { type: "boolean", default: false },
       timeout: { type: "string" },
-      // Claude CLI compatibility flags (for agent-skills and other callers)
+      // CLI compatibility flags for factory and headless callers
       print: { type: "boolean", short: "p", default: false },
       "setting-sources": { type: "string" },
       tools: { type: "string" },
@@ -1161,6 +1160,7 @@ if (import.meta.main) {
         num_turns: res.num_turns,
         result: res.text,
         structured_output: res.structured_output,
+        ...(res.usage ? { usage: res.usage } : {}),
         total_cost_usd: 0,
         session_id: res.session_id,
       };
