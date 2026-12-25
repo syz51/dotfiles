@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { projectName } from "../../tests/lib/cleanup.js";
 import { main } from "../cli.js";
+import { AGY_TIMEOUT_EXIT_CODE } from "../../../gemini/bin/agy-run.js";
 import { AGY_RUN, ClaudeCallError, judge, runTask } from "./claude.js";
 import { hostId, sanitizeHost } from "./host.js";
 import { fromLitellm, litellmFetchedAt, LITELLM_FILE, LITELLM_URL, MAX_AGE_MS, refreshLitellm } from "./litellm.js";
@@ -841,6 +842,119 @@ console.log(JSON.stringify({
     expect(emptyErr.message).toContain("Empty stream");
     expect(emptyErr.costUSD).toBe(0);
     expect(emptyErr.provider).toBe("antigravity");
+  }, RUNNER_TIMEOUT);
+
+  test("under useAntigravity(), runTask returns timedOut on agy-run timeout exits (empty or partial stream) while non-timeout exit 1 throws ClaudeCallError", async () => {
+    const cwd = mkdtempSync(join(scratch, "agy-timeout-"));
+
+    // 1. agy-run internal timeout with empty stdout (exit 124) -> { ok: false, timedOut: true, events: [] }
+    const emptyTimeoutAgy = join(scratch, "empty-timeout-agy");
+    writeFileSync(emptyTimeoutAgy, `#!/bin/sh\necho 'agy-run error: agy-run timed out after 500ms' >&2\nexit ${AGY_TIMEOUT_EXIT_CODE}\n`);
+    chmodSync(emptyTimeoutAgy, 0o755);
+    setEnv({ CLAUDE_FACTORY_BIN: undefined, CLAUDE_FACTORY_PROVIDER: undefined, CLAUDE_FACTORY_AGY_BIN: emptyTimeoutAgy });
+    const emptyTimeout = await runTask({ prompt: "slow", cwd, timeoutMs: 500 });
+    expect(emptyTimeout).toMatchObject({
+      ok: false,
+      timedOut: true,
+      events: [],
+      finalText: "",
+      costUSD: 0,
+      turns: null,
+      code: AGY_TIMEOUT_EXIT_CODE,
+    });
+    expect(emptyTimeout.stderr).toContain("timed out");
+
+    // 2. agy-run internal timeout with partial stream-json (and a truncated trailing line) -> keeps parsed partial events
+    const partialTimeoutAgy = join(scratch, "partial-timeout-agy");
+    writeFileSync(
+      partialTimeoutAgy,
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' '{"type":"system","subtype":"init","session_id":"s-part","model":"gemini-4-neon","tools":["Read"],"mcp_servers":[]}'`,
+        `printf '%s\\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"working"}]}}'`,
+        `printf '%s' '{"type":"trunc'`,
+        `echo 'agy-run error: agy-run timed out after 500ms' >&2`,
+        `exit ${AGY_TIMEOUT_EXIT_CODE}`,
+        "",
+      ].join("\n"),
+    );
+    chmodSync(partialTimeoutAgy, 0o755);
+    setEnv({ CLAUDE_FACTORY_AGY_BIN: partialTimeoutAgy });
+    const partialTimeout = await runTask({ prompt: "slow", cwd, timeoutMs: 500, schema: { type: "object" } });
+    expect(partialTimeout).toMatchObject({
+      ok: false,
+      timedOut: true,
+      finalText: "",
+      output: null,
+      costUSD: 0,
+      turns: null,
+      code: AGY_TIMEOUT_EXIT_CODE,
+    });
+    expect(partialTimeout.events.map((event) => event.type)).toEqual(["system", "assistant"]);
+
+    // 3. judge() on agy-run timeout exit 124 still throws ClaudeCallError ("did not finish") with partial events and $0 cost
+    const judgeTimeoutErr = await judge({ prompt: "grade", schema, model: "gemini-4-neon", timeoutMs: 500 }).catch((e) => e);
+    expect(judgeTimeoutErr).toBeInstanceOf(ClaudeCallError);
+    expect(judgeTimeoutErr.message).toContain("did not finish");
+    expect(judgeTimeoutErr.code).toBe(AGY_TIMEOUT_EXIT_CODE);
+    expect(judgeTimeoutErr.costUSD).toBe(0);
+    expect(judgeTimeoutErr.provider).toBe("antigravity");
+    expect(judgeTimeoutErr.events.map((event) => event.type)).toEqual(["system", "assistant"]);
+
+    // 4. Non-timeout agy-run exit 1 with empty stdout still throws ClaudeCallError
+    const failingAgy = join(scratch, "fail-agy");
+    writeFileSync(failingAgy, "#!/bin/sh\necho 'agy-run error: upstream 503' >&2\nexit 1\n");
+    chmodSync(failingAgy, 0o755);
+    setEnv({ CLAUDE_FACTORY_AGY_BIN: failingAgy });
+    const failErr = await runTask({ prompt: "boom", cwd, timeoutMs: 500 }).catch((e) => e);
+    expect(failErr).toBeInstanceOf(ClaudeCallError);
+    expect(failErr.message).toContain("Empty stream");
+    expect(failErr.code).toBe(1);
+    expect(failErr.costUSD).toBe(0);
+    expect(failErr.provider).toBe("antigravity");
+
+    // 5. End-to-end against real gemini/bin/agy-run with a hanging fake `agy` binary:
+    // agy-run's internal --timeout fires well before runProcess's timeoutMs + 15_000 and returns { ok: false, timedOut: true }
+    const fakeHome = join(scratch, "agy-e2e-home");
+    mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+    mkdirSync(join(fakeHome, ".bun", "bin"), { recursive: true });
+    symlinkSync(process.execPath, join(fakeHome, ".bun", "bin", "bun"));
+    const hangingAgy = join(scratch, "fake-agy-cli");
+    writeFileSync(
+      hangingAgy,
+      `#!/usr/bin/env bun
+const args = process.argv.slice(2);
+if (args[0] === "login" && args[1] === "--status") {
+  process.stdout.write("Signed in\\n");
+  process.exit(0);
+}
+await Bun.stdin.text();
+process.stdout.write(JSON.stringify({ event: "init", conversation_id: "conv-e2e-timeout", init: { model: "gemini-4-neon" } }) + "\\n");
+process.stdout.write(JSON.stringify({ event: "step_update", step_update: { conversation_id: "conv-e2e-timeout", step_type: "agent_response", text_delta: "in progress" } }) + "\\n");
+await new Promise((res) => setTimeout(res, 15_000));
+`,
+    );
+    chmodSync(hangingAgy, 0o755);
+    setEnv({ CLAUDE_FACTORY_AGY_BIN: AGY_RUN });
+    const e2e = await runTask({
+      prompt: "hang",
+      cwd,
+      timeoutMs: 400,
+      env: { HOME: fakeHome, AGY_RUN_BIN: hangingAgy },
+    });
+    expect(e2e).toMatchObject({
+      ok: false,
+      timedOut: true,
+      finalText: "",
+      costUSD: 0,
+      turns: null,
+      code: AGY_TIMEOUT_EXIT_CODE,
+    });
+    expect(e2e.events).toEqual([
+      expect.objectContaining({ type: "system", subtype: "init", session_id: "conv-e2e-timeout" }),
+      { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "in progress" }] } },
+    ]);
+    expect(e2e.durationMs).toBeLessThan(10_000);
   }, RUNNER_TIMEOUT);
 });
 

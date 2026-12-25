@@ -22,6 +22,8 @@ import {
   UNRESTRICTED_CLAUDE_TOOLS,
 } from "./agy-run-policy.js";
 import {
+  AGY_TIMEOUT_EXIT_CODE,
+  AgyTimeoutError,
   createMinimalGeminiHome,
   extractJsonFromText,
   isSafeConversationId,
@@ -80,6 +82,9 @@ if (args[0] === "login" && args[1] === "--status") {
     securityPlist: childHome ? symlinkInfo(join(childHome, "Library", "Preferences", "com.apple.security.plist")) : null,
   };
   writeFileSync(${JSON.stringify(authLogFile)}, JSON.stringify(authLog, null, 2));
+  if (behavior.authStatus?.hangMs) {
+    await new Promise((res) => setTimeout(res, behavior.authStatus.hangMs));
+  }
   if (behavior.authStatus && behavior.authStatus.exitCode !== 0) {
     if (behavior.authStatus.stderr) process.stderr.write(behavior.authStatus.stderr + "\\n");
     if (behavior.authStatus.stdout) process.stdout.write(behavior.authStatus.stdout + "\\n");
@@ -207,11 +212,20 @@ if (behavior.persistBrain && childHome) {
 }
 
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+if (behavior.hangBeforeInitMs) {
+  await new Promise((res) => setTimeout(res, behavior.hangBeforeInitMs));
+}
 send({
   event: "init",
   conversation_id: convId,
   init: { model: flagVal("--model") || "gemini-4-neon", cwd: process.cwd(), permission_mode: "strict" },
 });
+
+if (Array.isArray(behavior.stepsBeforeHang)) {
+  for (const step of behavior.stepsBeforeHang) {
+    send({ event: "step_update", step_update: { conversation_id: convId, ...step } });
+  }
+}
 
 if (behavior.hangMs) {
   await new Promise((res) => setTimeout(res, behavior.hangMs));
@@ -1688,7 +1702,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       expect(existsSync(siblingDir)).toBe(true);
     }
 
-    // 4. Timeout after init removes brain/<id>
+    // 4. Timeout after init removes brain/<id>, exits with AGY_TIMEOUT_EXIT_CODE (124), and emits partial init in stream-json
     {
       const { bin } = createFakeAgyCli({
         conversationId: "conv-timeout-1",
@@ -1700,8 +1714,12 @@ describe("agy-run CLI with fake official agy headless binary", () => {
         [AGY_RUN, "--cwd", work, "--no-tools", "--no-session-persistence", "--timeout", "350", "--output-format", "stream-json"],
         { input: "hang", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
       );
-      expect(run.status).toBe(1);
+      expect(run.status).toBe(AGY_TIMEOUT_EXIT_CODE);
       expect(run.stderr).toContain("timed out");
+      const partial = run.stdout.trim().split("\n").map((l) => JSON.parse(l));
+      expect(partial).toEqual([
+        expect.objectContaining({ type: "system", subtype: "init", session_id: "conv-timeout-1", tools: [], mcp_servers: [] }),
+      ]);
       expect(existsSync(join(brainDir, "conv-timeout-1"))).toBe(false);
       expect(existsSync(siblingDir)).toBe(true);
     }
@@ -1751,6 +1769,139 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       expect(existsSync(brainDir), `brainDir after ${badId}`).toBe(true);
       expect(existsSync(siblingDir), `siblingDir after ${badId}`).toBe(true);
       expect(existsSync(join(victimDir, "keep.txt")), `victimDir after ${badId}`).toBe(true);
+    }
+  });
+
+  test("signals timeouts with exit code 124 (with partial stream-json events when available) while keeping non-timeout and policy failures at exit 1", async () => {
+    const home = createTestHome("timeout-home");
+    const work = join(scratch, "work");
+    mkdirSync(work, { recursive: true });
+
+    // 1. Timeout after init + partial agent_response delta emits init + assistant on stdout and exits 124
+    {
+      const { bin } = createFakeAgyCli({
+        conversationId: "conv-partial-1",
+        stepsBeforeHang: [
+          { step_index: 1, state: "RUNNING", step_type: "agent_response", text_delta: "partial " },
+          { step_index: 1, state: "RUNNING", step_type: "agent_response", text_delta: "answer" },
+        ],
+        hangMs: 10_000,
+      });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--timeout", "350", "--output-format", "stream-json"],
+        { input: "slow task", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status).toBe(AGY_TIMEOUT_EXIT_CODE);
+      expect(run.stderr).toContain("timed out");
+      const events = run.stdout.trim().split("\n").map((l) => JSON.parse(l));
+      expect(events).toEqual([
+        expect.objectContaining({ type: "system", subtype: "init", session_id: "conv-partial-1" }),
+        { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "partial answer" }] } },
+      ]);
+    }
+
+    // 2. Timeout before init (empty stdout) and in json mode both exit 124 with empty stdout
+    {
+      const { bin } = createFakeAgyCli({ hangBeforeInitMs: 10_000 });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--timeout", "350", "--output-format", "stream-json"],
+        { input: "hang early", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status).toBe(AGY_TIMEOUT_EXIT_CODE);
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toContain("timed out");
+    }
+    {
+      const { bin } = createFakeAgyCli({
+        conversationId: "conv-json-timeout",
+        stepsBeforeHang: [{ step_index: 1, state: "RUNNING", step_type: "agent_response", text_delta: "partial" }],
+        hangMs: 10_000,
+      });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--timeout", "350", "--output-format", "json"],
+        { input: "hang json", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status).toBe(AGY_TIMEOUT_EXIT_CODE);
+      expect(run.stdout).toBe("");
+    }
+
+    // 3. Upstream agy terminalResult status=TIMEOUT exits 124
+    {
+      const { bin } = createFakeAgyCli({
+        conversationId: "conv-upstream-timeout",
+        status: "TIMEOUT",
+        error: "print timeout exceeded",
+        exitCode: 0,
+      });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--output-format", "stream-json"],
+        { input: "upstream timeout", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status).toBe(AGY_TIMEOUT_EXIT_CODE);
+      expect(run.stderr).toContain("timed out");
+    }
+
+    // 4. Auth preflight exceeding caller's total timeoutMs exits 124
+    {
+      const { bin } = createFakeAgyCli({ authStatus: { hangMs: 10_000, exitCode: 0 } });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--timeout", "250", "--output-format", "stream-json"],
+        { input: "hang auth", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status).toBe(AGY_TIMEOUT_EXIT_CODE);
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toContain("timed out");
+    }
+
+    // 5. Policy violation followed by timeout fails closed with exit 1 (never masked as timeout 124)
+    {
+      const { bin } = createFakeAgyCli({
+        stepsBeforeHang: [
+          { step_index: 1, state: "FAILED", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { CommandLine: "id" } } },
+        ],
+        hangMs: 10_000,
+      });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--no-tools", "--timeout", "350", "--output-format", "stream-json"],
+        { input: "violate then hang", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status).toBe(1);
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toContain("Model attempted a tool call in --no-tools mode");
+    }
+
+    // 6. Non-timeout failure (status=ERROR) still exits 1 with empty stdout
+    {
+      const { bin } = createFakeAgyCli({ status: "ERROR", error: "transient failure", exitCode: 1 });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--output-format", "stream-json"],
+        { input: "fail", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status).toBe(1);
+      expect(run.stdout).toBe("");
+    }
+
+    // 7. Programmatic runAgyPrompt rejects with AgyTimeoutError (code ETIMEDOUT, exitCode 124)
+    {
+      const { bin } = createFakeAgyCli({ hangMs: 10_000, conversationId: "conv-prog-timeout" });
+      const err = await runAgyPrompt({
+        prompt: "slow",
+        cwd: work,
+        fullAccess: true,
+        timeoutMs: 300,
+        env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+      }).catch((e) => e);
+      expect(err).toBeInstanceOf(AgyTimeoutError);
+      expect(err.code).toBe("ETIMEDOUT");
+      expect(err.exitCode).toBe(AGY_TIMEOUT_EXIT_CODE);
+      expect(err.partial).toMatchObject({ session_id: "conv-prog-timeout" });
     }
   });
 });

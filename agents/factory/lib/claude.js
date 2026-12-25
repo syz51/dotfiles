@@ -8,6 +8,7 @@ import { existsSync, mkdtempSync, realpathSync, rmdirSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { buildAgyPolicy } from "../../../gemini/bin/agy-run-policy.js";
+import { AGY_TIMEOUT_EXIT_CODE } from "../../../gemini/bin/agy-run.js";
 import { projectName } from "../../tests/lib/cleanup.js";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { completed, cost, parseStream, partialEvents, resultEvent, retryRefused } from "../../tests/lib/stream.js";
@@ -115,6 +116,16 @@ export async function judge({ prompt, content, system, schema, model, effort = "
         throw new ClaudeCallError(`Judge call did not finish: ${error.message}`, {
           events,
           stderr: (error.stderr ?? "").slice(-2000),
+          costUSD: resultEvent(events)?.total_cost_usd ?? 0,
+          provider: "antigravity",
+        });
+      }
+      if (result.code === AGY_TIMEOUT_EXIT_CODE) {
+        const events = partialEvents(result.stdout);
+        throw new ClaudeCallError(`Judge call did not finish: agy-run timed out after ${timeoutMs} ms`, {
+          events,
+          stderr: result.stderr.slice(-2000),
+          code: result.code,
           costUSD: resultEvent(events)?.total_cost_usd ?? 0,
           provider: "antigravity",
         });
@@ -245,7 +256,8 @@ export async function runTask({
       timedOut = true;
       result = { code: null, stdout: error.stdout ?? "", stderr: error.stderr ?? "", durationMs: timeoutMs };
     }
-    const events = timedOut ? partialEvents(result.stdout) : eventsOf(result, "Task run");
+    if (result.code === AGY_TIMEOUT_EXIT_CODE) timedOut = true;
+    const events = timedOut ? partialEvents(result.stdout) : eventsOf(result, "Task run", { costUSD: 0, provider: "antigravity" });
     const final = resultEvent(events);
     return {
       events,
@@ -255,7 +267,7 @@ export async function runTask({
       finalText: typeof final?.result === "string" ? final.result : "",
       ...(schema ? { output: final?.structured_output && typeof final.structured_output === "object" ? final.structured_output : null } : {}),
       costUSD: final?.total_cost_usd ?? 0,
-      turns: final?.num_turns ?? 1,
+      turns: final?.num_turns ?? (timedOut ? null : 1),
       durationMs: result.durationMs ?? 0,
       code: result.code,
       stderr: result.stderr.slice(-2000),

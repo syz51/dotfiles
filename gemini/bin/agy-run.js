@@ -34,6 +34,17 @@ import {
 const DEFAULT_MODEL = "gemini-4-neon";
 const DEFAULT_EFFORT = "low";
 const DEFAULT_TIMEOUT_MS = 240_000;
+export const AGY_TIMEOUT_EXIT_CODE = 124;
+
+export class AgyTimeoutError extends Error {
+  constructor(message, { partial = null } = {}) {
+    super(message);
+    this.name = "AgyTimeoutError";
+    this.code = "ETIMEDOUT";
+    this.exitCode = AGY_TIMEOUT_EXIT_CODE;
+    if (partial) this.partial = partial;
+  }
+}
 
 export function resolveAgyBinary(env = process.env) {
   if (env.AGY_RUN_BIN) return env.AGY_RUN_BIN;
@@ -475,7 +486,8 @@ export function verifyAgySignedIn({ binary, cwd, env, timeoutMs = DEFAULT_TIMEOU
       try {
         child.kill("SIGTERM");
       } catch {}
-      finish(new Error(`agy auth preflight timed out after ${preflightTimeoutMs}ms (${binary} login --status)`));
+      const msg = `agy auth preflight timed out after ${preflightTimeoutMs}ms (${binary} login --status)`;
+      finish(preflightTimeoutMs >= timeoutMs ? new AgyTimeoutError(msg) : new Error(msg));
     }, preflightTimeoutMs);
 
     child.on("error", (err) => {
@@ -555,6 +567,11 @@ export async function runAgyPrompt({
   let proc;
   let timer;
   let conversationId = null;
+  let collectedText = "";
+  let toolViolation = null;
+  let timeoutError = null;
+  const activeModel = normalizeModel(model);
+  let activeTools = preflightPolicy.exposedClaudeTools;
   let procClosed = false;
   let procClosePromise = null;
   let flushStdout = null;
@@ -624,6 +641,7 @@ export async function runAgyPrompt({
       attachmentReadRoots: attachmentDir ? [attachmentDir] : [],
       allowFinish: Boolean(schema),
     });
+    activeTools = policy.exposedClaudeTools;
 
     if (policy.enforceHook) {
       writeFileSync(policyPath, `${JSON.stringify(policy, null, 2)}\n`, { mode: 0o600 });
@@ -647,7 +665,7 @@ export async function runAgyPrompt({
 
     const preflightBudgetMs = timeoutMs - (Date.now() - startedAt);
     if (preflightBudgetMs <= 0) {
-      throw new Error(`agy-run timed out after ${timeoutMs}ms`);
+      throw new AgyTimeoutError(`agy-run timed out after ${timeoutMs}ms`);
     }
     await verifyAgySignedIn({
       binary,
@@ -658,12 +676,12 @@ export async function runAgyPrompt({
 
     const remainingTimeoutMs = timeoutMs - (Date.now() - startedAt);
     if (remainingTimeoutMs <= 0) {
-      throw new Error(`agy-run timed out after ${timeoutMs}ms`);
+      throw new AgyTimeoutError(`agy-run timed out after ${timeoutMs}ms`);
     }
 
-    const resolvedModel = normalizeModel(model);
+    const resolvedModel = activeModel;
     const resolvedEffort = mapEffort(effort);
-    const timeoutSecs = Math.max(1, Math.ceil(remainingTimeoutMs / 1000));
+    const timeoutSecs = Math.max(1, Math.ceil(remainingTimeoutMs / 1000) + 1);
 
     const cliArgs = [
       "--input-format",
@@ -750,9 +768,7 @@ export async function runAgyPrompt({
       if (stderrBuf.length > 32_000) stderrBuf = stderrBuf.slice(-32_000);
     });
 
-    let collectedText = "";
     let terminalResult = null;
-    let toolViolation = null;
     let stdoutLineBuf = "";
 
     const handleStreamEvent = (msg) => {
@@ -844,7 +860,8 @@ export async function runAgyPrompt({
         try {
           proc.kill("SIGTERM");
         } catch {}
-        rejectDone(new Error(`agy-run timed out after ${timeoutMs}ms`));
+        timeoutError = new AgyTimeoutError(`agy-run timed out after ${timeoutMs}ms`);
+        rejectDone(timeoutError);
       }, remainingTimeoutMs);
 
       proc.on("error", (err) => {
@@ -871,13 +888,20 @@ export async function runAgyPrompt({
     }
 
     if (!terminalResult) {
-      throw new Error(
-        `agy exited without emitting a terminal result (code=${completed.code} signal=${completed.signal}): ${stderrBuf.trim().slice(-800)}`,
-      );
+      const msg = `agy exited without emitting a terminal result (code=${completed.code} signal=${completed.signal}): ${stderrBuf.trim().slice(-800)}`;
+      if (completed.code === AGY_TIMEOUT_EXIT_CODE) {
+        timeoutError = new AgyTimeoutError(msg);
+        throw timeoutError;
+      }
+      throw new Error(msg);
     }
 
     if (terminalResult.status !== "SUCCESS") {
       const detail = terminalResult.error || stderrBuf.trim().slice(-800) || `status=${terminalResult.status}`;
+      if (String(terminalResult.status).toUpperCase() === "TIMEOUT") {
+        timeoutError = new AgyTimeoutError(`agy timed out (${terminalResult.status}): ${detail}`);
+        throw timeoutError;
+      }
       throw new Error(`agy failed (${terminalResult.status || "unknown"}): ${detail}`);
     }
 
@@ -941,12 +965,23 @@ export async function runAgyPrompt({
     if (flushStdout) {
       flushStdout();
     }
+    if (timeoutError && !toolViolation && (conversationId || collectedText)) {
+      timeoutError.partial = {
+        session_id: conversationId || "",
+        model: activeModel,
+        tools: activeTools,
+        text: collectedText,
+      };
+    }
     if (noSessionPersistence && conversationId) {
       removePersistedSession(home, conversationId);
     }
     try {
       rmSync(tempRoot, { recursive: true, force: true });
     } catch {}
+    if (timeoutError && toolViolation) {
+      throw new Error(toolViolation);
+    }
   }
 }
 
@@ -1134,7 +1169,28 @@ if (import.meta.main) {
       process.stdout.write(`${res.text}\n`);
     }
   } catch (err) {
+    const isTimeout = err instanceof AgyTimeoutError;
+    if (isTimeout && values["output-format"] === "stream-json" && err.partial) {
+      const init = {
+        type: "system",
+        subtype: "init",
+        session_id: err.partial.session_id,
+        model: err.partial.model,
+        tools: err.partial.tools,
+        mcp_servers: [],
+      };
+      const lines = [JSON.stringify(init)];
+      if (err.partial.text) {
+        lines.push(
+          JSON.stringify({
+            type: "assistant",
+            message: { role: "assistant", content: [{ type: "text", text: err.partial.text }] },
+          }),
+        );
+      }
+      process.stdout.write(`${lines.join("\n")}\n`);
+    }
     process.stderr.write(`agy-run error: ${err.message}\n`);
-    process.exit(1);
+    process.exit(isTimeout ? AGY_TIMEOUT_EXIT_CODE : 1);
   }
 }
