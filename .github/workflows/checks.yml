@@ -116,10 +116,14 @@ jobs:
         with:
           path: ${{ steps.gitleaks.outputs.cache }}
           key: ${{ steps.gitleaks.outputs.archive }}-${{ steps.gitleaks.outputs.checksum }}
+      # Pull requests scan HEAD (full main history plus every PR commit via the merge ref)
+      # so an unmerged sibling branch on origin cannot fail unrelated PRs; push and
+      # workflow_dispatch keep scanning --all.
       - name: Scan history and run isolated tests
         shell: bash
         env:
           GITLEAKS: ${{ steps.gitleaks.outputs.bin }}/gitleaks
+          GITLEAKS_LOG_OPTS: ${{ github.event_name == 'pull_request' && 'HEAD' || '--all' }}
         run: |
           set -euo pipefail
           tmp_base="${TMPDIR:-/tmp}"
@@ -127,7 +131,7 @@ jobs:
           trap 'rm -rf "$scratch"' EXIT
           export TMPDIR="$scratch"
           export PYTHONDONTWRITEBYTECODE=1
-          "$GITLEAKS" git --redact=100 --max-decode-depth=2 --log-opts="--all"
+          "$GITLEAKS" git --redact=100 --max-decode-depth=2 --log-opts="$GITLEAKS_LOG_OPTS"
           uv python install 3.13
           bun test gemini agents/hooks agents/tests agents/factory
           uv run --offline --no-project --python 3.13 python -B -m unittest discover -s rex/tests -v
