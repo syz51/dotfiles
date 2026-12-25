@@ -2279,5 +2279,498 @@ class DailyBranchPruneTest(unittest.TestCase):
         self.assertFalse(self.has_branch(self.repo, "feat/racing"))
 
 
+class MemorySwapAlertTest(unittest.TestCase):
+    SAMPLE_TOP = textwrap.dedent("""\
+        Processes: 412 total, 2 running, 410 sleeping, 2100 threads
+        2026/12/25 18:56:04
+        PhysMem: 15G used (2078M wired, 2825M compressor), 182M unused.
+
+        PID    MEM   COMMAND
+        0      6192K kernel_task
+        101    22528M python3.13
+        202    6144M+ com.apple.Virtua
+        303    1740M- rustc
+        404    680M  T3 Code (Beta)
+    """)
+
+    SAMPLE_PS = textwrap.dedent("""\
+          101 /opt/homebrew/bin/python3.13
+          202 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+          303 /Users/tester/.rustup/toolchains/stable/bin/rustc
+    """)
+
+    SAMPLE_LSOF = textwrap.dedent("""\
+        p101
+        fcwd
+        n/Users/tester/Developer/masters bakeoff
+        p202
+        fcwd
+        n/
+        p303
+        ftxt
+        n/ignored/not-a-cwd
+        fcwd
+        n/Users/tester/.t3/worktrees/dotfiles/task-dotfiles-471
+    """)
+
+    def make_memory_runner(
+        self,
+        swap_line="total = 8192.00M  used = 7987.20M  free = 204.80M  (encrypted)",
+        pressure=1,
+        sysctl_code=0,
+        top_out=None,
+        top_code=0,
+        ps_out=None,
+        ps_code=0,
+        lsof_out=None,
+        lsof_code=1,
+        notify_code=0,
+    ):
+        calls = []
+
+        def runner(args, input_text=None):
+            calls.append((list(args), input_text))
+            cmd = args[0]
+            if cmd == "sysctl":
+                out = (
+                    f"vm.swapusage: {swap_line}\n"
+                    f"kern.memorystatus_vm_pressure_level: {pressure}\n"
+                )
+                return subprocess.CompletedProcess(args, sysctl_code, out if sysctl_code == 0 else "", "sysctl failed")
+            if cmd == "top":
+                out = self.SAMPLE_TOP if top_out is None else top_out
+                return subprocess.CompletedProcess(args, top_code, out if top_code == 0 else "", "top failed")
+            if cmd == "ps":
+                out = self.SAMPLE_PS if ps_out is None else ps_out
+                return subprocess.CompletedProcess(args, ps_code, out if ps_code == 0 else "", "ps failed")
+            if cmd == "lsof":
+                out = self.SAMPLE_LSOF if lsof_out is None else lsof_out
+                return subprocess.CompletedProcess(args, lsof_code, out, "lsof: WARNING")
+            if cmd == "launchctl":
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if cmd == "osascript" or cmd.endswith("/osascript"):
+                return subprocess.CompletedProcess(args, notify_code, "", "notification refused")
+            return subprocess.CompletedProcess(args, 0, json.dumps({"threadId": THREAD}), "")
+
+        return runner, calls
+
+    def test_loads_tracked_config_and_merges_state_dir_override(self):
+        cfg = alert.load_memory_config()
+        self.assertGreater(cfg.swap_used_gb, 0)
+        self.assertGreaterEqual(cfg.swap_hysteresis_gb, 0)
+        self.assertLess(cfg.swap_hysteresis_gb, cfg.swap_used_gb)
+        self.assertEqual(cfg.pressure_critical_level, 4)
+        self.assertEqual(cfg.top_processes, 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir()
+            (state_dir / "config.toml").write_text("[memory]\nswap_used_gb = 12.5\n")
+            merged = alert.load_memory_config(state_dir=state_dir)
+            self.assertEqual(merged.swap_used_gb, 12.5)
+            self.assertEqual(merged.pressure_critical_level, cfg.pressure_critical_level)
+            self.assertEqual(merged.top_processes, cfg.top_processes)
+
+            explicit = Path(tmp) / "custom.toml"
+            explicit.write_text(textwrap.dedent("""\
+                [memory]
+                swap_used_gb = 4.0
+                swap_hysteresis_gb = 0.5
+                pressure_critical_level = 4
+                remind_after_hours = 6.0
+                top_processes = 3
+            """))
+            loaded = alert.load_memory_config(config_file=explicit, state_dir=state_dir)
+            self.assertEqual(loaded.swap_used_gb, 4.0)
+            self.assertEqual(loaded.remind_after_hours, 6.0)
+
+    def test_rejects_missing_or_invalid_memory_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.toml"
+            with self.assertRaises(alert.ConfigError):
+                alert.load_memory_config(config_file=missing)
+
+            bad_cases = [
+                "not = [valid toml",
+                "[other]\nx = 1\n",
+                "[memory]\nswap_used_gb = 6.0\n",
+                "[memory]\nswap_used_gb = 6.0\nswap_hysteresis_gb = 1.0\npressure_critical_level = 4\nremind_after_hours = 24\ntop_processes = 3\nextra = 1\n",
+                "[memory]\nswap_used_gb = true\nswap_hysteresis_gb = 1.0\npressure_critical_level = 4\nremind_after_hours = 24\ntop_processes = 3\n",
+                "[memory]\nswap_used_gb = 0.0\nswap_hysteresis_gb = 0.0\npressure_critical_level = 4\nremind_after_hours = 24\ntop_processes = 3\n",
+                "[memory]\nswap_used_gb = 6.0\nswap_hysteresis_gb = 6.0\npressure_critical_level = 4\nremind_after_hours = 24\ntop_processes = 3\n",
+                "[memory]\nswap_used_gb = 6.0\nswap_hysteresis_gb = 1.0\npressure_critical_level = 0\nremind_after_hours = 24\ntop_processes = 3\n",
+                "[memory]\nswap_used_gb = 6.0\nswap_hysteresis_gb = 1.0\npressure_critical_level = 4\nremind_after_hours = 0\ntop_processes = 3\n",
+                "[memory]\nswap_used_gb = 6.0\nswap_hysteresis_gb = 1.0\npressure_critical_level = 4\nremind_after_hours = 24\ntop_processes = 0\n",
+            ]
+            for index, content in enumerate(bad_cases):
+                path = Path(tmp) / f"bad-{index}.toml"
+                path.write_text(content)
+                with self.assertRaises(alert.ConfigError, msg=f"case {index}"):
+                    alert.load_memory_config(config_file=path)
+
+    def test_parse_sysctl_memory_and_errors(self):
+        reading = alert.parse_sysctl_memory(
+            "vm.swapusage: total = 3072.00M  used = 1536.00M  free = 1536.00M  (encrypted)\n"
+            "kern.memorystatus_vm_pressure_level: 2\n"
+        )
+        self.assertAlmostEqual(reading.swap_used_gb, 1.5, places=4)
+        self.assertAlmostEqual(reading.swap_total_gb, 3.0, places=4)
+        self.assertAlmostEqual(reading.swap_free_gb, 1.5, places=4)
+        self.assertEqual(reading.pressure_level, 2)
+
+        zero_reading = alert.parse_sysctl_memory(
+            "vm.swapusage: total = 0.00M  used = 0.00M  free = 0.00M\n"
+            "kern.memorystatus_vm_pressure_level: 1\n"
+        )
+        self.assertEqual(zero_reading.swap_used_gb, 0.0)
+        self.assertEqual(zero_reading.pressure_level, 1)
+
+        for bad in (
+            "kern.memorystatus_vm_pressure_level: 1\n",
+            "vm.swapusage: total = 1024.00M  used = 0.00M\n",
+            "vm.swapusage: total = 1024.00M\nkern.memorystatus_vm_pressure_level: 1\n",
+            "vm.swapusage: used = 100.00M\nkern.memorystatus_vm_pressure_level: bad\n",
+            "vm.swapusage: used = 100.00M\nkern.memorystatus_vm_pressure_level: -1\n",
+        ):
+            with self.assertRaises(ValueError):
+                alert.parse_sysctl_memory(bad)
+
+    def test_top_memory_processes_ranks_by_footprint_and_resolves_names_and_cwds(self):
+        runner, calls = self.make_memory_runner()
+        procs, warnings = alert.top_memory_processes(runner, 3)
+        self.assertEqual(warnings, [])
+        self.assertEqual([p.pid for p in procs], [101, 202, 303])
+        self.assertEqual(
+            [p.name for p in procs],
+            ["python3.13", "com.apple.Virtualization.VirtualMachine", "rustc"],
+        )
+        self.assertEqual(
+            [p.cwd for p in procs],
+            [
+                "/Users/tester/Developer/masters bakeoff",
+                "/",
+                "/Users/tester/.t3/worktrees/dotfiles/task-dotfiles-471",
+            ],
+        )
+        self.assertEqual(procs[0].footprint_bytes, 22528 * 1024 ** 2)
+        self.assertEqual([c[0][0] for c in calls], ["top", "ps", "lsof"])
+
+        # Handles top failure gracefully.
+        bad_runner, _ = self.make_memory_runner(top_code=1)
+        procs, warnings = alert.top_memory_processes(bad_runner, 3)
+        self.assertEqual(procs, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("top exit 1", warnings[0])
+
+    def test_classify_and_plan_memory_with_hysteresis_and_rate_limit(self):
+        mem_cfg = alert.MemoryConfig(
+            swap_used_gb=6.0,
+            swap_hysteresis_gb=1.0,
+            pressure_critical_level=4,
+            remind_after_hours=24.0,
+            top_processes=3,
+        )
+        # Normal stays ok.
+        self.assertEqual(alert.classify_memory(alert.MemoryReading(6.0, 1), "ok", mem_cfg), "ok")
+        self.assertEqual(alert.classify_memory(alert.MemoryReading(2.0, 2), "ok", mem_cfg), "ok")
+        # Exceeding swap_used_gb -> high; critical pressure -> critical.
+        self.assertEqual(alert.classify_memory(alert.MemoryReading(6.1, 1), "ok", mem_cfg), "high")
+        self.assertEqual(alert.classify_memory(alert.MemoryReading(0.5, 4), "ok", mem_cfg), "critical")
+        # Hysteresis prevents flapping near 6.0 GB (clears at <= 5.0 GB).
+        self.assertEqual(alert.classify_memory(alert.MemoryReading(5.5, 1), "high", mem_cfg), "high")
+        self.assertEqual(alert.classify_memory(alert.MemoryReading(5.0, 1), "high", mem_cfg), "ok")
+        # Critical stays critical during WARN (2), eases when NORMAL (1).
+        self.assertEqual(alert.classify_memory(alert.MemoryReading(1.0, 2), "critical", mem_cfg), "critical")
+        self.assertEqual(alert.classify_memory(alert.MemoryReading(1.0, 1), "critical", mem_cfg), "ok")
+        self.assertEqual(alert.classify_memory(alert.MemoryReading(5.5, 1), "critical", mem_cfg), "high")
+
+        # Rate-limit planning.
+        self.assertIsNone(alert.plan_memory(alert.MemoryState(), "ok", NOW, mem_cfg))
+        self.assertEqual(alert.plan_memory(alert.MemoryState(), "high", NOW, mem_cfg), "escalated")
+        active = alert.MemoryState("high", NOW.isoformat())
+        self.assertIsNone(alert.plan_memory(active, "high", NOW + timedelta(hours=23), mem_cfg))
+        self.assertEqual(alert.plan_memory(active, "high", NOW + timedelta(hours=24), mem_cfg), "reminder")
+        self.assertEqual(alert.plan_memory(active, "critical", NOW + timedelta(minutes=10), mem_cfg), "escalated")
+        crit = alert.MemoryState("critical", NOW.isoformat())
+        self.assertIsNone(alert.plan_memory(crit, "high", NOW + timedelta(minutes=10), mem_cfg))
+        self.assertEqual(alert.plan_memory(crit, "ok", NOW + timedelta(minutes=10), mem_cfg), "recovered")
+
+    def test_check_memory_notifies_with_top_three_processes_and_skips_top_when_quiet(self):
+        mem_cfg = alert.MemoryConfig(6.0, 1.0, 4, 24.0, 3)
+        config = alert.Config(t3="t3", osascript="osascript", memory=mem_cfg)
+        # Process 303 missing from lsof (e.g. another user's daemon) should display unknown.
+        partial_lsof = "p101\nfcwd\nn/tmp/masters\np202\nfcwd\nn/\n"
+        runner, calls = self.make_memory_runner(lsof_out=partial_lsof)
+
+        # Normal reading is completely quiet and does not run top/ps/lsof/osascript.
+        state, record = alert.check_memory(alert.MemoryReading(1.5, 1, 3.0), alert.MemoryState(), NOW, config, runner)
+        self.assertEqual(state, alert.MemoryState())
+        self.assertIsNone(record)
+        self.assertEqual(calls, [])
+
+        # High swap triggers macOS notification naming top 3 processes + cwds, with no t3 call.
+        state, record = alert.check_memory(alert.MemoryReading(7.8, 1, 8.0), state, NOW, config, runner)
+        self.assertEqual(state.level, "high")
+        self.assertEqual(record["event"], "memory_escalated")
+        self.assertEqual(record["reasons"], ["swap_used"])
+        self.assertEqual(len(record["top_processes"]), 3)
+        self.assertEqual([c[0][0] for c in calls], ["top", "ps", "lsof", "osascript"])
+        notify_title, notify_body = calls[-1][0][-2], calls[-1][0][-1]
+        self.assertIn("High swap usage: 7.8 GB used", notify_title)
+        self.assertIn("python3.13 (22.0 GB, /tmp/masters)", notify_body)
+        self.assertIn("com.apple.Virtualization.VirtualMachine (6.0 GB, /)", notify_body)
+        self.assertIn("rustc (1.7 GB, unknown)", notify_body)
+
+        # Repeat 10 minutes later is rate-limited: zero commands invoked.
+        calls.clear()
+        state, record = alert.check_memory(
+            alert.MemoryReading(7.9, 1, 8.0), state, NOW + timedelta(minutes=10), config, runner
+        )
+        self.assertIsNone(record)
+        self.assertEqual(calls, [])
+
+        # Critical pressure escalates immediately.
+        state, record = alert.check_memory(
+            alert.MemoryReading(7.9, 4, 8.0), state, NOW + timedelta(minutes=20), config, runner
+        )
+        self.assertEqual(state.level, "critical")
+        self.assertEqual(record["event"], "memory_escalated")
+        self.assertEqual(record["reasons"], ["pressure_critical", "swap_used"])
+        self.assertIn("Critical memory pressure", calls[-1][0][-2])
+
+        # Recovery notifies once and resets state without calling top.
+        calls.clear()
+        state, record = alert.check_memory(
+            alert.MemoryReading(3.0, 1, 4.0), state, NOW + timedelta(minutes=30), config, runner
+        )
+        self.assertEqual(state, alert.MemoryState())
+        self.assertEqual(record["event"], "memory_recovered")
+        self.assertEqual([c[0][0] for c in calls], ["osascript"])
+        self.assertEqual(calls[0][0][-2], "Memory pressure recovered")
+
+    def test_memory_state_file_round_trip_and_corrupt_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nested" / "memory-state.json"
+            self.assertEqual(alert.load_memory_state(path), alert.MemoryState())
+            state = alert.MemoryState("high", NOW.isoformat())
+            alert.save_memory_state(path, state)
+            self.assertEqual(alert.load_memory_state(path), state)
+
+            for content in ("{bad", "[]", '{"level": "panic"}', '{"last_alert_at": "soon"}'):
+                path.write_text(content)
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(alert.load_memory_state(path), alert.MemoryState())
+                self.assertIn("Ignoring", err.getvalue())
+
+    def test_cli_dry_run_and_stateful_rate_limiting_and_config_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            cfg_path = root / "mem.toml"
+            cfg_path.write_text(textwrap.dedent("""\
+                [memory]
+                swap_used_gb = 4.0
+                swap_hysteresis_gb = 0.5
+                pressure_critical_level = 4
+                remind_after_hours = 12.0
+                top_processes = 3
+            """))
+            runner, calls = self.make_memory_runner()
+
+            # 1) Dry run at normal level stays quiet and touches nothing.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["check", "--dry-run", "--swap-used-gb", "2.0", "--memory-pressure", "normal",
+                     "--config", str(cfg_path), "--state-dir", str(state_dir), "--osascript", "osascript"],
+                    run=runner,
+                    now=NOW,
+                )
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["dry_run"])
+            self.assertNotIn("disk", payload)
+            self.assertFalse(payload["memory"]["would_alert"])
+            self.assertEqual(payload["memory"]["level"], "ok")
+            self.assertFalse(state_dir.exists())
+            self.assertEqual(calls, [])
+
+            # 2) Dry run at high swap fires in preview without mutating state or notifying.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["check", "--dry-run", "--swap-used-gb", "5.0", "--memory-pressure", "normal",
+                     "--config", str(cfg_path), "--state-dir", str(state_dir), "--osascript", "osascript"],
+                    run=runner,
+                    now=NOW,
+                )
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["memory"]["would_alert"])
+            self.assertEqual(payload["memory"]["event"], "memory_escalated")
+            self.assertEqual(len(payload["memory"]["top_processes"]), 3)
+            self.assertIn("python3.13", payload["memory"]["body"])
+            self.assertFalse(state_dir.exists())
+            self.assertNotIn("osascript", [c[0][0] for c in calls])
+
+            # 3) Dry run at critical pressure fires even at low swap.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["check", "--dry-run", "--swap-used-gb", "1.0", "--memory-pressure", "critical",
+                     "--config", str(cfg_path), "--state-dir", str(state_dir), "--osascript", "osascript"],
+                    run=runner,
+                    now=NOW,
+                )
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["memory"]["would_alert"])
+            self.assertEqual(payload["memory"]["level"], "critical")
+            self.assertEqual(payload["memory"]["reasons"], ["pressure_critical"])
+
+            # 4) Stateful run fires once, rate-limits repeat, reminds after 12h, then recovers.
+            calls.clear()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["check", "--swap-used-gb", "5.0", "--memory-pressure", "normal",
+                     "--config", str(cfg_path), "--state-dir", str(state_dir), "--osascript", "osascript"],
+                    run=runner,
+                    now=NOW,
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.getvalue())["event"], "memory_escalated")
+            self.assertEqual(sum(1 for c in calls if c[0][0] == "osascript"), 1)
+
+            calls.clear()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["check", "--swap-used-gb", "5.2", "--memory-pressure", "normal",
+                     "--config", str(cfg_path), "--state-dir", str(state_dir), "--osascript", "osascript"],
+                    run=runner,
+                    now=NOW + timedelta(hours=1),
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(calls, [])
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["check", "--swap-used-gb", "5.2", "--memory-pressure", "normal",
+                     "--config", str(cfg_path), "--state-dir", str(state_dir), "--osascript", "osascript"],
+                    run=runner,
+                    now=NOW + timedelta(hours=12),
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.getvalue())["event"], "memory_reminder")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["check", "--swap-used-gb", "2.0", "--memory-pressure", "normal",
+                     "--config", str(cfg_path), "--state-dir", str(state_dir), "--osascript", "osascript"],
+                    run=runner,
+                    now=NOW + timedelta(hours=13),
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.getvalue())["event"], "memory_recovered")
+            saved = json.loads((state_dir / "memory-state.json").read_text())
+            self.assertEqual(saved, {"level": "ok", "last_alert_at": None})
+
+    def test_bad_memory_config_or_sysctl_failure_still_alerts_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            runner, calls = self.make_memory_runner(sysctl_code=1)
+            config = alert.Config(
+                state_dir=state_dir,
+                t3=None,
+                osascript="osascript",
+                memory=alert.MemoryConfig(6.0, 1.0, 4, 24.0, 3),
+            )
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.run_check(config, runner, lambda: 15.0, NOW)
+            self.assertEqual(code, 1)
+            events = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual([e["event"] for e in events], ["escalated", "memory_error"])
+            self.assertEqual(sum(1 for c in calls if c[0][0] == "osascript"), 1)
+
+            # Broken config error also still runs disk check.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.run_check(
+                    alert.Config(state_dir=Path(tmp) / "state2", t3=None, osascript="osascript"),
+                    runner,
+                    lambda: 15.0,
+                    NOW,
+                    memory_config_error="bad config",
+                )
+            self.assertEqual(code, 1)
+            events = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual([e["event"] for e in events], ["escalated", "memory_error"])
+
+    def test_status_reports_memory_and_install_supports_optional_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            runner, _ = self.make_memory_runner(
+                swap_line="total = 4096.00M  used = 1024.00M  free = 3072.00M  (encrypted)",
+                pressure=1,
+            )
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["status", "--volume", "/", "--state-dir", str(state_dir)],
+                    run=runner,
+                )
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["memory"]["swap_used_gb"], 1.0)
+            self.assertEqual(payload["memory"]["pressure_level"], 1)
+            self.assertEqual(payload["memory"]["level_now"], "ok")
+            self.assertEqual(len(payload["memory"]["top_processes"]), 3)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["install", "--dry-run", "--config", "/tmp/disk-alert.toml"],
+                    run=runner,
+                )
+            self.assertEqual(code, 0)
+            decoded = plistlib.loads(out.getvalue().encode())
+            self.assertEqual(decoded["ProgramArguments"][-2:], ["--config", "/tmp/disk-alert.toml"])
+
+    def test_format_cwd_and_invalid_pressure_and_simulated_memory_never_sweeps(self):
+        fake_home = Path("/Users/tester")
+        self.assertEqual(alert.format_cwd(str(fake_home), home=fake_home), "~")
+        self.assertEqual(
+            alert.format_cwd("/Users/tester/.t3/worktrees/dotfiles/task-471", home=fake_home),
+            "~/.t3/worktrees/dotfiles/task-471",
+        )
+        self.assertEqual(alert.format_cwd("/", home=fake_home), "/")
+        self.assertEqual(alert.format_cwd(None, home=fake_home), "unknown")
+
+        for bad in ("0", "-1", "high"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                alert.main(["check", "--dry-run", "--memory-pressure", bad])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claude_tmp = root / "claude-tmp"
+            folder = claude_tmp / "-p" / SESSION
+            folder.mkdir(parents=True)
+            runner, _ = self.make_memory_runner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = alert.main(
+                    ["check", "--swap-used-gb", "8.0", "--state-dir", str(root / "state"),
+                     "--claude-tmp", str(claude_tmp), "--osascript", "osascript"],
+                    run=runner,
+                    now=datetime.now(timezone.utc) + timedelta(days=2),
+                )
+            self.assertEqual(code, 0)
+            self.assertTrue(folder.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

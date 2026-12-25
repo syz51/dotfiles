@@ -42,9 +42,15 @@ what a sweep removed. `sweep --dry-run` lists what would go now, whatever the fr
 space; a simulated reading (`check --free-gb`) never sweeps.
 
 State lives in `~/.local/state/disk-space-alert/state.json` and every alert adds
-one line to `events.jsonl` there. `test` sends a test alert through both channels
-without touching the state, `status` reports the current reading, and `install`
-writes and loads the LaunchAgent.
+one line to `events.jsonl` there. `check` also monitors macOS memory pressure
+(`kern.memorystatus_vm_pressure_level`) and swap usage (`vm.swapusage`) using
+thresholds from `disk-alert/config.toml` (with optional host-local overrides in
+`~/.local/state/disk-space-alert/config.toml` or `--config`), keeping its
+rate-limit state in `memory-state.json` and naming the largest processes by
+physical memory footprint with their working directories. `check --dry-run`
+evaluates without mutating state or sending notifications, `test` sends a test
+disk alert through both channels without touching the state, `status` reports the
+current readings, and `install` writes and loads the LaunchAgent.
 
 `daily` runs proactive maintenance regardless of free space (scheduled once a day
 through `install-daily` / `com.syz51.disk-space-daily`): it finishes trash, sweeps
@@ -68,6 +74,7 @@ import contextlib
 import fcntl
 import inspect
 import json
+import math
 import os
 import plistlib
 import re
@@ -122,6 +129,30 @@ UV_PRUNE_TIMEOUT_SECONDS = 300
 TIMEOUT_EXIT = 124
 
 LEVELS = ("ok", "low", "critical")
+DEFAULT_CONFIG_FILE = Path(__file__).resolve().parent / "config.toml"
+MEMORY_LEVELS = ("ok", "high", "critical")
+MEMORY_PRESSURE_NORMAL = 1
+MEMORY_PRESSURE_WARN = 2
+MEMORY_PRESSURE_CRITICAL = 4
+MEMORY_PRESSURE_NAMES = {
+    MEMORY_PRESSURE_NORMAL: "normal",
+    MEMORY_PRESSURE_WARN: "warn",
+    MEMORY_PRESSURE_CRITICAL: "critical",
+}
+MEMORY_PROCESS_SNAPSHOT_SECONDS = 15
+MEMORY_CONFIG_KEYS = frozenset((
+    "swap_used_gb",
+    "swap_hysteresis_gb",
+    "pressure_critical_level",
+    "remind_after_hours",
+    "top_processes",
+))
+SIZE_UNITS = {"B": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+SIZE_TOKEN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([BKMGT])?[+-]?\s*$", re.IGNORECASE)
+SWAP_FIELD = re.compile(r"\b(total|used|free)\s*=\s*(\d+(?:\.\d+)?\s*[BKMGT]?)", re.IGNORECASE)
+TOP_HEADER = re.compile(r"^\s*PID\s+MEM\s+COMMAND\b")
+TOP_ROW = re.compile(r"^\s*(\d+)\s+(\d+(?:\.\d+)?[BKMGT]?)[+-]?\s+(.*?)\s*$")
+PS_ROW = re.compile(r"^\s*(\d+)\s+(.*\S)\s*$")
 DEFAULT_CLAUDE_TMP = Path("/private/tmp") / f"claude-{os.getuid()}"
 DEFAULT_CLAUDE_PROJECTS = HOME / ".claude" / "projects"
 DEFAULT_CLAUDE_SESSIONS = HOME / ".claude" / "sessions"
@@ -228,6 +259,46 @@ class Config:
     branch_repos: tuple = ()
     branch_min_age_hours: float = DEFAULT_BRANCH_MIN_AGE_HOURS
     search_path: str = DAILY_SEARCH_PATH
+    memory: Optional[MemoryConfig] = None
+
+
+class ConfigError(ValueError):
+    """Raised when a threshold configuration file is missing or invalid."""
+
+
+@dataclass(frozen=True)
+class MemoryConfig:
+    swap_used_gb: float
+    swap_hysteresis_gb: float
+    pressure_critical_level: int
+    remind_after_hours: float
+    top_processes: int
+
+    @property
+    def remind_after(self) -> timedelta:
+        return timedelta(hours=self.remind_after_hours)
+
+
+@dataclass(frozen=True)
+class MemoryState:
+    level: str = "ok"
+    last_alert_at: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class MemoryReading:
+    swap_used_gb: float
+    pressure_level: int
+    swap_total_gb: Optional[float] = None
+    swap_free_gb: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class ProcessMemory:
+    pid: int
+    name: str
+    footprint_bytes: int
+    cwd: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -311,6 +382,463 @@ def append_event(state_dir: Path, event: dict) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
     with open(state_dir / "events.jsonl", "a") as log:
         log.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def _read_toml_file(path: Path) -> dict:
+    try:
+        with open(path, "rb") as handle:
+            data = tomllib.load(handle)
+    except FileNotFoundError as error:
+        raise ConfigError(f"config file not found: {path}") from error
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise ConfigError(f"unreadable config {path}: {error}") from error
+    if not isinstance(data, dict):
+        raise ConfigError(f"config {path} must be a TOML table")
+    return data
+
+
+def _require_config_number(table: dict, key: str, source: str, *, integer: bool = False) -> float:
+    if key not in table:
+        raise ConfigError(f"{source}: missing required key [memory].{key}")
+    value = table[key]
+    if isinstance(value, bool):
+        raise ConfigError(f"{source}: [memory].{key} must not be boolean")
+    if integer:
+        if not isinstance(value, int):
+            raise ConfigError(f"{source}: [memory].{key} must be an integer")
+        return value
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ConfigError(f"{source}: [memory].{key} must be a finite number")
+    return float(value)
+
+
+def load_memory_config(
+    config_file: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+) -> MemoryConfig:
+    """Load [memory] thresholds from config_file (or DEFAULT_CONFIG_FILE plus optional
+    <state_dir>/config.toml overrides). Thresholds live in config, not code."""
+    if config_file is not None:
+        base_path = config_file
+        override_path = None
+    else:
+        base_path = DEFAULT_CONFIG_FILE
+        override_path = (state_dir / "config.toml") if state_dir is not None else None
+
+    base_data = _read_toml_file(base_path)
+    base_memory = base_data.get("memory")
+    if not isinstance(base_memory, dict):
+        raise ConfigError(f"{base_path}: missing [memory] table")
+    merged = dict(base_memory)
+    source = str(base_path)
+
+    if override_path is not None and override_path.exists():
+        try:
+            same_file = override_path.resolve() == base_path.resolve()
+        except OSError:
+            same_file = False
+        if not same_file:
+            override_data = _read_toml_file(override_path)
+            if "memory" in override_data:
+                override_memory = override_data["memory"]
+                if not isinstance(override_memory, dict):
+                    raise ConfigError(f"{override_path}: [memory] must be a table")
+                merged.update(override_memory)
+                source = f"{base_path} + {override_path}"
+
+    unknown = sorted(set(merged) - MEMORY_CONFIG_KEYS)
+    if unknown:
+        raise ConfigError(f"{source}: unknown [memory] keys: {', '.join(unknown)}")
+
+    swap_used_gb = _require_config_number(merged, "swap_used_gb", source)
+    swap_hysteresis_gb = _require_config_number(merged, "swap_hysteresis_gb", source)
+    pressure_critical_level = int(_require_config_number(merged, "pressure_critical_level", source, integer=True))
+    remind_after_hours = _require_config_number(merged, "remind_after_hours", source)
+    top_processes = int(_require_config_number(merged, "top_processes", source, integer=True))
+
+    if swap_used_gb <= 0:
+        raise ConfigError(f"{source}: [memory].swap_used_gb must be > 0")
+    if swap_hysteresis_gb < 0 or swap_hysteresis_gb >= swap_used_gb:
+        raise ConfigError(f"{source}: [memory].swap_hysteresis_gb must be >= 0 and < swap_used_gb")
+    if pressure_critical_level < 1:
+        raise ConfigError(f"{source}: [memory].pressure_critical_level must be >= 1")
+    if remind_after_hours <= 0:
+        raise ConfigError(f"{source}: [memory].remind_after_hours must be > 0")
+    if top_processes < 1:
+        raise ConfigError(f"{source}: [memory].top_processes must be >= 1")
+
+    return MemoryConfig(
+        swap_used_gb=swap_used_gb,
+        swap_hysteresis_gb=swap_hysteresis_gb,
+        pressure_critical_level=pressure_critical_level,
+        remind_after_hours=remind_after_hours,
+        top_processes=top_processes,
+    )
+
+
+def parse_size_bytes(token: str) -> Optional[int]:
+    """Parse a macOS memory/swap size token (e.g. '215.81M', '1549M+', '6192K') into bytes."""
+    match = SIZE_TOKEN.match(token)
+    if not match:
+        return None
+    value = float(match.group(1))
+    unit = (match.group(2) or "B").upper()
+    return int(round(value * SIZE_UNITS[unit]))
+
+
+def parse_sysctl_memory(stdout: str) -> MemoryReading:
+    """Parse `sysctl vm.swapusage kern.memorystatus_vm_pressure_level` output."""
+    swap_line = None
+    pressure_line = None
+    for line in stdout.splitlines():
+        if line.startswith("vm.swapusage:"):
+            swap_line = line.split(":", 1)[1]
+        elif line.startswith("kern.memorystatus_vm_pressure_level:"):
+            pressure_line = line.split(":", 1)[1].strip()
+    if swap_line is None:
+        raise ValueError("missing vm.swapusage in sysctl output")
+    if pressure_line is None:
+        raise ValueError("missing kern.memorystatus_vm_pressure_level in sysctl output")
+    fields = {}
+    for match in SWAP_FIELD.finditer(swap_line):
+        parsed = parse_size_bytes(match.group(2))
+        if parsed is not None:
+            fields[match.group(1).lower()] = parsed / (1024 ** 3)
+    if "used" not in fields:
+        raise ValueError(f"missing used swap in vm.swapusage: {swap_line.strip()!r}")
+    try:
+        pressure_level = int(pressure_line)
+    except ValueError as error:
+        raise ValueError(f"invalid memory pressure level: {pressure_line!r}") from error
+    if pressure_level < 0:
+        raise ValueError(f"negative memory pressure level: {pressure_level}")
+    return MemoryReading(
+        swap_used_gb=fields["used"],
+        pressure_level=pressure_level,
+        swap_total_gb=fields.get("total"),
+        swap_free_gb=fields.get("free"),
+    )
+
+
+def read_memory_reading(run: Runner) -> MemoryReading:
+    """Read macOS swap usage and VM pressure level via sysctl."""
+    result = run_with_timeout(
+        run,
+        ["sysctl", "vm.swapusage", "kern.memorystatus_vm_pressure_level"],
+        None,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f"sysctl exit {result.returncode}: {detail}")
+    return parse_sysctl_memory(result.stdout)
+
+
+def parse_top_footprint(stdout: str, limit: int) -> list:
+    """Parse `top -l 1 -o mem -stats pid,mem,command` output into top ProcessMemory entries."""
+    in_table = False
+    by_pid = {}
+    for line in stdout.splitlines():
+        if not in_table:
+            if TOP_HEADER.match(line):
+                in_table = True
+            continue
+        if not line.strip():
+            continue
+        match = TOP_ROW.match(line)
+        if not match:
+            continue
+        pid = int(match.group(1))
+        if pid <= 0:
+            continue
+        footprint = parse_size_bytes(match.group(2))
+        if footprint is None:
+            continue
+        name = match.group(3).strip() or str(pid)
+        existing = by_pid.get(pid)
+        if existing is None or footprint > existing.footprint_bytes:
+            by_pid[pid] = ProcessMemory(pid=pid, name=name, footprint_bytes=footprint)
+    ranked = sorted(by_pid.values(), key=lambda proc: (-proc.footprint_bytes, proc.pid))
+    return ranked[:limit]
+
+
+def parse_ps_comm(stdout: str) -> dict:
+    """Parse `ps -ww -p <pids> -o pid=,comm=` into {pid: basename}."""
+    names = {}
+    for line in stdout.splitlines():
+        match = PS_ROW.match(line)
+        if not match:
+            continue
+        pid = int(match.group(1))
+        comm = match.group(2).strip()
+        names[pid] = os.path.basename(comm) or comm
+    return names
+
+
+def parse_lsof_cwds(stdout: str) -> dict:
+    """Parse `lsof -nP -a -p <pids> -d cwd -Fpn` into {pid: cwd}."""
+    cwds = {}
+    current_pid = None
+    is_cwd = True
+    for line in stdout.splitlines():
+        if line.startswith("p"):
+            try:
+                current_pid = int(line[1:])
+            except ValueError:
+                current_pid = None
+            is_cwd = True
+        elif line.startswith("f"):
+            is_cwd = line[1:] == "cwd"
+        elif line.startswith("n") and current_pid is not None and is_cwd:
+            path = line[1:]
+            if path.startswith("/"):
+                cwds[current_pid] = path
+    return cwds
+
+
+def top_memory_processes(run: Runner, count: int) -> tuple:
+    """Return (top ProcessMemory list by physical footprint with cwds, warnings)."""
+    warnings = []
+    # Ask top for a few extra rows in case PID 0 (kernel_task) is skipped.
+    sample_limit = count + 5
+    top = run_with_timeout(
+        run,
+        ["top", "-l", "1", "-o", "mem", "-n", str(sample_limit), "-stats", "pid,mem,command"],
+        None,
+        timeout=MEMORY_PROCESS_SNAPSHOT_SECONDS,
+    )
+    if top.returncode != 0:
+        detail = (top.stderr or top.stdout).strip()
+        warnings.append(f"top exit {top.returncode}: {detail}")
+        return [], warnings
+    top_procs = parse_top_footprint(top.stdout, count)
+    if not top_procs:
+        warnings.append("top returned no user processes")
+        return [], warnings
+
+    pid_arg = ",".join(str(proc.pid) for proc in top_procs)
+    ps = run_with_timeout(run, ["ps", "-ww", "-p", pid_arg, "-o", "pid=,comm="], None, timeout=10)
+    ps_names = parse_ps_comm(ps.stdout) if ps.stdout else {}
+    if ps.returncode != 0 and not ps_names:
+        detail = (ps.stderr or ps.stdout).strip()
+        warnings.append(f"ps exit {ps.returncode}: {detail}")
+
+    # lsof exits 1 whenever any PID is owned by another user or exited; stdout still counts.
+    lsof = run_with_timeout(
+        run, ["lsof", "-nP", "-a", "-p", pid_arg, "-d", "cwd", "-Fpn"], None, timeout=10
+    )
+    cwds = parse_lsof_cwds(lsof.stdout) if lsof.stdout else {}
+    if lsof.returncode != 0 and not lsof.stdout:
+        detail = (lsof.stderr or lsof.stdout).strip()
+        warnings.append(f"lsof exit {lsof.returncode}: {detail}")
+
+    enriched = [
+        ProcessMemory(
+            pid=proc.pid,
+            name=ps_names.get(proc.pid, proc.name),
+            footprint_bytes=proc.footprint_bytes,
+            cwd=cwds.get(proc.pid),
+        )
+        for proc in top_procs
+    ]
+    return enriched, warnings
+
+
+def pressure_name(level: int) -> str:
+    return MEMORY_PRESSURE_NAMES.get(level, f"level-{level}")
+
+
+def classify_memory(reading: MemoryReading, previous: str, mem_config: MemoryConfig) -> str:
+    """Return memory/swap alert level ('ok', 'high', 'critical') with hysteresis."""
+    if reading.pressure_level >= mem_config.pressure_critical_level:
+        level = "critical"
+    elif reading.swap_used_gb > mem_config.swap_used_gb:
+        level = "high"
+    else:
+        level = "ok"
+
+    # Keep critical while pressure stays elevated above normal (e.g. WARN=2), so brief
+    # critical->warn->critical oscillations do not flap.
+    if previous == "critical" and level != "critical" and reading.pressure_level > MEMORY_PRESSURE_NORMAL:
+        level = "critical"
+
+    if previous in ("high", "critical") and level == "ok":
+        ease_threshold = mem_config.swap_used_gb - mem_config.swap_hysteresis_gb
+        if reading.swap_used_gb > ease_threshold:
+            level = "high"
+    return level
+
+
+def memory_reasons(reading: MemoryReading, mem_config: MemoryConfig) -> list:
+    reasons = []
+    if reading.pressure_level >= mem_config.pressure_critical_level:
+        reasons.append("pressure_critical")
+    if reading.swap_used_gb > mem_config.swap_used_gb:
+        reasons.append("swap_used")
+    return reasons
+
+
+def plan_memory(
+    state: MemoryState, level: str, now: datetime, mem_config: MemoryConfig
+) -> Optional[str]:
+    """Return the memory event to act on: escalated, reminder, recovered or None."""
+    if level == "ok":
+        return "recovered" if state.level != "ok" else None
+    if MEMORY_LEVELS.index(level) > MEMORY_LEVELS.index(state.level):
+        return "escalated"
+    if state.last_alert_at is None or now - parse_time(state.last_alert_at) >= mem_config.remind_after:
+        return "reminder"
+    return None
+
+
+def load_memory_state(path: Path) -> MemoryState:
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return MemoryState()
+    except (OSError, ValueError) as error:
+        print(f"Ignoring unreadable memory state {path}: {error}", file=sys.stderr)
+        return MemoryState()
+    try:
+        state = MemoryState(
+            level=data.get("level", "ok"),
+            last_alert_at=data.get("last_alert_at"),
+        )
+        if state.level not in MEMORY_LEVELS:
+            raise ValueError(f"unknown level {state.level!r}")
+        if state.last_alert_at is not None:
+            parse_time(state.last_alert_at)
+    except (AttributeError, TypeError, ValueError) as error:
+        print(f"Ignoring invalid memory state {path}: {error}", file=sys.stderr)
+        return MemoryState()
+    return state
+
+
+def save_memory_state(path: Path, state: MemoryState) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(asdict(state), indent=2) + "\n")
+    temporary.replace(path)
+
+
+def format_memory_size(size_bytes: int) -> str:
+    if size_bytes >= 1024 ** 3:
+        return f"{size_bytes / (1024 ** 3):.1f} GB"
+    if size_bytes >= 1024 ** 2:
+        return f"{size_bytes / (1024 ** 2):.0f} MB"
+    if size_bytes >= 1024:
+        return f"{size_bytes / 1024:.0f} KB"
+    return f"{size_bytes} B"
+
+
+def format_cwd(cwd: Optional[str], home: Optional[Path] = None) -> str:
+    if not cwd:
+        return "unknown"
+    home_str = str(HOME if home is None else home)
+    if cwd == home_str:
+        return "~"
+    if cwd.startswith(home_str + "/"):
+        return "~" + cwd[len(home_str):]
+    return cwd
+
+
+def process_memory_dict(proc: ProcessMemory) -> dict:
+    return {
+        "pid": proc.pid,
+        "name": proc.name,
+        "footprint_bytes": proc.footprint_bytes,
+        "footprint": format_memory_size(proc.footprint_bytes),
+        "cwd": proc.cwd,
+    }
+
+
+def memory_alert_message(
+    level: str, reading: MemoryReading, mem_config: MemoryConfig, processes: list
+) -> tuple:
+    """Return (title, body) for a memory/swap alert notification."""
+    if level == "critical":
+        title = f"Critical memory pressure: {reading.swap_used_gb:.1f} GB swap"
+    else:
+        title = f"High swap usage: {reading.swap_used_gb:.1f} GB used"
+
+    if reading.swap_total_gb is not None:
+        swap_part = f"Swap {reading.swap_used_gb:.1f}/{reading.swap_total_gb:.1f} GB"
+    else:
+        swap_part = f"Swap {reading.swap_used_gb:.1f} GB used"
+    if reading.swap_used_gb > mem_config.swap_used_gb:
+        swap_part += f" (threshold {mem_config.swap_used_gb:g} GB)"
+
+    pressure_part = f"pressure {pressure_name(reading.pressure_level)} ({reading.pressure_level})"
+    if processes:
+        top_text = "; ".join(
+            f"{proc.name} ({format_memory_size(proc.footprint_bytes)}, {format_cwd(proc.cwd)})"
+            for proc in processes
+        )
+        body = f"{swap_part}, {pressure_part}. Top: {top_text}."
+    else:
+        body = f"{swap_part}, {pressure_part}. Top processes unavailable."
+    return title, body
+
+
+def check_memory(
+    reading: MemoryReading,
+    state: MemoryState,
+    now: datetime,
+    config: Config,
+    run: Runner,
+    dry_run: bool = False,
+) -> tuple:
+    """Evaluate one memory/swap reading. Notifies via macOS notification only (no T3 thread
+    spawn during a swap/memory emergency). Returns (new state, event record or None)."""
+    assert config.memory is not None
+    mem_config = config.memory
+    level = classify_memory(reading, state.level, mem_config)
+    event = plan_memory(state, level, now, mem_config)
+    if event is None:
+        return replace(state, level=level), None
+
+    if event == "recovered":
+        title = "Memory pressure recovered"
+        body = (
+            f"Swap {reading.swap_used_gb:.1f} GB used, "
+            f"pressure {pressure_name(reading.pressure_level)} ({reading.pressure_level}); "
+            "the memory alert has cleared."
+        )
+        record = {
+            "at": now.isoformat(timespec="seconds"),
+            "event": "memory_recovered",
+            "level": level,
+            "swap_used_gb": round(reading.swap_used_gb, 2),
+            "swap_total_gb": round(reading.swap_total_gb, 2) if reading.swap_total_gb is not None else None,
+            "pressure_level": reading.pressure_level,
+            "pressure_name": pressure_name(reading.pressure_level),
+            "title": title,
+            "body": body,
+        }
+        if not dry_run:
+            record["notify_error"] = notify(run, config, title, body)
+        return MemoryState(), record
+
+    top_procs, proc_warnings = top_memory_processes(run, mem_config.top_processes)
+    title, body = memory_alert_message(level, reading, mem_config, top_procs)
+    record = {
+        "at": now.isoformat(timespec="seconds"),
+        "event": f"memory_{event}",
+        "level": level,
+        "swap_used_gb": round(reading.swap_used_gb, 2),
+        "swap_total_gb": round(reading.swap_total_gb, 2) if reading.swap_total_gb is not None else None,
+        "pressure_level": reading.pressure_level,
+        "pressure_name": pressure_name(reading.pressure_level),
+        "reasons": memory_reasons(reading, mem_config),
+        "top_processes": [process_memory_dict(proc) for proc in top_procs],
+        "process_warnings": proc_warnings,
+        "title": title,
+        "body": body,
+    }
+    if not dry_run:
+        record["notify_error"] = notify(run, config, title, body)
+    new_state = MemoryState(level=level, last_alert_at=now.isoformat(timespec="seconds"))
+    return new_state, record
 
 
 @dataclass(frozen=True)
@@ -2025,19 +2553,109 @@ def log(config: Config, record: dict) -> None:
 
 
 def run_check(
-    config: Config, run: Runner, measure: Callable[[], float], now: datetime,
+    config: Config, run: Runner, measure: Optional[Callable[[], float]], now: datetime,
     clock: Callable[[], float] = time.monotonic,
+    memory_measure: Optional[Callable[[], MemoryReading]] = None,
+    memory_config_error: Optional[str] = None,
+    dry_run: bool = False,
 ) -> int:
-    """Alert on the reading first, so a slow sweep never delays it, then sweep within the
-    time limit and say what went."""
-    free = measure()
-    state_path = config.state_dir / "state.json"
-    state, record = check(free, load_state(state_path), now, config, run)
-    save_state(state_path, state)
+    """Alert on disk and memory readings first, so a slow sweep never delays them, then
+    sweep within the time limit and say what went."""
     failed = False
-    if record is not None:
-        log(config, record)
-        failed = bool(record.get("t3_error") or record.get("notify_error"))
+    disk_level = "ok"
+
+    if dry_run:
+        summary: dict = {"dry_run": True}
+        if measure is not None:
+            free = measure()
+            prev_disk = load_state(config.state_dir / "state.json")
+            disk_level = classify(free, prev_disk.level, config.low_gb, config.critical_gb)
+            disk_event = plan(prev_disk, disk_level, now)
+            summary["disk"] = {
+                "would_alert": disk_event is not None,
+                "event": disk_event,
+                "level": disk_level,
+                "free_gb": round(free, 2),
+                "thresholds_gb": {"low": config.low_gb, "critical": config.critical_gb},
+            }
+            if disk_event in ("escalated", "reminder"):
+                summary["disk"]["title"] = thread_title(disk_level, free)
+                summary["disk"]["body"] = f"{free:.1f} GB free on {config.volume}, {describe(disk_level, config)}."
+            elif disk_event == "recovered":
+                summary["disk"]["title"] = "Disk space recovered"
+                summary["disk"]["body"] = f"{free:.1f} GB free on {config.volume}; the low-space alert has cleared."
+
+        if memory_config_error is not None:
+            failed = True
+            summary["memory"] = {"error": memory_config_error}
+        elif config.memory is not None:
+            try:
+                reading = (memory_measure or (lambda: read_memory_reading(run)))()
+            except Exception as error:
+                failed = True
+                summary["memory"] = {"error": str(error)}
+            else:
+                prev_mem = load_memory_state(config.state_dir / "memory-state.json")
+                new_mem, mem_record = check_memory(reading, prev_mem, now, config, run, dry_run=True)
+                mem_summary = {
+                    "would_alert": mem_record is not None,
+                    "event": mem_record["event"] if mem_record is not None else None,
+                    "level": new_mem.level,
+                    "swap_used_gb": round(reading.swap_used_gb, 2),
+                    "swap_total_gb": round(reading.swap_total_gb, 2) if reading.swap_total_gb is not None else None,
+                    "pressure_level": reading.pressure_level,
+                    "pressure_name": pressure_name(reading.pressure_level),
+                    "reasons": memory_reasons(reading, config.memory),
+                    "thresholds": asdict(config.memory),
+                    "top_processes": mem_record.get("top_processes", []) if mem_record is not None else [],
+                }
+                if mem_record is not None:
+                    mem_summary["title"] = mem_record["title"]
+                    mem_summary["body"] = mem_record["body"]
+                    if "process_warnings" in mem_record:
+                        mem_summary["process_warnings"] = mem_record["process_warnings"]
+                summary["memory"] = mem_summary
+
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 1 if failed else 0
+
+    if measure is not None:
+        free = measure()
+        state_path = config.state_dir / "state.json"
+        state, record = check(free, load_state(state_path), now, config, run)
+        save_state(state_path, state)
+        disk_level = state.level
+        if record is not None:
+            log(config, record)
+            failed = bool(record.get("t3_error") or record.get("notify_error"))
+
+    if memory_config_error is not None:
+        failed = True
+        log(config, {
+            "at": now.isoformat(timespec="seconds"),
+            "event": "memory_error",
+            "error": memory_config_error,
+        })
+    elif config.memory is not None:
+        try:
+            reading = (memory_measure or (lambda: read_memory_reading(run)))()
+        except Exception as error:
+            failed = True
+            log(config, {
+                "at": now.isoformat(timespec="seconds"),
+                "event": "memory_error",
+                "error": str(error),
+            })
+        else:
+            mem_state_path = config.state_dir / "memory-state.json"
+            mem_state, mem_record = check_memory(
+                reading, load_memory_state(mem_state_path), now, config, run
+            )
+            save_memory_state(mem_state_path, mem_state)
+            if mem_record is not None:
+                log(config, mem_record)
+                failed = failed or bool(mem_record.get("notify_error"))
+
     if config.claude_tmp or config.worktrees:
         # A sweep that fails must not stop the rest of the run. While space is ok it only
         # finishes what an earlier sweep left in the trash.
@@ -2049,7 +2667,7 @@ def run_check(
                     skipped["holder_pid"] = owner["pid"]
                 log(config, skipped)
                 return 1 if failed else 0
-            swept, failures, stopped = sweep(config, run, now, state.level, clock=clock, trash_only=state.level == "ok")
+            swept, failures, stopped = sweep(config, run, now, disk_level, clock=clock, trash_only=disk_level == "ok")
         for failure in failures:
             failed = True
             log(config, failure)
@@ -2263,27 +2881,31 @@ def daily_plist_path() -> Path:
 def launch_agent(
     uv: str, script: Path, state_dir: Path, low_gb: float, critical_gb: float,
     sweep_minutes: float = DEFAULT_SWEEP_MINUTES,
+    config_file: Optional[Path] = None,
 ) -> dict:
+    program_args = [
+        uv,
+        "run",
+        "--no-cache",
+        "--no-project",
+        "--python",
+        "3.11",
+        "python",
+        "-B",
+        str(script),
+        "check",
+        "--low-gb",
+        f"{low_gb:g}",
+        "--critical-gb",
+        f"{critical_gb:g}",
+        "--sweep-minutes",
+        f"{sweep_minutes:g}",
+    ]
+    if config_file is not None:
+        program_args.extend(["--config", str(config_file)])
     return {
         "Label": LABEL,
-        "ProgramArguments": [
-            uv,
-            "run",
-            "--no-cache",
-            "--no-project",
-            "--python",
-            "3.11",
-            "python",
-            "-B",
-            str(script),
-            "check",
-            "--low-gb",
-            f"{low_gb:g}",
-            "--critical-gb",
-            f"{critical_gb:g}",
-            "--sweep-minutes",
-            f"{sweep_minutes:g}",
-        ],
+        "ProgramArguments": program_args,
         "StartInterval": INTERVAL_SECONDS,
         "RunAtLoad": True,
         # Not Background: macOS throttles a background job's disk I/O and CPU while other
@@ -2349,13 +2971,17 @@ def install_plist(run: Runner, label: str, target: Path, agent: dict, dry_run: b
     return 0
 
 
-def run_install(run: Runner, dry_run: bool, low_gb: float, critical_gb: float, sweep_minutes: float) -> int:
+def run_install(
+    run: Runner, dry_run: bool, low_gb: float, critical_gb: float, sweep_minutes: float,
+    config_file: Optional[Path] = None,
+) -> int:
     uv = shutil.which("uv", path=DAILY_SEARCH_PATH) or shutil.which("uv")
     if uv is None:
         print("uv is not on PATH; install it first.", file=sys.stderr)
         return 1
     agent = launch_agent(
-        str(Path(uv).resolve()), Path(__file__).resolve(), DEFAULT_STATE_DIR, low_gb, critical_gb, sweep_minutes
+        str(Path(uv).resolve()), Path(__file__).resolve(), DEFAULT_STATE_DIR,
+        low_gb, critical_gb, sweep_minutes, config_file=config_file,
     )
     return install_plist(run, LABEL, plist_path(), agent, dry_run)
 
@@ -2390,39 +3016,74 @@ def run_uninstall_daily(run: Runner) -> int:
     return 0
 
 
-def run_status(config: Config, run: Runner) -> int:
+def run_status(
+    config: Config, run: Runner, memory_config_error: Optional[str] = None
+) -> int:
     free = free_gb(config.volume)
     state = load_state(config.state_dir / "state.json")
     loaded = run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], None).returncode == 0
     daily_loaded = run(["launchctl", "print", f"gui/{os.getuid()}/{DAILY_LABEL}"], None).returncode == 0
-    print(
-        json.dumps(
-            {
-                "volume": config.volume,
-                "free_gb": round(free, 2),
-                "level_now": classify(free, state.level, config.low_gb, config.critical_gb),
-                "thresholds_gb": {"low": config.low_gb, "critical": config.critical_gb},
-                "state": asdict(state),
-                "launch_agent_loaded": loaded,
-                "daily_agent_loaded": daily_loaded,
-            },
-            indent=2,
-        )
-    )
+    report: dict = {
+        "volume": config.volume,
+        "free_gb": round(free, 2),
+        "level_now": classify(free, state.level, config.low_gb, config.critical_gb),
+        "thresholds_gb": {"low": config.low_gb, "critical": config.critical_gb},
+        "state": asdict(state),
+        "launch_agent_loaded": loaded,
+        "daily_agent_loaded": daily_loaded,
+    }
+    if memory_config_error is not None:
+        report["memory_error"] = memory_config_error
+    elif config.memory is not None:
+        mem_state = load_memory_state(config.state_dir / "memory-state.json")
+        try:
+            reading = read_memory_reading(run)
+        except Exception as error:
+            report["memory_error"] = str(error)
+        else:
+            top_procs, proc_warnings = top_memory_processes(run, config.memory.top_processes)
+            report["memory"] = {
+                "swap_used_gb": round(reading.swap_used_gb, 2),
+                "swap_total_gb": round(reading.swap_total_gb, 2) if reading.swap_total_gb is not None else None,
+                "pressure_level": reading.pressure_level,
+                "pressure_name": pressure_name(reading.pressure_level),
+                "level_now": classify_memory(reading, mem_state.level, config.memory),
+                "thresholds": asdict(config.memory),
+                "state": asdict(mem_state),
+                "top_processes": [process_memory_dict(proc) for proc in top_procs],
+                "process_warnings": proc_warnings,
+            }
+    print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
 
 
 def positive(value: str) -> float:
     number = float(value)
-    if not number > 0:
+    if not (math.isfinite(number) and number > 0):
         raise argparse.ArgumentTypeError(f"must be above 0: {value}")
     return number
 
 
 def non_negative(value: str) -> float:
     number = float(value)
-    if not number >= 0:
+    if not (math.isfinite(number) and number >= 0):
         raise argparse.ArgumentTypeError(f"must be 0 or above: {value}")
+    return number
+
+
+def parse_memory_pressure_arg(value: str) -> int:
+    lowered = value.strip().lower()
+    named = {"normal": MEMORY_PRESSURE_NORMAL, "warn": MEMORY_PRESSURE_WARN, "warning": MEMORY_PRESSURE_WARN, "critical": MEMORY_PRESSURE_CRITICAL}
+    if lowered in named:
+        return named[lowered]
+    try:
+        number = int(lowered)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            f"must be normal, warn, critical, or a positive integer: {value}"
+        ) from error
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1: {value}")
     return number
 
 
@@ -2456,6 +3117,11 @@ def parse_args(argv: list) -> argparse.Namespace:
         command.add_argument("--no-t3", action="store_true", help="skip T3 Code")
         command.add_argument("--osascript", default=DEFAULT_OSASCRIPT)
         command.add_argument("--no-notify", action="store_true", help="skip macOS notifications")
+        command.add_argument(
+            "--config", dest="config_file", type=Path, default=None,
+            help="TOML threshold config file (defaults to disk-alert/config.toml plus optional <state-dir>/config.toml)",
+        )
+        command.add_argument("--no-memory", action="store_true", help="skip memory and swap monitoring")
         add_sweep(command)
 
     def add_sweep(command: argparse.ArgumentParser, default_minutes: float = DEFAULT_SWEEP_MINUTES) -> None:
@@ -2483,12 +3149,29 @@ def parse_args(argv: list) -> argparse.Namespace:
         "--free-gb", type=float,
         help="use this reading instead of measuring (for testing); never sweeps",
     )
+    check_command.add_argument(
+        "--swap-used-gb", type=non_negative, default=None,
+        help="use this swap-used GB reading instead of reading sysctl (for testing); never sweeps",
+    )
+    check_command.add_argument(
+        "--swap-total-gb", type=non_negative, default=None,
+        help="optional swap-total GB reading for simulated memory checks",
+    )
+    check_command.add_argument(
+        "--memory-pressure", type=parse_memory_pressure_arg, default=None,
+        help="use this VM pressure level (normal/warn/critical or integer) instead of sysctl; never sweeps",
+    )
+    check_command.add_argument(
+        "--dry-run", action="store_true",
+        help="evaluate alerts and print JSON without writing state, notifying, messaging T3, or sweeping",
+    )
     add_common(commands.add_parser("test", help="send a test alert through both channels"))
     add_common(commands.add_parser("status", help="show the reading, state and agent"))
     install = commands.add_parser("install", help="write and load the LaunchAgent")
     install.add_argument("--dry-run", action="store_true", help="print the plist only")
     install.add_argument("--low-gb", type=float, default=DEFAULT_LOW_GB)
     install.add_argument("--critical-gb", type=float, default=DEFAULT_CRITICAL_GB)
+    install.add_argument("--config", dest="config_file", type=Path, default=None)
     add_sweep_minutes(install)
     commands.add_parser("uninstall", help="unload and remove the LaunchAgent")
 
@@ -2554,7 +3237,10 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
     args = parse_args(sys.argv[1:] if argv is None else argv)
     now = now or datetime.now(timezone.utc)
     if args.command == "install":
-        return run_install(run, args.dry_run, args.low_gb, args.critical_gb, args.sweep_minutes)
+        return run_install(
+            run, args.dry_run, args.low_gb, args.critical_gb, args.sweep_minutes,
+            config_file=args.config_file,
+        )
     if args.command == "uninstall":
         return run_uninstall(run)
     if args.command == "install-daily":
@@ -2574,10 +3260,16 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
             branch_min_age_hours=args.branch_min_age_hours,
         )
         return run_prune_branches(config, run, now, args.dry_run)
-    # A simulated reading never sweeps: it must not touch real folders.
-    simulated = getattr(args, "free_gb", None) is not None
-    claude_tmp = None if args.no_sweep or simulated else args.claude_tmp
-    worktrees = None if args.no_sweep or simulated else args.worktrees
+    # A simulated reading or check --dry-run never sweeps: it must not touch real folders.
+    disk_simulated = getattr(args, "free_gb", None) is not None
+    memory_simulated = any(
+        getattr(args, name, None) is not None
+        for name in ("swap_used_gb", "swap_total_gb", "memory_pressure")
+    )
+    dry_run = args.command == "check" and bool(args.dry_run)
+    simulated = disk_simulated or memory_simulated
+    claude_tmp = None if args.no_sweep or simulated or dry_run else args.claude_tmp
+    worktrees = None if args.no_sweep or simulated or dry_run else args.worktrees
     if args.command == "sweep":
         if claude_tmp is None:
             return 0
@@ -2616,6 +3308,18 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
             daily_target_idle_hours=args.target_idle_hours,
         )
         return run_daily(config, run, now, args.dry_run)
+    memory_config = None
+    memory_config_error = None
+    run_memory = (not args.no_memory) and (
+        args.command == "status"
+        or (args.command == "check" and ((not disk_simulated) or memory_simulated))
+    )
+    if run_memory:
+        try:
+            memory_config = load_memory_config(args.config_file, args.state_dir)
+        except ConfigError as error:
+            memory_config_error = str(error)
+
     config = Config(
         volume=args.volume,
         low_gb=args.low_gb,
@@ -2629,13 +3333,39 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
         claude_sessions=args.claude_sessions,
         worktrees=worktrees,
         sweep_minutes=args.sweep_minutes,
+        memory=memory_config,
     )
     if args.command == "check":
-        measure = (lambda: args.free_gb) if simulated else (lambda: free_gb(config.volume))
-        return run_check(config, run, measure, now)
+        run_disk = (not memory_simulated) or disk_simulated
+        measure = (
+            ((lambda: args.free_gb) if disk_simulated else (lambda: free_gb(config.volume)))
+            if run_disk
+            else None
+        )
+        memory_measure = None
+        if run_memory and memory_config is not None:
+            if memory_simulated:
+                simulated_reading = MemoryReading(
+                    swap_used_gb=args.swap_used_gb if args.swap_used_gb is not None else 0.0,
+                    pressure_level=(
+                        args.memory_pressure
+                        if args.memory_pressure is not None
+                        else MEMORY_PRESSURE_NORMAL
+                    ),
+                    swap_total_gb=args.swap_total_gb,
+                )
+                memory_measure = lambda: simulated_reading
+            else:
+                memory_measure = lambda: read_memory_reading(run)
+        return run_check(
+            config, run, measure, now,
+            memory_measure=memory_measure,
+            memory_config_error=memory_config_error,
+            dry_run=dry_run,
+        )
     if args.command == "test":
         return run_test(config, run, now)
-    return run_status(config, run)
+    return run_status(config, run, memory_config_error=memory_config_error)
 
 
 if __name__ == "__main__":
