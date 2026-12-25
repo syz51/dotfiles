@@ -1,8 +1,14 @@
 // Pull requests a session created or linked: Claude Code's pr-link records, PR URLs
-// printed by Bash calls that ran `gh pr create` (most sessions that open a PR have no
-// pr-link record), and PR links a git server printed on push (`remote: … /pull/12`).
+// printed by Bash or Antigravity run_command calls that ran `gh pr create` (most sessions
+// that open a PR have no pr-link record), MCP PR creation calls (direct, deferred
+// `tool_call`, or `call_mcp_tool`), and PR links a git server printed on push
+// (`remote: … /pull/12`).
 // Branches a session pushed, from git push's output.
 const PR_URL = /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)(?!\d)/g;
+const GH_PR_CREATE = /\bgh\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)?pr\s+(?:create|new)\b/;
+const MCP_PR_CREATE = /(?:^|[_.:/-])(?:pull_request_create|create_pull_request)$/;
+const T3_PROXY_TOOLS = new Set(["mcp_t3-code_tool_call", "mcp__t3-code__tool_call"]);
+const MAX_MCP_PROXY_DEPTH = 4;
 
 // { url, repository, number, key } of a GitHub PR URL; key ignores letter case, as GitHub does.
 function pr(owner, repo, number) {
@@ -12,14 +18,70 @@ function pr(owner, repo, number) {
 
 export const prUrls = (text) => [...String(text ?? "").matchAll(PR_URL)].map(([, owner, repo, number]) => pr(owner, repo, number));
 
+function asObject(value) {
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+function unwrappedProxyToolName(rawArgs) {
+  let current = rawArgs;
+  for (let depth = 0; depth < MAX_MCP_PROXY_DEPTH; depth++) {
+    const obj = asObject(current);
+    const name = typeof obj?.name === "string" ? obj.name.trim() : "";
+    if (!name) return "";
+    if (name === "tool_call" || T3_PROXY_TOOLS.has(name)) {
+      current = obj.arguments !== undefined ? obj.arguments : obj.Arguments;
+      continue;
+    }
+    return name;
+  }
+  return "";
+}
+
+function mcpToolName(call) {
+  const name = typeof call?.name === "string" ? call.name.trim() : "";
+  if (!name) return "";
+  if (name === "call_mcp_tool") {
+    const input = asObject(call.input);
+    const rawTool = input?.ToolName !== undefined ? input.ToolName : input?.toolName;
+    const tool = typeof rawTool === "string" ? rawTool.trim() : "";
+    if (!tool) return "";
+    if (tool === "tool_call" || T3_PROXY_TOOLS.has(tool)) {
+      return unwrappedProxyToolName(input.Arguments !== undefined ? input.Arguments : input.arguments);
+    }
+    return tool;
+  }
+  if (T3_PROXY_TOOLS.has(name)) return unwrappedProxyToolName(call.input);
+  return name;
+}
+
+function createsPr(call) {
+  if (call?.name === "Bash") return GH_PR_CREATE.test(typeof call.input?.command === "string" ? call.input.command : "");
+  if (call?.name === "run_command") {
+    const command = typeof call.input?.CommandLine === "string"
+      ? call.input.CommandLine
+      : typeof call.input?.command === "string"
+        ? call.input.command
+        : "";
+    return GH_PR_CREATE.test(command);
+  }
+  return MCP_PR_CREATE.test(mcpToolName(call));
+}
+
 export function sessionPrs(session) {
   const found = new Map();
   const add = (link) => found.has(link.key) || found.set(link.key, link);
-  for (const link of session.prLinks) for (const parsed of prUrls(link.url)) add(parsed);
-  for (const call of session.toolCalls) {
-    if (call.name === "Bash" && /\bgh\s+pr\s+create\b/.test(call.input?.command ?? ""))
-      for (const parsed of prUrls(call.output)) add(parsed);
-    for (const line of String(call.output ?? "").split("\n")) if (line.startsWith("remote:")) for (const parsed of prUrls(line)) add(parsed);
+  for (const link of session.prLinks ?? []) for (const parsed of prUrls(link.url)) add(parsed);
+  for (const call of session.toolCalls ?? []) {
+    if (createsPr(call)) for (const parsed of prUrls(call.output)) add(parsed);
+    for (const line of String(call.output ?? "").split(/\r?\n/)) if (line.startsWith("remote:")) for (const parsed of prUrls(line)) add(parsed);
   }
   return [...found.values()];
 }

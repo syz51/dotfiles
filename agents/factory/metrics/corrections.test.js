@@ -102,6 +102,48 @@ describe("pull request links", () => {
     expect(sessionPrs(session).map((pr) => pr.key)).toEqual(["o/r#1", "o/r#2"]);
   });
 
+  test("detects Antigravity run_command gh pr create and MCP PR creation calls, once each", () => {
+    const session = {
+      prLinks: [],
+      toolCalls: [
+        // Antigravity run_command shell calls.
+        { name: "run_command", input: { CommandLine: "git push && gh pr create --draft --fill" }, output: "Command exited with code 0.\n\nhttps://github.com/o/r/pull/10\n" },
+        { name: "run_command", input: { CommandLine: "gh -R o/r pr create --title x" }, output: "https://github.com/o/r/pull/11" },
+        { name: "run_command", input: { CommandLine: "gh pr new --draft" }, output: "https://github.com/o/r/pull/12" },
+        // Duplicate with different owner case is ignored.
+        { name: "run_command", input: { CommandLine: "gh pr create --fill" }, output: "https://github.com/O/R/pull/10" },
+        // Non-create run_command and non-shell tools are ignored.
+        { name: "run_command", input: { CommandLine: "gh pr view 13" }, output: "https://github.com/o/r/pull/13" },
+        { name: "read_file", input: { CommandLine: "gh pr create" }, output: "https://github.com/o/r/pull/14" },
+        // Lazy Antigravity call_mcp_tool wrappers (direct tool and nested t3-code tool_call proxy).
+        { name: "call_mcp_tool", input: { ServerName: "t3-code", ToolName: "pull_request_create", Arguments: { draft: true } }, output: '{"url":"https://github.com/o/r/pull/15"}' },
+        { name: "call_mcp_tool", input: { ServerName: "github", ToolName: "create_pull_request", Arguments: {} }, output: '{"html_url":"https://github.com/o/r/pull/16"}' },
+        { name: "call_mcp_tool", input: { ServerName: "t3-code", ToolName: "tool_call", Arguments: { name: "pull_request_create", arguments: {} } }, output: '{"url":"https://github.com/o/r/pull/17"}' },
+        { name: "call_mcp_tool", input: { ServerName: "t3-code", ToolName: "tool_call", Arguments: '{"name":"pull_request_create","arguments":{}}' }, output: '{"url":"https://github.com/o/r/pull/18"}' },
+        // Deferred T3 Code tool_call proxies.
+        { name: "mcp_t3-code_tool_call", input: { name: "pull_request_create", arguments: { draft: true } }, output: 'Created At: 2026-12-25T16:21:23+09:00\n{"url":"https://github.com/o/r/pull/19"}' },
+        { name: "mcp__t3-code__tool_call", input: { name: "pull_request_create", arguments: {} }, output: '{"url":"https://github.com/o/r/pull/20"}' },
+        // Direct MCP PR creation tools.
+        { name: "pull_request_create", input: {}, output: '{"url":"https://github.com/o/r/pull/21"}' },
+        { name: "mcp_t3-code_pull_request_create", input: {}, output: '{"url":"https://github.com/o/r/pull/22"}' },
+        { name: "mcp__t3-code__pull_request_create", input: {}, output: '{"url":"https://github.com/o/r/pull/23"}' },
+        { name: "mcp__github__create_pull_request", input: {}, output: '{"html_url":"https://github.com/o/r/pull/24"}' },
+        // Non-create MCP PR tools and malformed inputs are ignored.
+        { name: "call_mcp_tool", input: { ServerName: "t3-code", ToolName: "pull_request_read" }, output: '{"url":"https://github.com/o/r/pull/25"}' },
+        { name: "mcp_t3-code_tool_call", input: { name: "pull_request_merge", arguments: {} }, output: '{"url":"https://github.com/o/r/pull/26"}' },
+        { name: "mcp_t3-code_tool_call", input: { name: "watch_pull_request", arguments: {} }, output: '{"url":"https://github.com/o/r/pull/27"}' },
+        { name: "mcp_t3-code_pull_request_read", input: {}, output: '{"url":"https://github.com/o/r/pull/28"}' },
+        { name: "call_mcp_tool", input: null, output: "https://github.com/o/r/pull/29" },
+      ],
+    };
+    expect(sessionPrs(session).map((pr) => pr.key)).toEqual([
+      "o/r#10", "o/r#11", "o/r#12",
+      "o/r#15", "o/r#16", "o/r#17", "o/r#18",
+      "o/r#19", "o/r#20",
+      "o/r#21", "o/r#22", "o/r#23", "o/r#24",
+    ]);
+  });
+
   test("a PR link a git server prints on push counts; the new-PR hint does not", () => {
     const output = "To https://github.com/o/r.git\n   abc1234..def5678  b -> b\nremote: View pull request for b => https://github.com/o/r/pull/9\nremote: https://github.com/o/r/pull/new/c\n";
     const session = { prLinks: [], toolCalls: [{ name: "exec", input: "tools.exec_command({cmd: 'git push'})", output }] };
