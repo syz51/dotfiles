@@ -155,6 +155,9 @@ def run_command(
     timeout: int = COMMAND_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess:
     """Run a command, turning a missing program or a timeout into a failed result."""
+    env = None
+    if args and Path(str(args[0])).name == "git":
+        env = {**os.environ, "LC_ALL": "C", "LANGUAGE": "C"}
     try:
         return subprocess.run(
             args,
@@ -162,6 +165,7 @@ def run_command(
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=env,
         )
     except FileNotFoundError as error:
         return subprocess.CompletedProcess(args, 127, "", str(error))
@@ -1378,8 +1382,8 @@ def resolve_origin_default_ref(repo: Path, run: Runner) -> tuple[Optional[str], 
     return None, None, "no_origin_default"
 
 
-def _checked_out_worktree_branches(repo: Path, run: Runner) -> Optional[set[str]]:
-    """All local branches currently checked out by the main checkout or any linked worktree."""
+def _checked_out_worktree_branches(repo: Path, common_dir: Path, run: Runner) -> Optional[set[str]]:
+    """All local branches checked out or mid-rebase/bisect by the main checkout or any linked worktree."""
     listed = run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], None)
     if listed.returncode != 0:
         return None
@@ -1392,6 +1396,20 @@ def _checked_out_worktree_branches(repo: Path, run: Runner) -> Optional[set[str]
         ref = head.stdout.strip()
         if ref.startswith("refs/heads/"):
             branches.add(ref.removeprefix("refs/heads/"))
+    for gitdir in (common_dir, *subfolders(common_dir / "worktrees")):
+        for rel in ("rebase-merge/head-name", "rebase-apply/head-name"):
+            try:
+                ref = (gitdir / rel).read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if ref.startswith("refs/heads/"):
+                branches.add(ref.removeprefix("refs/heads/"))
+        try:
+            bisect_branch = (gitdir / "BISECT_START").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if bisect_branch:
+            branches.add(bisect_branch)
     return branches
 
 
@@ -1480,7 +1498,7 @@ def _prune_repo_merged_branches(
         return entry
     entry["default_ref"] = default_ref
 
-    checked_out = _checked_out_worktree_branches(repo, run)
+    checked_out = _checked_out_worktree_branches(repo, common_dir, run)
     if checked_out is None:
         entry["error"] = "git worktree list failed"
         return entry
@@ -1538,17 +1556,23 @@ def _prune_repo_merged_branches(
             entry["protected"].append({"branch": branch, "sha": sha, "reason": "recent"})
             continue
 
-        # Lowercase `git branch -d` deletes only when merged into HEAD or the branch's upstream.
-        safe_for_d = refname in merged_into_head
-        if not safe_for_d and upstream.strip():
-            up_ref = upstream.strip()
-            if (
-                run(["git", "-C", str(repo), "rev-parse", "--quiet", "--verify", f"{up_ref}^{{commit}}"], None).returncode == 0
-                and run(["git", "-C", str(repo), "merge-base", "--is-ancestor", sha, up_ref], None).returncode == 0
-            ):
-                safe_for_d = True
+        # Match lowercase `git branch -d`: when a configured upstream resolves to a commit,
+        # git checks ONLY that upstream ref (refusing even if merged into HEAD). It falls
+        # back to HEAD only when no upstream is set or the upstream ref no longer exists.
+        up_ref = upstream.strip()
+        upstream_exists = bool(up_ref) and (
+            run(["git", "-C", str(repo), "rev-parse", "--quiet", "--verify", f"{up_ref}^{{commit}}"], None).returncode == 0
+        )
+        if upstream_exists:
+            safe_for_d = (
+                run(["git", "-C", str(repo), "merge-base", "--is-ancestor", sha, up_ref], None).returncode == 0
+            )
+            not_safe_reason = "not_merged_into_upstream"
+        else:
+            safe_for_d = refname in merged_into_head
+            not_safe_reason = "not_merged_into_head"
         if not safe_for_d:
-            entry["protected"].append({"branch": branch, "sha": sha, "reason": "not_merged_into_head"})
+            entry["protected"].append({"branch": branch, "sha": sha, "reason": not_safe_reason})
             continue
 
         if limit.passed():
@@ -1564,7 +1588,7 @@ def _prune_repo_merged_branches(
             entry["protected"].append({"branch": branch, "sha": sha, "reason": "moved_since_check"})
             continue
 
-        deleted = run(["git", "-C", str(repo), "branch", "-d", branch], None)
+        deleted = run(["git", "-C", str(repo), "branch", "-d", "--", branch], None)
         if deleted.returncode == 0:
             entry["deleted"].append({"branch": branch, "sha": sha})
             continue

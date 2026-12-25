@@ -1852,9 +1852,9 @@ class DailyBranchPruneTest(unittest.TestCase):
         self.assertFalse(self.has_branch(self.repo, "feat/old-merged"))
         self.assertTrue(self.has_branch(self.repo, "feat/unmerged"))
 
-        # Verify lowercase `-d` was used and `-D` / `--force` / `-f` were never passed to `git branch`.
+        # Verify lowercase `-d -- <branch>` was used and `-D` / `--force` / `-f` were never passed to `git branch`.
         branch_cmds = [cmd for cmd in recorded if "branch" in cmd]
-        self.assertTrue(any("-d" in cmd and "feat/old-merged" in cmd for cmd in branch_cmds))
+        self.assertTrue(any(cmd[-3:] == ["-d", "--", "feat/old-merged"] for cmd in branch_cmds))
         for cmd in branch_cmds:
             self.assertNotIn("-D", cmd)
             self.assertNotIn("--force", cmd)
@@ -1864,6 +1864,7 @@ class DailyBranchPruneTest(unittest.TestCase):
         self.make_branch(self.repo, "feat/current")
         self.make_branch(self.repo, "feat/worktree")
         self.make_branch(self.repo, "feat/rebasing")
+        self.make_branch(self.repo, "feat/bisecting")
         self.make_branch(self.repo, "feat/deletable")
 
         self._git(self.repo, "switch", "-q", "feat/current")
@@ -1876,11 +1877,20 @@ class DailyBranchPruneTest(unittest.TestCase):
             ["git", "-C", str(wt_rebase), "rebase", "-q", "-i", "HEAD~1"],
             env=env, capture_output=True, text=True, check=True,
         )
+        wt_bisect = self.root / "wt-bisect"
+        self._git(self.repo, "worktree", "add", "-q", str(wt_bisect), "feat/bisecting")
+        self._git(wt_bisect, "bisect", "start", "HEAD", "HEAD~1")
 
-        # Even from feat/current, HEAD must contain feat/deletable for `git branch -d`;
-        # switch back to main? No, test with main as another branch and checkout feat/current at main tip!
+        # Advance feat/current to main tip so HEAD contains feat/deletable while feat/current is checked out.
         self._git(self.repo, "reset", "-q", "--hard", "main")
         self._age_branch_refs(self.repo, "feat/current", self.old_dt)
+
+        dry, dry_errs = alert.sweep_merged_branches(self.config_for(self.repo), alert.run_command, self.now, dry_run=True)
+        self.assertEqual(dry_errs, [])
+        self.assertEqual([d["branch"] for d in dry[0]["deleted"]], ["feat/deletable"])
+        dry_reasons = {p["branch"]: p["reason"] for p in dry[0]["protected"]}
+        for name in ("feat/current", "feat/worktree", "feat/rebasing", "feat/bisecting"):
+            self.assertEqual(dry_reasons[name], "checked_out", name)
 
         res, errs = alert.sweep_merged_branches(self.config_for(self.repo), alert.run_command, self.now, dry_run=False)
         self.assertEqual(errs, [])
@@ -1889,10 +1899,46 @@ class DailyBranchPruneTest(unittest.TestCase):
         reasons = {p["branch"]: p["reason"] for p in res[0]["protected"]}
         self.assertEqual(reasons["feat/current"], "checked_out")
         self.assertEqual(reasons["feat/worktree"], "checked_out")
-        self.assertEqual(reasons["feat/rebasing"], "in_use_by_worktree")
+        self.assertEqual(reasons["feat/rebasing"], "checked_out")
+        self.assertEqual(reasons["feat/bisecting"], "checked_out")
         self.assertEqual(reasons["main"], "default_branch")
-        for keep in ("main", "feat/current", "feat/worktree", "feat/rebasing"):
+        for keep in ("main", "feat/current", "feat/worktree", "feat/rebasing", "feat/bisecting"):
             self.assertTrue(self.has_branch(self.repo, keep), keep)
+        self.assertFalse(self.has_branch(self.repo, "feat/deletable"))
+
+    def test_git_branch_d_stderr_classification_under_non_english_locale(self):
+        # Verify run_command forces LC_ALL=C/LANGUAGE=C for git so localized macOS/LaunchAgent
+        # locales never break stderr classification when `git branch -d` refuses a branch.
+        self.make_branch(self.repo, "feat/rebasing")
+        self.make_branch(self.repo, "feat/deletable")
+        wt_rebase = self.root / "wt-locale-rebase"
+        self._git(self.repo, "worktree", "add", "-q", str(wt_rebase), "feat/rebasing")
+        env = {**self.base_env, "GIT_SEQUENCE_EDITOR": "sed -i.bak s/^pick/edit/"}
+        subprocess.run(
+            ["git", "-C", str(wt_rebase), "rebase", "-q", "-i", "HEAD~1"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+
+        # Simulate both an explicit Chinese locale and macOS launchd's unset LANG/LC_ALL + LC_CTYPE=UTF-8.
+        locale_envs = [
+            {**os.environ, "LANG": "zh_CN.UTF-8", "LC_ALL": "zh_CN.UTF-8", "LANGUAGE": "zh_CN"},
+            {
+                **{k: v for k, v in os.environ.items() if k not in ("LANG", "LC_ALL", "LC_MESSAGES", "LANGUAGE")},
+                "LC_CTYPE": "UTF-8",
+            },
+        ]
+        for idx, patched_env in enumerate(locale_envs):
+            with mock.patch.dict(os.environ, patched_env, clear=True):
+                # Bypass pre-check to simulate a worktree race and force real `git branch -d` refusal.
+                with mock.patch.object(alert, "_checked_out_worktree_branches", return_value=set()):
+                    res, errs = alert.sweep_merged_branches(
+                        self.config_for(self.repo), alert.run_command, self.now, dry_run=False
+                    )
+                self.assertEqual(errs, [], f"locale env #{idx}")
+                self.assertIsNone(res[0]["error"], f"locale env #{idx}")
+                reasons = {p["branch"]: p["reason"] for p in res[0]["protected"]}
+                self.assertEqual(reasons["feat/rebasing"], "in_use_by_worktree", f"locale env #{idx}")
+                self.assertTrue(self.has_branch(self.repo, "feat/rebasing"))
         self.assertFalse(self.has_branch(self.repo, "feat/deletable"))
 
     def test_preserves_default_and_protected_branches_even_when_detached(self):
@@ -1930,33 +1976,56 @@ class DailyBranchPruneTest(unittest.TestCase):
         self.assertTrue(self.has_branch(dev_repo, "develop"))
 
     def test_preserves_recent_commits_and_brand_new_zero_commit_branches(self):
-        # 1. Recent commit (< 24h) merged into origin/main -> protected.
-        self.make_branch(self.repo, "feat/recent-commit", commit_dt=self.recent_dt, ref_dt=self.recent_dt)
-        # 2. Brand-new 0-commit branch created right now off an old commit on main -> protected via reflog/loose ref!
+        # Record an old (>24h) base commit BEFORE any recent commit is merged into main so every
+        # 0-commit branch below inherits an old tip commit and genuinely tests reflog / loose-ref guards.
+        old_base = self._git(self.repo, "rev-parse", "main")
+        old_epoch = int(self.old_dt.timestamp())
+        common = Path(self._git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+        # 1. Control: old 0-commit branch on old_base (old commit, old reflog, old loose ref) -> DELETED.
         self.make_branch(
-            self.repo, "feat/brand-new-zero-commit", zero_commits=True, commit_dt=self.old_dt, ref_dt=self.now
+            self.repo, "feat/old-zero-commit", base=old_base, zero_commits=True, commit_dt=self.old_dt, ref_dt=self.old_dt
         )
-        # 3. Brand-new 0-commit branch with reflogs disabled -> protected via loose ref mtime!
-        self._git(self.repo, "config", "core.logAllRefUpdates", "false")
+        # 2. Brand-new 0-commit branch off old_base -> protected via reflog/loose ref, NOT commit timestamp.
         self.make_branch(
-            self.repo, "feat/brand-new-no-reflog", zero_commits=True, commit_dt=self.old_dt, ref_dt=self.now
+            self.repo, "feat/brand-new-zero-commit", base=old_base, zero_commits=True, commit_dt=self.old_dt, ref_dt=self.now
         )
-        self._git(self.repo, "config", "core.logAllRefUpdates", "true")
-        # 4. Old packed branch (old commit + old reflog, packed into packed-refs) -> deleted!
+        # 3. Old packed branch (old commit + old reflog, packed into packed-refs) -> DELETED.
         self.make_branch(self.repo, "feat/old-packed", commit_dt=self.old_dt, ref_dt=self.old_dt)
-        # 5. Packed branch with recent reflog update -> protected!
-        self.make_branch(self.repo, "feat/recent-packed", zero_commits=True, commit_dt=self.old_dt, ref_dt=self.recent_dt)
+        # 4. Packed 0-commit branch off old_base with recent reflog update (no loose ref) -> protected via reflog ONLY.
+        self.make_branch(
+            self.repo, "feat/recent-packed", base=old_base, zero_commits=True, commit_dt=self.old_dt, ref_dt=self.recent_dt
+        )
         self._git(self.repo, "pack-refs", "--all")
-        # Recreate brand-new-no-reflog loose ref? pack-refs removes loose refs; re-create a fresh one after pack-refs.
+        self.assertFalse((common / "refs" / "heads" / "feat/recent-packed").exists())
+
+        # 5. Brand-new 0-commit branch off old_base with reflogs disabled -> protected via loose-ref mtime ONLY.
         self._git(self.repo, "config", "core.logAllRefUpdates", "false")
         self.make_branch(
-            self.repo, "feat/brand-new-loose-no-reflog", zero_commits=True, commit_dt=self.old_dt, ref_dt=self.now
+            self.repo, "feat/brand-new-loose-no-reflog", base=old_base, zero_commits=True, commit_dt=self.old_dt, ref_dt=self.now
         )
         self._git(self.repo, "config", "core.logAllRefUpdates", "true")
+        self.assertFalse((common / "logs" / "refs" / "heads" / "feat/brand-new-loose-no-reflog").exists())
+
+        # Verify every 0-commit test branch genuinely points at the 5-day-old commit.
+        for name in (
+            "feat/old-zero-commit",
+            "feat/brand-new-zero-commit",
+            "feat/recent-packed",
+            "feat/brand-new-loose-no-reflog",
+        ):
+            self.assertEqual(int(self._git(self.repo, "log", "-1", "--format=%ct", name)), old_epoch, name)
+
+        # 6. Recent commit (< 24h) merged into origin/main with backdated ref/reflog -> protected via commit timestamp ONLY.
+        self.make_branch(self.repo, "feat/recent-commit", commit_dt=self.recent_dt, ref_dt=self.old_dt)
 
         res, errs = alert.sweep_merged_branches(self.config_for(self.repo), alert.run_command, self.now, dry_run=False)
         self.assertEqual(errs, [])
-        self.assertEqual([d["branch"] for d in res[0]["deleted"]], ["feat/old-packed"])
+        self.assertIsNone(res[0]["error"])
+        self.assertEqual(
+            {d["branch"] for d in res[0]["deleted"]},
+            {"feat/old-zero-commit", "feat/old-packed"},
+        )
         reasons = {p["branch"]: p["reason"] for p in res[0]["protected"]}
         for kept in (
             "feat/recent-commit",
@@ -1966,7 +2035,58 @@ class DailyBranchPruneTest(unittest.TestCase):
         ):
             self.assertEqual(reasons[kept], "recent", kept)
             self.assertTrue(self.has_branch(self.repo, kept), kept)
+        self.assertFalse(self.has_branch(self.repo, "feat/old-zero-commit"))
         self.assertFalse(self.has_branch(self.repo, "feat/old-packed"))
+
+    def test_upstream_rules_match_git_branch_d_for_stale_gone_and_synced_upstreams(self):
+        # 1. Stale upstream: branch is merged into main/origin/main AND HEAD, but ahead of its
+        #    configured upstream refs/remotes/origin/feat/stale-up. `git branch -d` refuses it,
+        #    so BOTH dry-run and real run must keep it as `not_merged_into_upstream`.
+        self._git(self.repo, "switch", "-q", "-c", "feat/stale-up")
+        self._git(self.repo, "commit", "-q", "--allow-empty", "-m", "stale v1", ts=self.old_ts)
+        self._git(self.repo, "push", "-q", "-u", "origin", "feat/stale-up")
+        self._git(self.repo, "commit", "-q", "--allow-empty", "-m", "stale v2", ts=self.old_ts)
+        self._git(self.repo, "switch", "-q", "main")
+        self._git(self.repo, "merge", "-q", "--no-ff", "feat/stale-up", "-m", "merge stale-up", ts=self.old_ts)
+        self._git(self.repo, "push", "-q", "origin", "main")
+        self._age_branch_refs(self.repo, "feat/stale-up", self.old_dt)
+
+        # 2. Gone/pruned upstream: upstream configured in git config, remote ref deleted/pruned,
+        #    branch merged into HEAD + origin/main -> deleted in BOTH dry-run and real run.
+        self._git(self.repo, "switch", "-q", "-c", "feat/gone-up")
+        self._git(self.repo, "commit", "-q", "--allow-empty", "-m", "gone v1", ts=self.old_ts)
+        self._git(self.repo, "push", "-q", "-u", "origin", "feat/gone-up")
+        self._git(self.repo, "commit", "-q", "--allow-empty", "-m", "gone v2", ts=self.old_ts)
+        self._git(self.repo, "switch", "-q", "main")
+        self._git(self.repo, "merge", "-q", "--no-ff", "feat/gone-up", "-m", "merge gone-up", ts=self.old_ts)
+        self._git(self.repo, "push", "-q", "origin", "main")
+        self._git(self.repo, "push", "-q", "origin", "--delete", "feat/gone-up")
+        self._age_branch_refs(self.repo, "feat/gone-up", self.old_dt)
+
+        # 3. Synced upstream with local main/HEAD behind origin/main: branch is merged into
+        #    origin/main AND into its own upstream refs/remotes/origin/feat/synced-up ->
+        #    `git branch -d` deletes it, so BOTH dry-run and real run report it deleted.
+        tip_synced = self.make_branch(self.repo, "feat/synced-up", fast_forward_local=False)
+        self._git(self.repo, "push", "-q", "-u", "origin", "feat/synced-up")
+        self._age_branch_refs(self.repo, "feat/synced-up", self.old_dt)
+
+        dry, dry_errs = alert.sweep_merged_branches(self.config_for(self.repo), alert.run_command, self.now, dry_run=True)
+        self.assertEqual(dry_errs, [])
+        self.assertIsNone(dry[0]["error"])
+        self.assertEqual({d["branch"] for d in dry[0]["deleted"]}, {"feat/gone-up", "feat/synced-up"})
+        dry_reasons = {p["branch"]: p["reason"] for p in dry[0]["protected"]}
+        self.assertEqual(dry_reasons["feat/stale-up"], "not_merged_into_upstream")
+
+        res, errs = alert.sweep_merged_branches(self.config_for(self.repo), alert.run_command, self.now, dry_run=False)
+        self.assertEqual(errs, [])
+        self.assertIsNone(res[0]["error"])
+        self.assertEqual({d["branch"] for d in res[0]["deleted"]}, {"feat/gone-up", "feat/synced-up"})
+        real_reasons = {p["branch"]: p["reason"] for p in res[0]["protected"]}
+        self.assertEqual(real_reasons["feat/stale-up"], "not_merged_into_upstream")
+        self.assertTrue(self.has_branch(self.repo, "feat/stale-up"))
+        self.assertFalse(self.has_branch(self.repo, "feat/gone-up"))
+        self.assertFalse(self.has_branch(self.repo, "feat/synced-up"))
+        self.assertTrue(tip_synced)
 
     def test_handles_head_behind_origin_default_safely(self):
         # Branch merged into both local main and origin/main -> deleted.
