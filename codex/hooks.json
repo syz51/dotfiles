@@ -15,6 +15,10 @@
           {
             "type": "command",
             "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/agents/hooks/guard-runtimes.js\""
+          },
+          {
+            "type": "command",
+            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/agents/hooks/guard-docker.js\""
           }
         ]
       },
