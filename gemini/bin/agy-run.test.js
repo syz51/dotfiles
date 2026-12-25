@@ -1361,6 +1361,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       expect(log.geminiConfig.libraryKeychains).toBeNull();
     }
     expect(Object.keys(log.geminiConfig.hooksJson)).toEqual(["agy-run-policy"]);
+    expect(log.geminiConfig.hooksJson["agy-run-policy"].PreToolUse[0].hooks[0].command).not.toMatch(/^\/bin\/sh\s+-c\b/);
     expect(log.policy.denyReadPatterns.some((p) => p.includes(log.env.HOME))).toBe(true);
     expect(log.policy.denyEditPatterns.some((p) => p.includes(log.env.HOME))).toBe(true);
     expect(log.policy.denyWritePatterns.some((p) => p.includes(log.env.HOME))).toBe(true);

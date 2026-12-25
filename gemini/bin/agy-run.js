@@ -420,7 +420,7 @@ export function createMinimalGeminiHome({
     const policyHookScript = join(import.meta.dir, "agy-run-policy.js");
     // Ephemeral per-run hook for a restricted session: always fail closed and pin policyPath
     // directly as an argument so clearing AGY_RUN_POLICY_FILE cannot bypass enforcement.
-    const hookCmd = `/bin/sh -c '"$1" "$2" --policy "$3" || printf "{\\"decision\\":\\"deny\\",\\"reason\\":\\"agy-run-policy hook execution failed\\"}\\n"' _ ${shellSingleQuote(bunBin)} ${shellSingleQuote(policyHookScript)} ${shellSingleQuote(policyPath)}`;
+    const hookCmd = `${shellSingleQuote(bunBin)} ${shellSingleQuote(policyHookScript)} --policy ${shellSingleQuote(policyPath)} || { [ -t 0 ] || cat >/dev/null 2>&1; printf '{"decision":"deny","reason":"agy-run-policy hook execution failed"}\\n'; }`;
     const minimalHooks = {
       "agy-run-policy": {
         PreToolUse: [

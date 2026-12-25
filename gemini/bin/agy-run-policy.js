@@ -811,6 +811,7 @@ export function evaluateToolCall(policy, agyInput) {
 
 if (import.meta.main) {
   try {
+    const raw = process.stdin.isTTY ? "" : readFileSync(0, "utf8").trim();
     const policyIdx = process.argv.indexOf("--policy");
     const policyPath = policyIdx >= 0 ? process.argv[policyIdx + 1] : process.env.AGY_RUN_POLICY_FILE;
     if (!policyPath) {
@@ -818,7 +819,6 @@ if (import.meta.main) {
       process.exit(0);
     }
     const policy = JSON.parse(readFileSync(policyPath, "utf8"));
-    const raw = readFileSync(0, "utf8").trim();
     if (!raw) {
       process.stdout.write(`${JSON.stringify({ decision: "deny", reason: "Empty PreToolUse hook payload" })}\n`);
       process.exit(0);

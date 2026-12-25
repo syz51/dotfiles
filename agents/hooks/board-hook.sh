@@ -6,6 +6,9 @@
 # the hook were absent.
 board="$HOME/.cargo/bin/board"
 runtime="$2"
+drain_stdin() {
+  [ -t 0 ] || cat >/dev/null 2>&1
+}
 fallback_output() {
   if [ "$runtime" = antigravity ]; then
     case "$1" in
@@ -17,17 +20,33 @@ fallback_output() {
   fi
 }
 if [ "${AGENT_BOARD_HOOKS:-}" = off ] || [ ! -x "$board" ]; then
+  drain_stdin
   fallback_output "$1"
   exit 0
 fi
 if [ "$runtime" = antigravity ]; then
-  out=$("$board" hook "$1" --runtime "$runtime" 2>/dev/null)
+  tmp_dir="${TMPDIR:-/tmp}"
+  tmp_dir="${tmp_dir%/}"
+  tmp=$(mktemp "${tmp_dir}/board-hook.XXXXXX" 2>/dev/null || mktemp "/tmp/board-hook.XXXXXX" 2>/dev/null) || {
+    drain_stdin
+    fallback_output "$1"
+    exit 0
+  }
+  cleanup() {
+    rm -f "$tmp"
+  }
+  trap cleanup EXIT
+  trap 'cleanup; trap - HUP; kill -HUP $$' HUP
+  trap 'cleanup; trap - INT; kill -INT $$' INT
+  trap 'cleanup; trap - TERM; kill -TERM $$' TERM
+  "$board" hook "$1" --runtime "$runtime" >"$tmp" 2>/dev/null
   status=$?
-  if [ "$status" -ne 0 ] || [ -z "$out" ]; then
+  if [ "$status" -ne 0 ] || [ ! -s "$tmp" ] || ! LC_ALL=C grep -q '[^[:space:]]' "$tmp" 2>/dev/null; then
+    drain_stdin
     fallback_output "$1"
     exit 0
   fi
-  printf '%s\n' "$out"
+  cat "$tmp"
   exit 0
 fi
 case "$1" in
@@ -36,7 +55,10 @@ case "$1" in
     # tool call. Report that as a failed hook instead, which never blocks.
     "$board" hook "$1" --runtime "$runtime"
     status=$?
-    if [ "$status" -eq 2 ]; then exit 1; fi
+    if [ "$status" -eq 2 ]; then
+      drain_stdin
+      exit 1
+    fi
     exit "$status"
     ;;
 esac
