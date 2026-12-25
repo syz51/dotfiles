@@ -1092,6 +1092,115 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
     expect(settledFixes(many)).toHaveLength(SETTLED_MAX);
   });
 
+  test("jobLedger skips short-circuited rounds and unjudged placeholders without corrupting since/returns or falsely resolving", () => {
+    const shortCircuitedR1 = {
+      round: 1,
+      sha: "s1",
+      pairwise: { shortCircuited: true },
+      jobChecks: [
+        { id: "a", pass: false, unjudged: true, carriedForward: true, fix: "" },
+        { id: "b", pass: false, unjudged: true, carriedForward: true, fix: "" },
+      ],
+    };
+    const judgedR2 = {
+      round: 2,
+      sha: "s2",
+      pairwise: { shortCircuited: false },
+      jobChecks: [
+        { id: "a", pass: false, fix: "Fix a" },
+        { id: "b", pass: true, fix: "" },
+      ],
+    };
+    const judgedR3 = {
+      round: 3,
+      sha: "s3",
+      pairwise: { shortCircuited: false },
+      jobChecks: [
+        { id: "a", pass: true, fix: "" },
+        { id: "b", pass: false, fix: "Fix b" },
+      ],
+    };
+
+    // Unjudged short-circuited Round 1 records no open failures.
+    const afterR1 = jobLedger([shortCircuitedR1]);
+    expect(afterR1.size).toBe(0);
+    expect(markJobChecks([{ id: "a", pass: false }, { id: "b", pass: true }], afterR1)).toEqual([
+      { id: "a", pass: false },
+      { id: "b", pass: true },
+    ]);
+
+    // Round 2 opens "a" at round 2 (not 1) and does not falsely resolve "b" in round 2.
+    const afterR2 = jobLedger([shortCircuitedR1, judgedR2]);
+    expect(afterR2.get("a")).toMatchObject({ state: "open", since: 2, fix: "Fix a", resolvedIn: null, settled: null });
+    expect(afterR2.has("b")).toBe(false);
+    expect(settledFixes(afterR2)).toEqual([]);
+    const markedAtR3 = markJobChecks([{ id: "a", pass: false }, { id: "b", pass: false }], afterR2);
+    expect(markedAtR3[0].since).toBe(2);
+    expect(markedAtR3[0].returns).toBeUndefined();
+    expect(markedAtR3[1].since).toBeUndefined();
+    expect(markedAtR3[1].returns).toBeUndefined();
+
+    // Round 3 resolves "a" at round 3 and opens "b" at round 3; a later regression of "a" cites round 3.
+    const afterR3 = jobLedger([shortCircuitedR1, judgedR2, judgedR3]);
+    expect(afterR3.get("a")).toMatchObject({ state: "resolved", since: 2, resolvedIn: 3, settled: { round: 3, fix: "Fix a" } });
+    expect(afterR3.get("b")).toMatchObject({ state: "open", since: 3, fix: "Fix b", resolvedIn: null, settled: null });
+    const markedAtR4 = markJobChecks([{ id: "a", pass: false }, { id: "b", pass: false }], afterR3);
+    expect(markedAtR4[0].returns).toEqual({ round: 3, fix: "Fix a" });
+    expect(markedAtR4[0].since).toBeUndefined();
+    expect(markedAtR4[1].since).toBe(3);
+    expect(markedAtR4[1].returns).toBeUndefined();
+
+    // A short-circuited round after an open failure does not falsely resolve it.
+    const openR1 = {
+      round: 1,
+      sha: "o1",
+      pairwise: { shortCircuited: false },
+      jobChecks: [
+        { id: "a", pass: false, fix: "Fix a" },
+        { id: "b", pass: false, fix: "Fix b" },
+        { id: "c", pass: false, fix: "Fix c" },
+      ],
+    };
+    const shortCircuitedAfterOpen = {
+      round: 2,
+      sha: "o2",
+      pairwise: { shortCircuited: true },
+      jobChecks: [
+        { id: "a", pass: true, carriedForward: true, fix: "" },
+        { id: "b", pass: false, unjudged: true, carriedForward: true, fix: "" },
+        { id: "c", pass: true, unjudged: true, carriedForward: true, fix: "" },
+      ],
+    };
+    const afterShortCircuit = jobLedger([openR1, shortCircuitedAfterOpen]);
+    expect(afterShortCircuit.get("a")).toMatchObject({ state: "open", since: 1, sha: "o1", resolvedIn: null, settled: null });
+    expect(afterShortCircuit.get("b")).toMatchObject({ state: "open", since: 1, sha: "o1", resolvedIn: null, settled: null });
+    expect(afterShortCircuit.get("c")).toMatchObject({ state: "open", since: 1, sha: "o1", resolvedIn: null, settled: null });
+    expect(settledFixes(afterShortCircuit)).toEqual([]);
+
+    // Individual unjudged checks in a non-short-circuited round neither open nor resolve entries,
+    // while judged passing checks in the same round still resolve.
+    const unjudgedChecksAfterOpen = {
+      round: 3,
+      sha: "o3",
+      pairwise: { shortCircuited: false },
+      jobChecks: [
+        { id: "a", pass: false, unjudged: true, fix: "" },
+        { id: "b", pass: true, unjudged: true, fix: "" },
+        { id: "c", pass: true, fix: "" },
+        { id: "d", pass: false, unjudged: true, fix: "" },
+      ],
+    };
+    const afterUnjudgedChecks = jobLedger([openR1, shortCircuitedAfterOpen, unjudgedChecksAfterOpen]);
+    expect(afterUnjudgedChecks.get("a")).toMatchObject({ state: "open", since: 1, sha: "o1", resolvedIn: null, settled: null });
+    expect(afterUnjudgedChecks.get("b")).toMatchObject({ state: "open", since: 1, sha: "o1", resolvedIn: null, settled: null });
+    expect(afterUnjudgedChecks.get("c")).toMatchObject({ state: "resolved", since: 1, resolvedIn: 3, settled: { round: 3, fix: "Fix c" } });
+    expect(afterUnjudgedChecks.has("d")).toBe(false);
+    expect(settledFixes(afterUnjudgedChecks)).toEqual([{ id: "c", fix: "Fix c" }]);
+    expect(markJobChecks([{ id: "a", pass: false, unjudged: true }], afterUnjudgedChecks)).toEqual([
+      { id: "a", pass: false, unjudged: true },
+    ]);
+  });
+
   test("championOf, plateau, structuralTried, and scoreLine track climb progression", () => {
     const run = { baseline: { sha: "000000000000" } };
     const r = (round, sha, promoted, verdict, extra = {}) => ({
