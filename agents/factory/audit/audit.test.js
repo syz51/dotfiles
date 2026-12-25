@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
-import { audit, commandWords, frontMatter, hookTestFinding } from "./audit.js";
+import { audit, auditPaths, commandSegments, commandWords, frontMatter, hookTestFinding } from "./audit.js";
 import { readProfile, UNATTENDED } from "./sandbox.js";
 
 const CLI = join(import.meta.dir, "..", "cli.js");
@@ -65,7 +65,13 @@ beforeEach(() => {
 afterEach(() => rmSync(scratch, { recursive: true, force: true }));
 
 const env = (extra = {}) => childEnv(process.env, {
-  HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_FACTORY_STATE: join(scratch, "state"), PATH: "/usr/bin:/bin", ...extra,
+  HOME: home,
+  CLAUDE_CONFIG_DIR: config,
+  GEMINI_CONFIG_DIR: "",
+  CODEX_HOME: "",
+  CLAUDE_FACTORY_STATE: join(scratch, "state"),
+  PATH: "/usr/bin:/bin",
+  ...extra,
 });
 const cli = async (args, extra) => {
   const result = await runProcess([process.execPath, CLI, "audit", ...args], { cwd: scratch, env: env(extra) });
@@ -193,7 +199,11 @@ describe("audit command", () => {
     const bad = await cli(["--fail-on", "critical"]);
     expect(bad.code).toBe(2);
     expect(bad.stderr).toContain("--fail-on must be one of");
-    expect((await cli(["--help"])).code).toBe(0);
+    const help = await cli(["--help"]);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("~/.gemini/config/hooks.json");
+    expect(help.stdout).toContain("~/.codex/hooks.json");
+    expect(help.stdout).toContain("~/.claude");
   }, AUDIT_TIMEOUT);
 
   test("a malformed baseline fails loudly", async () => {
@@ -201,6 +211,183 @@ describe("audit command", () => {
     const result = await cli([]);
     expect(result.code).not.toBe(0);
     expect(result.all).toContain("not an audit baseline");
+  }, AUDIT_TIMEOUT);
+
+  test("audits Antigravity hooks.json (grouped schema, direct Stop/SessionStart hooks, and agy-run-policy wrapper) without Claude files", async () => {
+    rmSync(config, { recursive: true, force: true });
+    const bunBin = script(join(home, ".bun", "bin", "bun"));
+    const policyScript = write(join(home, ".config", "gemini", "bin", "agy-run-policy.js"), "");
+    const runHook = write(join(home, ".config", "gemini", "hooks", "run-hook.js"), "");
+    const boardHook = script(join(home, ".config", "agents", "hooks", "board-hook.sh"));
+    const agyHooks = {
+      "agy-run-policy": {
+        PreToolUse: [{
+          matcher: "*",
+          hooks: [{
+            type: "command",
+            command: 'if [ -n "${AGY_RUN_POLICY_FILE:-}" ]; then "$HOME/.bun/bin/bun" "$HOME/.config/gemini/bin/agy-run-policy.js" --policy "$AGY_RUN_POLICY_FILE" || { [ -t 0 ] || cat >/dev/null 2>&1; printf \'{"decision":"deny","reason":"agy-run-policy hook execution failed"}\\n\'; }; else [ -t 0 ] || cat >/dev/null 2>&1; printf \'{"decision":"allow"}\\n\'; fi',
+          }],
+        }],
+      },
+      "command-guards": {
+        PreToolUse: [{
+          matcher: "run_command",
+          hooks: [{ type: "command", command: '"$HOME/.bun/bin/bun" "$HOME/.config/gemini/hooks/run-hook.js" pre-tool-use guard-git-push' }],
+        }],
+        Stop: [{ type: "command", command: '"$HOME/.bun/bin/bun" "$HOME/.config/gemini/hooks/run-hook.js" stop guard-wakeup' }],
+      },
+      "board-integration": {
+        SessionStart: [{ type: "command", command: '/bin/sh "$HOME/.config/agents/hooks/board-hook.sh" session-start antigravity' }],
+        PreToolUse: [{
+          matcher: "run_command",
+          hooks: [{ type: "command", command: '/bin/sh -c \'exec "$HOME/.bun/bin/bun" "$HOME/.config/gemini/hooks/run-hook.js" pre-tool-use\'' }],
+        }],
+      },
+      "disabled-group": {
+        enabled: false,
+        PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: '"/nowhere/disabled-hook"' }] }],
+      },
+    };
+    write(join(home, ".gemini", "config", "hooks.json"), agyHooks);
+
+    // Healthy Antigravity setup: all 5 active command hooks pass, no retired-Claude noise.
+    const ok = await json();
+    const okById = byId(ok.report);
+    expect(ok.code).toBe(0);
+    expect(okById["hooks.count"].title).toBe("5 command hooks configured");
+    expect(okById["settings.missing"]).toBeUndefined();
+    expect(okById["sandbox.disabled"]).toBeUndefined();
+    expect(okById["agents.none"]).toBeUndefined();
+    expect(Object.keys(okById).filter((id) => id.startsWith("hook."))).toEqual([]);
+
+    // Removing agy-run-policy.js flags a high-severity PreToolUse missing-script finding.
+    rmSync(policyScript);
+    const missingPolicy = await json();
+    const policyById = byId(missingPolicy.report);
+    expect(missingPolicy.code).toBe(1);
+    expect(policyById['hook.missing-script:PreToolUse:"$HOME/.config/gemini/bin/agy-run-policy.js"']).toMatchObject({
+      severity: "high",
+      title: expect.stringContaining("gemini/hooks.json (agy-run-policy)"),
+    });
+    expect(missingPolicy.report.failing).toContain('hook.missing-script:PreToolUse:"$HOME/.config/gemini/bin/agy-run-policy.js"');
+
+    // Removing run-hook.js flags both PreToolUse (high) and direct Stop (medium), and removing bun flags one deduplicated high finding.
+    rmSync(runHook);
+    rmSync(bunBin);
+    rmSync(boardHook);
+    const broken = await json();
+    const brokenById = byId(broken.report);
+    expect(brokenById['hook.missing-executable:PreToolUse:"$HOME/.bun/bin/bun"'].severity).toBe("high");
+    expect(broken.report.findings.filter((item) => item.id === 'hook.missing-executable:PreToolUse:"$HOME/.bun/bin/bun"')).toHaveLength(1);
+    expect(brokenById['hook.missing-script:PreToolUse:"$HOME/.config/gemini/hooks/run-hook.js"'].severity).toBe("high");
+    expect(brokenById['hook.missing-script:Stop:"$HOME/.config/gemini/hooks/run-hook.js"'].severity).toBe("medium");
+    expect(brokenById['hook.missing-script:SessionStart:"$HOME/.config/agents/hooks/board-hook.sh"'].severity).toBe("medium");
+  }, AUDIT_TIMEOUT);
+
+  test("audits Antigravity mcp_config.json by server name and transport only, redacting secrets and query strings", async () => {
+    rmSync(config, { recursive: true, force: true });
+    write(join(home, ".gemini", "config", "mcp_config.json"), {
+      mcpServers: {
+        board: { command: "/bin/sh", args: ["-c", `exec "$HOME/.cargo/bin/board" --token=${TOKEN}`], env: { SECRET_KEY: TOKEN } },
+        "t3-code": { disabled: false, serverUrl: `https://mcp.example.com/sse?api_key=${TOKEN}`, headers: { Authorization: `Bearer ${TOKEN}` } },
+        docs: { httpUrl: `https://docs.example.com/mcp?token=${TOKEN}` },
+        live: { url: `wss://ws.example.com/mcp?auth=${TOKEN}` },
+        stream: { type: "streamable-http", serverUrl: `https://stream.example.com/?k=${TOKEN}` },
+        off: { disabled: true, command: "should-not-appear", env: { LEAK: TOKEN } },
+        odd: { type: TOKEN },
+      },
+    });
+    const { report, all, code } = await json();
+    const found = byId(report);
+    expect(code).toBe(0);
+    expect(found["mcp:board:stdio"]).toMatchObject({ severity: "low", title: expect.stringContaining("(stdio; antigravity)") });
+    expect(found["mcp:t3-code:http"]).toMatchObject({ severity: "info", title: "MCP server t3-code (http; antigravity)" });
+    expect(found["mcp:docs:http"]).toMatchObject({ severity: "info", title: "MCP server docs (http; antigravity)" });
+    expect(found["mcp:live:ws"]).toMatchObject({ severity: "info", title: "MCP server live (ws; antigravity)" });
+    expect(found["mcp:stream:http"]).toMatchObject({ severity: "info", title: "MCP server stream (http; antigravity)" });
+    expect(found["mcp:odd:unknown"]).toMatchObject({ severity: "info", title: "MCP server odd (unknown; antigravity)" });
+    expect(found["mcp:off:stdio"]).toBeUndefined();
+    for (const secret of [TOKEN, "FAKEtoken", "api_key=", "Bearer", "SECRET_KEY", "mcp.example.com"]) {
+      expect(all).not.toContain(secret);
+    }
+    const textOut = await cli([]);
+    expect(textOut.all).not.toContain("FAKEtoken");
+    await cli(["--update-baseline"]);
+    expect(readFileSync(join(scratch, "state", "audit-baseline.json"), "utf8")).not.toContain("FAKEtoken");
+
+    // Merging with .claude.json keeps a single finding id with combined scope.
+    write(join(config, ".claude.json"), { mcpServers: { board: { command: "board", env: { KEY: TOKEN } } } });
+    const merged = byId((await json()).report);
+    expect(merged["mcp:board:stdio"].title).toContain("(stdio; user, antigravity)");
+  }, AUDIT_TIMEOUT);
+
+  test("unreadable Antigravity mcp_config.json and hooks.json are reported at medium without leaking contents", async () => {
+    rmSync(config, { recursive: true, force: true });
+    write(join(home, ".gemini", "config", "mcp_config.json"), `{"mcpServers":{"x":{"headers":{"Auth":"Bearer ${TOKEN}"}}}, broken`);
+    write(join(home, ".gemini", "config", "hooks.json"), `{"bad": "${TOKEN}", oops`);
+    const { report, all, code } = await json();
+    const found = byId(report);
+    expect(code).toBe(1);
+    expect(found["mcp.config-unreadable:antigravity"].severity).toBe("medium");
+    expect(found["hooks.unreadable:antigravity"].severity).toBe("medium");
+    expect(all).not.toContain("FAKEtoken");
+  }, AUDIT_TIMEOUT);
+
+  test("audits Codex hooks.json (default ~/.codex and $CODEX_HOME) and flags missing PreToolUse targets at high", async () => {
+    rmSync(config, { recursive: true, force: true });
+    const codexDir = join(scratch, "custom-codex");
+    script(join(home, ".bun", "bin", "bun"));
+    write(join(home, ".config", "agents", "hooks", "guard-git-push.js"), "");
+    write(join(codexDir, "hooks.json"), {
+      hooks: {
+        PreToolUse: [{
+          matcher: "^Bash$",
+          hooks: [
+            { type: "command", command: '"$HOME/.atuin/bin/atuin" hook codex' },
+            { type: "command", command: '"$HOME/.bun/bin/bun" "$HOME/.config/agents/hooks/guard-git-push.js"' },
+            { type: "command", command: '"$HOME/.bun/bin/bun" "$HOME/.config/agents/hooks/guard-docker.js"' },
+          ],
+        }],
+        Stop: [{
+          hooks: [{ type: "command", command: '/bin/sh "$HOME/.config/agents/hooks/board-hook.sh" stop codex' }],
+        }],
+      },
+    });
+    const { report, code } = await json([], { CODEX_HOME: codexDir });
+    const found = byId(report);
+    expect(code).toBe(1);
+    expect(found["hooks.count"].title).toBe("4 command hooks configured");
+    expect(found['hook.missing-executable:PreToolUse:"$HOME/.atuin/bin/atuin"']).toMatchObject({
+      severity: "high",
+      title: expect.stringContaining("codex/hooks.json"),
+    });
+    expect(found['hook.missing-script:PreToolUse:"$HOME/.config/agents/hooks/guard-docker.js"'].severity).toBe("high");
+    expect(found['hook.missing-script:Stop:"$HOME/.config/agents/hooks/board-hook.sh"'].severity).toBe("medium");
+    expect(found['hook.missing-script:PreToolUse:"$HOME/.config/agents/hooks/guard-git-push.js"']).toBeUndefined();
+
+    // Default ~/.codex/hooks.json is discovered when CODEX_HOME is unset.
+    write(join(home, ".codex", "hooks.json"), {
+      hooks: { PreToolUse: [{ matcher: "^Bash$", hooks: [{ type: "command", command: '"$HOME/.bun/bin/bun" "$HOME/.config/agents/hooks/guard-git-push.js"' }] }] },
+    });
+    const defaultCodex = await json();
+    expect(defaultCodex.code).toBe(0);
+    expect(byId(defaultCodex.report)["hooks.count"].title).toBe("1 command hooks configured");
+
+    // Unreadable Codex hooks.json reports medium without leaking contents.
+    write(join(codexDir, "hooks.json"), `{"hooks": "${TOKEN}", bad`);
+    const bad = await json([], { CODEX_HOME: codexDir });
+    expect(byId(bad.report)["hooks.unreadable:codex"].severity).toBe("medium");
+    expect(bad.all).not.toContain("FAKEtoken");
+  }, AUDIT_TIMEOUT);
+
+  test("reports missing settings and MCP configs cleanly when no harness configs exist", async () => {
+    rmSync(config, { recursive: true, force: true });
+    const { report, code } = await json();
+    const found = byId(report);
+    expect(code).toBe(0);
+    expect(found["settings.missing"].severity).toBe("info");
+    expect(found["hooks.count"].title).toBe("0 command hooks configured");
+    expect(found["mcp.config-missing"].severity).toBe("info");
   }, AUDIT_TIMEOUT);
 });
 
@@ -212,6 +399,37 @@ describe("audit internals", () => {
     expect(words("~/bin/tool --flag && rm -rf /")).toEqual(["/h/bin/tool", "--flag"]);
     expect(words("a\\ b \"c \\\"d\\\"\" | e")).toEqual(["a b", "c \"d\""]);
     expect(words("$CLAUDE_PROJECT_DIR/x.sh")).toEqual(["?$CLAUDE_PROJECT_DIR/x.sh"]);
+  });
+
+  test("commandSegments splits compound shell hooks and skips redirections", () => {
+    const vars = { HOME: "/h", CLAUDE_CONFIG_DIR: "/c", GEMINI_CONFIG_DIR: "/g", CODEX_HOME: "/x" };
+    const segs = (cmd) => commandSegments(cmd, vars).map((seg) => seg.map((w) => (w.unresolved ? `?${w.text}` : w.text)));
+    const policy = 'if [ -n "${AGY_RUN_POLICY_FILE:-}" ]; then "$HOME/.bun/bin/bun" "$HOME/.config/gemini/bin/agy-run-policy.js" --policy "$AGY_RUN_POLICY_FILE" || { [ -t 0 ] || cat >/dev/null 2>&1; printf \'{"decision":"deny"}\\n\'; }; else [ -t 0 ] || cat >/dev/null 2>&1; printf \'{"decision":"allow"}\\n\'; fi';
+    const parsed = segs(policy);
+    expect(parsed).toContainEqual(["then", "/h/.bun/bin/bun", "/h/.config/gemini/bin/agy-run-policy.js", "--policy", "?$AGY_RUN_POLICY_FILE"]);
+    expect(parsed).toContainEqual(["cat"]);
+    expect(segs('FOO=1 "$CODEX_HOME/bin/x" "$GEMINI_CONFIG_DIR/a.js" > /tmp/out 2>&1 # comment')).toEqual([
+      ["FOO=1", "/x/bin/x", "/g/a.js"],
+    ]);
+  });
+
+  test("auditPaths discovers Claude, Antigravity, and Codex config paths with env overrides", () => {
+    expect(auditPaths({ HOME: "/u" })).toMatchObject({
+      configDir: "/u/.claude",
+      claudeJson: "/u/.claude.json",
+      geminiConfigDir: "/u/.gemini/config",
+      geminiHooks: "/u/.gemini/config/hooks.json",
+      geminiMcpConfig: "/u/.gemini/config/mcp_config.json",
+      codexHome: "/u/.codex",
+      codexHooks: "/u/.codex/hooks.json",
+    });
+    expect(auditPaths({ HOME: "/u", CLAUDE_CONFIG_DIR: "/c", GEMINI_CONFIG_DIR: "/g", CODEX_HOME: "/x" })).toMatchObject({
+      configDir: "/c",
+      claudeJson: "/c/.claude.json",
+      geminiHooks: "/g/hooks.json",
+      geminiMcpConfig: "/g/mcp_config.json",
+      codexHooks: "/x/hooks.json",
+    });
   });
 
   test("frontMatter reads scalars and both list forms", () => {

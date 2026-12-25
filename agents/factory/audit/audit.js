@@ -1,11 +1,13 @@
-// Security posture checks for this Claude Code setup. Everything here reads only; the one
-// exception is --with-tests, which runs the hooks' own test suite. Each finding has a
-// stable id (the baseline accepts findings by id), a severity, a title and a short fix.
+// Security posture checks for this agent setup (Antigravity, Codex, and Claude Code).
+// Everything here reads only; the one exception is --with-tests, which runs the hooks' own
+// test suite. Each finding has a stable id (the baseline accepts findings by id), a severity,
+// a title and a short fix.
 //
-// ~/.claude.json can hold tokens (MCP server env, headers, URLs), so nothing read from it
-// reaches a finding except server names that pass a strict pattern and a transport type
-// from a fixed list. Settings values that may carry secrets (permission rules, hook
-// arguments, env) are summarized, never echoed, apart from the fixed patterns matched below.
+// ~/.claude.json and ~/.gemini/config/mcp_config.json can hold tokens (MCP server env,
+// headers, URLs), so nothing read from them reaches a finding except server names that pass
+// a strict pattern and a transport type from a fixed list. Settings values that may carry
+// secrets (permission rules, hook arguments, env) are summarized, never echoed, apart from
+// the fixed patterns matched below.
 import { accessSync, constants, existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, join } from "node:path";
@@ -17,26 +19,34 @@ export const rank = (severity) => SEVERITIES.indexOf(severity);
 const finding = (id, severity, title, fix, detail) => ({ id, severity, title, fix, ...(detail ? { detail } : {}) });
 
 // Paths the audit reads, from the environment it runs in. CLAUDE_CONFIG_DIR moves both
-// ~/.claude and ~/.claude.json (code.claude.com/docs/en/claude-directory).
+// ~/.claude and ~/.claude.json (code.claude.com/docs/en/claude-directory); GEMINI_CONFIG_DIR
+// overrides ~/.gemini/config; CODEX_HOME overrides ~/.codex.
 export function auditPaths(env = process.env) {
   const home = env.HOME || homedir();
   const configDir = env.CLAUDE_CONFIG_DIR || join(home, ".claude");
+  const geminiConfigDir = env.GEMINI_CONFIG_DIR || join(home, ".gemini", "config");
+  const codexHome = env.CODEX_HOME || join(home, ".codex");
   return {
     home,
     configDir,
     claudeJson: env.CLAUDE_CONFIG_DIR ? join(configDir, ".claude.json") : join(home, ".claude.json"),
+    geminiConfigDir,
+    geminiHooks: join(geminiConfigDir, "hooks.json"),
+    geminiMcpConfig: join(geminiConfigDir, "mcp_config.json"),
+    codexHome,
+    codexHooks: join(codexHome, "hooks.json"),
     hooksTests: join(import.meta.dir, "..", "..", "hooks"),
   };
 }
 
-// A settings file as { file, settings }, null when absent, or { file, error } when it
-// does not parse (Claude Code then skips the file).
-function readSettings(file) {
+// A JSON object config file as { file, data }, null when absent, or { file, error } when it
+// does not parse (parser error messages can quote secrets, so they are never surfaced).
+function readJsonObject(file) {
   if (!existsSync(file)) return null;
   try {
-    const settings = JSON.parse(readFileSync(file, "utf8"));
-    if (!settings || typeof settings !== "object" || Array.isArray(settings)) return { file, error: "not a JSON object" };
-    return { file, settings };
+    const data = JSON.parse(readFileSync(file, "utf8"));
+    if (!data || typeof data !== "object" || Array.isArray(data)) return { file, error: "not a JSON object" };
+    return { file, data };
   } catch {
     return { file, error: "invalid JSON" };
   }
@@ -45,7 +55,7 @@ function readSettings(file) {
 // Scalars from settings.local.json win over settings.json; lists are combined, as Claude
 // Code merges them across scopes.
 function merged(sources, path) {
-  const values = sources.map(({ settings }) => path.reduce((value, key) => value?.[key], settings)).filter((value) => value !== undefined);
+  const values = sources.map(({ data }) => path.reduce((value, key) => value?.[key], data)).filter((value) => value !== undefined);
   if (values.some(Array.isArray)) return values.flatMap((value) => (Array.isArray(value) ? value : []));
   if (values.length && values.every((value) => value && typeof value === "object")) return Object.assign({}, ...values);
   return values.at(-1);
@@ -129,64 +139,207 @@ function settingsFindings(sources) {
   return findings;
 }
 
-// Splits a hook command into words: quotes and backslash escapes as in sh, expanding
-// $HOME, ${HOME}, $CLAUDE_CONFIG_DIR and a leading ~. Stops at the first control operator,
-// so only the first command of a pipeline or list is checked. A word that still holds a
-// variable is returned with unresolved set.
-export function commandWords(command, vars) {
-  const words = [];
-  let word = null;
+function expandVars(text, vars) {
   let unresolved = false;
-  const expand = (text) => text.replace(/\$\{(\w+)\}|\$(\w+)/g, (match, braced, bare) => {
-    const name = braced ?? bare;
-    if (name in vars) return vars[name];
+  const expanded = text.replace(/\$\{([^}]+)\}|\$(\w+)/g, (match, braced, bare) => {
+    if (braced !== undefined) {
+      if (/^\w+$/.test(braced) && braced in vars) return vars[braced];
+      unresolved = true;
+      return match;
+    }
+    if (bare in vars) return vars[bare];
     unresolved = true;
     return match;
   });
-  const flush = () => {
-    if (word !== null) words.push({ text: word.text, raw: word.raw, unresolved: word.unresolved });
-    word = null;
-  };
-  const add = (text, raw, expandIt) => {
-    word ??= { text: "", raw: "", unresolved: false };
-    unresolved = false;
-    word.text += expandIt ? expand(text) : text;
-    word.raw += raw;
-    word.unresolved ||= unresolved;
-  };
-  for (let i = 0; i < command.length;) {
+  return { text: expanded, unresolved };
+}
+
+function readWord(command, start, vars) {
+  let i = start;
+  let text = "";
+  let raw = "";
+  let unresolved = false;
+  let quoted = false;
+  let hasContent = false;
+  while (i < command.length) {
     const char = command[i];
-    if (/\s/.test(char)) {
-      flush();
-      i++;
-    } else if (/[;&|<>()]/.test(char)) {
-      break;
-    } else if (char === "'") {
+    if (/[\s;&|<>()]/.test(char)) break;
+    if (char === "'") {
       const end = command.indexOf("'", i + 1);
       const stop = end < 0 ? command.length : end;
-      add(command.slice(i + 1, stop), command.slice(i, stop + 1), false);
-      i = stop + 1;
+      text += command.slice(i + 1, stop);
+      raw += command.slice(i, end < 0 ? command.length : end + 1);
+      quoted = true;
+      hasContent = true;
+      i = end < 0 ? command.length : end + 1;
     } else if (char === '"') {
       let j = i + 1;
-      let text = "";
+      let part = "";
       while (j < command.length && command[j] !== '"') {
         if (command[j] === "\\" && j + 1 < command.length) j++;
-        text += command[j++];
+        part += command[j++];
       }
-      add(text, command.slice(i, j + 1), true);
-      i = j + 1;
+      const res = expandVars(part, vars);
+      text += res.text;
+      raw += command.slice(i, j < command.length ? j + 1 : j);
+      unresolved ||= res.unresolved;
+      quoted = true;
+      hasContent = true;
+      i = j < command.length ? j + 1 : j;
     } else {
       let j = i;
-      while (j < command.length && !/[\s;&|<>()'"]/.test(command[j])) j += command[j] === "\\" ? 2 : 1;
-      const raw = command.slice(i, j);
-      let text = raw.replace(/\\(.)/g, "$1");
-      if (word === null && text.startsWith("~/")) text = vars.HOME + text.slice(1);
-      add(text, raw, true);
+      let escaped = false;
+      while (j < command.length && !/[\s;&|<>()'"]/.test(command[j])) {
+        if (command[j] === "\\") {
+          escaped = true;
+          j += j + 1 < command.length ? 2 : 1;
+        } else {
+          j++;
+        }
+      }
+      const chunkRaw = command.slice(i, j);
+      let chunk = chunkRaw.replace(/\\(.)/g, "$1");
+      if (!hasContent && !escaped && chunk.startsWith("~/")) chunk = vars.HOME + chunk.slice(1);
+      const res = expandVars(chunk, vars);
+      text += res.text;
+      raw += chunkRaw;
+      unresolved ||= res.unresolved;
+      if (escaped) quoted = true;
+      hasContent = true;
       i = j;
     }
   }
-  flush();
+  return { word: hasContent ? { text, raw, unresolved, quoted } : null, next: i };
+}
+
+// Splits a hook command into words: quotes and backslash escapes as in sh, expanding known
+// variables and a leading ~. Stops at the first control operator, so only the first command
+// of a pipeline or list is returned. A word that still holds a variable is returned with
+// unresolved set.
+export function commandWords(command, vars) {
+  const words = [];
+  for (let i = 0; i < command.length;) {
+    const char = command[i];
+    if (/\s/.test(char)) {
+      i++;
+    } else if (/[;&|<>()]/.test(char)) {
+      break;
+    } else {
+      const { word, next } = readWord(command, i, vars);
+      if (word) words.push({ text: word.text, raw: word.raw, unresolved: word.unresolved });
+      i = next > i ? next : i + 1;
+    }
+  }
   return words;
+}
+
+// Splits a compound shell hook command into simple command segments, skipping redirections
+// and comments so wrapped invocations (e.g. `if [ -n ... ]; then bun script.js; fi`) are
+// inspected alongside plain commands.
+export function commandSegments(command, vars) {
+  const segments = [];
+  let current = [];
+  const flush = () => {
+    if (current.length) segments.push(current);
+    current = [];
+  };
+  const skipTarget = (pos) => {
+    let i = pos;
+    while (i < command.length && (command[i] === " " || command[i] === "\t")) i++;
+    if (i >= command.length || /[;\n&|<>()]/.test(command[i])) return i;
+    return readWord(command, i, vars).next;
+  };
+  for (let i = 0; i < command.length;) {
+    const char = command[i];
+    if (char === " " || char === "\t" || char === "\r") {
+      i++;
+    } else if (char === "\n") {
+      flush();
+      i++;
+    } else if (char === "#") {
+      const nl = command.indexOf("\n", i);
+      i = nl < 0 ? command.length : nl;
+    } else if (command.startsWith("&>", i) || command.startsWith(">>", i) || command.startsWith("<<", i)
+      || command.startsWith(">&", i) || command.startsWith("<&", i) || command.startsWith("<>", i)
+      || command.startsWith(">|", i)) {
+      i = skipTarget(i + 2);
+    } else if (char === ">" || char === "<") {
+      i = skipTarget(i + 1);
+    } else if (/[;&|()]/.test(char)) {
+      flush();
+      i += (command.startsWith("&&", i) || command.startsWith("||", i) || command.startsWith(";;", i)) ? 2 : 1;
+    } else {
+      const fd = command.slice(i).match(/^(\d+)(?=[<>])/);
+      if (fd) {
+        i += fd[1].length;
+        continue;
+      }
+      const { word, next } = readWord(command, i, vars);
+      if (word) current.push(word);
+      i = next > i ? next : i + 1;
+    }
+  }
+  flush();
+  return segments;
+}
+
+const SHELL_KEYWORDS = new Set(["if", "then", "elif", "else", "fi", "do", "done", "while", "until", "case", "esac", "{", "}", "!"]);
+const SHELL_HEADER_KEYWORDS = new Set(["for", "select", "case"]);
+const SHELL_BUILTINS = new Set([
+  "[", "[[", ":", ".", "source", "true", "false", "echo", "printf", "test", "exit", "return",
+  "cd", "export", "unset", "set", "shift", "read", "trap", "umask", "wait", "break", "continue",
+  "local", "readonly", "eval", "type", "builtin", "hash", "ulimit", "pwd", "kill", "jobs", "fg", "bg", "disown", "getopts",
+]);
+const SOURCE_BUILTINS = new Set([".", "source"]);
+const WRAPPER_COMMANDS = new Set(["exec", "command", "nohup", "time"]);
+const SHELL_INTERPRETERS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+
+function unwrapSegment(segment) {
+  let i = 0;
+  while (i < segment.length && !segment[i].quoted && SHELL_KEYWORDS.has(segment[i].text)) {
+    if (SHELL_HEADER_KEYWORDS.has(segment[i].text)) return null;
+    i++;
+  }
+  if (i < segment.length && !segment[i].quoted && SHELL_HEADER_KEYWORDS.has(segment[i].text)) return null;
+  while (i < segment.length) {
+    const word = segment[i];
+    if (!word.quoted && /^[A-Za-z_]\w*=/.test(word.text)) {
+      i++;
+      continue;
+    }
+    if (!word.quoted && WRAPPER_COMMANDS.has(word.text)) {
+      const wrapper = word.text;
+      i++;
+      if (wrapper === "command") {
+        while (i < segment.length && !segment[i].quoted && /^-[pVv]+$/.test(segment[i].text)) {
+          if (/[vV]/.test(segment[i].text)) return null;
+          i++;
+        }
+      } else if (wrapper === "exec") {
+        while (i < segment.length && !segment[i].quoted && /^-[cl]$/.test(segment[i].text)) i++;
+        if (i < segment.length && !segment[i].quoted && segment[i].text === "-a") i += 2;
+      }
+      continue;
+    }
+    if (!word.quoted && word.text === "env") {
+      i++;
+      while (i < segment.length) {
+        const arg = segment[i];
+        if (!arg.quoted && (arg.text === "-i" || arg.text === "-")) {
+          i++;
+        } else if (!arg.quoted && arg.text === "-u") {
+          i += 2;
+        } else if (!arg.quoted && /^[A-Za-z_]\w*=/.test(arg.text)) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return i < segment.length ? segment.slice(i) : null;
 }
 
 const executable = (path) => {
@@ -199,41 +352,108 @@ const executable = (path) => {
 };
 const onPath = (name, path) => (path ?? "").split(delimiter).some((dir) => dir && executable(join(dir, name)));
 
-function hookFindings(sources, env, home, configDir) {
-  const findings = [];
-  const vars = { HOME: home, CLAUDE_CONFIG_DIR: configDir };
-  let commands = 0;
-  for (const { file, settings } of sources) {
-    for (const [event, groups] of Object.entries(settings.hooks ?? {})) {
-      if (!Array.isArray(groups)) continue;
-      // A failing PreToolUse hook is a non-blocking error, so a missing guard fails open.
-      const severity = event === "PreToolUse" ? "high" : "medium";
-      for (const group of groups)
-        for (const hook of group?.hooks ?? []) {
-          if (hook?.type !== "command" || typeof hook.command !== "string") continue;
-          commands++;
-          const words = commandWords(hook.command, vars);
-          if (!words.length) continue;
-          const [program, ...rest] = words;
-          const where = `${event} hook in ${basename(file)}`;
-          if (program.unresolved)
-            findings.push(finding(`hook.unchecked:${event}:${program.raw}`, "info", `${where}: executable ${program.raw} depends on a variable the audit cannot resolve`, "None needed"));
-          else if (program.text.includes("/") ? !executable(program.text) : !onPath(program.text, env.PATH))
-            findings.push(finding(`hook.missing-executable:${event}:${program.raw}`, severity,
-              `${where}: executable ${program.raw} is missing or not executable${severity === "high" ? "; the hook fails open" : ""}`,
-              "Install the program or fix the hook's path"));
-          for (const word of rest) {
-            // Only arguments that are absolute paths after expansion are checked as scripts.
-            if (word.unresolved || !word.text.startsWith("/")) continue;
-            if (!existsSync(word.text))
-              findings.push(finding(`hook.missing-script:${event}:${word.raw}`, severity,
-                `${where}: script ${word.raw} does not exist${severity === "high" ? "; the hook fails open" : ""}`,
-                "Restore the script or remove the hook"));
-          }
-        }
+function inspectSegment(segment, { event, where, severity, env, vars, byId, depth = 0 }) {
+  const words = unwrapSegment(segment);
+  if (!words?.length) return;
+  const [program, ...rest] = words;
+  const addFinding = (item) => {
+    const existing = byId.get(item.id);
+    if (!existing || rank(item.severity) > rank(existing.severity)) byId.set(item.id, item);
+  };
+  if (!program.quoted && SHELL_BUILTINS.has(program.text)) {
+    if (!SOURCE_BUILTINS.has(program.text)) return;
+    for (const word of rest) {
+      if (word.unresolved || !word.text.startsWith("/")) continue;
+      if (!existsSync(word.text))
+        addFinding(finding(`hook.missing-script:${event}:${word.raw}`, severity,
+          `${where}: script ${word.raw} does not exist${severity === "high" ? "; the hook fails open" : ""}`,
+          "Restore the script or remove the hook"));
+    }
+    return;
+  }
+  if (program.unresolved)
+    addFinding(finding(`hook.unchecked:${event}:${program.raw}`, "info", `${where}: executable ${program.raw} depends on a variable the audit cannot resolve`, "None needed"));
+  else if (program.text.includes("/") ? !executable(program.text) : !onPath(program.text, env.PATH))
+    addFinding(finding(`hook.missing-executable:${event}:${program.raw}`, severity,
+      `${where}: executable ${program.raw} is missing or not executable${severity === "high" ? "; the hook fails open" : ""}`,
+      "Install the program or fix the hook's path"));
+
+  let shellScriptIdx = -1;
+  if (!program.unresolved && SHELL_INTERPRETERS.has(basename(program.text)) && depth < 2) {
+    for (let i = 0; i < rest.length - 1; i++) {
+      if (rest[i].text === "-o" || rest[i].text === "+o") {
+        i++;
+        continue;
+      }
+      if (/^-[a-zA-Z]*c$/.test(rest[i].text)) {
+        shellScriptIdx = i + 1;
+        for (const inner of commandSegments(rest[shellScriptIdx].text, vars))
+          inspectSegment(inner, { event, where, severity, env, vars, byId, depth: depth + 1 });
+        break;
+      }
+      if (!rest[i].text.startsWith("-")) break;
     }
   }
-  findings.push(finding("hooks.count", "info", `${commands} command hooks configured`, "None needed"));
+
+  for (let i = 0; i < rest.length; i++) {
+    if (i === shellScriptIdx) continue;
+    const word = rest[i];
+    // Only arguments that are absolute paths after expansion are checked as scripts.
+    if (word.unresolved || !word.text.startsWith("/")) continue;
+    if (!existsSync(word.text))
+      addFinding(finding(`hook.missing-script:${event}:${word.raw}`, severity,
+        `${where}: script ${word.raw} does not exist${severity === "high" ? "; the hook fails open" : ""}`,
+        "Restore the script or remove the hook"));
+  }
+}
+
+function collectFlatHooks(eventsObj, label, entries) {
+  if (!eventsObj || typeof eventsObj !== "object" || Array.isArray(eventsObj)) return;
+  for (const [event, groups] of Object.entries(eventsObj)) {
+    if (!Array.isArray(groups)) continue;
+    for (const group of groups) {
+      if (group?.type === "command" && typeof group.command === "string")
+        entries.push({ event, command: group.command, where: `${event} hook in ${label}` });
+      for (const hook of group?.hooks ?? [])
+        if (hook?.type === "command" && typeof hook.command === "string")
+          entries.push({ event, command: hook.command, where: `${event} hook in ${label}` });
+    }
+  }
+}
+
+function hookFindings({ claudeSources, geminiHooks, geminiHooksPath, codexHooks, codexHooksPath, env, vars }) {
+  const findings = [];
+  const entries = [];
+  for (const { file, data } of claudeSources) collectFlatHooks(data.hooks, basename(file), entries);
+
+  if (geminiHooks?.error) {
+    findings.push(finding("hooks.unreadable:antigravity", "medium",
+      `gemini/hooks.json is ${geminiHooks.error}; Antigravity hooks could not be checked`,
+      `Fix ${geminiHooksPath}`));
+  } else if (geminiHooks) {
+    for (const [groupName, events] of Object.entries(geminiHooks.data)) {
+      if (!events || typeof events !== "object" || Array.isArray(events) || events.enabled === false) continue;
+      collectFlatHooks(events, `gemini/hooks.json (${groupName})`, entries);
+    }
+  }
+
+  if (codexHooks?.error) {
+    findings.push(finding("hooks.unreadable:codex", "medium",
+      `codex/hooks.json is ${codexHooks.error}; Codex hooks could not be checked`,
+      `Fix ${codexHooksPath}`));
+  } else if (codexHooks) {
+    collectFlatHooks(codexHooks.data.hooks, "codex/hooks.json", entries);
+  }
+
+  const byId = new Map();
+  for (const { event, command, where } of entries) {
+    // A failing PreToolUse hook is a non-blocking error, so a missing guard fails open.
+    const severity = event === "PreToolUse" ? "high" : "medium";
+    for (const segment of commandSegments(command, vars))
+      inspectSegment(segment, { event, where, severity, env, vars, byId });
+  }
+  findings.push(...byId.values());
+  findings.push(finding("hooks.count", "info", `${entries.length} command hooks configured`, "None needed"));
   return findings;
 }
 
@@ -254,41 +474,82 @@ export async function hookTestFinding(dir) {
 const SERVER_NAME = /^[\w.@-]{1,64}$/;
 const SERVER_TYPES = new Set(["stdio", "sse", "http", "ws", "sdk"]);
 const serverType = (server) => {
-  if (server?.type === undefined) return typeof server?.command === "string" ? "stdio" : "unknown";
+  if (server?.type === undefined) {
+    if (typeof server?.command === "string") return "stdio";
+    const endpoint = server?.serverUrl ?? server?.httpUrl ?? server?.url;
+    if (typeof endpoint === "string") return /^wss?:\/\//i.test(endpoint) ? "ws" : "http";
+    return "unknown";
+  }
+  if (server.type === "streamable-http" || server.type === "streamableHttp") return "http";
   return SERVER_TYPES.has(server.type) ? server.type : "unknown";
 };
 
-// MCP servers from ~/.claude.json, by name and type only.
-function mcpFindings(path) {
-  if (!existsSync(path)) return [finding("mcp.config-missing", "info", ".claude.json not found; no user MCP servers", "None needed")];
-  let config;
-  try {
-    config = JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    // The parser's message can quote the file, so it is not reported.
-    return [finding("mcp.config-unreadable", "medium", ".claude.json does not parse; MCP servers could not be checked", "Run claude doctor")];
-  }
+// MCP servers from ~/.claude.json and ~/.gemini/config/mcp_config.json, by name and
+// transport type only. Never echoes env, headers, tokens, args, or URLs.
+function mcpFindings({ claudeJson, geminiMcpConfig }) {
+  const findings = [];
   const servers = new Map();
+  let presentCount = 0;
+  let readableCount = 0;
   const add = (entries, scope) => {
-    if (!entries || typeof entries !== "object") return;
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) return;
     for (const [name, server] of Object.entries(entries)) {
+      if (server && typeof server === "object" && server.disabled === true) continue;
       const safe = SERVER_NAME.test(name) ? name : "<unprintable name>";
-      const key = `${safe}|${serverType(server)}`;
-      const entry = servers.get(key) ?? { name: safe, type: serverType(server), user: false, projects: 0 };
+      const type = serverType(server);
+      const key = `${safe}|${type}`;
+      const entry = servers.get(key) ?? { name: safe, type, user: false, projects: 0, antigravity: false };
       if (scope === "user") entry.user = true;
+      else if (scope === "antigravity") entry.antigravity = true;
       else entry.projects++;
       servers.set(key, entry);
     }
   };
-  add(config?.mcpServers, "user");
-  for (const project of Object.values(config?.projects ?? {})) add(project?.mcpServers, "project");
-  if (!servers.size) return [finding("mcp.none", "info", "No MCP servers in .claude.json", "None needed")];
-  return [...servers.values()].map(({ name, type, user, projects }) => {
-    const scope = [user && "user", projects && `${projects} project${projects > 1 ? "s" : ""}`].filter(Boolean).join(", ");
-    return finding(`mcp:${name}:${type}`, type === "stdio" ? "low" : "info",
+
+  if (claudeJson && existsSync(claudeJson)) {
+    presentCount++;
+    const parsed = readJsonObject(claudeJson);
+    if (parsed?.error) {
+      // The parser's message can quote the file, so it is not reported.
+      findings.push(finding("mcp.config-unreadable", "medium", ".claude.json does not parse; MCP servers could not be checked", "Run claude doctor"));
+    } else if (parsed) {
+      readableCount++;
+      add(parsed.data.mcpServers, "user");
+      const projects = parsed.data.projects;
+      if (projects && typeof projects === "object" && !Array.isArray(projects))
+        for (const project of Object.values(projects)) add(project?.mcpServers, "project");
+    }
+  }
+
+  if (geminiMcpConfig && existsSync(geminiMcpConfig)) {
+    presentCount++;
+    const parsed = readJsonObject(geminiMcpConfig);
+    if (parsed?.error) {
+      // The parser's message can quote the file, so it is not reported.
+      findings.push(finding("mcp.config-unreadable:antigravity", "medium", "gemini/mcp_config.json does not parse; MCP servers could not be checked", "Fix ~/.gemini/config/mcp_config.json"));
+    } else if (parsed) {
+      readableCount++;
+      add(parsed.data.mcpServers, "antigravity");
+    }
+  }
+
+  if (!presentCount)
+    return [finding("mcp.config-missing", "info", "No MCP config found (.claude.json or gemini/mcp_config.json); no user MCP servers", "None needed")];
+  if (!servers.size) {
+    if (readableCount) findings.push(finding("mcp.none", "info", "No MCP servers configured", "None needed"));
+    return findings;
+  }
+  for (const { name, type, user, projects, antigravity } of servers.values()) {
+    const scope = [
+      user && "user",
+      projects && `${projects} project${projects > 1 ? "s" : ""}`,
+      antigravity && "antigravity",
+    ].filter(Boolean).join(", ");
+    findings.push(finding(`mcp:${name}:${type}`, type === "stdio" ? "low" : "info",
       `MCP server ${name} (${type}; ${scope})${type === "stdio" ? " runs with your full access outside the sandbox" : ""}`,
-      "Remove servers you do not use; keep tokens in env references, not inline");
-  });
+      "Remove servers you do not use; keep tokens in env references, not inline"));
+  }
+  return findings;
 }
 
 // The YAML front matter keys this audit needs: scalars and comma-separated or dash lists.
@@ -351,18 +612,46 @@ function agentFindings(configDir) {
 // All findings for the setup the paths describe, ordered most severe first.
 export async function audit({ paths, env = process.env, withTests = false }) {
   const findings = [];
-  const sources = [];
+  const geminiConfigDir = paths.geminiConfigDir ?? join(paths.home, ".gemini", "config");
+  const codexHome = paths.codexHome ?? join(paths.home, ".codex");
+  const geminiHooksPath = paths.geminiHooks ?? join(geminiConfigDir, "hooks.json");
+  const geminiMcpPath = paths.geminiMcpConfig ?? join(geminiConfigDir, "mcp_config.json");
+  const codexHooksPath = paths.codexHooks ?? join(codexHome, "hooks.json");
+
+  const claudeSources = [];
+  let claudeSettingsSeen = false;
   for (const name of ["settings.json", "settings.local.json"]) {
-    const source = readSettings(join(paths.configDir, name));
+    const source = readJsonObject(join(paths.configDir, name));
     if (!source) continue;
+    claudeSettingsSeen = true;
     if (source.error) findings.push(finding(`settings.unreadable:${name}`, "medium", `${name} is ${source.error}; Claude Code skips it`, "Fix the file; claude doctor shows the error"));
-    else sources.push(source);
+    else claudeSources.push(source);
   }
-  if (!sources.length) findings.push(finding("settings.missing", "info", `No readable settings in ${paths.configDir}`, "None needed"));
-  findings.push(...settingsFindings(sources));
-  findings.push(...hookFindings(sources, env, paths.home, paths.configDir));
+
+  const geminiHooks = readJsonObject(geminiHooksPath);
+  const codexHooks = readJsonObject(codexHooksPath);
+  const hasAnyConfig = claudeSettingsSeen || Boolean(geminiHooks) || Boolean(codexHooks) || (paths.claudeJson && existsSync(paths.claudeJson)) || existsSync(geminiMcpPath);
+
+  if (claudeSources.length) {
+    findings.push(...settingsFindings(claudeSources));
+  } else if (claudeSettingsSeen) {
+    findings.push(finding("settings.missing", "info", `No readable settings in ${paths.configDir}`, "None needed"));
+  } else if (!hasAnyConfig) {
+    findings.push(finding("settings.missing", "info", `No readable settings or hook configs in ${paths.configDir}, ${geminiConfigDir}, or ${codexHome}`, "None needed"));
+  }
+
+  findings.push(...hookFindings({
+    claudeSources,
+    geminiHooks,
+    geminiHooksPath,
+    codexHooks,
+    codexHooksPath,
+    env,
+    vars: { HOME: paths.home, CLAUDE_CONFIG_DIR: paths.configDir, GEMINI_CONFIG_DIR: geminiConfigDir, CODEX_HOME: codexHome },
+  }));
   if (withTests) findings.push(await hookTestFinding(paths.hooksTests));
-  findings.push(...mcpFindings(paths.claudeJson));
-  findings.push(...agentFindings(paths.configDir));
+  findings.push(...mcpFindings({ claudeJson: paths.claudeJson, geminiMcpConfig: geminiMcpPath }));
+  if (claudeSources.length || existsSync(join(paths.configDir, "agents")))
+    findings.push(...agentFindings(paths.configDir));
   return findings.sort((a, b) => rank(b.severity) - rank(a.severity) || a.id.localeCompare(b.id));
 }
