@@ -65,6 +65,7 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(cockpitById.t3.retention.lsof_guard).toBe(true);
     expect(cockpitById.t3.retention.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.t3.backup.exclude).toContain("~/.local/state/agent-board/secrets");
+    expect(cockpitById.t3.backup.settings_allowlist.length).toBeGreaterThan(0);
     expect(cockpitById.t3.backup.settings_allowlist).toEqual([
       "~/.t3/userdata/settings.json",
       "~/.t3/userdata/client-settings.json",
