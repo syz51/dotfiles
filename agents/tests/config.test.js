@@ -673,6 +673,26 @@ describe("work board", () => {
     expect(codex).toContain("**New-tool dogfooding & wiring:**");
     expect(codex).toContain("**Close-out sweep:**");
     expect(codex).toContain("Persist decisions settled during an interactive walkthrough, design discussion, or review immediately on the board");
+    expect(codex).toContain("check both `~/.ssh/config` and `~/.ssh/config.d/`");
+    expect(codex).toContain("`ssh -o BatchMode=yes <alias> true`");
+    expect(codex).toContain("`~/.ssh/config` or `~/.ssh/config.d/`");
+    for (const line of codex.split("\n")) {
+      if (line.includes("~/.ssh/config.d/")) {
+        expect(line, "pair ~/.ssh/config.d/ with ~/.ssh/config").toContain("~/.ssh/config`");
+      }
+    }
+    for (const [, args] of codex.matchAll(/`ssh\s+([^`]+)`/g)) {
+      const tokens = args.trim().split(/\s+/);
+      let i = 0;
+      while (i < tokens.length && tokens[i] === "-o") {
+        expect(tokens[i + 1], `\`ssh ${args}\` missing -o Key=Value`).toMatch(/^[A-Za-z]+=[A-Za-z0-9]+$/);
+        i += 2;
+      }
+      const host = tokens[i];
+      if (host !== undefined) {
+        expect(host, `\`ssh ${args}\` must use a <placeholder>, not a literal host`).toMatch(/^<[^>]+>$/);
+      }
+    }
     expect(codex).toMatch(/\n## Storage\n(?:(?!\n## )[\s\S])*\n\n## Feedback\n/);
     expect(codex).not.toMatch(/\bugrep\b|\bbfs\b|\bnobareglobqual\b|worktree-isolated/);
   });

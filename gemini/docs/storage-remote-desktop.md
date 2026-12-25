@@ -17,11 +17,11 @@ These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, S
 
 - Run a Pro T3 thread from the Air (while Pro is awake): check `t3_environment_links`, call `delegate_task` with Pro's `environmentId` on `antigravity` (`gemini-4-neon`, no `isolation: "worktree"`), and pass data via `storagectl`.
 - Cross-Mac thread reads/sends use `t3_thread_list`/`t3_thread_read`/`t3_thread_send` with `environmentId`, and cross-Mac delegation uses `delegate_task` with `target.environmentId` (both Air→Pro and Pro→Air are `full-access`).
-- Check Pro's `~/.config` commit read-only via `git -C ~/.config log -1` over SSH (Pro host in `~/.ssh/config.d/`) or in a Pro T3 thread (`storagectl run --on pro` runs as `storage-runner` and cannot read it). Host-specific providers and reach live in `~/.config/local/fleet-and-storage.md` when present.
+- Check Pro's `~/.config` commit read-only via `git -C ~/.config log -1` over SSH (find the peer Mac host alias in `~/.ssh/config` or `~/.ssh/config.d/`) or in a Pro T3 thread (`storagectl run --on pro` runs as `storage-runner` and cannot read the user's home). Host-specific providers and reach live in `~/.config/local/fleet-and-storage.md` when present.
 
 ## Remote Hosts & Vault
 
-- Remote VPS and peer Mac SSH host aliases live in `~/.ssh/config.d/` (never hardcode hostnames or IPs in public dotfiles).
+- Remote VPS and peer Mac SSH host aliases live in `~/.ssh/config` or `~/.ssh/config.d/` (depending on the Mac; never hardcode hostnames, logins, or IPs in public dotfiles). Before concluding a peer Mac is unreachable, check both `~/.ssh/config` and `~/.ssh/config.d/` for its `Host` alias and verify reachability with `ssh -o BatchMode=yes <alias> true` (use `storagectl run --on <machine>` only for jobs outside the user's home).
 - For host roles, Vault operator access, and private KV paths, read `~/.config/local/fleet-and-storage.md` (if present).
 
 ## Desktop MCP
