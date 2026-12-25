@@ -1402,6 +1402,99 @@ describe("CI release downloads", () => {
   });
 });
 
+describe("CI gitleaks history scan", () => {
+  const workflow = Bun.YAML.parse(read(".github/workflows/checks.yml"));
+  const steps = workflow.jobs.tests.steps;
+  const step = (name) => steps.find((entry) => entry.name === name || entry.uses?.split("@")[0] === name);
+  const gitleaksBin = process.env.GITLEAKS || Bun.which("gitleaks");
+
+  test("pull_request scans HEAD while push and workflow_dispatch keep scanning --all", () => {
+    const checkout = step("actions/checkout");
+    expect(checkout.with["fetch-depth"]).toBe(0);
+
+    const scan = step("Scan history and run isolated tests");
+    expect(scan.env.GITLEAKS_LOG_OPTS).toBe("${{ github.event_name == 'pull_request' && 'HEAD' || '--all' }}");
+    expect(scan.run).toContain('"$GITLEAKS" git --redact=100 --max-decode-depth=2 --log-opts="$GITLEAKS_LOG_OPTS"');
+  });
+
+  test.skipIf(!gitleaksBin)("HEAD ignores unrelated unmerged branches while scanning main and intermediate PR commits", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gitleaks-scope-"));
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    delete gitEnv.GIT_DIR;
+    delete gitEnv.GIT_WORK_TREE;
+    delete gitEnv.GIT_INDEX_FILE;
+    const git = (...args) => {
+      const result = spawnSync("git", args, { cwd: dir, encoding: "utf8", env: gitEnv });
+      if (result.error) throw result.error;
+      if (result.status !== 0) {
+        throw new Error(`git ${args.join(" ")} failed (${result.status}): ${result.stderr}`);
+      }
+      return result.stdout.trim();
+    };
+    const scan = (logOpts) => {
+      const result = spawnSync(
+        gitleaksBin,
+        ["git", "--no-banner", "--redact=100", "--max-decode-depth=2", `--log-opts=${logOpts}`],
+        { cwd: dir, encoding: "utf8" },
+      );
+      if (result.error) throw result.error;
+      return result.status;
+    };
+
+    try {
+      git("init", "-b", "main");
+      writeFileSync(join(dir, ".gitleaks.toml"), read(".gitleaks.toml"));
+      writeFileSync(join(dir, "README.md"), "initial\n");
+      git("add", ".gitleaks.toml", "README.md");
+      git("commit", "-m", "init");
+
+      // Unrelated unmerged branch with a secret finding.
+      git("checkout", "-b", "other-pr");
+      writeFileSync(join(dir, "other.txt"), `leak: ${[10, 9, 8, 7].join(".")}\n`);
+      git("add", "other.txt");
+      git("commit", "-m", "other pr finding");
+
+      // Advance main with a clean commit.
+      git("checkout", "main");
+      writeFileSync(join(dir, "main.txt"), "clean main\n");
+      git("add", "main.txt");
+      git("commit", "-m", "main update");
+
+      // Clean PR merged into main (matching GitHub's refs/pull/<N>/merge): HEAD passes, --all fails.
+      git("checkout", "-b", "pr-clean", "HEAD~1");
+      writeFileSync(join(dir, "pr.txt"), "clean pr\n");
+      git("add", "pr.txt");
+      git("commit", "-m", "clean pr");
+      git("checkout", "--detach", "main");
+      git("merge", "--no-ff", "pr-clean", "-m", "merge pr-clean into main");
+      expect(scan("HEAD")).toBe(0);
+      expect(scan("--all")).toBe(1);
+
+      // PR with a secret in an intermediate commit (removed at tip) merged as second parent: HEAD still fails.
+      git("checkout", "-b", "pr-leaked", "main~1");
+      writeFileSync(join(dir, "pr.txt"), `temp leak: ${[10, 9, 8, 6].join(".")}\n`);
+      git("add", "pr.txt");
+      git("commit", "-m", "introduce leak");
+      writeFileSync(join(dir, "pr.txt"), "cleaned up\n");
+      git("add", "pr.txt");
+      git("commit", "-m", "remove leak");
+      git("checkout", "--detach", "main");
+      git("merge", "--no-ff", "pr-leaked", "-m", "merge pr-leaked into main");
+      expect(scan("HEAD")).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 // Disallowed Claude model scan across active agent tooling (Opus/Haiku/Fable 5.2 historically
 // allowed; pricing keeps historical rows; guard-runtimes names disallowed models to block them).
 describe("models", () => {
