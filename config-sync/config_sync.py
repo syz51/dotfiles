@@ -94,15 +94,18 @@ UNKNOWN_REGISTER_RE = re.compile(
 LOCKS = "locks"
 MAX_SIGNATURE_LEN = 120
 MAX_TITLE_LEN = 80
+# `board-server` keeps `script:<native>` as the readable handle when `<native>` is <= 40 chars.
+MAX_AGENT_NATIVE_LEN = 40
 _DIRTY_TAIL_RE = re.compile(r"\s+and\s+\d+\s+more$")
 _OFF_BRANCH_RE = re.compile(r"^the checkout is on (.+), not .+$")
 _LINK_PATH_RE = re.compile(r"^(.+?) is (?:a wrong link|a broken link|a copy|missing)\b")
 # A live suite rewrites its lock before each session (at most minutes long), so a lock
 # older than this belongs to a killed run whose PID another process now has.
 MAX_HOLD = timedelta(hours=3)
-# The non-LLM script identity reports file as: launchd's environment names no session,
-# and `script:*` registers without creating interactive LLM runs on the board server.
-AGENT = "script:config-sync"
+# Prefix for the host-qualified non-LLM script identity (`script:config-sync-<host>`):
+# launchd's environment names no session, `script:*` registers without creating interactive
+# LLM runs on the board server, and each Mac keeps its own identity across device tokens.
+AGENT_PREFIX = "config-sync"
 SEARCH_PATH = f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:{HOME / '.bun' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 Runner = Callable[[list], subprocess.CompletedProcess]
@@ -1066,6 +1069,22 @@ def report_text(
     return "\n".join(lines)
 
 
+def agent_id(host: str) -> str:
+    """Build a host-qualified `script:config-sync-<host>` identity with a <= 40-char native id
+    so `board-server` preserves the readable handle without cross-device collisions."""
+    raw = re.sub(r"\.local$", "", (host or "").strip(), flags=re.IGNORECASE).lower()
+    host_token = re.sub(r"[^a-z0-9-]+", "-", raw).strip("-") or "unknown"
+    native = f"{AGENT_PREFIX}-{host_token}"
+    if len(native) <= MAX_AGENT_NATIVE_LEN:
+        return f"script:{native}"
+    digest = hashlib.sha256(host_token.encode("utf-8")).hexdigest()[:8]
+    budget = MAX_AGENT_NATIVE_LEN - len(AGENT_PREFIX) - 1 - len(digest) - 1
+    trimmed = host_token[:budget].rstrip("-")
+    if trimmed:
+        return f"script:{AGENT_PREFIX}-{trimmed}-{digest}"
+    return f"script:{AGENT_PREFIX}-{digest}"
+
+
 def _unknown_register_flag(result: subprocess.CompletedProcess) -> bool:
     if result.returncode == 0:
         return False
@@ -1073,16 +1092,16 @@ def _unknown_register_flag(result: subprocess.CompletedProcess) -> bool:
     return bool(UNKNOWN_REGISTER_RE.search(output))
 
 
-def report(run: Runner, board: Optional[str], text: str, signature: str) -> str:
+def report(run: Runner, board: Optional[str], text: str, signature: str, agent: str) -> str:
     """File feedback, falling back to the plain command, then to a notification. Returns the channel."""
     if board:
-        agent_args = ["--agent", AGENT, "--register"]
+        agent_args = ["--agent", agent, "--register"]
         full = [board, *agent_args, "feedback", "--about", "config-sync", "--activity", "operate", "--signature", signature, "--", text]
         res = run(full)
         if res.returncode == 0:
             return "feedback"
         if _unknown_register_flag(res):
-            agent_args = ["--agent", AGENT]
+            agent_args = ["--agent", agent]
             full = [board, *agent_args, "feedback", "--about", "config-sync", "--activity", "operate", "--signature", signature, "--", text]
             if run(full).returncode == 0:
                 return "feedback"
@@ -1091,7 +1110,7 @@ def report(run: Runner, board: Optional[str], text: str, signature: str) -> str:
         if plain_res.returncode == 0:
             return "feedback-plain"
         if "--register" in agent_args and _unknown_register_flag(plain_res):
-            if run([board, "--agent", AGENT, "feedback", "--", f"[config-sync] {text}"]).returncode == 0:
+            if run([board, "--agent", agent, "feedback", "--", f"[config-sync] {text}"]).returncode == 0:
                 return "feedback-plain"
     title = text.splitlines()[0]
     script = f"display notification {json.dumps(text)} with title {json.dumps(title)}"
@@ -1151,6 +1170,7 @@ def record_outcome(
                 dirty_paths=outcome.dirty_paths,
             ),
             feedback_sig,
+            agent_id(host),
         )
         event["problems"] = signature
     entry["reported"] = signature

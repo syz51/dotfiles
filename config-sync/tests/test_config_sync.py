@@ -166,7 +166,7 @@ class BlockedTests(Sandbox):
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
         call = reports[0]
-        self.assertEqual(call[:10], ["board", "--agent", "script:config-sync", "--register", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
+        self.assertEqual(call[:10], ["board", "--agent", "script:config-sync-mac", "--register", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
         sig = expected_sig or f"config-sync:mac:{kind}"
         self.assertEqual(call[10:12], [sig, "--"])
         self.assertLessEqual(len(call[10]), sync.MAX_SIGNATURE_LEN)
@@ -296,7 +296,7 @@ class ReportTests(Sandbox):
         runner = Runner(fail={"full"})
         self.check(runner)
         plain = runner.reports()[1]
-        self.assertEqual(plain[:6], ["board", "--agent", "script:config-sync", "--register", "feedback", "--"])
+        self.assertEqual(plain[:6], ["board", "--agent", "script:config-sync-mac", "--register", "feedback", "--"])
         self.assertTrue(plain[6].startswith("[config-sync] config-sync on mac: "))
         self.assertEqual(json.loads((self.state / "events.jsonl").read_text())["reported"], "feedback-plain")
 
@@ -306,8 +306,8 @@ class ReportTests(Sandbox):
         self.check(runner)
         reports = runner.reports()
         self.assertEqual(len(reports), 2)
-        self.assertEqual(reports[0][:5], ["board", "--agent", "script:config-sync", "--register", "feedback"])
-        self.assertEqual(reports[1][:9], ["board", "--agent", "script:config-sync", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
+        self.assertEqual(reports[0][:5], ["board", "--agent", "script:config-sync-mac", "--register", "feedback"])
+        self.assertEqual(reports[1][:9], ["board", "--agent", "script:config-sync-mac", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
         self.assertNotIn("--register", reports[1])
         self.assertEqual(json.loads((self.state / "events.jsonl").read_text())["reported"], "feedback")
 
@@ -317,9 +317,9 @@ class ReportTests(Sandbox):
         self.check(runner)
         reports = runner.reports()
         self.assertEqual(len(reports), 3)
-        self.assertEqual(reports[0][:5], ["board", "--agent", "script:config-sync", "--register", "feedback"])
-        self.assertEqual(reports[1][:5], ["board", "--agent", "script:config-sync", "feedback", "--about"])
-        self.assertEqual(reports[2][:5], ["board", "--agent", "script:config-sync", "feedback", "--"])
+        self.assertEqual(reports[0][:5], ["board", "--agent", "script:config-sync-mac", "--register", "feedback"])
+        self.assertEqual(reports[1][:5], ["board", "--agent", "script:config-sync-mac", "feedback", "--about"])
+        self.assertEqual(reports[2][:5], ["board", "--agent", "script:config-sync-mac", "feedback", "--"])
         self.assertNotIn("--register", reports[2])
         self.assertEqual(json.loads((self.state / "events.jsonl").read_text())["reported"], "feedback-plain")
 
@@ -350,15 +350,17 @@ class ReportTests(Sandbox):
         (self.repo / "gemini" / "hooks.json").write_text('{"hooks": {"dirty": true}}\n')
         air_hooks = Runner()
         self.check(air_hooks, host="air")
+        self.assertEqual(air_hooks.reports()[0][:3], ["board", "--agent", "script:config-sync-air"])
         sig_air_hooks = air_hooks.reports()[0][10]
         title_air_hooks = air_hooks.reports()[0][12].splitlines()[0]
         self.assertEqual(sig_air_hooks, "config-sync:air:dirty:gemini/hooks.json")
         self.assertEqual(title_air_hooks, "config-sync on air: ~/.config dirty (gemini/hooks.json)")
 
-        # Same dirty file on host "pro" produces a distinct host-scoped signature and title.
+        # Same dirty file on host "pro" produces a distinct host-scoped agent, signature, and title.
         (self.state / "state.json").unlink()
         pro_hooks = Runner()
         self.check(pro_hooks, host="pro")
+        self.assertEqual(pro_hooks.reports()[0][:3], ["board", "--agent", "script:config-sync-pro"])
         sig_pro_hooks = pro_hooks.reports()[0][10]
         title_pro_hooks = pro_hooks.reports()[0][12].splitlines()[0]
         self.assertEqual(sig_pro_hooks, "config-sync:pro:dirty:gemini/hooks.json")
@@ -370,11 +372,45 @@ class ReportTests(Sandbox):
         (self.repo / ".gitignore").write_text("*.tmp\nlocal\n")
         pro_gitignore = Runner()
         self.check(pro_gitignore, host="pro")
+        self.assertEqual(pro_gitignore.reports()[0][:3], ["board", "--agent", "script:config-sync-pro"])
         sig_pro_gitignore = pro_gitignore.reports()[0][10]
         title_pro_gitignore = pro_gitignore.reports()[0][12].splitlines()[0]
         self.assertEqual(sig_pro_gitignore, "config-sync:pro:dirty:.gitignore")
         self.assertEqual(title_pro_gitignore, "config-sync on pro: ~/.config dirty (.gitignore)")
         self.assertNotEqual(sig_pro_hooks, sig_pro_gitignore)
+
+    def test_agent_id_normalizes_host_and_caps_native_id_at_40_chars(self):
+        self.assertEqual(sync.agent_id("mac"), "script:config-sync-mac")
+        self.assertEqual(sync.agent_id("Workstation-Pro"), "script:config-sync-workstation-pro")
+        self.assertEqual(sync.agent_id("Workstation-Pro.local"), "script:config-sync-workstation-pro")
+        self.assertEqual(sync.agent_id("  Dev_Box (01)  "), "script:config-sync-dev-box-01")
+        self.assertEqual(sync.agent_id(""), "script:config-sync-unknown")
+        self.assertEqual(sync.agent_id("   ---   "), "script:config-sync-unknown")
+        self.assertEqual(sync.agent_id("日本語"), "script:config-sync-unknown")
+
+        # 28-char host fits exactly within the 40-char native id limit verbatim.
+        exact_host = "a" * 28
+        exact_id = sync.agent_id(exact_host)
+        self.assertEqual(exact_id, f"script:config-sync-{exact_host}")
+        self.assertEqual(len(exact_id.split(":", 1)[1]), sync.MAX_AGENT_NATIVE_LEN)
+
+        # Long hosts sharing a prefix stay <= 40 native chars and remain distinct via hash suffix.
+        long_a = sync.agent_id("workstation-segment-alpha-01-north")
+        long_b = sync.agent_id("workstation-segment-alpha-01-south")
+        self.assertNotEqual(long_a, long_b)
+        for aid in (long_a, long_b):
+            source, native = aid.split(":", 1)
+            self.assertEqual(source, "script")
+            self.assertTrue(native.startswith("config-sync-"))
+            self.assertLessEqual(len(native), sync.MAX_AGENT_NATIVE_LEN)
+            self.assertRegex(native, r"^[a-z0-9-]+$")
+            self.assertFalse(native.endswith("-"))
+
+        # Check passes the normalized host-qualified agent id end to end.
+        self.make_dirty()
+        runner = Runner()
+        self.check(runner, host="Workstation-Pro.local")
+        self.assertEqual(runner.reports()[0][:3], ["board", "--agent", "script:config-sync-workstation-pro"])
 
     def test_feedback_signature_normalizes_host_sorts_paths_and_caps_at_120_chars(self):
         # Host casing and dirty-path order normalize to identical signatures.
