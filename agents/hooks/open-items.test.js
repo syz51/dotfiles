@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkOpenItems, isAgySubagentTranscript, openItems, openItemsSection, turnUsedTools, unfiledItems } from "./open-items.js";
+import { ask, checkOpenItems, isAgySubagentTranscript, openItems, openItemsSection, turnUsedTools, unfiledItems } from "./open-items.js";
 
 const config = JSON.parse(readFileSync(join(import.meta.dir, "open-items.json"), "utf8"));
 const HOOK = join(import.meta.dir, "open-items.js");
@@ -529,6 +529,63 @@ test("the hook fails open without a board, a binary or a JSON answer, and when o
   }
   expect(run({ last_assistant_message: UNFILED_REPLY }, { boards: "not json" })).toEqual({ code: 0, stderr: "" });
   expect(run({}, { transcript: CLAUDE_TOOL_TURN }).code).toBe(0);
+});
+
+test("the hook fails open when spawning board throws (missing cwd, non-directory cwd, or unusable binary)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "open-items-spawn-"));
+  try {
+    const missingCwd = join(dir, "gone-worktree");
+    const fileCwd = join(dir, "not-a-dir");
+    writeFileSync(fileCwd, "file");
+    const nonExecBoard = join(dir, "board-noexec");
+    writeFileSync(nonExecBoard, "#!/bin/sh\necho ok\n");
+    chmodSync(nonExecBoard, 0o644);
+    const okBoard = join(dir, "board-ok");
+    writeFileSync(okBoard, `#!/bin/sh\nprintf '${STATUS}\\n'\n`);
+    chmodSync(okBoard, 0o755);
+    const transcriptPath = join(dir, "t.jsonl");
+    writeFileSync(transcriptPath, AGY_TOOL_TURN);
+
+    // Direct ask() catches ENOENT (missing cwd or missing binary), ENOTDIR, and EACCES.
+    expect(ask(okBoard, ["status"], missingCwd)).toBeUndefined();
+    expect(ask(okBoard, ["status"], fileCwd)).toBeUndefined();
+    expect(ask(nonExecBoard, ["status"], dir)).toBeUndefined();
+    expect(ask(join(dir, "missing-board"), ["status"], dir)).toBeUndefined();
+
+    // Standalone CLI fails open with exit 0 and empty stderr (no stack trace).
+    expect(run({ cwd: missingCwd, last_assistant_message: "All tests passed." }, { transcript: CLAUDE_TOOL_TURN })).toEqual({
+      code: 0,
+      stderr: "",
+    });
+    expect(run({ cwd: missingCwd, last_assistant_message: UNFILED_REPLY })).toEqual({
+      code: 0,
+      stderr: "",
+    });
+    expect(run({ cwd: fileCwd, last_assistant_message: UNFILED_REPLY })).toEqual({
+      code: 0,
+      stderr: "",
+    });
+    expect(run({ last_assistant_message: UNFILED_REPLY }, { bin: nonExecBoard })).toEqual({
+      code: 0,
+      stderr: "",
+    });
+
+    // In-process checkOpenItems (used by gemini/hooks/run-hook.js) also fails open without throwing.
+    expect(
+      checkOpenItems(
+        { cwd: missingCwd, transcript_path: transcriptPath, last_assistant_message: "All tests passed." },
+        { boardBin: okBoard, env: { ...process.env, AGENT_BOARD_HOOKS: "" } },
+      ),
+    ).toEqual({ block: false });
+    expect(
+      checkOpenItems(
+        { cwd: dir, transcript_path: transcriptPath, last_assistant_message: UNFILED_REPLY },
+        { boardBin: nonExecBoard, env: { ...process.env, AGENT_BOARD_HOOKS: "" } },
+      ),
+    ).toEqual({ block: false });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("an unreadable config is a hook error, never a block", () => {
