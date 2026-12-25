@@ -10,6 +10,9 @@ const MAX_DEPTH = 8;
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
 const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]);
 const SHELL_KEYWORDS = new Set(["!", "{", "}", "if", "then", "else", "elif", "do", "while", "until"]);
+const DECLARATION_BUILTINS = new Set(["declare", "export", "local", "readonly", "typeset"]);
+const ASSIGNMENT_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*\+?=$/;
+const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\n]*\])?\+?=/;
 const COMPOUND_OPEN = { while: "done", until: "done", for: "done", select: "done", repeat: "done", if: "fi", case: "esac" };
 const COMPOUND_CLOSE = new Set(Object.values(COMPOUND_OPEN));
 const STDIN_PATHS = new Set(["/dev/stdin", "/dev/fd/0", "-"]);
@@ -410,6 +413,105 @@ function arithmetic(source, open, substitutions, substitutionSpans) {
 }
 
 /**
+ * Whether an array assignment `name=(…)` or `name+=(…)` is valid at the next word of `argv`:
+ * either at leading assignment position (after only unquoted shell keywords and earlier
+ * assignments) or as an argument to an unquoted declaration builtin (`local`, `typeset`,
+ * `declare`, `readonly`, `export`).
+ */
+function canAssignArray(argv, quoted) {
+  for (let j = 0; j < argv.length; j += 1) {
+    const arg = argv[j];
+    if (!quoted[j] && SHELL_KEYWORDS.has(arg)) continue;
+    if (ASSIGNMENT_WORD.test(arg)) continue;
+    return !quoted[j] && DECLARATION_BUILTINS.has(arg);
+  }
+  return true;
+}
+
+/**
+ * Scans a zsh/bash array assignment `(…)` whose `(` starts at `open` (directly following an
+ * unquoted `name=` or `name+=`). Returns the index just past its matching `)` when followed by
+ * EOF or a shell delimiter, or `undefined` when unclosed, when trailing text is attached to `)`,
+ * when a pending heredoc would be consumed by an embedded newline, or when an unquoted shell
+ * control/redirection operator or bare `(` appears (which can trigger bash's line-by-line
+ * syntax-error recovery). Tracks quotes, escapes, `#` comments, parameter expansions `${…}`,
+ * arithmetic `$((…))`, command substitutions `$(…)` / `` `…` ``, and `<(…)` / `>(…)` process
+ * substitutions so guards still visit every command that runs while evaluating elements.
+ */
+function arrayAssignment(source, open, substitutions, substitutionSpans, processSubs, processSubSpans, hasPendingHeredocs = false) {
+  let atWordStart = true;
+  const foundSubs = substitutions ? [] : undefined;
+  const foundSubSpans = substitutionSpans ? [] : undefined;
+  const foundProcSubs = processSubs ? [] : undefined;
+  const foundProcSubSpans = processSubSpans ? [] : undefined;
+  let i = open + 1;
+  while (i < source.length) {
+    const c = source[i];
+    if (c === "\n") {
+      if (hasPendingHeredocs) return undefined;
+      atWordStart = true;
+      i += 1;
+    } else if (c === " " || c === "\t") {
+      atWordStart = true;
+      i += 1;
+    } else if (c === "#" && atWordStart) {
+      while (i < source.length && source[i] !== "\n") i += 1;
+    } else if (c === "\\") {
+      if (source[i + 1] === "\n" && hasPendingHeredocs) return undefined;
+      if (source[i + 1] !== "\n") atWordStart = false;
+      i += 2;
+    } else if (c === "'") {
+      const close = closeQuote(source, i, "'", false);
+      if (close >= source.length) return undefined;
+      i = close + 1;
+      atWordStart = false;
+    } else if (c === '"') {
+      const { end } = doubleQuote(source, i, foundSubs, foundSubSpans);
+      i = end;
+      atWordStart = false;
+    } else if (c === "$" && source[i + 1] === "'") {
+      const close = closeQuote(source, i + 1, "'", true);
+      if (close >= source.length) return undefined;
+      i = close + 1;
+      atWordStart = false;
+    } else if (c === "$" && source[i + 1] === "{") {
+      const { end } = parameterExpansion(source, i, false, foundSubs, foundSubSpans);
+      i = end;
+      atWordStart = false;
+    } else if (c === "$" && source[i + 1] === "(" && source[i + 2] === "(") {
+      const arithEnd = arithmetic(source, i + 1, foundSubs, foundSubSpans);
+      if (arithEnd !== undefined) {
+        i = arithEnd;
+      } else {
+        const { body, end, bodySpan } = substitution(source, i);
+        pushSub(foundSubs, foundSubSpans, body, bodySpan);
+        i = end;
+      }
+      atWordStart = false;
+    } else if (((c === "$" || c === "<" || c === ">") && source[i + 1] === "(") || c === "`") {
+      const { body, end, bodySpan } = substitution(source, i);
+      if (c === "<" || c === ">") pushSub(foundProcSubs, foundProcSubSpans, body, bodySpan);
+      else pushSub(foundSubs, foundSubSpans, body, bodySpan);
+      i = end;
+      atWordStart = false;
+    } else if (c === ")") {
+      if (i + 1 < source.length && !/[\s;&|<>)]/.test(source[i + 1])) return undefined;
+      if (foundSubs) substitutions.push(...foundSubs);
+      if (foundSubSpans) substitutionSpans.push(...foundSubSpans);
+      if (foundProcSubs) processSubs.push(...foundProcSubs);
+      if (foundProcSubSpans) processSubSpans.push(...foundProcSubSpans);
+      return i + 1;
+    } else if (c === "(" || c === ";" || c === "&" || c === "|" || c === "<" || c === ">") {
+      return undefined;
+    } else {
+      atWordStart = false;
+      i += 1;
+    }
+  }
+  return undefined;
+}
+
+/**
  * The command substitution `$(…)` or `` `…` `` (or process substitution `<(…)`, `>(…)`, `=(…)`)
  * starting at `start`: its script (`body`), the index just past it (`end`), and its direct
  * source span (`bodySpan`, undefined for backticks, arithmetic, or unclosed substitutions).
@@ -429,6 +531,7 @@ function substitution(source, start) {
   let depth = 1;
   let cases = 0;
   let atWordStart = true;
+  let wordStart = -1;
   let heredocs = [];
   let i = start + 2;
   while (i < source.length) {
@@ -441,32 +544,43 @@ function substitution(source, start) {
       }
       heredocs = [];
       atWordStart = true;
+      wordStart = -1;
     } else if (c === " " || c === "\t") {
       atWordStart = true;
+      wordStart = -1;
       i += 1;
     } else if (c === "#" && atWordStart) {
       while (i < source.length && source[i] !== "\n") i += 1;
     } else if (c === "\\") {
-      if (source[i + 1] !== "\n") atWordStart = false;
+      if (source[i + 1] !== "\n") {
+        atWordStart = false;
+        wordStart = -1;
+      }
       i += 2;
     } else if (c === "$" && source[i + 1] === "'") {
       i = closeQuote(source, i + 1, "'", true) + 1;
       atWordStart = false;
+      wordStart = -1;
     } else if (c === "$" && source[i + 1] === "{") {
       i = parameterExpansion(source, i, false).end;
       atWordStart = false;
+      wordStart = -1;
     } else if ((c === "$" || c === "<" || c === ">" || (atWordStart && c === "=")) && source[i + 1] === "(") {
       i = substitution(source, i).end;
       atWordStart = false;
+      wordStart = -1;
     } else if (c === "'") {
       i = closeQuote(source, i, "'", false) + 1;
       atWordStart = false;
+      wordStart = -1;
     } else if (c === '"') {
       i = doubleQuote(source, i).end;
       atWordStart = false;
+      wordStart = -1;
     } else if (c === "`") {
       i = closeQuote(source, i, "`", true) + 1;
       atWordStart = false;
+      wordStart = -1;
     } else if (c === "<") {
       let end = i + 1;
       while (source[end] === "<" && !(end === i + 1 && source[end + 1] === "(")) end += 1;
@@ -484,20 +598,25 @@ function substitution(source, start) {
         i = end;
         atWordStart = true;
       }
+      wordStart = -1;
     } else if (c === ">") {
       atWordStart = true;
+      wordStart = -1;
       i += 1;
     } else if (atWordStart && reserved(source, i, "case")) {
       cases += 1;
       atWordStart = false;
+      wordStart = -1;
       i += 4;
     } else if (atWordStart && reserved(source, i, "esac")) {
       cases = Math.max(0, cases - 1);
       atWordStart = false;
+      wordStart = -1;
       i += 4;
     } else if (c === "[" && !atWordStart && /[A-Za-z0-9_]/.test(source[i - 1] ?? "")) {
       const subEnd = arraySubscript(source, i);
       i = subEnd ?? i + 1;
+      wordStart = -1;
     } else if (c === "(" && source[i + 1] === "(" && (atWordStart || source[i - 1] === "{" || source[i - 1] === "!")) {
       const arithEnd = arithmetic(source, i);
       if (arithEnd !== undefined) {
@@ -508,24 +627,38 @@ function substitution(source, start) {
         atWordStart = true;
         i += 1;
       }
+      wordStart = -1;
     } else if (c === "(") {
-      depth += 1;
-      atWordStart = true;
-      i += 1;
+      const arrayEnd = wordStart !== -1 && ASSIGNMENT_PREFIX.test(source.slice(wordStart, i))
+        ? arrayAssignment(source, i, undefined, undefined, undefined, undefined, heredocs.length > 0)
+        : undefined;
+      if (arrayEnd !== undefined) {
+        i = arrayEnd;
+        atWordStart = true;
+      } else {
+        depth += 1;
+        atWordStart = true;
+        i += 1;
+      }
+      wordStart = -1;
     } else if (c === ")") {
       if (depth === 1 && cases > 0) {
         atWordStart = true;
+        wordStart = -1;
         i += 1; // a case pattern
       } else if ((depth -= 1) === 0) {
         return { body: source.slice(start + 2, i), end: i + 1, bodySpan: { start: start + 2, end: i } };
       } else {
         atWordStart = true;
+        wordStart = -1;
         i += 1;
       }
     } else if (c === ";" || c === "&" || c === "|") {
       atWordStart = true;
+      wordStart = -1;
       i += 1;
     } else {
+      if (atWordStart) wordStart = i;
       atWordStart = false;
       i += 1;
     }
@@ -778,10 +911,31 @@ export function parseScript(source) {
         i += 1;
       }
     } else if (c === "(") {
-      endCommand(c);
-      current.opens += 1;
-      nesting.push(c);
-      i += 1;
+      const arrayEnd = destination === "argv" && !inPattern()
+        && word !== undefined && !wordQuoted
+        && ASSIGNMENT_PREFIX.test(word)
+        && canAssignArray(current.argv, current.quoted)
+        ? arrayAssignment(
+          source,
+          i,
+          current.substitutions,
+          current.substitutionSpans,
+          current.processSubs,
+          current.processSubSpans,
+          heredocs.length > 0,
+        )
+        : undefined;
+      if (arrayEnd !== undefined) {
+        word += source.slice(i, arrayEnd);
+        i = arrayEnd;
+        wordEnd = arrayEnd;
+        endWord();
+      } else {
+        endCommand(c);
+        current.opens += 1;
+        nesting.push(c);
+        i += 1;
+      }
     } else if (c === ")" && inPattern()) {
       // The end of a case pattern: drop the pattern's words, and run what follows as a command.
       endWord();
@@ -1197,10 +1351,10 @@ function program(argv, dir, remote = false, dirs = undefined, quoted = undefined
   let i = 0;
   while (i < argv.length) {
     const name = basename(argv[i]);
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[i]) || SHELL_KEYWORDS.has(argv[i])) {
+    if (ASSIGNMENT_WORD.test(argv[i]) || SHELL_KEYWORDS.has(argv[i])) {
       if (replace !== undefined && argv[i].includes(replace)) {
         xargsReplaceOnly = false;
-        if (SHELL_KEYWORDS.has(argv[i]) || !/^[A-Za-z_][A-Za-z0-9_]*=/.test(fill(argv[i]))) filled = true;
+        if (SHELL_KEYWORDS.has(argv[i]) || !ASSIGNMENT_WORD.test(fill(argv[i]))) filled = true;
       }
       if (!SHELL_KEYWORDS.has(argv[i])) {
         runner = true;
