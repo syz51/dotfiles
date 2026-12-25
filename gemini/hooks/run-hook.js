@@ -1114,7 +1114,9 @@ function runInProcessGuardFileWrites(agyInput, cwd, runners = {}) {
   if (!filePath) return { decision: "allow" };
   const options = {};
   if (runners.home !== undefined) options.home = runners.home;
+  if (runners.env !== undefined) options.env = runners.env;
   if (runners.t3WorktreesRoot !== undefined) options.t3WorktreesRoot = runners.t3WorktreesRoot;
+  if (runners.boardWorktreesRoot !== undefined) options.boardWorktreesRoot = runners.boardWorktreesRoot;
   if (runners.tempRoots !== undefined) options.tempRoots = runners.tempRoots;
   if (runners.git !== undefined) options.git = runners.git;
   if (runners.hasGitEntry !== undefined) options.hasGitEntry = runners.hasGitEntry;

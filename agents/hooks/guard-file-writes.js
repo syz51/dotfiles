@@ -7,7 +7,9 @@
 // not-yet-created files):
 //
 //   Part A — Sibling / phantom worktree paths:
-//     Denies writes/edits under `~/.t3/worktrees/<repo>/<dir>/...` or
+//     Denies writes/edits under `~/.t3/worktrees/<repo>/<dir>/...`,
+//     `$BOARD_HOME/worktrees/<repo-slug>/<dir>/...` (default
+//     `~/.local/share/agent-board/worktrees/<repo-slug>/<dir>/...`), or
 //     `<repo>/.claude/worktrees/<dir>/...` when `<dir>` is not an existing git worktree (no
 //     `<dir>/.git`) or when the session `cwd` is inside a different sibling worktree under the
 //     same worktrees root.
@@ -295,28 +297,46 @@ export function consumeAllowOnce(realPath, { home = homedir(), grantFile = defau
   return true;
 }
 
+/** Default daemon-managed agent-board worktrees root (`$BOARD_HOME/worktrees` or `~/.local/share/agent-board/worktrees`). */
+export function defaultBoardWorktreesRoot({ home = homedir(), env = process.env } = {}) {
+  const boardHome =
+    typeof env?.BOARD_HOME === "string" && env.BOARD_HOME.trim()
+      ? env.BOARD_HOME.trim()
+      : join(home, ".local", "share", "agent-board");
+  return join(boardHome, "worktrees");
+}
+
 /**
- * Parses every T3 (`~/.t3/worktrees/<repo>/<dir>/...`) or Claude Code
+ * Parses every T3 (`~/.t3/worktrees/<repo>/<dir>/...`), agent-board
+ * (`$BOARD_HOME/worktrees/<repo-slug>/<dir>/...`), or Claude Code
  * (`<repo>/.claude/worktrees/<dir>/...`) worktree reference enclosing `realPath`.
  */
-export function parseWorktreePaths(realPath, t3WorktreesRoot) {
+export function parseWorktreePaths(realPath, t3WorktreesRoot, boardWorktreesRoot) {
   const matches = [];
   const cleanTarget = stripTrailingSlashes(realPath);
 
-  if (t3WorktreesRoot) {
-    const cleanRoot = stripTrailingSlashes(t3WorktreesRoot);
+  for (const [kind, root] of [
+    ["t3", t3WorktreesRoot],
+    ["board", boardWorktreesRoot],
+  ]) {
+    if (!root) continue;
+    const cleanRoot = stripTrailingSlashes(root);
     if (isWithinDir(cleanTarget, cleanRoot) && !samePath(cleanTarget, cleanRoot)) {
       const suffix = cleanRoot === "/" ? cleanTarget.slice(1) : cleanTarget.slice(cleanRoot.length + 1);
       const parts = suffix.split("/").filter(Boolean);
       if (parts.length >= 2) {
         const [repo, dir, ...rest] = parts;
-        matches.push({
-          kind: "t3",
-          containerRoot: `${cleanRoot}/${repo}`,
-          worktreeDir: `${cleanRoot}/${repo}/${dir}`,
-          worktreeName: dir,
-          relPath: rest.join("/"),
-        });
+        if (kind === "board" && repo.startsWith(".")) continue;
+        const worktreeDir = `${cleanRoot}/${repo}/${dir}`;
+        if (!matches.some((m) => samePath(m.worktreeDir, worktreeDir))) {
+          matches.push({
+            kind,
+            containerRoot: `${cleanRoot}/${repo}`,
+            worktreeDir,
+            worktreeName: dir,
+            relPath: rest.join("/"),
+          });
+        }
       }
     }
   }
@@ -351,11 +371,11 @@ function defaultHasGitEntry(dir) {
   }
 }
 
-function checkWorktreeSiblingViolation(rawPath, realPath, cwdReal, { t3WorktreesRoot, hasGitEntry }) {
-  const targetMatches = parseWorktreePaths(realPath, t3WorktreesRoot);
+function checkWorktreeSiblingViolation(rawPath, realPath, cwdReal, { t3WorktreesRoot, boardWorktreesRoot, hasGitEntry }) {
+  const targetMatches = parseWorktreePaths(realPath, t3WorktreesRoot, boardWorktreesRoot);
   if (targetMatches.length === 0) return undefined;
 
-  const cwdMatches = cwdReal ? parseWorktreePaths(cwdReal, t3WorktreesRoot) : [];
+  const cwdMatches = cwdReal ? parseWorktreePaths(cwdReal, t3WorktreesRoot, boardWorktreesRoot) : [];
   const primaryCwdWorktree = cwdMatches.length > 0 ? cwdMatches[cwdMatches.length - 1] : undefined;
 
   for (const target of targetMatches) {
@@ -650,7 +670,9 @@ export function findFileWriteViolation(
   { toolName, operation, filePath, cwd = process.cwd() } = {},
   {
     home = homedir(),
+    env = process.env,
     t3WorktreesRoot,
+    boardWorktreesRoot,
     tempRoots,
     git = runGit,
     hasGitEntry = defaultHasGitEntry,
@@ -669,10 +691,15 @@ export function findFileWriteViolation(
     t3WorktreesRoot !== undefined
       ? (t3WorktreesRoot ? resolveRealPath(t3WorktreesRoot, "/", home) : null)
       : resolveRealPath(join(home, ".t3", "worktrees"), "/", home);
+  const resolvedBoardRoot =
+    boardWorktreesRoot !== undefined
+      ? (boardWorktreesRoot ? resolveRealPath(boardWorktreesRoot, "/", home) : null)
+      : resolveRealPath(defaultBoardWorktreesRoot({ home, env }), process.cwd(), home);
 
   // Part A: Sibling / phantom worktree paths (applies to both writes and edits).
   const worktreeViolation = checkWorktreeSiblingViolation(filePath, realPath, resolvedCwd, {
     t3WorktreesRoot: resolvedT3Root,
+    boardWorktreesRoot: resolvedBoardRoot,
     hasGitEntry,
   });
   if (worktreeViolation) return worktreeViolation;
