@@ -38,16 +38,21 @@ error. It is 3 when Playwright or its Chromium binary is not installed.
 
 ## Setup
 
-`browse.ts` automatically runs `setup.sh` once before launch if the installed
-Playwright package drifts from `package.json` or its `chromium-headless-shell`
-binary is missing (set `HEADLESS_BROWSER_NO_AUTO_SETUP=1` to skip auto-setup
-and exit 3 instead), and `config-sync` keeps the checkout's install synced after
-updates. When the script exits 3 (such as on a fresh checkout or while offline),
-run `sh ~/.config/agents/skills/headless-browser/scripts/setup.sh`. It installs
-the pinned package from `bun.lock` and the matching `chromium-headless-shell`
-into Playwright's cache (`~/Library/Caches/ms-playwright`), and is safe to
-repeat. Do not delete that cache or the skill's `node_modules` during task
-cleanup: they are this tool's installation, not task files.
+When local `node_modules/playwright` is absent (such as in a linked dotfiles
+worktree), `browse.ts` first falls back to a version-matching installed skill
+directory (the worktree's main checkout, `~/.config/agents/skills/headless-browser`,
+or `~/.gemini/config/skills/headless-browser`). Otherwise, `browse.ts`
+automatically runs `setup.sh` once before launch if `node_modules/playwright` is
+missing, the installed Playwright package drifts from `package.json`, or its
+`chromium-headless-shell` binary is missing (set `HEADLESS_BROWSER_NO_AUTO_SETUP=1`
+to skip auto-setup and exit 3 instead), and `config-sync` keeps the checkout's
+install synced after updates. When the script exits 3 (such as on a fresh checkout
+or while offline), run `sh ~/.config/agents/skills/headless-browser/scripts/setup.sh`.
+It installs the pinned package from `bun.lock` and the matching
+`chromium-headless-shell` into Playwright's cache
+(`~/Library/Caches/ms-playwright`), and is safe to repeat. Do not delete that
+cache or the skill's `node_modules` during task cleanup: they are this tool's
+installation, not task files.
 
 ## Habits
 
