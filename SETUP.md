@@ -360,7 +360,16 @@ name succeeded (such as a self-hosted `workflow_dispatch` fallback), or a non-Ac
 even with that annotation, because a job's own output can write it. A non-Actions check cannot
 stand for a skipped job whose name a skipped job of another workflow shares. One GraphQL call reads the steps and annotations, only when every failed
 check is a failed Actions job. It adds about 0.75 seconds and costs about 12 GraphQL rate-limit
-points. It filters by github.com's Actions app, so on another host such jobs stay failed. Once no
+points. It filters by github.com's Actions app, so on another host such jobs stay failed. When a
+merge relies on billing-skipped fallback checks (which test the PR head commit rather than
+GitHub's synthetic merge commit with the base branch) and checks otherwise pass, one REST call
+(`repos/<owner>/<name>/compare/<head>...<base>?per_page=1`, with `<base>` URL-encoded) verifies
+that the head commit contains the current base branch (`ahead_by === 0`). If `ahead_by > 0`, the
+guard refuses the merge as behind `<base>` before checking for a missing head pin, without
+querying branch protection or rulesets (which return HTTP 403 on private GitHub Free
+repositories); if the compare call fails or returns a missing, negative, or non-integer
+`ahead_by`, it fails closed. Ordinary pull requests without billing-skipped fallbacks make no
+compare call. Once no
 check is pending or failed, the guard expects a check from the CI that runs on every pull
 request. One GraphQL call reads each file in `.github/workflows` at the head commit and on
 the base branch, and `.circleci/config.yml` at the head commit; `Bun.YAML`
