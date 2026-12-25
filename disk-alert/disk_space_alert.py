@@ -2743,18 +2743,41 @@ def _run_board_command(run: Runner, board: str, agent: str, subcmd_args: list) -
     return res
 
 
-def created_ask_id(stdout: str) -> Optional[int]:
-    """Return the positive integer `id` from the last JSON object line `board ask --json` printed."""
-    for line in reversed(stdout.splitlines()):
-        try:
-            data = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(data, dict):
-            ask_id = data.get("id")
-            if isinstance(ask_id, int) and not isinstance(ask_id, bool) and ask_id > 0:
-                return ask_id
+def _extract_ask_id(data: object) -> Optional[int]:
+    if isinstance(data, dict):
+        ask_id = data.get("id")
+        if isinstance(ask_id, int) and not isinstance(ask_id, bool) and ask_id > 0:
+            return ask_id
     return None
+
+
+def created_ask_id(stdout: str) -> Optional[int]:
+    """Return the positive integer `id` from `board ask --json` stdout (pretty-printed or single-line)."""
+    stripped = stdout.strip()
+    if not stripped:
+        return None
+    try:
+        return _extract_ask_id(json.loads(stripped))
+    except ValueError:
+        pass
+
+    decoder = json.JSONDecoder()
+    last_id: Optional[int] = None
+    pos = 0
+    while True:
+        idx = stdout.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            data, end = decoder.raw_decode(stdout, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        ask_id = _extract_ask_id(data)
+        if ask_id is not None:
+            last_id = ask_id
+        pos = end
+    return last_id
 
 
 def _truncate_ask(text: str) -> str:
