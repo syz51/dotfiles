@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { childEnv } from "../../agents/tests/lib/process.js";
 import {
   extractAskUserInput,
   extractCallMcpServerName,
@@ -2532,7 +2533,7 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
         const res = spawnSync(process.execPath, [script, "stop", "open-items"], {
           input: JSON.stringify({ cwd: dir, transcriptPath, ...extra }),
           encoding: "utf8",
-          env: { ...process.env, AGENT_BOARD_HOOKS: "", BOARD_BIN: fakeBoard },
+          env: childEnv(process.env, { AGENT_BOARD_HOOKS: "", BOARD_BIN: fakeBoard }),
         });
         expect(res.status).toBe(0);
         return JSON.parse(res.stdout);
@@ -2815,14 +2816,13 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
         const res = spawnSync(process.execPath, [script, "stop", "guard-wakeup,open-items,deck-view"], {
           input: JSON.stringify({ cwd: dir, transcriptPath, ...extra }),
           encoding: "utf8",
-          env: {
-            ...process.env,
+          env: childEnv(process.env, {
             AGENT_BOARD_HOOKS: "",
             BOARD_BIN: fakeBoard,
             DECK_VIEW_STATE: emptyDeckState,
             GUARD_WAKEUP: "",
             ...extraEnv,
-          },
+          }),
         });
         expect(res.status, res.stderr).toBe(0);
         return JSON.parse(res.stdout);
@@ -2910,7 +2910,7 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
             process.stdout.write(JSON.stringify({ res, loaded }));
           `,
         ],
-        { encoding: "utf8" },
+        { encoding: "utf8", env: childEnv(process.env) },
       );
       expect(probe.status, probe.stderr).toBe(0);
       expect(JSON.parse(probe.stdout)).toEqual({ res: { decision: "allow" }, loaded: [] });
@@ -2933,7 +2933,7 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
         const res = spawnSync(process.execPath, [script, "stop", "guard-wakeup"], {
           input: JSON.stringify({ cwd: dir, transcriptPath, ...extra }),
           encoding: "utf8",
-          env: { ...process.env, GUARD_WAKEUP: "" },
+          env: childEnv(process.env, { GUARD_WAKEUP: "" }),
         });
         expect(res.status).toBe(0);
         return JSON.parse(res.stdout);

@@ -14,10 +14,11 @@ test("childEnv drops parent-session variables and keeps the rest", () => {
     PATH: "/bin", HOME: "/home/a", ANTHROPIC_API_KEY: "kept",
     CLAUDECODE: "1", CLAUDE_EFFORT: "medium", CLAUDE_CODE_ENTRYPOINT: "sdk-cli", CLAUDE_CODE_SESSION_ID: "x",
     CLAUDE_CODE_MESSAGING_TOKEN: "t", CLAUDE_PID: "1", AI_AGENT: "claude-code", T3CODE_THREAD_ID: "y",
+    AGY_RUN_ACTIVE: "1", AGY_RUN_POLICY_FILE: "/tmp/policy.json",
     CLAUDE_EFFORTLESS_NAME_LIKE: "dropped too", NOT_CLAUDE_X: "kept",
   }, { CLAUDE_CODE_TMPDIR: "/tmp/root", TMPDIR: "/tmp/root" });
   expect(env).toEqual({
-    PATH: "/bin", HOME: "/home/a", ANTHROPIC_API_KEY: "kept", NOT_CLAUDE_X: "kept",
+    PATH: "/bin", HOME: "/home/a", ANTHROPIC_API_KEY: "kept", AGY_RUN_POLICY_FILE: "/tmp/policy.json", NOT_CLAUDE_X: "kept",
     AGENT_BOARD_HOOKS: "off", CLAUDE_CODE_TMPDIR: "/tmp/root", TMPDIR: "/tmp/root",
   });
   expect(childEnv({ AGENT_BOARD_HOOKS: "on" }).AGENT_BOARD_HOOKS).toBe("off");
