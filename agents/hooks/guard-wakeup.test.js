@@ -3201,3 +3201,115 @@ test("t3_thread_launch persists across turns, reconciles completion notices per 
     },
   );
 });
+
+test("run_workflow ignores synchronous completions, tracks RUNNING bg task IDs until completion/kill, and falls back only for untracked RUNNING workflows", () => {
+  const waitReply = "Waiting on the workflow to finish before merging.";
+  const timerReply = "Checking back in 3 minutes once the workflow finishes.";
+
+  // 1. Synchronous run_workflow (status DONE, no bg task ID, or even quoting a task ID in output) -> NOT active; phantom-wait blocked.
+  for (const content of [
+    "Workflow finished in 1.2s.\nResult: all checks passed.",
+    "Workflow result:\nTool is running as a background task with task id: conv/task-quoted",
+  ]) {
+    const syncWorkflow = [
+      { type: "USER_INPUT", content: "Run the fan-out check" },
+      {
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "run_workflow", args: { Script: '"print(1)"', WaitMsBeforeAsync: "5000" } }],
+      },
+      { type: "GENERIC", status: "DONE", content },
+    ];
+    withTranscript(syncWorkflow, (tp) => {
+      expect(activeWakeups(tp), content).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block, content).toBe(true);
+      expect(runHook({ last_assistant_message: waitReply, transcript_path: tp }).code, content).toBe(2);
+    });
+  }
+
+  // 2. Background run_workflow (status RUNNING with task ID) -> tracked in activeBgTasks, active across turns, cleared on SYSTEM_MESSAGE completion or same-turn kill.
+  const bgWorkflow = [
+    { type: "USER_INPUT", content: "Run the multi-agent workflow" },
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "run_workflow", args: { Script: '"parallel(...)"', WaitMsBeforeAsync: "0" } }],
+    },
+    {
+      type: "GENERIC",
+      status: "RUNNING",
+      content: "Created At: 2026-12-25T09:00:00Z\nTool is running as a background task with task id: conv/task-wf1\nTask Description: Workflow: fan-out",
+    },
+  ];
+  withTranscript(bgWorkflow, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(false);
+    expect(runHook({ last_assistant_message: waitReply, transcript_path: tp }).code).toBe(0);
+  });
+
+  // Cleared on completion SYSTEM_MESSAGE (even mid-turn when pendingAgyCalls is non-empty).
+  withTranscript(
+    [
+      ...bgWorkflow,
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"git status"' } }] },
+      {
+        type: "SYSTEM_MESSAGE",
+        content: '[Message] timestamp=2026-12-25T09:02:00Z sender=conv/task-wf1 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv/task-wf1" finished with result:\nWorkflow completed.',
+      },
+      { type: "GENERIC", status: "DONE", content: "Command exited with code 0." },
+    ],
+    (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(true);
+    },
+  );
+
+  // Cleared in the same turn when killed via manage_task (proves currentTurnHasAsync was not stuck true).
+  withTranscript(
+    [
+      ...bgWorkflow,
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_task", args: { Action: '"kill"', TaskId: '"conv/task-wf1"' } }] },
+      { type: "GENERIC", status: "DONE", content: "Killed background task conv/task-wf1." },
+    ],
+    (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(true);
+    },
+  );
+
+  // 3. Fallback: RUNNING run_workflow without a tracked task ID sets currentTurnHasAsync for this turn only.
+  const untrackedRunningWorkflow = [
+    { type: "USER_INPUT", content: "Run workflow without task id" },
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "run_workflow", args: { Script: '"parallel(...)"' } }],
+    },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task" },
+  ];
+  withTranscript(untrackedRunningWorkflow, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(false);
+    expect(checkStopWakeup({ last_assistant_message: timerReply, transcript_path: tp }).block).toBe(true);
+  });
+  withTranscript(
+    [
+      ...untrackedRunningWorkflow,
+      { type: "USER_INPUT", content: "Any update?" },
+    ],
+    (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(true);
+    },
+  );
+
+  // 4. Errored run_workflow does not count as active.
+  const erroredWorkflow = [
+    { type: "USER_INPUT", content: "Run broken workflow" },
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "run_workflow", args: { Script: '"raise Exception()"' } }],
+    },
+    { type: "GENERIC", status: "ERROR", content: "Error: workflow failed" },
+  ];
+  withTranscript(erroredWorkflow, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+});
