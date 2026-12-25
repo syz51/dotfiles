@@ -1336,6 +1336,135 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
     expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("champion\n");
     expect(readFileSync(join(tmpRepo, "ui-climb.json"), "utf8")).toBe('{"version":2}');
   });
+
+  test("restoreCommand filters preserved paths to files present in HEAD and generated commands run cleanly", async () => {
+    const initRepo = async (prefix) => {
+      const tmpRepo = mkdtempSync(join(scratch, prefix));
+      const git = (...args) =>
+        runProcess(["git", "-C", tmpRepo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], {
+          cwd: tmpRepo,
+          env: process.env,
+        });
+      expect((await git("init", "-b", "main")).code).toBe(0);
+      expect((await git("config", "user.name", "t")).code).toBe(0);
+      expect((await git("config", "user.email", "t@example.invalid")).code).toBe(0);
+      expect((await git("config", "commit.gpgsign", "false")).code).toBe(0);
+      return { tmpRepo, git };
+    };
+
+    // 1. Untracked config + gitignored brief: second git restore --source=HEAD is omitted and command runs cleanly.
+    {
+      const { tmpRepo, git } = await initRepo("restore-cmd-untracked-");
+      writeFileSync(join(tmpRepo, ".gitignore"), "ui-brief.md\n");
+      writeFileSync(join(tmpRepo, "app.txt"), "champion\n");
+      expect((await git("add", ".gitignore", "app.txt")).code).toBe(0);
+      expect((await git("commit", "-m", "champ")).code).toBe(0);
+      const champSha = (await git("rev-parse", "HEAD")).stdout.trim();
+
+      writeFileSync(join(tmpRepo, "app.txt"), "regressed\n");
+      expect((await git("add", "app.txt")).code).toBe(0);
+      expect((await git("commit", "-m", "regress")).code).toBe(0);
+
+      writeFileSync(join(tmpRepo, "ui-climb.json"), '{"version":2}');
+      writeFileSync(join(tmpRepo, "ui-brief.md"), "# Ignored Brief\n");
+      const cfg = { file: join(tmpRepo, "ui-climb.json"), briefFile: join(tmpRepo, "ui-brief.md") };
+
+      const cmd = restoreCommand({ round: 1, sha: champSha }, cfg, tmpRepo);
+      expect(cmd).not.toContain("--source=HEAD");
+      expect(cmd).not.toContain("ui-climb.json");
+      expect(cmd).not.toContain("ui-brief.md");
+
+      const run = await runProcess(["sh", "-c", cmd], { cwd: tmpRepo, env: process.env });
+      expect(run.code).toBe(0);
+      expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("champion\n");
+      expect(readFileSync(join(tmpRepo, "ui-climb.json"), "utf8")).toBe('{"version":2}');
+      expect(readFileSync(join(tmpRepo, "ui-brief.md"), "utf8")).toBe("# Ignored Brief\n");
+      expect((await git("log", "-1", "--pretty=%s")).stdout.trim()).toBe("Revert to champion (round 1)");
+    }
+
+    // 2. Newly-staged (not in HEAD) config + untracked brief: both restoreCommand and applyAutoRevert omit them.
+    {
+      const { tmpRepo, git } = await initRepo("restore-cmd-staged-");
+      writeFileSync(join(tmpRepo, "app.txt"), "champion\n");
+      expect((await git("add", "app.txt")).code).toBe(0);
+      expect((await git("commit", "-m", "champ")).code).toBe(0);
+      const champSha = (await git("rev-parse", "HEAD")).stdout.trim();
+
+      writeFileSync(join(tmpRepo, "app.txt"), "regressed\n");
+      expect((await git("add", "app.txt")).code).toBe(0);
+      expect((await git("commit", "-m", "regress")).code).toBe(0);
+
+      writeFileSync(join(tmpRepo, "ui-climb.json"), '{"version":2}');
+      writeFileSync(join(tmpRepo, "ui-brief.md"), "# Brief\n");
+      expect((await git("add", "ui-climb.json")).code).toBe(0);
+      const cfg = { file: join(tmpRepo, "ui-climb.json"), briefFile: join(tmpRepo, "ui-brief.md") };
+
+      const cmd = restoreCommand({ round: 1, sha: champSha }, cfg, tmpRepo);
+      expect(cmd).not.toContain("--source=HEAD");
+      expect(cmd).not.toContain("ui-climb.json");
+
+      const run = await runProcess(["sh", "-c", cmd], { cwd: tmpRepo, env: process.env });
+      expect(run.code).toBe(0);
+      expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("champion\n");
+      expect((await git("log", "-1", "--pretty=%s")).stdout.trim()).toBe("Revert to champion (round 1)");
+
+      // Also verify applyAutoRevert succeeds when a preserved file is newly staged but not in HEAD.
+      writeFileSync(join(tmpRepo, "app.txt"), "regressed-again\n");
+      expect((await git("add", "app.txt")).code).toBe(0);
+      expect((await git("commit", "-m", "regress2")).code).toBe(0);
+      writeFileSync(join(tmpRepo, "ui-climb.json"), '{"version":2,"staged":true}');
+      expect((await git("add", "ui-climb.json")).code).toBe(0);
+      const ok = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo);
+      expect(ok.ok).toBe(true);
+      expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("champion\n");
+    }
+
+    // 3. Mixed (tracked config in HEAD + gitignored brief) and both tracked in HEAD: only HEAD files are restored from HEAD.
+    {
+      const { tmpRepo, git } = await initRepo("restore-cmd-tracked-");
+      writeFileSync(join(tmpRepo, ".gitignore"), "ui-brief.md\n");
+      writeFileSync(join(tmpRepo, "app.txt"), "champion\n");
+      writeFileSync(join(tmpRepo, "ui-climb.json"), '{"version":2,"rev":1}');
+      expect((await git("add", ".gitignore", "app.txt", "ui-climb.json")).code).toBe(0);
+      expect((await git("commit", "-m", "champ")).code).toBe(0);
+      const champSha = (await git("rev-parse", "HEAD")).stdout.trim();
+
+      writeFileSync(join(tmpRepo, "app.txt"), "regressed\n");
+      writeFileSync(join(tmpRepo, "ui-climb.json"), '{"version":2,"rev":2}');
+      writeFileSync(join(tmpRepo, "ui-brief.md"), "# Ignored Brief\n");
+      expect((await git("add", "app.txt", "ui-climb.json")).code).toBe(0);
+      expect((await git("commit", "-m", "regress")).code).toBe(0);
+
+      const cfg = { file: join(tmpRepo, "ui-climb.json"), briefFile: join(tmpRepo, "ui-brief.md") };
+      const mixedCmd = restoreCommand({ round: 1, sha: champSha }, cfg, tmpRepo);
+      expect(mixedCmd).toContain('--source=HEAD --staged --worktree -- "ui-climb.json"');
+      expect(mixedCmd).not.toContain("ui-brief.md");
+
+      const mixedRun = await runProcess(["sh", "-c", mixedCmd], { cwd: tmpRepo, env: process.env });
+      expect(mixedRun.code).toBe(0);
+      expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("champion\n");
+      expect(readFileSync(join(tmpRepo, "ui-climb.json"), "utf8")).toBe('{"version":2,"rev":2}');
+      expect(readFileSync(join(tmpRepo, "ui-brief.md"), "utf8")).toBe("# Ignored Brief\n");
+
+      // Now track both config and brief in HEAD (added/updated after Champion).
+      writeFileSync(join(tmpRepo, ".gitignore"), "");
+      writeFileSync(join(tmpRepo, "app.txt"), "regressed-2\n");
+      writeFileSync(join(tmpRepo, "ui-climb.json"), '{"version":2,"rev":3}');
+      writeFileSync(join(tmpRepo, "ui-brief.md"), "# Tracked Brief v3\n");
+      expect((await git("add", ".gitignore", "app.txt", "ui-climb.json", "ui-brief.md")).code).toBe(0);
+      expect((await git("commit", "-m", "regress-both-tracked")).code).toBe(0);
+
+      const bothCmd = restoreCommand({ round: 1, sha: champSha }, cfg, tmpRepo);
+      expect(bothCmd).toContain('--source=HEAD --staged --worktree -- "ui-climb.json" "ui-brief.md"');
+
+      const bothRun = await runProcess(["sh", "-c", bothCmd], { cwd: tmpRepo, env: process.env });
+      expect(bothRun.code).toBe(0);
+      expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("champion\n");
+      expect(readFileSync(join(tmpRepo, "ui-climb.json"), "utf8")).toBe('{"version":2,"rev":3}');
+      expect(readFileSync(join(tmpRepo, "ui-brief.md"), "utf8")).toBe("# Tracked Brief v3\n");
+      expect((await git("status", "--porcelain")).stdout.trim()).toBe("");
+    }
+  });
 });
 
 // End-to-end tests in real headless Chromium against a live Bun fixture server + git repo.

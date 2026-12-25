@@ -191,13 +191,28 @@ function preservedPaths(config, repo) {
   for (const file of [config.file, config.briefFile]) {
     if (!file || !existsSync(file)) continue;
     const rel = relative(realRepo, realpathSync(file));
-    if (rel && !rel.startsWith("..")) keep.push(rel);
+    if (rel && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\")) keep.push(rel);
   }
   return [...new Set(keep)];
 }
 
+function preservedPathsInHead(config, repo) {
+  const keep = [];
+  for (const rel of preservedPaths(config, repo)) {
+    const gitPath = rel.replaceAll("\\", "/");
+    const check = Bun.spawnSync(["git", "-C", repo, "cat-file", "-t", `HEAD:${gitPath}`], {
+      cwd: repo,
+      env: process.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (check.exitCode === 0 && check.stdout.toString("utf8").trim() === "blob") keep.push(rel);
+  }
+  return keep;
+}
+
 export function restoreCommand(champion, config, repo) {
-  const keep = preservedPaths(config, repo);
+  const keep = preservedPathsInHead(config, repo);
   const keepPart = keep.length
     ? ` && git restore --source=HEAD --staged --worktree -- ${keep.map((p) => JSON.stringify(p)).join(" ")}`
     : "";
@@ -210,12 +225,8 @@ export async function applyAutoRevert(champion, config, repo) {
   const git = (args) => runProcess(["git", "-C", repo, ...args], { cwd: repo, env: process.env, timeout: 60_000 });
   const rollback = () => git(["restore", "--source=HEAD", "--staged", "--worktree", "--", ":/"]);
 
-  // Only restore preserved files that are tracked in HEAD (untracked/gitignored files are untouched by git restore).
-  const keep = [];
-  for (const rel of preservedPaths(config, repo)) {
-    const check = await git(["ls-files", "--error-unmatch", "--", rel]);
-    if (check.code === 0) keep.push(rel);
-  }
+  // Only restore preserved files present in HEAD (untracked, gitignored, or newly-staged files are omitted).
+  const keep = preservedPathsInHead(config, repo);
 
   const r1 = await git(["restore", `--source=${champion.sha}`, "--staged", "--worktree", "--", ":/"]);
   if (r1.code !== 0) {
