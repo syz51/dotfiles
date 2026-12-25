@@ -4,7 +4,7 @@
 // the installed `board` prints, so a board upgrade that adds a hook fails here (dotfiles-520).
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CATEGORIES } from "../factory/metrics/reviews.js";
@@ -750,24 +750,170 @@ describe("desktop MCP launcher", () => {
 });
 
 // The repository is public, so no tracked file may hold the login of the Mac it is edited
-// on. The login comes from HOME at run time. CI's login is an ordinary word ("runner")
-// that tracked files use, so the test runs only on a dev Mac.
-describe("local login", () => {
-  const login = process.env.CI ? undefined : /^\/Users\/([^/]+)$/.exec(process.env.HOME ?? "")?.[1];
+// on, the local git user.email, or private User/HostName entries from ~/.ssh/config.d.
+// Values are read from the local environment at run time and never written into this file.
+// CI's login is an ordinary word ("runner") and has no personal SSH config, so live checks
+// run only outside CI while parser/matcher unit tests run everywhere.
+describe("local login, git email, and SSH config", () => {
+  const escapeEre = (value) => value.replace(/[.[\]{}()*+?^$|\\]/g, "\\$&");
 
-  function filesNaming(name, cwd) {
-    const word = name.replace(/[.[\]{}()*+?^$|\\]/g, "\\$&");
-    const result = spawnSync("git", ["grep", "-I", "-l", "-E", "-e", `(^|[^[:alnum:]_])${word}([^[:alnum:]_]|$)`, "-e", `-l${word}`], { cwd, encoding: "utf8" });
+  const COMMON_SSH_USERS = new Set([
+    "admin",
+    "administrator",
+    "almalinux",
+    "alpine",
+    "arch",
+    "azureuser",
+    "centos",
+    "cloud-user",
+    "core",
+    "daemon",
+    "debian",
+    "deploy",
+    "ec2-user",
+    "fedora",
+    "freebsd",
+    "git",
+    "guest",
+    "nixos",
+    "nobody",
+    "opc",
+    "pi",
+    "rocky",
+    "root",
+    "runner",
+    "test",
+    "ubuntu",
+    "user",
+    "www-data",
+  ]);
+
+  const PUBLIC_HOST_DOMAINS = [
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "codeberg.org",
+    "sr.ht",
+    "huggingface.co",
+    "hf.co",
+    "source.developers.google.com",
+    "ssh.dev.azure.com",
+    "vs-ssh.visualstudio.com",
+    "example.com",
+    "example.org",
+    "example.net",
+    "example",
+    "invalid",
+    "test",
+    "localhost",
+  ];
+
+  function isPublicOrPlaceholderHost(host) {
+    const normalized = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    if (!normalized) return true;
+    if (normalized === "::1" || normalized === "::" || normalized === "0.0.0.0") return true;
+    if (/^127\./.test(normalized)) return true;
+    // RFC 5737 documentation IPv4 blocks and RFC 3849 documentation IPv6 block.
+    if (/^(?:192\.0\.2|198\.51\.100|203\.0\.113)\.\d{1,3}$/.test(normalized)) return true;
+    if (/^2001:db8(?::|$)/i.test(normalized)) return true;
+    return PUBLIC_HOST_DOMAINS.some((domain) => normalized === domain || normalized.endsWith(`.${domain}`));
+  }
+
+  function readSshConfigDir(dir) {
+    if (!dir || !existsSync(dir)) return { users: [], hostNames: [] };
+    const users = new Set();
+    const hostNames = new Set();
+    for (const entry of readdirSync(dir).sort()) {
+      if (entry.startsWith(".")) continue;
+      const full = join(dir, entry);
+      let stat;
+      try {
+        stat = statSync(full);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile()) continue;
+      const content = readFileSync(full, "utf8");
+      for (const rawLine of content.split(/\r?\n/)) {
+        const match = /^\s*(user|hostname)(?:\s*=\s*|\s+)(?:"([^"]+)"|'([^']+)'|([^\s#]+))/i.exec(rawLine);
+        if (!match) continue;
+        const key = match[1].toLowerCase();
+        const value = (match[2] ?? match[3] ?? match[4] ?? "").trim();
+        if (!value || /[%*?\s]/.test(value)) continue;
+        if (key === "user") {
+          if (!COMMON_SSH_USERS.has(value.toLowerCase())) users.add(value);
+        } else if (key === "hostname") {
+          if (!isPublicOrPlaceholderHost(value)) hostNames.add(value);
+        }
+      }
+    }
+    return { users: [...users].sort(), hostNames: [...hostNames].sort() };
+  }
+
+  function readGitUserEmail(cwd) {
+    const result = spawnSync("git", ["config", "--get", "user.email"], { cwd, encoding: "utf8" });
+    if (result.error || result.status !== 0) return undefined;
+    const email = result.stdout.trim();
+    return email || undefined;
+  }
+
+  function gitGrepFiles(args, cwd) {
+    const result = spawnSync("git", ["grep", "-I", "-l", ...args], { cwd, encoding: "utf8" });
     if (result.error) throw result.error;
     if (result.status > 1) throw new Error(result.stderr);
     return result.stdout.split("\n").filter(Boolean);
   }
 
-  test.skipIf(login === undefined)("is in no tracked file", () => {
+  function filesNaming(name, cwd) {
+    const word = escapeEre(name);
+    return gitGrepFiles(["-E", "-e", `(^|[^[:alnum:]_])${word}([^[:alnum:]_]|$)`, "-e", `-l${word}`], cwd);
+  }
+
+  function filesNamingEmail(email, cwd) {
+    const escaped = escapeEre(email);
+    return gitGrepFiles(["-i", "-E", "-e", `(^|[^[:alnum:]._%+-])${escaped}([^[:alnum:].-]|$)`], cwd);
+  }
+
+  function filesNamingHost(host, cwd) {
+    const normalized = host.replace(/^\[|\]$/g, "");
+    const escaped = escapeEre(normalized);
+    if (/^\d+(?:\.\d+){3}$/.test(normalized)) {
+      return gitGrepFiles(["-E", "-e", `(^|[^0-9.])${escaped}([^0-9.]|$)`], cwd);
+    }
+    return gitGrepFiles(["-i", "-E", "-e", `(^|[^[:alnum:]_-])${escaped}([^[:alnum:]_.-]|$)`], cwd);
+  }
+
+  const home = process.env.HOME ?? "";
+  const login = process.env.CI ? undefined : /^\/Users\/([^/]+)$/.exec(home)?.[1];
+  const gitEmail = process.env.CI ? undefined : readGitUserEmail(REPO);
+  const sshEntries = process.env.CI ? { users: [], hostNames: [] } : readSshConfigDir(join(home, ".ssh", "config.d"));
+  const extraUsers = sshEntries.users.filter((user) => user !== login);
+
+  test.skipIf(login === undefined)("HOME login is in no tracked file", () => {
     expect(filesNaming(login, REPO)).toEqual([]);
   });
 
-  test("the search finds a whole word, a home path and an attached -l value only", () => {
+  test.skipIf(gitEmail === undefined)("git config user.email is in no tracked file", () => {
+    expect(filesNamingEmail(gitEmail, REPO)).toEqual([]);
+  });
+
+  test.skipIf(extraUsers.length === 0)("~/.ssh/config.d User values are in no tracked file", () => {
+    const offenders = [];
+    for (const user of extraUsers) {
+      for (const file of filesNaming(user, REPO)) offenders.push(`ssh config.d User -> ${file}`);
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test.skipIf(sshEntries.hostNames.length === 0)("~/.ssh/config.d HostName values are in no tracked file", () => {
+    const offenders = [];
+    for (const hostName of sshEntries.hostNames) {
+      for (const file of filesNamingHost(hostName, REPO)) offenders.push(`ssh config.d HostName -> ${file}`);
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("the login search finds a whole word, a home path and an attached -l value only", () => {
     const repo = mkdtempSync(join(tmpdir(), "login-"));
     try {
       const git = (...args) => {
@@ -783,6 +929,170 @@ describe("local login", () => {
       expect(filesNaming("someone", repo).sort()).toEqual(["home.txt", "ssh.txt", "word.txt"]);
     } finally {
       rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("the email and host searches match at boundaries without false substring hits", () => {
+    const repo = mkdtempSync(join(tmpdir(), "identity-"));
+    try {
+      const git = (...args) => {
+        const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+        if (result.status !== 0) throw new Error(result.stderr);
+      };
+      git("init", "-q");
+      writeFileSync(join(repo, "email-hit.txt"), "Author: <Alice.Dev+1@Corp.Example>\n");
+      writeFileSync(join(repo, "email-mailto.txt"), "mailto:alice.dev+1@corp.example\n");
+      writeFileSync(join(repo, "email-miss.txt"), "xalice.dev+1@corp.example and alice.dev+1@corp.example.net\n");
+      writeFileSync(join(repo, "host-hit.txt"), "ssh ops@Box.Private.Lan:22\n");
+      writeFileSync(join(repo, "host-sub.txt"), "https://api.box.private.lan/health\n");
+      writeFileSync(join(repo, "host-miss.txt"), "other-box.private.lan and box.private.lan.org\n");
+      const sampleIp = [198, 18, 0, 42].join(".");
+      writeFileSync(join(repo, "ip-hit.txt"), `http://${sampleIp}:8080/status\n`);
+      writeFileSync(join(repo, "ip-miss.txt"), `1.${sampleIp} and ${sampleIp}.1 and ${sampleIp}0\n`);
+      git("add", ".");
+
+      expect(filesNamingEmail("alice.dev+1@corp.example", repo).sort()).toEqual(["email-hit.txt", "email-mailto.txt"]);
+      expect(filesNamingHost("box.private.lan", repo).sort()).toEqual(["host-hit.txt", "host-sub.txt"]);
+      expect(filesNamingHost(sampleIp, repo)).toEqual(["ip-hit.txt"]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("SSH config.d parser extracts private User/HostName entries and skips common users, public hosts, comments, and tokens", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ssh-config-d-"));
+    try {
+      const privateIp = [198, 18, 1, 7].join(".");
+      writeFileSync(
+        join(dir, "01-github.conf"),
+        [
+          "Host github.com",
+          "  HostName ssh.github.com",
+          "  User git",
+          "Host gitlab",
+          "  HostName gitlab.com",
+          "  User root",
+          "Host doc",
+          "  HostName 203.0.113.10",
+          "  User ubuntu",
+          "Host local",
+          "  HostName 127.0.0.1",
+          "  User admin",
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(dir, "02-machines.conf"),
+        [
+          "# User commented-out",
+          "Host work-mac",
+          `  HostName = "${privateIp}" # lab box`,
+          "  User = prouser",
+          "Host vps",
+          "  HostName box.private.lan",
+          "  User ops3 # short login",
+          "Host wildcard",
+          "  HostName %h.private.lan",
+          "  User %r",
+        ].join("\n"),
+      );
+      writeFileSync(join(dir, ".hidden.conf"), "Host hidden\n  HostName secret.hidden.lan\n  User hiddenuser\n");
+      mkdirSync(join(dir, "subdir"));
+
+      expect(readSshConfigDir(dir)).toEqual({
+        users: ["ops3", "prouser"],
+        hostNames: [privateIp, "box.private.lan"],
+      });
+      expect(readSshConfigDir(join(dir, "missing"))).toEqual({ users: [], hostNames: [] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("gitleaks private and Tailscale IP rules", () => {
+  const gitleaksConfig = Bun.TOML.parse(read(".gitleaks.toml"));
+  const gitleaksBin = process.env.GITLEAKS || Bun.which("gitleaks");
+
+  test(".gitleaks.toml defines rfc1918-ipv4 and tailscale-cgnat-ipv4 rules", () => {
+    const ids = (gitleaksConfig.rules ?? []).map((rule) => rule.id);
+    expect(ids).toContain("rfc1918-ipv4");
+    expect(ids).toContain("tailscale-cgnat-ipv4");
+  });
+
+  test.skipIf(!gitleaksBin)("gitleaks blocks RFC 1918 and Tailscale CGNAT IPs while allowing documented fixtures and non-private IPs", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gitleaks-ip-"));
+    try {
+      const scan = (targetDir) => {
+        const reportPath = join(dir, "report.json");
+        rmSync(reportPath, { force: true });
+        const result = spawnSync(
+          gitleaksBin,
+          ["dir", "--config", join(REPO, ".gitleaks.toml"), "--no-banner", "--redact=100", "--report-format=json", "--report-path", reportPath, "."],
+          { cwd: targetDir, encoding: "utf8" },
+        );
+        if (result.error) throw result.error;
+        const findings = existsSync(reportPath) && readFileSync(reportPath, "utf8").trim()
+          ? JSON.parse(readFileSync(reportPath, "utf8"))
+          : [];
+        return { status: result.status, findings };
+      };
+
+      // Clean fixtures: public, RFC 5737 doc, loopback, out-of-range, malformed, and allowlisted gnotebook fixtures.
+      const cleanDir = join(dir, "clean");
+      mkdirSync(join(cleanDir, "gemini", "bin"), { recursive: true });
+      writeFileSync(
+        join(cleanDir, "notes.txt"),
+        [
+          "public: 8.8.8.8, 1.1.1.1",
+          "docs: 192.0.2.1, 198.51.100.2, 203.0.113.3",
+          "loopback: 127.0.0.1",
+          "just-outside: 172.15.255.255, 172.32.0.1, 192.167.1.1, 192.169.1.1, 100.63.255.255, 100.128.0.0",
+          "non-ip-segments: 1.10.0.0.1, 10.0.0.1.2, 10.256.0.1, 210.0.0.1",
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(cleanDir, "gemini", "bin", "gnotebook.test.js"),
+        `const blocked = ["http://${[10, 0, 0, 1].join(".")}/internal", "http://${[192, 168, 1, 1].join(".")}/"];\n`,
+      );
+      const clean = scan(cleanDir);
+      expect(clean.status).toBe(0);
+      expect(clean.findings).toEqual([]);
+
+      // Blocked fixtures: every RFC 1918 block, Tailscale CGNAT boundaries, allowlisted IP in wrong path,
+      // and non-allowlisted IP in gnotebook.test.js.
+      const dirtyDir = join(dir, "dirty");
+      mkdirSync(join(dirtyDir, "gemini", "bin"), { recursive: true });
+      writeFileSync(
+        join(dirtyDir, "leaks.txt"),
+        [
+          `rfc1918-10: ${[10, 0, 0, 1].join(".")}`,
+          `rfc1918-172-low: ${[172, 16, 0, 1].join(".")}`,
+          `rfc1918-172-high: ${[172, 31, 255, 254].join(".")}`,
+          `rfc1918-192: ${[192, 168, 42, 7].join(".")}`,
+          `cgnat-low: ${[100, 64, 0, 1].join(".")}`,
+          `cgnat-mid: ${[100, 100, 100, 100].join(".")}`,
+          `cgnat-high: ${[100, 127, 255, 254].join(".")}`,
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(dirtyDir, "gemini", "bin", "gnotebook.test.js"),
+        `const extra = "http://${[10, 9, 9, 9].join(".")}/"; const ts = "http://${[100, 64, 1, 2].join(".")}/";\n`,
+      );
+      const dirty = scan(dirtyDir);
+      expect(dirty.status).toBe(1);
+      const counts = new Map();
+      for (const finding of dirty.findings) {
+        const key = `${finding.RuleID}:${finding.File}`;
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+      expect(Object.fromEntries(counts)).toEqual({
+        "rfc1918-ipv4:leaks.txt": 4,
+        "tailscale-cgnat-ipv4:leaks.txt": 3,
+        "rfc1918-ipv4:gemini/bin/gnotebook.test.js": 1,
+        "tailscale-cgnat-ipv4:gemini/bin/gnotebook.test.js": 1,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
