@@ -1652,7 +1652,7 @@ export function activeWakeups(transcriptPath) {
 
   // Per-turn flags are reserved strictly for mechanisms without persistent IDs/sets:
   // - currentTurnHasTimer: ScheduleWakeup, Monitor, schedule_task, Claude background Bash
-  // - currentTurnHasAsync: run_workflow, Claude background Agent
+  // - currentTurnHasAsync: untracked RUNNING run_workflow, Claude background Agent
   const wakeState = {
     activePrWatches,
     activeDelegates,
@@ -1766,7 +1766,9 @@ export function activeWakeups(transcriptPath) {
         const command = unquoteArg(args?.CommandLine ?? args?.command ?? "");
         applyAcpMcpCalls(command, body, wakeState);
       } else if (name === "run_workflow") {
-        wakeState.currentTurnHasAsync = true;
+        if (rec.status === "RUNNING" && !bgMatch) {
+          wakeState.currentTurnHasAsync = true;
+        }
       } else if (name === "invoke_subagent") {
         const subMatch = AGY_SUBAGENT_ID_RE.exec(body);
         if (subMatch) {
