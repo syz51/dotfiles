@@ -506,6 +506,7 @@ def load_previous_snapshot(log_path: Path | None, owner: str) -> dict[str, Any] 
             isinstance(record, dict)
             and record.get("owner") == owner
             and isinstance(record.get("prs"), list)
+            and not record.get("errors")
         ):
             return record
     return None
@@ -565,15 +566,23 @@ def apply_delta(plan: dict[str, Any], previous: dict[str, Any] | None) -> dict[s
             else:
                 unchanged_count += 1
 
-    disappeared = [
-        {
-            "repo": repo,
-            "number": number,
-            "previousAction": prev.get("action"),
-        }
-        for (repo, number), prev in sorted(prev_by_key.items())
-        if (repo, number) not in current_keys
-    ]
+    errored_targets = {str(err.get("target") or "") for err in (plan.get("errors") or [])}
+    owner_truncated = f"owner:{plan['owner']}" in errored_targets
+    if owner_truncated:
+        disappeared: list[dict[str, Any]] = []
+    else:
+        disappeared = [
+            {
+                "repo": repo,
+                "number": number,
+                "previousAction": prev.get("action"),
+            }
+            for (repo, number), prev in sorted(prev_by_key.items())
+            if (repo, number) not in current_keys
+            and repo not in errored_targets
+            and f"{repo}#{number}" not in errored_targets
+            and f"#{number}" not in errored_targets
+        ]
 
     plan["previousSnapshotAt"] = previous.get("at")
     plan["changedPrCount"] = changed_count
@@ -741,16 +750,19 @@ def build_plan(
                 except Exception:
                     branch_checks_cache[branch_key] = False
 
-    for repo, _number, detail in fetched_details:
+    for repo, number, detail in fetched_details:
         meta = repo_cache[repo]
-        base_branch = str(detail.get("baseRefName") or meta.get("default_branch") or "main")
-        items.append(
-            classify_pr(
-                detail,
-                meta,
-                requires_status_checks=branch_checks_cache.get((repo, base_branch), False),
+        try:
+            base_branch = str(detail.get("baseRefName") or meta.get("default_branch") or "main")
+            items.append(
+                classify_pr(
+                    detail,
+                    meta,
+                    requires_status_checks=branch_checks_cache.get((repo, base_branch), False),
+                )
             )
-        )
+        except Exception as exc:
+            errors.append({"target": f"{repo}#{number}", "error": str(exc)})
 
     items.sort(key=lambda item: (item["repo"], item["number"]))
     errors.sort(key=lambda err: (err["target"], err["error"]))
@@ -796,11 +808,15 @@ def compact_plan(plan: dict[str, Any]) -> dict[str, Any]:
                 "action": item["action"],
                 "changedSinceLastRun": False,
             }
+            if item["action"] in {"blocked", "needs_review"}:
+                entry["reason"] = item["reason"]
             if item["majorBumps"]:
                 entry["majorBumps"] = item["majorBumps"]
-            failed_names = [c["name"] for c in item["checks"]["failed"]]
-            if failed_names:
-                entry["failedChecks"] = failed_names
+            if item["checks"]["failed"]:
+                entry["failedChecks"] = [
+                    {"name": c["name"], "url": c["url"]} if c.get("url") else {"name": c["name"]}
+                    for c in item["checks"]["failed"]
+                ]
             if item["checks"]["pending"]:
                 entry["pendingChecks"] = item["checks"]["pending"]
             compact_prs.append(entry)

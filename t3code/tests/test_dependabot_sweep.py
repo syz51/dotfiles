@@ -758,6 +758,28 @@ class PlanAndCliTests(unittest.TestCase):
         self.assertIn("checks", c_by_num[11])
         self.assertEqual(c_by_num[11]["checks"]["failed"][0]["url"], "https://github.com/syz51/demo/actions/runs/55/job/9")
         self.assertNotIn("files", c_by_num[11])
+        # Unchanged failing_checks retains failure URLs and unchanged blocked retains reason.
+        unchanged_failing = ds.classify_pr(
+            make_pr(
+                14,
+                title="Bump fail from 1.0.0 to 1.0.1",
+                head="sha-fail",
+                checks=[{"name": "msrv", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/syz51/demo/actions/runs/77/job/3"}],
+            ),
+            repo,
+        )
+        unchanged_failing["changedSinceLastRun"] = False
+        unchanged_blocked = ds.classify_pr(
+            make_pr(15, title="Bump blk from 1.0.0 to 1.0.1", head="sha-blk", merge_state="BLOCKED"),
+            repo,
+        )
+        unchanged_blocked["changedSinceLastRun"] = False
+        compact_extra = ds.compact_plan({**plan, "prs": [unchanged_failing, unchanged_blocked]})
+        self.assertEqual(
+            compact_extra["prs"][0]["failedChecks"],
+            [{"name": "msrv", "url": "https://github.com/syz51/demo/actions/runs/77/job/3"}],
+        )
+        self.assertIn("blocked", compact_extra["prs"][1]["reason"])
         # Unchanged actionable PR (conflicting) retains alreadyRebased explicitly.
         self.assertIn("alreadyRebased", c_by_num[12])
         self.assertFalse(c_by_num[12]["alreadyRebased"])
@@ -770,6 +792,97 @@ class PlanAndCliTests(unittest.TestCase):
         self.assertIn("[unchanged]", text)
         self.assertIn("[new]", text)
         self.assertIn("[disappeared] syz51/demo#9", text)
+
+    def test_delta_excludes_errored_and_truncated_targets_and_skips_errored_snapshots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "sweep.jsonl"
+            log_file.write_text(
+                json.dumps(
+                    {
+                        "at": "2026-12-23T01:30:00+00:00",
+                        "owner": "syz51",
+                        "prs": [
+                            {"repo": "syz51/repo-ok", "number": 1, "action": "major_bump", "headRefOid": "s1", "majorBumps": [], "failedChecks": []},
+                            {"repo": "syz51/repo-err", "number": 2, "action": "failing_checks", "headRefOid": "s2", "majorBumps": [], "failedChecks": ["ci"]},
+                            {"repo": "syz51/repo-ok", "number": 3, "action": "failing_checks", "headRefOid": "s3", "majorBumps": [], "failedChecks": ["ci"]},
+                        ],
+                        "errors": [],
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "at": "2026-12-24T01:30:00+00:00",
+                        "owner": "syz51",
+                        "prs": [],
+                        "errors": [{"target": "syz51/repo-err", "error": "HTTP 502"}],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            prev = ds.load_previous_snapshot(log_file, "syz51")
+            self.assertIsNotNone(prev)
+            self.assertEqual(prev["at"], "2026-12-23T01:30:00+00:00")
+
+        # Repo-level and PR-level errors must not appear in disappearedPrs.
+        partial_plan = {
+            "owner": "syz51",
+            "activePrCount": 0,
+            "archivedSkippedCount": 0,
+            "archivedRepos": {},
+            "counts": {},
+            "prs": [],
+            "errors": [
+                {"target": "syz51/repo-err", "error": "HTTP 502"},
+                {"target": "syz51/repo-ok#3", "error": "timeout"},
+            ],
+        }
+        ds.apply_delta(partial_plan, prev)
+        self.assertEqual(
+            partial_plan["disappearedPrs"],
+            [{"repo": "syz51/repo-ok", "number": 1, "previousAction": "major_bump"}],
+        )
+
+        # Truncated owner search must not emit disappearedPrs at all.
+        truncated_plan = {
+            "owner": "syz51",
+            "activePrCount": 0,
+            "archivedSkippedCount": 0,
+            "archivedRepos": {},
+            "counts": {},
+            "prs": [],
+            "errors": [{"target": "owner:syz51", "error": "truncated"}],
+        }
+        ds.apply_delta(truncated_plan, prev)
+        self.assertEqual(truncated_plan["disappearedPrs"], [])
+
+    def test_build_plan_isolates_malformed_pr_classification_errors(self):
+        def fake_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gh", "search", "prs"]:
+                payload = [
+                    {"repository": {"nameWithOwner": "syz51/demo"}, "number": 1, "title": "bad", "url": "u1", "isDraft": False},
+                    {"repository": {"nameWithOwner": "syz51/demo"}, "number": 2, "title": "Bump ok from 1.0.0 to 1.0.1", "url": "u2", "isDraft": False},
+                ]
+            elif cmd == ["gh", "api", "repos/syz51/demo"]:
+                payload = make_repo("syz51/demo")
+            elif cmd[:4] == ["gh", "pr", "view", "1"]:
+                payload = {"title": "missing number"}
+            elif cmd[:4] == ["gh", "pr", "view", "2"]:
+                payload = make_pr(2, title="Bump ok from 1.0.0 to 1.0.1")
+            elif cmd == ["gh", "api", "repos/syz51/demo/rules/branches/main"]:
+                payload = []
+            elif cmd == ["gh", "api", "repos/syz51/demo/branches/main/protection/required_status_checks"]:
+                payload = {}
+            else:
+                raise AssertionError(f"Unexpected command: {cmd}")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        plan = ds.build_plan("syz51", runner=fake_runner, retry_delay=0)
+        self.assertEqual(plan["activePrCount"], 1)
+        self.assertEqual(plan["prs"][0]["number"], 2)
+        self.assertEqual(len(plan["errors"]), 1)
+        self.assertEqual(plan["errors"][0]["target"], "syz51/demo#1")
 
     def test_main_reads_prior_log_before_appending_and_prints_compact_json(self):
         import contextlib
