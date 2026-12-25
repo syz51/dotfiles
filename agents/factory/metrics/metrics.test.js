@@ -597,7 +597,7 @@ describe("outputs", () => {
 
     // Build a realistic Pro snapshot from separate synthetic Pro transcripts.
     const proRoot = join(scratch, "pro-config", "projects");
-    const proOnly = new Transcript({ start: at("2026-11-05T10:00:00Z"), cwd: "/Users/roy/app" })
+    const proOnly = new Transcript({ start: at("2026-11-05T10:00:00Z"), cwd: "/Users/me/app" })
       .prompt("Secret prompt text")
       .tool("Skill", { skill: "headless-browser" }, "ok", { use: free })
       .prompt("no, wrong file")
@@ -609,7 +609,7 @@ describe("outputs", () => {
     // Same session id as airShared: local Air session must win during merge.
     const proDup = new Transcript({ sessionId: airShared.sessionId, start: at("2026-11-03T10:00:00Z") })
       .prompt("Duplicate copy").costState(99);
-    const proPrev = session("2026-10-28T10:00:00Z", { cost: 3, cwd: "/Users/roy/app" });
+    const proPrev = session("2026-10-28T10:00:00Z", { cost: 3, cwd: "/Users/me/app" });
     writeProjects([{ transcript: proOnly }, { transcript: proDup }, { transcript: proPrev }], proRoot);
 
     const proScoresPath = join(scratch, "pro-scores.jsonl");
