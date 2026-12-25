@@ -503,6 +503,19 @@ name `only-me`. Otherwise the hook refuses the ask and lists what the agent shou
 instead. Edit the JSON file to change the reasons. Antigravity (`gemini/hooks.json`) checks
 both lazy/eager MCP `ask_user` calls (`call_mcp_tool`, `mcp_board_ask_user`) and `board ask` CLI
 invocations through `run_command`.
+guard-docker (Antigravity `run_command` via `gemini/hooks/run-hook.js` and Codex `Bash`
+via `codex/hooks.json`) blocks destructive Docker/Podman commands that risk killing or
+wiping protected database containers or volumes: `docker rm`/`stop`/`kill` (and
+`docker container rm/remove/stop/kill`) piped from or combined with `docker ps` using
+`--filter ancestor=`, unfiltered `docker ps`, or a protected DB `--filter name=`;
+`docker rm`/`stop`/`kill`, `docker compose rm`/`stop`/`kill`/`down`, or `docker volume rm`
+directly targeting protected database names (such as `supabase-db`, `prod-*`/`production-*`/
+`primary-*`/`live-*` database targets, or a `supabase` compose stack); volume-deleting
+`docker rm -v`/`--volumes`, `docker compose down -v`/`--volumes`, `docker compose rm -v`/
+`--volumes`, `docker volume prune`, `docker system prune --volumes`, and dynamic
+`docker volume rm`; and bare `xargs docker`. Prefixing the destructive command with
+`ALLOW_UNSAFE_DOCKER=1` overrides the guard for that single command when explicitly
+authorized.
 open-items (Antigravity via `gemini/hooks/run-hook.js`) runs at `Stop` and
 reads the reply. In a repository with a work board, it checks the reply's `Open items:` label
 section (no heading scan or lead-label scan): it blocks the stop once when a tool-using turn

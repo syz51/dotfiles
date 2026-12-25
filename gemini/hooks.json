@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" pre-tool-use guard-git-push,guard-runtimes,guard-main-checkout,guard-pr-merge,guard-asks",
+            "command": "\"$HOME/.bun/bin/bun\" \"$HOME/.config/gemini/hooks/run-hook.js\" pre-tool-use guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-pr-merge,guard-asks",
             "timeout": 45
           }
         ]

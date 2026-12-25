@@ -3390,4 +3390,83 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("gemini/hooks.json wires guard-docker on run_command and run-hook blocks unsafe docker commands", () => {
+    const hooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "hooks.json"), "utf8"));
+    const cmdGuards = hooksJson["command-guards"].PreToolUse.find((g) => g.matcher === "run_command");
+    expect(cmdGuards).toBeDefined();
+    expect(cmdGuards.hooks.some((h) => h.command.includes("guard-docker"))).toBe(true);
+
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-pr-merge,guard-asks";
+
+    const ancestorDeny = runAdaptedHook("pre-tool-use", combined, {
+      cwd: "/tmp",
+      toolCall: {
+        id: "dk1",
+        name: "run_command",
+        args: { CommandLine: "docker ps -q --filter ancestor=postgres:17 | xargs docker rm -f" },
+      },
+    });
+    expect(ancestorDeny.decision).toBe("deny");
+    expect(ancestorDeny.reason).toContain("guard-docker");
+    expect(ancestorDeny.reason).toContain("ancestor=");
+
+    const dbDeny = runAdaptedHook("pre-tool-use", combined, {
+      cwd: "/tmp",
+      toolCall: {
+        id: "dk2",
+        name: "run_command",
+        args: { CommandLine: "docker rm -f supabase-db" },
+      },
+    });
+    expect(dbDeny.decision).toBe("deny");
+    expect(dbDeny.reason).toContain("guard-docker");
+    expect(dbDeny.reason).toContain("supabase-db");
+
+    const volDeny = runAdaptedHook("pre-tool-use", combined, {
+      cwd: "/tmp",
+      toolCall: {
+        id: "dk3",
+        name: "run_command",
+        args: { CommandLine: "docker compose down -v" },
+      },
+    });
+    expect(volDeny.decision).toBe("deny");
+    expect(volDeny.reason).toContain("guard-docker");
+
+    // Line-continuation evasion cannot bypass run-hook's prefilter
+    const contDeny = runAdaptedHook("pre-tool-use", combined, {
+      cwd: "/tmp",
+      toolCall: {
+        id: "dk4",
+        name: "run_command",
+        args: { CommandLine: "doc\\\nker stop supabase-db" },
+      },
+    });
+    expect(contDeny.decision).toBe("deny");
+    expect(contDeny.reason).toContain("guard-docker");
+
+    // Safe container removal and explicit override are allowed
+    expect(
+      runAdaptedHook("pre-tool-use", combined, {
+        cwd: "/tmp",
+        toolCall: {
+          id: "dk5",
+          name: "run_command",
+          args: { CommandLine: "docker rm -f my-temp-container" },
+        },
+      }),
+    ).toEqual({ decision: "allow" });
+
+    expect(
+      runAdaptedHook("pre-tool-use", combined, {
+        cwd: "/tmp",
+        toolCall: {
+          id: "dk6",
+          name: "run_command",
+          args: { CommandLine: "ALLOW_UNSAFE_DOCKER=1 docker rm -f supabase-db" },
+        },
+      }),
+    ).toEqual({ decision: "allow" });
+  });
 });
