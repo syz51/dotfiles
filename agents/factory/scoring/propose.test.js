@@ -165,29 +165,36 @@ describe("proposal rules", () => {
   });
 
   test("the proposer may not read private sources: a folder gets its absolute rule, and its ~/ rule under home", () => {
-    const denies = readDenies(["/home/me/.local/share/claude-factory", "/srv/state", "/home/me/.claude/projects"], "/home/me");
-    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.config/agent-desktop/**)", "Read(~/.config/colab-cli/accounts/**)", "Read(~/.config/kb-rag-agent/**)", "Read(~/.config/rclone/colab-drive.conf)", "Read(~/.config/zenodo/**)", "Read(~/.local/share/vps-infra/recovery/**)", "Read(~/.local/share/vps-infra/secrets/**)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.gemini/antigravity-cli/**)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
-      "Read(//home/me/.local/share/claude-factory/**)", "Read(~/.local/share/claude-factory/**)", "Read(//srv/state/**)", "Read(//home/me/.claude/projects/**)"]));
+    const denies = readDenies(["/home/me/.local/share/claude-factory", "/srv/state", "/home/me/.claude/projects", "~/custom-gemini"], "/home/me");
+    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.config/agent-desktop/**)", "Read(~/.config/colab-cli/accounts/**)", "Read(~/.config/kb-rag-agent/**)", "Read(~/.config/rclone/colab-drive.conf)", "Read(~/.config/zenodo/**)", "Read(~/.local/share/vps-infra/recovery/**)", "Read(~/.local/share/vps-infra/secrets/**)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.gemini/antigravity-cli/**)", "Read(~/.gemini/config/mcp_config.json)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
+      "Read(//home/me/.local/share/claude-factory/**)", "Read(~/.local/share/claude-factory/**)", "Read(//srv/state/**)", "Read(//home/me/.claude/projects/**)", "Read(//home/me/custom-gemini/**)", "Read(~/custom-gemini/**)"]));
     expect(denies.filter((rule) => rule === "Read(~/.claude/projects/**)")).toHaveLength(1);
     expect(denies.some((rule) => rule.startsWith("Read(~/") && rule.includes("srv"))).toBe(false);
   });
 
-  test("proposerSettings denies Antigravity provider data and antigravityBrainRoots(), and agy-run policy blocks read_file", () => {
+  test("proposerSettings denies Antigravity provider data, ~/.gemini/config/mcp_config.json, GEMINI_CONFIG_DIR, and antigravityBrainRoots(), and agy-run policy blocks read_file", () => {
     const customBrain = join(scratch, "custom-brain");
     const t3Home = join(scratch, "t3-home");
     const t3Providers = join(t3Home, "userdata", "providers", "antigravity");
     const t3Brain = join(t3Providers, "abc123", "antigravity-acp", "brain");
+    const customGeminiConfig = join(scratch, "custom-gemini-config");
+    const customGeminiMcp = join(customGeminiConfig, "mcp_config.json");
+    const customGeminiSibling = join(scratch, "custom-gemini-config-note.txt");
     const work = join(scratch, "work");
     mkdirSync(customBrain, { recursive: true });
     mkdirSync(t3Brain, { recursive: true });
+    mkdirSync(customGeminiConfig, { recursive: true });
     mkdirSync(work, { recursive: true });
     writeFileSync(join(work, "CLAUDE.md"), "ok");
+    writeFileSync(customGeminiMcp, '{"mcpServers":{}}\n');
+    writeFileSync(customGeminiSibling, "ok\n");
 
-    setEnv({ AGY_BRAIN_ROOT: customBrain, T3CODE_HOME: undefined });
+    setEnv({ AGY_BRAIN_ROOT: customBrain, T3CODE_HOME: undefined, GEMINI_CONFIG_DIR: "   " });
     const withBrainOverride = JSON.parse(proposerSettings());
     expect(withBrainOverride.permissions.deny).toEqual(
       expect.arrayContaining([
         "Read(~/.t3/userdata/providers/antigravity/**)",
+        "Read(~/.gemini/config/mcp_config.json)",
         "Read(~/.config/agent-desktop/**)",
         "Read(~/.config/colab-cli/accounts/**)",
         "Read(~/.config/kb-rag-agent/**)",
@@ -198,13 +205,15 @@ describe("proposal rules", () => {
         `Read(/${customBrain}/**)`,
       ]),
     );
+    expect(withBrainOverride.permissions.deny).not.toContain(`Read(/${work}/**)`);
 
-    setEnv({ AGY_BRAIN_ROOT: undefined, T3CODE_HOME: t3Home });
+    setEnv({ AGY_BRAIN_ROOT: undefined, T3CODE_HOME: t3Home, GEMINI_CONFIG_DIR: customGeminiConfig });
     const rawSettings = proposerSettings();
     const withT3Home = JSON.parse(rawSettings);
     expect(withT3Home.permissions.deny).toEqual(
       expect.arrayContaining([
         "Read(~/.t3/userdata/providers/antigravity/**)",
+        "Read(~/.gemini/config/mcp_config.json)",
         "Read(~/.config/agent-desktop/**)",
         "Read(~/.config/colab-cli/accounts/**)",
         "Read(~/.config/kb-rag-agent/**)",
@@ -214,6 +223,7 @@ describe("proposal rules", () => {
         "Read(~/.local/share/vps-infra/secrets/**)",
         `Read(/${t3Brain}/**)`,
         `Read(/${t3Providers}/**)`,
+        `Read(/${customGeminiConfig}/**)`,
       ]),
     );
 
@@ -227,8 +237,11 @@ describe("proposal rules", () => {
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: join(work, "CLAUDE.md") } } }).decision).toBe("allow");
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: "~/.config/colab-cli/accounts.json" } } }).decision).toBe("allow");
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: "~/.local/share/vps-infra/bootstrap/note.txt" } } }).decision).toBe("allow");
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: "~/.gemini/config/GEMINI.md" } } }).decision).toBe("allow");
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: customGeminiSibling } } }).decision).toBe("allow");
     for (const deniedPath of [
       "~/.t3/userdata/providers/antigravity/hash/antigravity-acp/antigravity-oauth-token",
+      "~/.gemini/config/mcp_config.json",
       "~/.config/agent-desktop/token",
       "~/.config/agent-desktop/fleet.toml",
       "~/.config/colab-cli/accounts/ultra-a.json",
@@ -240,6 +253,7 @@ describe("proposal rules", () => {
       "~/.local/share/vps-infra/recovery/primary-cold/cipher.key",
       "~/.local/share/vps-infra/secrets/client/client.key",
       "~/.local/share/vps-infra/secrets/storage/token.json",
+      customGeminiMcp,
       join(t3Brain, "conv-1", ".system_generated", "logs", "transcript.jsonl"),
       join(t3Providers, "abc123", "antigravity-acp", "acp_token.json"),
     ]) {
