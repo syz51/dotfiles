@@ -2548,6 +2548,115 @@ class MemorySwapAlertTest(unittest.TestCase):
         self.assertEqual([c[0][0] for c in calls], ["osascript"])
         self.assertEqual(calls[0][0][-2], "Memory pressure recovered")
 
+    def test_check_memory_preserves_state_when_notify_fails_and_retries_next_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            mem_state_path = state_dir / "memory-state.json"
+            mem_cfg = alert.MemoryConfig(6.0, 1.0, 4, 24.0, 3)
+            config = alert.Config(state_dir=state_dir, t3=None, osascript="osascript", memory=mem_cfg)
+
+            def run_once(reading, when, notify_code):
+                runner, calls = self.make_memory_runner(notify_code=notify_code)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = alert.run_check(
+                        config, runner, None, when, memory_measure=lambda: reading
+                    )
+                text = out.getvalue().strip()
+                event = json.loads(text) if text else None
+                saved = json.loads(mem_state_path.read_text())
+                return code, event, saved, calls
+
+            # 1) Escalation (ok -> high) fails: state stays ok, next check retries and succeeds.
+            t0 = NOW
+            code, event, saved, calls = run_once(alert.MemoryReading(7.8, 1, 8.0), t0, notify_code=1)
+            self.assertEqual(code, 1)
+            self.assertEqual(event["event"], "memory_escalated")
+            self.assertIn("osascript exit 1", event["notify_error"])
+            self.assertEqual(saved, {"level": "ok", "last_alert_at": None})
+            self.assertEqual(sum(1 for c in calls if c[0][0] == "osascript"), 1)
+
+            t1 = t0 + timedelta(minutes=10)
+            code, event, saved, calls = run_once(alert.MemoryReading(7.8, 1, 8.0), t1, notify_code=0)
+            self.assertEqual(code, 0)
+            self.assertEqual(event["event"], "memory_escalated")
+            self.assertIsNone(event["notify_error"])
+            self.assertEqual(saved, {"level": "high", "last_alert_at": t1.isoformat(timespec="seconds")})
+            self.assertEqual(sum(1 for c in calls if c[0][0] == "osascript"), 1)
+
+            # Subsequent check within remind_after is rate-limited.
+            code, event, saved, calls = run_once(
+                alert.MemoryReading(7.9, 1, 8.0), t1 + timedelta(minutes=10), notify_code=0
+            )
+            self.assertEqual(code, 0)
+            self.assertIsNone(event)
+            self.assertEqual(calls, [])
+            self.assertEqual(saved, {"level": "high", "last_alert_at": t1.isoformat(timespec="seconds")})
+
+            # 2) Escalation (high -> critical) fails: state stays high with prior timestamp, retries next check.
+            t2 = t1 + timedelta(minutes=20)
+            code, event, saved, calls = run_once(alert.MemoryReading(7.9, 4, 8.0), t2, notify_code=1)
+            self.assertEqual(code, 1)
+            self.assertEqual(event["event"], "memory_escalated")
+            self.assertEqual(event["level"], "critical")
+            self.assertIn("osascript exit 1", event["notify_error"])
+            self.assertEqual(saved, {"level": "high", "last_alert_at": t1.isoformat(timespec="seconds")})
+
+            t3 = t2 + timedelta(minutes=10)
+            code, event, saved, calls = run_once(alert.MemoryReading(7.9, 4, 8.0), t3, notify_code=0)
+            self.assertEqual(code, 0)
+            self.assertEqual(event["event"], "memory_escalated")
+            self.assertEqual(event["level"], "critical")
+            self.assertIsNone(event["notify_error"])
+            self.assertEqual(saved, {"level": "critical", "last_alert_at": t3.isoformat(timespec="seconds")})
+
+            # 3) Reminder after 24h fails: last_alert_at unchanged, retries 10m later and succeeds, then rate-limits.
+            t4 = t3 + timedelta(hours=24)
+            code, event, saved, calls = run_once(alert.MemoryReading(7.9, 4, 8.0), t4, notify_code=1)
+            self.assertEqual(code, 1)
+            self.assertEqual(event["event"], "memory_reminder")
+            self.assertIn("osascript exit 1", event["notify_error"])
+            self.assertEqual(saved, {"level": "critical", "last_alert_at": t3.isoformat(timespec="seconds")})
+
+            t5 = t4 + timedelta(minutes=10)
+            code, event, saved, calls = run_once(alert.MemoryReading(7.9, 4, 8.0), t5, notify_code=0)
+            self.assertEqual(code, 0)
+            self.assertEqual(event["event"], "memory_reminder")
+            self.assertIsNone(event["notify_error"])
+            self.assertEqual(saved, {"level": "critical", "last_alert_at": t5.isoformat(timespec="seconds")})
+
+            code, event, saved, calls = run_once(
+                alert.MemoryReading(7.9, 4, 8.0), t5 + timedelta(hours=1), notify_code=0
+            )
+            self.assertEqual(code, 0)
+            self.assertIsNone(event)
+            self.assertEqual(calls, [])
+
+            # 4) Recovery fails: state is not cleared, retries 10m later and succeeds, then stays quiet.
+            t6 = t5 + timedelta(hours=2)
+            code, event, saved, calls = run_once(alert.MemoryReading(2.0, 1, 8.0), t6, notify_code=1)
+            self.assertEqual(code, 1)
+            self.assertEqual(event["event"], "memory_recovered")
+            self.assertIn("osascript exit 1", event["notify_error"])
+            self.assertEqual(saved, {"level": "critical", "last_alert_at": t5.isoformat(timespec="seconds")})
+            self.assertEqual([c[0][0] for c in calls], ["osascript"])
+
+            t7 = t6 + timedelta(minutes=10)
+            code, event, saved, calls = run_once(alert.MemoryReading(2.0, 1, 8.0), t7, notify_code=0)
+            self.assertEqual(code, 0)
+            self.assertEqual(event["event"], "memory_recovered")
+            self.assertIsNone(event["notify_error"])
+            self.assertEqual(saved, {"level": "ok", "last_alert_at": None})
+            self.assertEqual([c[0][0] for c in calls], ["osascript"])
+
+            code, event, saved, calls = run_once(
+                alert.MemoryReading(2.0, 1, 8.0), t7 + timedelta(minutes=10), notify_code=0
+            )
+            self.assertEqual(code, 0)
+            self.assertIsNone(event)
+            self.assertEqual(calls, [])
+            self.assertEqual(saved, {"level": "ok", "last_alert_at": None})
+
     def test_memory_state_file_round_trip_and_corrupt_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "nested" / "memory-state.json"
