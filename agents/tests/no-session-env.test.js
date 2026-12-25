@@ -21,11 +21,14 @@ const SESSION = {
   CLAUDE_CODE_SESSION_ID: "session", CLAUDE_CODE_SESSION_ATTENDED: "1", CLAUDE_CODE_MESSAGING_SOCKET: "/tmp/socket",
   CLAUDE_CODE_MESSAGING_TOKEN: "token", CLAUDE_CODE_EXECPATH: "/bin/claude", CLAUDE_PID: "1",
   CLAUDE_AGENT_SDK_VERSION: "0.0.0", AI_AGENT: "claude-code", T3CODE_THREAD_ID: "thread", T3CODE_CLI_PATH: "/bin/t3",
+  T3CODE_DESKTOP_HOST_SCOPE: "scope",
+  T3_ACP_MCP_ENDPOINT: "http://127.0.0.1:1234/mcp", T3_ACP_MCP_AUTHORIZATION: "Bearer token",
+  T3_ACP_MCP_ENTRYPOINT: "/app/index.cjs", T3_ACP_MCP_NODE: "/bin/node",
   AGY_RUN_ACTIVE: "1",
 };
 const KEPT = {
   PATH, HOME: "/home/someone", USER: "someone", LOGNAME: "someone", SHELL: "/bin/zsh", TERM: "xterm-256color", LANG: "en_US.UTF-8",
-  ANTHROPIC_API_KEY: "kept", NOT_CLAUDE_X: "kept", CLAUDE: "kept", AI_AGENTS: "kept", T3CODE: "kept",
+  ANTHROPIC_API_KEY: "kept", NOT_CLAUDE_X: "kept", CLAUDE: "kept", AI_AGENTS: "kept", T3CODE: "kept", T3_ACP_MCP: "kept",
   AGY_RUN_POLICY_FILE: "/tmp/policy.json", AGY_RUN_ACTIVE_EXTRA: "kept",
   SPACED: "a b  c", MULTILINE: "line 1\nCLAUDECODE=1\nline 3",
 };
@@ -78,7 +81,7 @@ test("without arguments prints the cleaned environment", () => {
   expect(run.status).toBe(0);
   expect(run.stdout).toContain("HOME=/home/someone\n");
   expect(run.stdout).toContain("AGY_RUN_POLICY_FILE=/tmp/policy.json\n");
-  expect(run.stdout).not.toMatch(/^(?:CLAUDE_CODE_SESSION_ID|T3CODE_THREAD_ID|AI_AGENT|AGY_RUN_ACTIVE)=/m);
+  expect(run.stdout).not.toMatch(/^(?:CLAUDE_CODE_SESSION_ID|T3CODE_THREAD_ID|T3CODE_DESKTOP_HOST_SCOPE|T3_ACP_MCP_ENDPOINT|T3_ACP_MCP_NODE|AI_AGENT|AGY_RUN_ACTIVE)=/m);
 });
 
 test("passes arguments and exit status through and replaces itself with the command", () => {
@@ -122,4 +125,37 @@ test("strips exact AGY_RUN_ACTIVE while keeping AGY_RUN_POLICY_FILE and other AG
     AGY_RUN_ACTIVE_EXTRA: "kept",
     AGENT_BOARD_HOOKS: "off",
   });
+});
+
+test("strips T3_ACP_MCP_* and T3CODE_* variables while keeping T3_ACP_MCP", () => {
+  const env = {
+    ...KEPT,
+    T3CODE_DESKTOP_HOST_SCOPE: "scope",
+    T3_ACP_MCP_ENDPOINT: "http://127.0.0.1:4321/mcp",
+    T3_ACP_MCP_AUTHORIZATION: "Bearer secret",
+    T3_ACP_MCP_ENTRYPOINT: "/app/t3.cjs",
+    T3_ACP_MCP_NODE: "/usr/local/bin/node",
+    T3_ACP_MCP_CALL: "/app/acp-mcp-call",
+  };
+  for (const name of [
+    "T3CODE_DESKTOP_HOST_SCOPE",
+    "T3_ACP_MCP_ENDPOINT",
+    "T3_ACP_MCP_AUTHORIZATION",
+    "T3_ACP_MCP_ENTRYPOINT",
+    "T3_ACP_MCP_NODE",
+    "T3_ACP_MCP_CALL",
+  ]) {
+    expect(SESSION_VARIABLE.test(name)).toBe(true);
+  }
+  expect(SESSION_VARIABLE.test("T3_ACP_MCP")).toBe(false);
+  expect(sessionVariables(env).sort()).toEqual([
+    "T3CODE_DESKTOP_HOST_SCOPE",
+    "T3_ACP_MCP_AUTHORIZATION",
+    "T3_ACP_MCP_CALL",
+    "T3_ACP_MCP_ENDPOINT",
+    "T3_ACP_MCP_ENTRYPOINT",
+    "T3_ACP_MCP_NODE",
+  ]);
+  expect(seenEnv(env)).toEqual(KEPT);
+  expect(childEnv(env)).toEqual({ ...KEPT, AGENT_BOARD_HOOKS: "off" });
 });

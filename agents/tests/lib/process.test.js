@@ -14,11 +14,13 @@ test("childEnv drops parent-session variables and keeps the rest", () => {
     PATH: "/bin", HOME: "/home/a", ANTHROPIC_API_KEY: "kept",
     CLAUDECODE: "1", CLAUDE_EFFORT: "medium", CLAUDE_CODE_ENTRYPOINT: "sdk-cli", CLAUDE_CODE_SESSION_ID: "x",
     CLAUDE_CODE_MESSAGING_TOKEN: "t", CLAUDE_PID: "1", AI_AGENT: "claude-code", T3CODE_THREAD_ID: "y",
+    T3CODE_DESKTOP_HOST_SCOPE: "scope", T3_ACP_MCP_ENDPOINT: "http://127.0.0.1:1234/mcp", T3_ACP_MCP_NODE: "/bin/node",
     AGY_RUN_ACTIVE: "1", AGY_RUN_POLICY_FILE: "/tmp/policy.json",
-    CLAUDE_EFFORTLESS_NAME_LIKE: "dropped too", NOT_CLAUDE_X: "kept",
+    CLAUDE_EFFORTLESS_NAME_LIKE: "dropped too", NOT_CLAUDE_X: "kept", T3_ACP_MCP: "kept",
   }, { CLAUDE_CODE_TMPDIR: "/tmp/root", TMPDIR: "/tmp/root" });
   expect(env).toEqual({
-    PATH: "/bin", HOME: "/home/a", ANTHROPIC_API_KEY: "kept", AGY_RUN_POLICY_FILE: "/tmp/policy.json", NOT_CLAUDE_X: "kept",
+    PATH: "/bin", HOME: "/home/a", ANTHROPIC_API_KEY: "kept", AGY_RUN_POLICY_FILE: "/tmp/policy.json",
+    NOT_CLAUDE_X: "kept", T3_ACP_MCP: "kept",
     AGENT_BOARD_HOOKS: "off", CLAUDE_CODE_TMPDIR: "/tmp/root", TMPDIR: "/tmp/root",
   });
   expect(childEnv({ AGENT_BOARD_HOOKS: "on" }).AGENT_BOARD_HOOKS).toBe("off");
