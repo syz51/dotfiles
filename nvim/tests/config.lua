@@ -145,6 +145,92 @@ test("keymaps and autocmds load cleanly", function()
   vim.api.nvim_buf_delete(current, { force = true })
 end)
 
+test("treesitter FileType autocmd scopes folds to non-diff windows showing event.buf", function()
+  require("config.autocmds")
+
+  local created_bufs = {}
+  local function new_buf(lines)
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines or { "local x = 1" })
+    created_bufs[#created_bufs + 1] = buf
+    return buf
+  end
+
+  local ok, err = pcall(function()
+    -- Reset to a single clean window.
+    vim.cmd("silent! only!")
+    local orig_global_foldmethod = vim.api.nvim_get_option_value("foldmethod", { scope = "global" })
+    local win_focused = vim.api.nvim_get_current_win()
+    local buf_focused = new_buf({ "plain text" })
+    vim.api.nvim_win_set_buf(win_focused, buf_focused)
+    vim.wo[win_focused][0].foldmethod = "manual"
+    vim.wo[win_focused][0].foldexpr = "0"
+
+    -- 1. Firing FileType for a hidden buffer must not mutate the focused window.
+    local buf_hidden = new_buf({ "local hidden = true" })
+    vim.bo[buf_hidden].filetype = "lua"
+    assert_true(vim.treesitter.highlighter.active[buf_hidden] ~= nil, "treesitter started on hidden buffer")
+    assert_eq(vim.wo[win_focused].foldmethod, "manual", "hidden buffer keeps focused foldmethod")
+    assert_eq(vim.wo[win_focused].foldexpr, "0", "hidden buffer keeps focused foldexpr")
+
+    -- 2. Firing FileType for a buffer in another window updates that window, not the focused one.
+    local buf_other = new_buf({ "local function f()", "  return 1", "end" })
+    vim.cmd("vsplit")
+    local win_other = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(win_other, buf_other)
+    vim.wo[win_other][0].foldmethod = "manual"
+    vim.wo[win_other][0].foldexpr = "0"
+    vim.api.nvim_set_current_win(win_focused)
+
+    vim.bo[buf_other].filetype = "lua"
+    assert_eq(vim.wo[win_focused].foldmethod, "manual", "other-window FileType keeps focused foldmethod")
+    assert_eq(vim.wo[win_focused].foldexpr, "0", "other-window FileType keeps focused foldexpr")
+    assert_eq(vim.wo[win_other].foldmethod, "expr", "other-window FileType sets target foldmethod")
+    assert_eq(vim.wo[win_other].foldexpr, "v:lua.vim.treesitter.foldexpr()", "other-window FileType sets target foldexpr")
+    assert_eq(
+      vim.api.nvim_get_option_value("foldmethod", { scope = "global" }),
+      orig_global_foldmethod,
+      "treesitter fold setup only mutates window-local foldmethod"
+    )
+
+    -- 3. Diff window keeps foldmethod=diff while a non-diff window showing the same buffer gets expr folds.
+    local buf_shared = new_buf({ "local a = 1", "local b = 2" })
+    vim.api.nvim_set_current_win(win_focused)
+    vim.api.nvim_win_set_buf(win_focused, buf_shared)
+    vim.cmd("diffthis")
+    local orig_diff_foldexpr = vim.wo[win_focused].foldexpr
+    assert_eq(vim.wo[win_focused].diff, true, "focused window in diff mode")
+    assert_eq(vim.wo[win_focused].foldmethod, "diff", "diff window starts with foldmethod=diff")
+
+    vim.api.nvim_win_set_buf(win_other, buf_shared)
+    vim.wo[win_other][0].diff = false
+    vim.wo[win_other][0].foldmethod = "manual"
+    vim.wo[win_other][0].foldexpr = "0"
+
+    vim.bo[buf_shared].filetype = "lua"
+    assert_eq(vim.wo[win_focused].foldmethod, "diff", "diff window keeps foldmethod=diff on FileType")
+    assert_eq(vim.wo[win_focused].foldexpr, orig_diff_foldexpr, "diff window keeps foldexpr on FileType")
+    assert_eq(vim.wo[win_other].foldmethod, "expr", "non-diff sibling window gets expr foldmethod")
+    assert_eq(vim.wo[win_other].foldexpr, "v:lua.vim.treesitter.foldexpr()", "non-diff sibling window gets treesitter foldexpr")
+
+    -- Re-firing FileType directly while focused in the diff window still preserves diff folding.
+    vim.api.nvim_exec_autocmds("FileType", { buffer = buf_shared })
+    assert_eq(vim.wo[win_focused].foldmethod, "diff", "re-firing FileType in diff window keeps foldmethod=diff")
+    assert_eq(vim.wo[win_focused].foldexpr, orig_diff_foldexpr, "re-firing FileType in diff window keeps foldexpr")
+  end)
+
+  pcall(vim.cmd, "silent! diffoff!")
+  pcall(vim.cmd, "silent! only!")
+  for _, buf in ipairs(created_bufs) do
+    if vim.api.nvim_buf_is_valid(buf) then
+      pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    end
+  end
+  if not ok then
+    error(err)
+  end
+end)
+
 -- 5. LSP PATH-append & executable guard
 test("lsp.append_mason_bin appends existing directory without duplicating", function()
   local lsp = require("config.lsp")
