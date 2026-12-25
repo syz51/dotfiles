@@ -1904,4 +1904,38 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       expect(err.partial).toMatchObject({ session_id: "conv-prog-timeout" });
     }
   });
+
+  test("forwards usage on stream-json result events and contains no stale agent-skills references", () => {
+    const home = createTestHome("usage-home");
+    const work = join(scratch, "work");
+    mkdirSync(work, { recursive: true });
+    const { bin } = createFakeAgyCli({
+      structuredOutput: { ok: true },
+      reply: '{"ok":true}',
+    });
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--no-tools",
+        "--json-schema", '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}',
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Check usage",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+    const events = run.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    expect(events[2]).toMatchObject({
+      type: "result",
+      subtype: "success",
+      structured_output: { ok: true },
+      usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },
+    });
+    expect(readFileSync(AGY_RUN, "utf8")).not.toContain("agent-skills");
+  });
 });
