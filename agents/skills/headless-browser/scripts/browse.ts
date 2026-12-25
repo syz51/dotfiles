@@ -38,6 +38,7 @@ the end. Omitting PATH writes a numbered PNG in --dir; a relative PATH is
 resolved under --dir, and an absolute PATH is written as given.`;
 
 type Step = { kind: string; arg?: string };
+export type FailedStep = { index: number; total: number; kind: string; arg: string | null };
 
 const PLAYWRIGHT_ENGINE_RE = /^(?:css|xpath|text|id|data-testid|data-test-id|data-test|role|nth|internal:[a-z-]+)(?::light)?=/i;
 
@@ -124,6 +125,20 @@ export class MissingBrowserError extends Error {
 
 export function sanitizePlaywrightError(message: string): string {
   return message.replace(/\bnpx(\s+playwright\b)/gi, 'bunx$1');
+}
+
+export function firstErrorLine(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const first = raw.split('\n').find((line) => line.trim().length > 0) ?? raw;
+  return sanitizePlaywrightError(first.trim());
+}
+
+export function formatStepError(step: FailedStep, error: unknown): string {
+  const detail = firstErrorLine(error);
+  const label = step.arg === null
+    ? `--${step.kind}`
+    : `--${step.kind} '${step.arg.replace(/[\r\n]+/g, ' ')}'`;
+  return `step ${step.index}/${step.total} ${label}: ${detail}`;
 }
 
 export function isMissingBrowserError(error: unknown): boolean {
@@ -349,6 +364,7 @@ async function main(): Promise<void> {
     consoleWarnings: [] as string[],
     failedRequests: [] as string[],
     error: null as string | null,
+    failedStep: null as FailedStep | null,
   };
 
   const autoSetup = process.env.HEADLESS_BROWSER_NO_AUTO_SETUP !== '1';
@@ -392,50 +408,65 @@ async function main(): Promise<void> {
     const res = await page.goto(url, { waitUntil: 'load', timeout: opts.timeout });
     report.status = res?.status() ?? null;
 
-    for (const s of steps) {
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i];
       const arg = s.arg ?? '';
-      switch (s.kind) {
-        case 'click': await page.click(arg); break;
-        case 'hover': await page.hover(arg); break;
-        case 'fill': {
-          const { selector, value } = parseFillArg(arg);
-          await page.fill(selector, value);
-          break;
+      try {
+        switch (s.kind) {
+          case 'click': await page.click(arg); break;
+          case 'hover': await page.hover(arg); break;
+          case 'fill': {
+            const { selector, value } = parseFillArg(arg);
+            await page.fill(selector, value);
+            break;
+          }
+          case 'press': await page.keyboard.press(arg); break;
+          case 'scroll': await page.evaluate((y) => window.scrollTo(0, y), Number(arg)); break;
+          case 'wait': await page.waitForTimeout(Number(arg)); break;
+          case 'wait-for': await page.waitForSelector(arg, { state: 'visible' }); break;
+          case 'goto': await page.goto(arg, { waitUntil: 'load' }); break;
+          case 'eval': {
+            const value = await page.evaluate((src) => {
+              // eslint-disable-next-line no-eval
+              const v = (0, eval)(src);
+              return Promise.resolve(v).then((x) => JSON.parse(JSON.stringify(x ?? null)));
+            }, arg);
+            report.evals.push({ expression: arg, value });
+            break;
+          }
+          case 'shot':
+          case 'full': {
+            const out = shotPath(s.arg);
+            await page.screenshot({ path: out, fullPage: s.kind === 'full' });
+            report.screenshots.push(out);
+            break;
+          }
+          case 'element': {
+            const { selector, path } = parseElementArg(arg);
+            const out = shotPath(path);
+            await page.locator(selector).first().screenshot({ path: out });
+            report.screenshots.push(out);
+            break;
+          }
         }
-        case 'press': await page.keyboard.press(arg); break;
-        case 'scroll': await page.evaluate((y) => window.scrollTo(0, y), Number(arg)); break;
-        case 'wait': await page.waitForTimeout(Number(arg)); break;
-        case 'wait-for': await page.waitForSelector(arg, { state: 'visible' }); break;
-        case 'goto': await page.goto(arg, { waitUntil: 'load' }); break;
-        case 'eval': {
-          const value = await page.evaluate((src) => {
-            // eslint-disable-next-line no-eval
-            const v = (0, eval)(src);
-            return Promise.resolve(v).then((x) => JSON.parse(JSON.stringify(x ?? null)));
-          }, arg);
-          report.evals.push({ expression: arg, value });
-          break;
-        }
-        case 'shot':
-        case 'full': {
-          const out = shotPath(s.arg);
-          await page.screenshot({ path: out, fullPage: s.kind === 'full' });
-          report.screenshots.push(out);
-          break;
-        }
-        case 'element': {
-          const { selector, path } = parseElementArg(arg);
-          const out = shotPath(path);
-          await page.locator(selector).first().screenshot({ path: out });
-          report.screenshots.push(out);
-          break;
-        }
+      } catch (e) {
+        const failedStep: FailedStep = {
+          index: i + 1,
+          total: steps.length,
+          kind: s.kind,
+          arg: s.arg ?? null,
+        };
+        report.failedStep = failedStep;
+        report.error = formatStepError(failedStep, e);
+        break;
       }
     }
-    report.url = page.url();
-    report.title = await page.title();
+    if (!report.error) {
+      report.url = page.url();
+      report.title = await page.title();
+    }
   } catch (e) {
-    report.error = sanitizePlaywrightError(e instanceof Error ? e.message.split('\n')[0] : String(e));
+    report.error = firstErrorLine(e);
   } finally {
     await browser.close();
   }
