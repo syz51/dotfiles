@@ -178,7 +178,9 @@ async function pageChecks(narrowWidth, minTapPx, proseMinCh, proseMaxCh, samples
     }
     if (style.pointerEvents !== "none" && el.parentElement) {
       const list = byParent.get(el.parentElement) ?? [];
-      list.push({ el, box: el.getBoundingClientRect() });
+      const clientRects = Array.from(el.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
+      const rects = clientRects.length > 0 ? clientRects : [el.getBoundingClientRect()];
+      list.push({ el, rects });
       byParent.set(el.parentElement, list);
     }
     // Inline links inside running prose are exempt from mobile tap target size (WCAG 2.5.8).
@@ -199,14 +201,22 @@ async function pageChecks(narrowWidth, minTapPx, proseMinCh, proseMaxCh, samples
         const a = siblings[i];
         const b = siblings[j];
         if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
-        const ox = Math.min(a.box.right, b.box.right) - Math.max(a.box.left, b.box.left);
-        const oy = Math.min(a.box.bottom, b.box.bottom) - Math.max(a.box.top, b.box.top);
-        if (ox > 2 && oy > 2) {
+        let maxOverlap = null;
+        for (const ra of a.rects) {
+          for (const rb of b.rects) {
+            const ox = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+            const oy = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+            if (ox > 2 && oy > 2 && (!maxOverlap || ox * oy > maxOverlap.area)) {
+              maxOverlap = { ox, oy, area: ox * oy };
+            }
+          }
+        }
+        if (maxOverlap) {
           overlappingSiblings.count++;
           sample(overlappingSiblings.samples, {
             a: describe(a.el),
             b: describe(b.el),
-            overlap: `${Math.round(ox)}x${Math.round(oy)}px`,
+            overlap: `${Math.round(maxOverlap.ox)}x${Math.round(maxOverlap.oy)}px`,
           });
         }
       }
