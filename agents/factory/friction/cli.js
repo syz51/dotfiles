@@ -36,10 +36,10 @@ const MAX_FILE_ERRORS = 3;
 // floor and the ~30k-char judgeSystem() across turns while keeping attention tight.
 export const DEFAULT_BATCH_SIZE = 4;
 export const MAX_BATCH_CHARS = 48_000;
-// The host-qualified board agent capture reports file as: launchd's environment names no
-// session, and each Mac keeps its own identity and local cursor while reporting into the
-// shared board-feedback board without colliding.
-export const frictionAgent = (env = process.env) => `antigravity:factory-friction-${hostId(env)}`;
+// The host-qualified non-LLM script identity capture reports file as: launchd's
+// environment names no session, `script:*` skips interactive LLM run tracking, and each
+// Mac keeps its own identity and local cursor while reporting into shared board-feedback.
+export const frictionAgent = (env = process.env) => `script:factory-friction-${hostId(env)}`;
 export const AGENT = frictionAgent();
 const TITLE = 72;
 const DETAIL = 400;

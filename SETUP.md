@@ -109,7 +109,7 @@ the storage pool and runner, T3 Code (Antigravity), `board watch`,
 `friction` LaunchAgent (`com.syz51.factory.friction`, running `gemini-4-neon` via `agy-run`
 with zero Claude dependency and no `~/.claude` directory). Both Air and Pro run
 `com.syz51.factory.friction` with isolated per-host cursors and host-qualified board agent
-identities (`antigravity:factory-friction-<host>`), periodically exporting compact host
+identities (`script:factory-friction-<host>`), periodically exporting compact host
 summary snapshots (no raw transcripts) to `sai:factory/snapshots/` via `storagectl` (¥0/GB
 Tailscale). The Air runs `com.syz51.factory.weekly`, which pulls remote host snapshots from
 `sai:factory/snapshots/` and aggregates both Air and Pro metrics and scores. The Pro's
@@ -713,7 +713,7 @@ nothing: answers with a server error code (`invalid: …`) and text the CLI refu
 sending (`(not sent)`), which the board turns into `signal` items. Refusals no server saw,
 such as a runtime's schema check, still count. Up to 8 of those scoring at least 4 go to a restricted judge (`gemini-4-neon` at `low` effort by default,
 $0.05 per call, $0.30 per run). Each finding is filed once as the host-qualified
-`antigravity:factory-friction-<host>` agent (using `--register` on first use)
+`script:factory-friction-<host>` agent (using `--register` on first use)
 with `board feedback --source capture --about <id> --activity <stage>`, in a few
 factual lines quoting at most one error line and naming the session, turn, host and project
 folder. The board merges reports with the same signature, by default the setup and title,
