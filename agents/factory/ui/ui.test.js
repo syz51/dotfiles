@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { runProcess } from "../../tests/lib/process.js";
@@ -38,15 +38,29 @@ import { compositeFilmstrip, decodePng, encodePng } from "./filmstrip.js";
 import { evaluateGates } from "./gates.js";
 import {
   analyzeTsv,
+  buildSyncArgvs,
+  DEFAULT_SYNC_TIMEOUT_MS,
   detectWebpEncoder,
   HubError,
   ingestAsset,
+  isRemoteSshTarget,
+  isSyncLockHeld,
   loadHubConfig,
   parseTsv,
   publishTsvRun,
   publishUiRun,
   rebuildHubIndex,
+  resolveSyncTimeoutMs,
+  rsyncSupportsSkipCompress,
+  runBackgroundSyncWorker,
   scanHubManifests,
+  scheduleHubSync,
+  SYNC_DIRTY_FILE,
+  SYNC_LOCK_FILE,
+  SYNC_LOG_FILE,
+  SYNC_SKIP_COMPRESS,
+  SYNC_SSH_COMMAND,
+  SYNC_STATE_FILE,
   syncHub,
 } from "./hub.js";
 import { run as runClimbPublish } from "./hub-cli.js";
@@ -1642,14 +1656,33 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(hubIndexHtml).toContain("demo-e2e");
     expect(hubIndexHtml).toContain(`runs/demo-e2e/${st.run}/report.html`);
 
-    // Verify `ui capture` refreshes the Observatory AND stays fail-safe when CLIMB_HUB_TARGET is offline!
+    // Verify `ui capture` refreshes the Observatory asynchronously (non-blocking) AND stays fail-safe when CLIMB_HUB_TARGET is offline!
     const capRes = await runUi(["capture"], {
       CLIMB_HUB_TARGET: "nonexistent-host.invalid:/nonexistent/path",
     });
     expect(capRes.code, capRes.stderr).toBe(0);
     expect(capRes.stdout).toContain("Observatory:");
-    expect(capRes.stderr).toContain("Climb hub sync warning (continuing offline)");
+    expect(capRes.stderr).toContain("Climb hub sync: running in background");
     expect(readFileSync(join(hubRunDir, "report.html"), "utf8")).toContain("Latest $0 Capture Preview");
+
+    // Wait for the detached offline background sync worker to finish before teardown & verify its log/state.
+    const bgDeadline = Date.now() + 10_000;
+    while (Date.now() < bgDeadline && (!existsSync(join(hubRoot, SYNC_STATE_FILE)) || isSyncLockHeld(hubRoot))) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(isSyncLockHeld(hubRoot)).toBe(false);
+    expect(existsSync(join(hubRoot, SYNC_LOG_FILE))).toBe(true);
+    expect(readFileSync(join(hubRoot, SYNC_LOG_FILE), "utf8")).toContain("Climb hub sync warning (continuing offline)");
+    expect(JSON.parse(readFileSync(join(hubRoot, SYNC_STATE_FILE), "utf8")).ok).toBe(false);
+
+    // Foreground `climb-publish --sync-only` awaits sync completion and warns offline without failing.
+    const fgSyncRes = await runProcess(["bun", CLI, "climb-publish", "--sync-only"], {
+      cwd: repo,
+      env: { ...env, CLIMB_HUB_TARGET: "nonexistent-host.invalid:/nonexistent/path" },
+      timeout: 30_000,
+    });
+    expect(fgSyncRes.code, fgSyncRes.stderr).toBe(0);
+    expect(fgSyncRes.stderr).toContain("Climb hub sync warning (continuing offline)");
 
     // Verify self-contained HTML report with embedded filmstrip (WebP q=82 when available, PNG fallback)
     const reportPath = join(scratch, "e2e-report.html");
@@ -2492,15 +2525,19 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
     expect(indexHtml).toContain("runs/kb-bench/20261215-bench-1/report.html");
   });
 
-  test("loadHubConfig & syncHub read config/env, incrementally rsync to local target, and fail-safe offline without throwing", async () => {
+  test("loadHubConfig & syncHub read config/env, run two-phase rsync with SSH BatchMode/ConnectTimeout and --skip-compress, and fail-safe offline", async () => {
     const dir = mkdtempSync(join(scratch, "hub-sync-"));
     const srcHub = join(dir, "src-hub");
     const dstHub = join(dir, "dst-hub");
     const cfgFile = join(dir, "climb-hub.json");
     mkdirSync(join(srcHub, "assets"), { recursive: true });
+    mkdirSync(join(srcHub, "runs", "demo", "r1"), { recursive: true });
     mkdirSync(dstHub, { recursive: true });
-    writeFileSync(join(srcHub, "index.html"), "<h1>Hub</h1>");
-    writeFileSync(join(srcHub, "assets", "abc.webp"), "fakewebp");
+    writeFileSync(join(srcHub, "index.html"), "<h1>Hub v1</h1>");
+    writeFileSync(join(srcHub, "assets", "abc.webp"), "fakewebp-v1");
+    writeFileSync(join(srcHub, "runs", "demo", "r1", "report.html"), "<h1>Report v1</h1>");
+    writeFileSync(join(srcHub, "runs", "demo", "r1", "decision.tsv"), "id\tverdict\nr1\tkeep\n");
+    writeFileSync(join(srcHub, "scratch.tmp"), "ignore-me");
     writeFileSync(cfgFile, JSON.stringify({ target: dstHub, url: "https://hub.example.invalid:19485/" }));
 
     const cfgFromFile = loadHubConfig({ CLIMB_HUB_CONFIG: cfgFile });
@@ -2509,33 +2546,226 @@ describe("Climb Observatory Hub, Multi-Round Viewer, WebP dedup, TSV publisher &
     const cfgOverride = loadHubConfig({ CLIMB_HUB_CONFIG: cfgFile, CLIMB_HUB_TARGET: "hub-host:/var/lib/climb-hub" });
     expect(cfgOverride.target).toBe("hub-host:/var/lib/climb-hub");
 
+    // Remote SSH target detection & timeout resolution
+    expect(isRemoteSshTarget("svps:/var/lib/climb-hub")).toBe(true);
+    expect(isRemoteSshTarget("user@svps:/var/lib/climb-hub")).toBe(true);
+    expect(isRemoteSshTarget("[::1]:/var/lib/climb-hub")).toBe(true);
+    expect(isRemoteSshTarget("svps:climb-hub")).toBe(true);
+    expect(isRemoteSshTarget("/local/path/hub")).toBe(false);
+    expect(isRemoteSshTarget("/tmp/dir:colon/hub")).toBe(false);
+    expect(isRemoteSshTarget("rsync://host/module/hub")).toBe(false);
+    expect(isRemoteSshTarget("host::module/hub")).toBe(false);
+
+    expect(DEFAULT_SYNC_TIMEOUT_MS).toBeGreaterThan(25_000);
+    expect(resolveSyncTimeoutMs({})).toBe(DEFAULT_SYNC_TIMEOUT_MS);
+    expect(resolveSyncTimeoutMs({ CLIMB_HUB_SYNC_TIMEOUT_MS: "120000" })).toBe(120_000);
+    expect(resolveSyncTimeoutMs({ CLIMB_HUB_SYNC_TIMEOUT_MS: "0" })).toBe(DEFAULT_SYNC_TIMEOUT_MS);
+    expect(resolveSyncTimeoutMs({ CLIMB_HUB_SYNC_TIMEOUT_MS: "-10" })).toBe(DEFAULT_SYNC_TIMEOUT_MS);
+    expect(resolveSyncTimeoutMs({ CLIMB_HUB_SYNC_TIMEOUT_MS: "not-a-number" })).toBe(DEFAULT_SYNC_TIMEOUT_MS);
+
+    // Capability detection for --skip-compress (GNU rsync vs macOS openrsync)
+    expect(
+      rsyncSupportsSkipCompress({
+        spawnSync: () => ({ stdout: Buffer.from("  --skip-compress=LIST   skip compressing files with suffix in LIST\n"), stderr: Buffer.from("") }),
+      }),
+    ).toBe(true);
+    expect(
+      rsyncSupportsSkipCompress({
+        spawnSync: () => ({ stdout: Buffer.from("openrsync: protocol version 29\n[--compress] [--timeout=seconds]\n"), stderr: Buffer.from("") }),
+      }),
+    ).toBe(false);
+
+    // Two-phase argv verification for remote targets (GNU rsync with --skip-compress vs openrsync without it)
+    const remoteGnu = buildSyncArgvs(srcHub, "hub-host:/var/lib/climb-hub", { supportsSkipCompress: true });
+    expect(remoteGnu.map((p) => p.name)).toEqual(["assets", "metadata"]);
+    expect(remoteGnu[0].argv).toContain("-a");
+    expect(remoteGnu[0].argv).not.toContain("-az");
+    expect(remoteGnu[0].argv).toContain("--ignore-existing");
+    expect(remoteGnu[0].argv).toContain("--timeout=15");
+    expect(remoteGnu[0].argv).toContain("-e");
+    expect(remoteGnu[0].argv).toContain(SYNC_SSH_COMMAND);
+    expect(remoteGnu[0].argv).toContain("--");
+    expect(remoteGnu[1].argv).toContain("-az");
+    expect(remoteGnu[1].argv).toContain(`--skip-compress=${SYNC_SKIP_COMPRESS}`);
+    expect(remoteGnu[1].argv).toContain("--exclude=/assets/");
+    expect(remoteGnu[1].argv).toContain("--exclude=.climb-hub-sync.*");
+    expect(remoteGnu[1].argv).toContain(SYNC_SSH_COMMAND);
+
+    const remoteOpenRsync = buildSyncArgvs(srcHub, "hub-host:/var/lib/climb-hub", { supportsSkipCompress: false });
+    expect(remoteOpenRsync[0].argv).not.toContain("-az");
+    expect(remoteOpenRsync[1].argv).not.toContain(`--skip-compress=${SYNC_SKIP_COMPRESS}`);
+
+    const localPhases = buildSyncArgvs(srcHub, dstHub, { supportsSkipCompress: true });
+    expect(localPhases[0].argv).not.toContain("-e");
+    expect(localPhases[1].argv).not.toContain("-e");
+
     // Disabled when no target configured
     const skipped = await syncHub(srcHub, { env: { CLIMB_HUB_CONFIG: join(dir, "missing.json") } });
     expect(skipped).toMatchObject({ synced: false, skipped: true, ok: true });
 
-    // Real local rsync sync succeeds
+    // Stale lock with dead PID is recovered automatically
+    writeFileSync(join(srcHub, SYNC_LOCK_FILE), JSON.stringify({ pid: 999_999_999, token: "dead", startedAt: new Date(0).toISOString() }));
+
+    // Real local two-phase rsync sync succeeds and excludes tmp + sync lock/state files
     const synced = await syncHub(srcHub, { env: { CLIMB_HUB_CONFIG: cfgFile } });
     expect(synced).toMatchObject({ synced: true, ok: true, target: dstHub });
-    expect(readFileSync(join(dstHub, "index.html"), "utf8")).toBe("<h1>Hub</h1>");
-    expect(readFileSync(join(dstHub, "assets", "abc.webp"), "utf8")).toBe("fakewebp");
+    expect(readFileSync(join(dstHub, "index.html"), "utf8")).toBe("<h1>Hub v1</h1>");
+    expect(readFileSync(join(dstHub, "assets", "abc.webp"), "utf8")).toBe("fakewebp-v1");
+    expect(readFileSync(join(dstHub, "runs", "demo", "r1", "report.html"), "utf8")).toBe("<h1>Report v1</h1>");
+    expect(existsSync(join(dstHub, "scratch.tmp"))).toBe(false);
+    expect(existsSync(join(dstHub, SYNC_LOCK_FILE))).toBe(false);
+    expect(existsSync(join(dstHub, SYNC_STATE_FILE))).toBe(false);
 
-    // Offline / failing rsync logs a concise warning, excludes atomic temp files, uses '--', and returns ok:false WITHOUT throwing!
+    // Second sync: immutable assets/ use --ignore-existing while runs/ and index.html update cleanly
+    writeFileSync(join(srcHub, "assets", "abc.webp"), "mutated-should-be-ignored-by-ignore-existing");
+    writeFileSync(join(srcHub, "assets", "def.webp"), "new-asset-v2");
+    writeFileSync(join(srcHub, "runs", "demo", "r1", "report.html"), "<h1>Report v2</h1>");
+    writeFileSync(join(srcHub, "index.html"), "<h1>Hub v2</h1>");
+    const synced2 = await syncHub(srcHub, { env: { CLIMB_HUB_CONFIG: cfgFile } });
+    expect(synced2).toMatchObject({ synced: true, ok: true });
+    expect(readFileSync(join(dstHub, "assets", "abc.webp"), "utf8")).toBe("fakewebp-v1");
+    expect(readFileSync(join(dstHub, "assets", "def.webp"), "utf8")).toBe("new-asset-v2");
+    expect(readFileSync(join(dstHub, "runs", "demo", "r1", "report.html"), "utf8")).toBe("<h1>Report v2</h1>");
+    expect(readFileSync(join(dstHub, "index.html"), "utf8")).toBe("<h1>Hub v2</h1>");
+
+    // Mocked remote multi-phase sync honors CLIMB_HUB_SYNC_TIMEOUT_MS (> 25s) and runs assets before metadata
+    const seenCalls = [];
+    const remoteOk = await syncHub(srcHub, {
+      env: { CLIMB_HUB_TARGET: "svps:/var/lib/climb-hub", CLIMB_HUB_SYNC_TIMEOUT_MS: "90000" },
+      supportsSkipCompress: true,
+      runCmd: async (argv, opts) => {
+        seenCalls.push({ argv, timeout: opts.timeout });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(remoteOk).toMatchObject({ synced: true, ok: true });
+    expect(seenCalls).toHaveLength(2);
+    expect(seenCalls[0].timeout).toBeGreaterThan(25_000);
+    expect(seenCalls[0].timeout).toBeLessThanOrEqual(90_000);
+    expect(seenCalls[0].argv).toContain("--ignore-existing");
+    expect(seenCalls[0].argv).toContain(SYNC_SSH_COMMAND);
+    expect(seenCalls[1].argv).toContain(`--skip-compress=${SYNC_SKIP_COMPRESS}`);
+    expect(seenCalls[1].argv).toContain("--exclude=/assets/");
+
+    // Offline / failing rsync stops after phase 1, logs a concise warning, excludes atomic temp files, uses '--', and returns ok:false WITHOUT throwing!
     const warnings = [];
-    let seenArgv = null;
+    const failedCalls = [];
     const offline = await syncHub(srcHub, {
       env: { CLIMB_HUB_TARGET: "offline-box:/var/lib/climb-hub" },
       log: (msg) => warnings.push(msg),
       runCmd: async (argv) => {
-        seenArgv = argv;
+        failedCalls.push(argv);
         return { code: 255, stdout: "", stderr: "ssh: Could not resolve hostname offline-box" };
       },
     });
     expect(offline).toMatchObject({ synced: false, ok: false });
-    expect(seenArgv).toContain("--exclude=*.tmp");
-    expect(seenArgv).toContain("--");
+    expect(failedCalls).toHaveLength(1);
+    expect(failedCalls[0]).toContain("--exclude=*.tmp");
+    expect(failedCalls[0]).toContain("--");
+    expect(failedCalls[0]).toContain(SYNC_SSH_COMMAND);
     expect(warnings[0]).toContain("Climb hub sync warning (continuing offline)");
     expect(warnings[0]).toContain("Could not resolve hostname");
   });
+
+  test("background sync is non-blocking, coalesces concurrent publishes under one lock, and foreground syncHub awaits completion", async () => {
+    const dir = mkdtempSync(join(scratch, "hub-bg-sync-"));
+    const hubRoot = join(dir, "hub");
+    const dstHub = join(dir, "dst-hub");
+    const binDir = join(dir, "bin");
+    const callLog = join(dir, "rsync-calls.log");
+    mkdirSync(join(hubRoot, "assets"), { recursive: true });
+    mkdirSync(join(hubRoot, "runs", "proj", "run-1"), { recursive: true });
+    mkdirSync(dstHub, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    writeFileSync(join(hubRoot, "assets", "asset-1.webp"), "img-1");
+    writeFileSync(join(hubRoot, "runs", "proj", "run-1", "report.html"), "<h1>R1</h1>");
+    writeFileSync(join(hubRoot, "index.html"), "<h1>Index R1</h1>");
+
+    // Fake rsync wrapper that sleeps 0.6s on the client-side assets phase to simulate a slow remote upload,
+    // then delegates to the real system rsync to verify files actually sync cleanly.
+    const realRsync = Bun.which("rsync") || "/usr/bin/rsync";
+    const fakeRsync = join(binDir, "rsync");
+    writeFileSync(
+      fakeRsync,
+      `#!/bin/sh
+echo "$$ $*" >> ${JSON.stringify(callLog)}
+case " $* " in
+  *" --server "*) ;;
+  *" --ignore-existing "*) sleep 0.6 ;;
+esac
+exec ${JSON.stringify(realRsync)} "$@"
+`,
+    );
+    chmodSync(fakeRsync, 0o755);
+
+    const bgEnv = {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      CLIMB_HUB_CONFIG: join(dir, "no-config.json"),
+      CLIMB_HUB_TARGET: dstHub,
+      CLIMB_HUB_URL: "",
+      CLIMB_HUB_SYNC: "",
+    };
+
+    const logs = [];
+    const t0 = Date.now();
+    const first = scheduleHubSync(hubRoot, { env: bgEnv, log: (m) => logs.push(m) });
+    const elapsedMs = Date.now() - t0;
+    expect(first).toMatchObject({ synced: false, skipped: false, background: true, coalesced: false, ok: true });
+    // Must return immediately without waiting for the 0.6s simulated upload.
+    expect(elapsedMs).toBeLessThan(350);
+
+    // Wait briefly for the worker to acquire the lock while sleeping in phase 1.
+    const lockWaitDeadline = Date.now() + 3000;
+    while (Date.now() < lockWaitDeadline && !isSyncLockHeld(hubRoot)) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(isSyncLockHeld(hubRoot)).toBe(true);
+
+    // Trigger a second update while the first upload is in flight -> must coalesce into the active worker!
+    writeFileSync(join(hubRoot, "assets", "asset-2.webp"), "img-2");
+    writeFileSync(join(hubRoot, "runs", "proj", "run-1", "report.html"), "<h1>R2</h1>");
+    writeFileSync(join(hubRoot, "index.html"), "<h1>Index R2</h1>");
+    const t1 = Date.now();
+    const second = scheduleHubSync(hubRoot, { env: bgEnv, log: (m) => logs.push(m) });
+    expect(Date.now() - t1).toBeLessThan(200);
+    expect(second).toMatchObject({ background: true, coalesced: true, ok: true });
+
+    // Foreground syncHub (used by climb-publish) waits for the active worker lock and ensures final state is synced.
+    const fg = await syncHub(hubRoot, { env: bgEnv });
+    expect(fg).toMatchObject({ synced: true, ok: true });
+    expect(isSyncLockHeld(hubRoot)).toBe(false);
+    expect(existsSync(join(hubRoot, SYNC_DIRTY_FILE))).toBe(false);
+
+    // Both rounds' assets and the latest report.html + index.html arrived cleanly at dstHub.
+    expect(readFileSync(join(dstHub, "assets", "asset-1.webp"), "utf8")).toBe("img-1");
+    expect(readFileSync(join(dstHub, "assets", "asset-2.webp"), "utf8")).toBe("img-2");
+    expect(readFileSync(join(dstHub, "runs", "proj", "run-1", "report.html"), "utf8")).toBe("<h1>R2</h1>");
+    expect(readFileSync(join(dstHub, "index.html"), "utf8")).toBe("<h1>Index R2</h1>");
+    expect(existsSync(join(dstHub, SYNC_LOCK_FILE))).toBe(false);
+    expect(existsSync(join(dstHub, SYNC_STATE_FILE))).toBe(false);
+
+    // Verify runBackgroundSyncWorker handles re-dirtying directly in-process as well.
+    let workerRuns = 0;
+    const directRes = await runBackgroundSyncWorker(hubRoot, {
+      env: { CLIMB_HUB_TARGET: "remote-box:/var/lib/climb-hub" },
+      supportsSkipCompress: true,
+      runCmd: async (argv) => {
+        if (argv.includes("--ignore-existing")) {
+          workerRuns++;
+          if (workerRuns === 1) {
+            writeFileSync(join(hubRoot, SYNC_DIRTY_FILE), "dirty-during-pass-1");
+          }
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(directRes.ok).toBe(true);
+    expect(directRes.passes).toBe(2);
+    expect(workerRuns).toBe(2);
+    expect(isSyncLockHeld(hubRoot)).toBe(false);
+  }, 15_000);
 });
 
 describe.skipIf(!browsePath)("HTML Report Lightbox interactions in headless Chromium", () => {
