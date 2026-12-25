@@ -1124,23 +1124,27 @@ space is 2 GB above its threshold, so a reading that hovers near one does not fl
 Each `check` also reads `sysctl vm.swapusage` and `kern.memorystatus_vm_pressure_level`
 against the thresholds configured in `disk-alert/config.toml` (with optional host-local
 overrides in `~/.local/state/disk-space-alert/config.toml` or `--config <path>`). It
-alerts via macOS notification (without spawning a T3 Code thread during memory pressure)
-when used swap exceeds `swap_used_gb` (default 6 GB, with 1 GB hysteresis) or when VM
-pressure reaches `pressure_critical_level` (4, critical), naming the three largest
-processes by physical memory footprint (`top -l 1 -o mem`) together with each one's
-working directory (`lsof`). Repeat memory notices are rate-limited (`remind_after_hours`,
-default 24 hours) via `~/.local/state/disk-space-alert/memory-state.json`, and
-`events.jsonl` logs `memory_escalated`, `memory_reminder`, `memory_recovered`, and
+alerts via macOS notification and board/Telegram (without spawning a T3 Code thread during
+memory pressure) when used swap exceeds `swap_used_gb` (default 6 GB, with 1 GB hysteresis)
+or when VM pressure reaches `pressure_critical_level` (4, critical), naming the three
+largest processes by physical memory footprint (`top -l 1 -o mem`) together with each
+one's working directory (`lsof`). Repeat memory notices are rate-limited
+(`remind_after_hours`, default 24 hours) via
+`~/.local/state/disk-space-alert/memory-state.json`, and `events.jsonl` logs
+`memory_escalated`, `memory_reminder`, `memory_retry`, `memory_recovered`, and
 `memory_error` records. Pass `--no-memory` to skip memory checks on a run.
 
-An alert posts a macOS notification and messages T3 Code. The first alert of an
-episode starts a thread in T3's "No project" (`~/.t3/scratch`), asking for a
-read-only summary of where the space went and what could be cleaned, without
-deleting anything. Later alerts in the episode go to that thread, or start a new
-one if it is gone. When T3 Code is not running, each check retries the message
-without repeating the notification. A start that timed out or printed no thread id
-is not retried, since it may have gone through. Getting back above 32 GB posts one "recovered"
-notification and ends the episode. The state is in
+By default, each alert posts a macOS notification and files a zero-token action ask on
+the work board (`board ask`, which delivers immediately to Telegram), withdrawing the
+open ask automatically when disk space or memory recovers (`--no-board` skips board/Telegram
+alerts). When `board` fails outright, each check retries without repeating the macOS
+notification; a timeout or response without an ask id is recorded and not retried so asks
+are never duplicated. Legacy T3 Code scratch-thread delivery is off by default (`--no-t3`);
+pass `--t3-notify` to opt in. When enabled, the first alert of an episode starts a thread
+in T3's "No project" (`~/.t3/scratch`), asking for a read-only summary of where the space
+went and what could be cleaned, without deleting anything, and later alerts go to that
+thread. Getting back above 32 GB posts one "recovered" notification, withdraws any open
+board ask, and ends the episode. The state is in
 `~/.local/state/disk-space-alert/state.json`, each alert adds a line to
 `events.jsonl` there, and launchd writes errors to `launchd.log`.
 
@@ -1154,8 +1158,9 @@ process names the session or works inside the folder. Anything that cannot be re
 keeps the folder, and a sweep that fails does not stop the rest of the run.
 
 The same sweep then empties idle Rust build output in agent worktrees: the cargo
-`target/` folders in T3 worktrees (`~/.t3/worktrees/<project>/<name>`, up to six
-folders deep, outside hidden folders and `node_modules`) and in the Claude Code
+`target/` folders in board daemon worktrees (`$BOARD_HOME/worktrees/<repo>/<name>`,
+excluding `.build-cache`), optional T3 worktrees (`~/.t3/worktrees/<project>/<name>`, up
+to six folders deep, outside hidden folders and `node_modules`), and in the Claude Code
 worktrees (`<repo>/.claude/worktrees/<name>`) of the repositories those belong to.
 For each folder marked by cargo's `CACHEDIR.TAG`, the sweep first takes every cargo
 build lock in it without waiting, and skips the folder when a build holds one. While
@@ -1164,8 +1169,8 @@ it holds the locks, the folder qualifies only when nothing in it has changed for
 inside it. The sweep then removes everything in the folder except the tag, the lock
 files and the folders that hold them. A build that starts meanwhile waits on those
 same locks, then starts afresh in a folder still tagged. The worktree's sources are
-never touched; its next build is a full one. `--worktrees` points the sweep at
-another folder.
+never touched; its next build is a full one. `--board-worktrees` and `--worktrees` point
+the sweep at alternate folders.
 
 The sweep renames each folder it removes into `~/.local/state/disk-space-alert/trash/`,
 so it leaves its place at once, and then deletes it there. If the trash folder cannot
@@ -1200,10 +1205,13 @@ uv run --no-project --python 3.11 python -B ~/.config/disk-alert/disk_space_aler
 `install-daily` writes and loads `com.syz51.disk-space-daily` (daily at 04:30 local time;
 `launchd` runs missed calendar jobs on wake). Regardless of free space, `daily` empties
 leftover trash, sweeps idle Claude Code session scratch (>=24 hours) and idle Cargo
-`target/` folders in agent worktrees (>=24 hours), removes clean merged T3 worktrees
-(>=48 hours idle, no open files or running processes, no active or recent T3 thread in
-`statev2.sqlite`, no secret `.env*` files, and `HEAD` reachable from `origin/HEAD` or the
-main checkout's upstream), safely prunes merged local branches across managed repositories
+`target/` folders in agent worktrees (>=24 hours), removes clean merged worktrees across
+`$BOARD_HOME/worktrees/` (excluding `.build-cache`) and optional `~/.t3/worktrees/`
+(>=48 hours idle, no open files or running processes, no active or recent daemon run in
+`$BOARD_HOME/state/daemon.db`, no active or recent T3 thread when optional
+`statev2.sqlite` is present, no secret `.env*` files, and `HEAD` reachable from
+`origin/HEAD` or the main checkout's upstream), safely prunes merged local branches across
+managed repositories
 (`~/.config`, `~/.local/state/config-sync/repos.txt`, and `~/.local/share/agent-board/config.toml`
 `[projects]` / `[board_projects]`) using lowercase `git branch -d` only (skipping current `*`
 and linked worktree `+` branches, default/protected branches `main`/`master`/`fork`/resolved

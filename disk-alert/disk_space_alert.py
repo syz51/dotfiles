@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alert through T3 Code and macOS notifications when free disk space runs low.
+"""Alert through macOS notifications and board/Telegram when free disk space runs low.
 
 A LaunchAgent runs `check` every 10 minutes. It reads the free space on the Data
 volume and sorts it into a level: `ok`, `low` (below 30 GB) or `critical` (below
@@ -7,32 +7,36 @@ volume and sorts it into a level: `ok`, `low` (below 30 GB) or `critical` (below
 staying low alerts again every 24 hours. A level only eases once free space is
 2 GB above its threshold, so readings that hover near a threshold do not flap.
 
-Each alert posts a macOS notification and messages T3 Code. The first alert of an
-episode starts a thread in the T3 project at `~/.t3/scratch` ("No project") that
-asks for a read-only look at where the space went; later alerts in the same
-episode go to that thread, starting a new one only when sending fails outright.
-When `t3` fails outright, every later check retries until the message gets
-through, without repeating the notification. A send that timed out may have gone
-through, so it starts no new thread, keeps the existing thread id, records the
-error, and is not retried; likewise, a start that timed out or printed no thread
-id is not retried. Recovering to `ok` posts one notification and ends the episode.
+By default each alert posts a macOS notification and files a zero-token action ask on
+the work board (`board ask`, which delivers immediately to Telegram), withdrawing the
+open ask automatically when space recovers. When `board` fails outright, every later
+check retries until the alert gets through, without repeating the macOS notification;
+a timeout or response without an ask id is recorded and not retried so asks are never
+duplicated. Pass `--no-board` to skip board/Telegram alerts.
 
-While space is low, each check, after it has alerted, removes the scratch folders of idle Claude Code
-sessions, `/private/tmp/claude-<uid>/<project>/<session id>`: those whose folder,
-transcript and subagent transcripts have not changed for 24 hours, that Claude Code's
-registry of running sessions (`~/.claude/sessions`) does not list, and that no
-running process names or works inside. When any of that cannot be read, the folder
-stays.
+Optional T3 Code scratch-thread delivery is off by default (`--no-t3`); pass
+`--t3-notify` to opt in. When enabled, the first alert of an episode starts a thread in
+the T3 project at `~/.t3/scratch` ("No project") that asks for a read-only look at
+where the space went; later alerts in the same episode go to that thread, starting a
+new one only when sending fails outright.
+
+While space is low, each check, after it has alerted, removes the scratch folders of
+idle Claude Code sessions, `/private/tmp/claude-<uid>/<project>/<session id>`: those
+whose folder, transcript and subagent transcripts have not changed for 24 hours, that
+Claude Code's registry of running sessions (`~/.claude/sessions`) does not list, and
+that no running process names or works inside. When any of that cannot be read, the
+folder stays.
 
 The same checks then empty idle Rust build folders in agent worktrees: the cargo
-`target/` folders in T3 worktrees (`~/.t3/worktrees/<project>/<name>`) and in the
-Claude Code worktrees (`<repo>/.claude/worktrees/<name>`) of the repositories those
-belong to. A folder qualifies when cargo's `CACHEDIR.TAG` marks it, every cargo build
-lock in it can be taken at once, nothing in it has changed for 6 hours (1 hour while
-space is critical), and no running process names it or works inside it. The locks
+`target/` folders in board daemon worktrees (`$BOARD_HOME/worktrees/<repo>/<name>`,
+excluding `.build-cache`), optional T3 worktrees (`~/.t3/worktrees/<project>/<name>`),
+and the Claude Code worktrees (`<repo>/.claude/worktrees/<name>`) of the repositories
+those belong to. A folder qualifies when cargo's `CACHEDIR.TAG` marks it, every cargo
+build lock in it can be taken at once, nothing in it has changed for 6 hours (1 hour
+while space is critical), and no running process names it or works inside it. The locks
 are taken first and held to the end. Emptying keeps the tag and the lock files, so a
-build that starts meanwhile waits on the same locks and then starts afresh in a
-folder still tagged.
+build that starts meanwhile waits on the same locks and then starts afresh in a folder
+still tagged.
 
 Sweeping moves each folder to remove into `trash/` in the state folder with one
 rename, so it leaves its place at once, and then deletes it there. A sweep stops after
@@ -49,22 +53,23 @@ thresholds from `disk-alert/config.toml` (with optional host-local overrides in
 rate-limit state in `memory-state.json` and naming the largest processes by
 physical memory footprint with their working directories. `check --dry-run`
 evaluates without mutating state or sending notifications, `test` sends a test
-disk alert through both channels without touching the state, `status` reports the
+disk alert through active channels without touching the state, `status` reports the
 current readings, and `install` writes and loads the LaunchAgent.
 
 `daily` runs proactive maintenance regardless of free space (scheduled once a day
 through `install-daily` / `com.syz51.disk-space-daily`): it finishes trash, sweeps
 idle Claude Code session scratch (>=24 hours) and idle Cargo `target/` folders in
-agent worktrees (>=24 hours), removes clean merged T3 worktrees (>=48 hours idle,
-no open files, no active or recent T3 thread, tip reachable from a remote base
-ref), safely prunes merged local branches across managed repositories (`git branch -d`
-only, skipping current/worktree branches, default branches, and branches committed
-or updated within 24 hours), drops older duplicate Playwright browser revisions
-(>=24 hours idle), and runs safe tool cache cleanups (`uv cache prune`,
-`brew cleanup --prune=14 -s`, and `bun pm cache rm` when the Bun install cache
-exceeds its cap and no install is running). A non-blocking `sweep.lock` (recording
-the holder PID and recovering stale locks left by dead PIDs) keeps overlapping
-runs from colliding.
+agent worktrees (>=24 hours), removes clean merged worktrees across
+`$BOARD_HOME/worktrees/` and optional `~/.t3/worktrees/` (>=48 hours idle, no open
+files, no active/recent daemon run in `daemon.db` or optional T3 thread when
+`statev2.sqlite` is present, tip reachable from a remote base ref), safely prunes
+merged local branches across managed repositories (`git branch -d` only, skipping
+current/worktree branches, default branches, and branches committed or updated within
+24 hours), drops older duplicate Playwright browser revisions (>=24 hours idle), and
+runs safe tool cache cleanups (`uv cache prune`, `brew cleanup --prune=14 -s`, and
+`bun pm cache rm` when the Bun install cache exceeds its cap and no install is
+running). A non-blocking `sweep.lock` (recording the holder PID and recovering stale
+locks left by dead PIDs) keeps overlapping runs from colliding.
 """
 
 from __future__ import annotations
@@ -72,6 +77,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import inspect
 import json
 import math
@@ -79,6 +85,7 @@ import os
 import plistlib
 import re
 import shutil
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -109,6 +116,25 @@ DEFAULT_STATE_DIR = HOME / ".local" / "state" / "disk-space-alert"
 DEFAULT_T3 = HOME / ".t3" / "bin" / "t3"
 DEFAULT_T3_PROJECT = HOME / ".t3" / "scratch"
 DEFAULT_T3_DB = HOME / ".t3" / "userdata" / "statev2.sqlite"
+DEFAULT_BOARD_HOME = HOME / ".local" / "share" / "agent-board"
+DEFAULT_BOARD_WORKTREES = DEFAULT_BOARD_HOME / "worktrees"
+DEFAULT_BOARD_DB = DEFAULT_BOARD_HOME / "state" / "daemon.db"
+DEFAULT_BOARD = HOME / ".cargo" / "bin" / "board"
+DEFAULT_BOARD_SLUG = "dotfiles"
+BOARD_AGENT_PREFIX = "disk-alert"
+MAX_AGENT_NATIVE_LEN = 40
+MAX_ASK_CHARS = 1500
+BOARD_BUILD_CACHE_DIR = ".build-cache"
+ACTIVE_BOARD_RUN_STATES = ("intent", "starting", "running")
+UNKNOWN_REGISTER_RE = re.compile(
+    r"(?:unexpected|unknown|unrecognized)\s+(?:argument|option|flag)\s+['\"`]?--register\b"
+    r"|found argument\s+['\"`]?--register\b.*wasn't expected",
+    re.IGNORECASE,
+)
+BOARD_ALREADY_CLOSED_RE = re.compile(
+    r"\b(?:already|not\s+open|answered|withdrawn|invalid_transition|not\s+found)\b",
+    re.IGNORECASE,
+)
 DEFAULT_BUN_CACHE = HOME / ".bun" / "install" / "cache"
 DEFAULT_BUN_CACHE_MAX_GB = 1.0
 DEFAULT_PLAYWRIGHT_CACHE = HOME / "Library" / "Caches" / "ms-playwright"
@@ -117,7 +143,7 @@ DEFAULT_WORKTREE_IDLE_HOURS = 48.0
 DEFAULT_DAILY_TARGET_IDLE_HOURS = 24.0
 DEFAULT_CONFIG_REPO = HOME / ".config"
 DEFAULT_REPOS_FILE = HOME / ".local" / "state" / "config-sync" / "repos.txt"
-DEFAULT_BOARD_CONFIG = HOME / ".local" / "share" / "agent-board" / "config.toml"
+DEFAULT_BOARD_CONFIG = DEFAULT_BOARD_HOME / "config.toml"
 DEFAULT_BRANCH_MIN_AGE_HOURS = 24.0
 PROTECTED_BRANCHES = frozenset(("main", "master", "fork"))
 REFLOG_TIMESTAMP = re.compile(r">\s+(\d+)\s+[+-]\d{4}(?:\t|$)")
@@ -174,12 +200,72 @@ BREW_COMMAND = re.compile(r"(?:^|/|\s)brew(?:\.rb)?(?:\s|$)")
 BUN_MUTATING_COMMAND = re.compile(
     r"(?:^|/|\s)(?:bunx(?:\s|$)|bun\s+(?:-\S+(?:\s+[^\s-]+)?\s+)*(?:install|i|add|a|update|up|ci|pm|x)(?:\s|$))"
 )
+BOARD_SEARCH_PATH = (
+    f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}"
+    ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+)
 DAILY_SEARCH_PATH = (
-    f"{HOME / '.local' / 'bin'}:{HOME / '.bun' / 'bin'}"
+    f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:{HOME / '.bun' / 'bin'}"
     ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 )
 
 Runner = Callable[[list, Optional[str]], subprocess.CompletedProcess]
+
+
+def default_board_worktrees() -> Path:
+    env = os.environ.get("BOARD_HOME", "").strip()
+    return Path(env).expanduser() / "worktrees" if env else DEFAULT_BOARD_WORKTREES
+
+
+def default_board_db() -> Path:
+    env = os.environ.get("BOARD_HOME", "").strip()
+    return Path(env).expanduser() / "state" / "daemon.db" if env else DEFAULT_BOARD_DB
+
+
+def default_board_config() -> Path:
+    env = os.environ.get("BOARD_HOME", "").strip()
+    return Path(env).expanduser() / "config.toml" if env else DEFAULT_BOARD_CONFIG
+
+
+def resolve_board_cli(explicit: Optional[str], search_path: Optional[str] = None) -> Optional[str]:
+    if explicit is not None:
+        return explicit
+    path = BOARD_SEARCH_PATH if search_path is None else search_path
+    found = shutil.which("board", path=path)
+    if found:
+        return found
+    if DEFAULT_BOARD.is_file() and os.access(DEFAULT_BOARD, os.X_OK):
+        return str(DEFAULT_BOARD)
+    return None
+
+
+def board_host_name(board_config: Optional[Path] = None) -> str:
+    """Resolve the device name from $BOARD_HOME/config.toml `device`, falling back to hostname."""
+    cfg_path = board_config if board_config is not None else default_board_config()
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        device = data.get("device")
+        if isinstance(device, str) and device.strip():
+            return device.strip()
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        pass
+    return socket.gethostname().split(".")[0] or "unknown"
+
+
+def board_agent_id(host: str) -> str:
+    """Build a host-qualified `script:disk-alert-<host>` identity with a <= 40-char native id
+    so `board-server` preserves the readable handle without cross-device collisions."""
+    raw = re.sub(r"\.local$", "", (host or "").strip(), flags=re.IGNORECASE).lower()
+    host_token = re.sub(r"[^a-z0-9-]+", "-", raw).strip("-") or "unknown"
+    native = f"{BOARD_AGENT_PREFIX}-{host_token}"
+    if len(native) <= MAX_AGENT_NATIVE_LEN:
+        return f"script:{native}"
+    digest = hashlib.sha256(host_token.encode("utf-8")).hexdigest()[:8]
+    budget = MAX_AGENT_NATIVE_LEN - len(BOARD_AGENT_PREFIX) - 1 - len(digest) - 1
+    trimmed = host_token[:budget].rstrip("-")
+    if trimmed:
+        return f"script:{BOARD_AGENT_PREFIX}-{trimmed}-{digest}"
+    return f"script:{BOARD_AGENT_PREFIX}-{digest}"
 
 
 def run_command(
@@ -229,19 +315,28 @@ class Config:
     low_gb: float = DEFAULT_LOW_GB
     critical_gb: float = DEFAULT_CRITICAL_GB
     state_dir: Path = DEFAULT_STATE_DIR
-    t3: Optional[str] = str(DEFAULT_T3)
+    # Optional legacy T3 Code scratch-thread delivery; disabled by default unless opted in.
+    t3: Optional[str] = None
     t3_project: str = str(DEFAULT_T3_PROJECT)
+    # Native work-board/Telegram alert CLI (`board ask`); resolved automatically by CLI unless --no-board.
+    board: Optional[str] = None
+    board_slug: str = DEFAULT_BOARD_SLUG
+    board_agent: Optional[str] = None
+    board_host: Optional[str] = None
     osascript: Optional[str] = DEFAULT_OSASCRIPT
     # Claude Code's temp folder to sweep while space is low; None turns the sweep off. The
     # other two are read when the config is made, so tests can point them elsewhere.
     claude_tmp: Optional[Path] = None
     claude_projects: Path = field(default_factory=lambda: DEFAULT_CLAUDE_PROJECTS)
     claude_sessions: Path = field(default_factory=lambda: DEFAULT_CLAUDE_SESSIONS)
-    # T3's worktree folder, whose cargo target folders are swept while space is low;
-    # None turns that sweep off.
+    # Optional T3 worktree folder (`~/.t3/worktrees`) and board daemon worktree folder
+    # (`$BOARD_HOME/worktrees`), whose idle cargo target folders and merged worktrees are swept;
+    # None turns each root off.
     worktrees: Optional[Path] = None
+    board_worktrees: Optional[Path] = None
     sweep_minutes: float = DEFAULT_SWEEP_MINUTES
     # Daily proactive cleanup paths; None leaves each step disabled unless enabled by `daily`.
+    board_db: Optional[Path] = None
     t3_db: Optional[Path] = None
     prune_worktrees: bool = True
     sweep_targets_enabled: bool = True
@@ -283,6 +378,8 @@ class MemoryConfig:
 class MemoryState:
     level: str = "ok"
     last_alert_at: Optional[str] = None
+    ask_id: Optional[int] = None
+    board_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -307,6 +404,8 @@ class State:
     thread_id: Optional[str] = None
     last_alert_at: Optional[str] = None
     pending: bool = False
+    ask_id: Optional[int] = None
+    board_pending: bool = False
 
 
 def free_gb(volume: str) -> float:
@@ -337,13 +436,21 @@ def plan(state: State, level: str, now: datetime) -> Optional[str]:
         return "escalated"
     if state.last_alert_at is None or now - parse_time(state.last_alert_at) >= REMIND_AFTER:
         return "reminder"
-    if state.pending:
+    if state.pending or state.board_pending:
         return "retry"
     return None
 
 
 def parse_time(value: str) -> datetime:
     return datetime.fromisoformat(value)
+
+
+def _validate_optional_ask_id(value: object) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"invalid ask_id {value!r}")
+    return value
 
 
 def load_state(path: Path) -> State:
@@ -360,6 +467,8 @@ def load_state(path: Path) -> State:
             thread_id=data.get("thread_id"),
             last_alert_at=data.get("last_alert_at"),
             pending=bool(data.get("pending", False)),
+            ask_id=_validate_optional_ask_id(data.get("ask_id")),
+            board_pending=bool(data.get("board_pending", False)),
         )
         if state.level not in LEVELS:
             raise ValueError(f"unknown level {state.level!r}")
@@ -681,13 +790,15 @@ def memory_reasons(reading: MemoryReading, mem_config: MemoryConfig) -> list:
 def plan_memory(
     state: MemoryState, level: str, now: datetime, mem_config: MemoryConfig
 ) -> Optional[str]:
-    """Return the memory event to act on: escalated, reminder, recovered or None."""
+    """Return the memory event to act on: escalated, reminder, retry, recovered or None."""
     if level == "ok":
         return "recovered" if state.level != "ok" else None
     if MEMORY_LEVELS.index(level) > MEMORY_LEVELS.index(state.level):
         return "escalated"
     if state.last_alert_at is None or now - parse_time(state.last_alert_at) >= mem_config.remind_after:
         return "reminder"
+    if state.board_pending:
+        return "retry"
     return None
 
 
@@ -703,6 +814,8 @@ def load_memory_state(path: Path) -> MemoryState:
         state = MemoryState(
             level=data.get("level", "ok"),
             last_alert_at=data.get("last_alert_at"),
+            ask_id=_validate_optional_ask_id(data.get("ask_id")),
+            board_pending=bool(data.get("board_pending", False)),
         )
         if state.level not in MEMORY_LEVELS:
             raise ValueError(f"unknown level {state.level!r}")
@@ -716,8 +829,13 @@ def load_memory_state(path: Path) -> MemoryState:
 
 def save_memory_state(path: Path, state: MemoryState) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict = {"level": state.level, "last_alert_at": state.last_alert_at}
+    if state.ask_id is not None:
+        payload["ask_id"] = state.ask_id
+    if state.board_pending:
+        payload["board_pending"] = True
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(asdict(state), indent=2) + "\n")
+    temporary.write_text(json.dumps(payload, indent=2) + "\n")
     temporary.replace(path)
 
 
@@ -788,8 +906,9 @@ def check_memory(
     run: Runner,
     dry_run: bool = False,
 ) -> tuple:
-    """Evaluate one memory/swap reading. Notifies via macOS notification only (no T3 thread
-    spawn during a swap/memory emergency). Returns (new state, event record or None)."""
+    """Evaluate one memory/swap reading. Notifies via macOS notification and optional
+    board/Telegram alert (never spawning a T3 thread during a swap/memory emergency).
+    Returns (new state, event record or None)."""
     assert config.memory is not None
     mem_config = config.memory
     level = classify_memory(reading, state.level, mem_config)
@@ -817,9 +936,18 @@ def check_memory(
         }
         if not dry_run:
             record["notify_error"] = notify(run, config, title, body)
+            next_ask_id = state.ask_id
+            if config.board and state.ask_id is not None:
+                board_err = withdraw_board_ask(run, config, state.ask_id)
+                record["board_error"] = board_err
+                if board_err is None:
+                    next_ask_id = None
             if record["notify_error"]:
-                return state, record
+                return replace(state, ask_id=next_ask_id), record
         return MemoryState(), record
+
+    if event == "retry" and not config.board:
+        return replace(state, level=level, board_pending=False), None
 
     top_procs, proc_warnings = top_memory_processes(run, mem_config.top_processes)
     title, body = memory_alert_message(level, reading, mem_config, top_procs)
@@ -837,11 +965,47 @@ def check_memory(
         "title": title,
         "body": body,
     }
-    if not dry_run:
-        record["notify_error"] = notify(run, config, title, body)
-        if record["notify_error"]:
-            return state, record
-    new_state = MemoryState(level=level, last_alert_at=now.isoformat(timespec="seconds"))
+    if dry_run:
+        return MemoryState(level=level, last_alert_at=now.isoformat(timespec="seconds")), record
+
+    if event == "retry":
+        board_delivery = deliver_board(run, config, state.ask_id, board_memory_message(title, body, config))
+        record["ask_id"] = board_delivery.ask_id
+        record["board_error"] = board_delivery.error
+        new_state = replace(
+            state,
+            level=level,
+            ask_id=state.ask_id if board_delivery.retry else board_delivery.ask_id,
+            board_pending=board_delivery.retry,
+        )
+        return new_state, record
+
+    record["notify_error"] = notify(run, config, title, body)
+    board_delivery = BoardDelivery(ask_id=state.ask_id)
+    already_sent_to_board = (
+        state.ask_id is not None
+        and not state.board_pending
+        and state.level == "ok"
+        and event == "escalated"
+    )
+    if config.board and not already_sent_to_board:
+        board_delivery = deliver_board(run, config, state.ask_id, board_memory_message(title, body, config))
+        record["ask_id"] = board_delivery.ask_id
+        record["board_error"] = board_delivery.error
+    elif config.board:
+        record["ask_id"] = state.ask_id
+        record["board_error"] = None
+
+    if record["notify_error"]:
+        preserved_ask = state.ask_id if board_delivery.retry else board_delivery.ask_id
+        return replace(state, ask_id=preserved_ask, board_pending=board_delivery.retry), record
+
+    new_state = MemoryState(
+        level=level,
+        last_alert_at=now.isoformat(timespec="seconds"),
+        ask_id=state.ask_id if board_delivery.retry else board_delivery.ask_id,
+        board_pending=board_delivery.retry,
+    )
     return new_state, record
 
 
@@ -1150,12 +1314,61 @@ def main_checkout(worktree: Path) -> Optional[Path]:
     return gitdir.parents[2]
 
 
-def agent_worktrees(root: Path) -> list:
-    """T3 worktrees, root/<project>/<name>, then the Claude Code worktrees,
-    <repo>/.claude/worktrees/<name>, of the repositories they belong to."""
-    worktrees = [tree for project in subfolders(root) for tree in subfolders(project)]
+def worktree_roots(config: Config) -> list:
+    """Configured existing worktree roots ($BOARD_HOME/worktrees and optional ~/.t3/worktrees),
+    deduplicated by resolved path."""
+    roots = []
+    seen = set()
+    for candidate in (config.board_worktrees, config.worktrees):
+        if candidate is None or not candidate.is_dir():
+            continue
+        try:
+            key = str(candidate.resolve())
+        except OSError:
+            key = str(candidate)
+        if key not in seen:
+            seen.add(key)
+            roots.append(candidate)
+    return roots
+
+
+def worktrees_under(root: Path) -> list:
+    """Direct worktree directories `<root>/<project>/<name>`, skipping `$BOARD_HOME/worktrees/.build-cache`."""
+    found = []
+    for project in subfolders(root):
+        if project.name == BOARD_BUILD_CACHE_DIR:
+            continue
+        found.extend(subfolders(project))
+    return found
+
+
+def agent_worktrees(*roots: Path) -> list:
+    """Board/T3 worktrees (`<root>/<project>/<name>`, skipping `.build-cache`), then the
+    Claude Code worktrees (`<repo>/.claude/worktrees/<name>`) of the repositories they belong to."""
+    worktrees = []
+    seen = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for tree in worktrees_under(root):
+            try:
+                key = str(tree.resolve())
+            except OSError:
+                key = str(tree)
+            if key not in seen:
+                seen.add(key)
+                worktrees.append(tree)
     repos = sorted({repo for repo in map(main_checkout, worktrees) if repo is not None})
-    return worktrees + [tree for repo in repos for tree in subfolders(repo / ".claude" / "worktrees")]
+    for repo in repos:
+        for tree in subfolders(repo / ".claude" / "worktrees"):
+            try:
+                key = str(tree.resolve())
+            except OSError:
+                key = str(tree)
+            if key not in seen:
+                seen.add(key)
+                worktrees.append(tree)
+    return worktrees
 
 
 def is_cargo_target(folder: Path) -> bool:
@@ -1245,7 +1458,8 @@ def sweep_targets(
     held, so the folder is empty at once; they are removed after. Stops at the limit,
     returning what it emptied so far."""
     limit = limit or Limit()
-    if config.worktrees is None or not config.worktrees.is_dir():
+    roots = worktree_roots(config)
+    if not roots:
         return []
     idle_window = (
         timedelta(hours=config.daily_target_idle_hours)
@@ -1255,7 +1469,7 @@ def sweep_targets(
     cutoff = (now - idle_window).timestamp()
     swept = []
     processes, taken = None, 0.0
-    for worktree in agent_worktrees(config.worktrees):
+    for worktree in agent_worktrees(*roots):
         for target in cargo_targets(worktree):
             if limit.passed():
                 return swept
@@ -1577,6 +1791,68 @@ def parse_iso_utc(value: Optional[str]) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+def held_board_worktrees(db_path: Path, cutoff: datetime) -> Optional[frozenset]:
+    """Resolved worktree paths held by agent-board's local daemon (`$BOARD_HOME/state/daemon.db`):
+    any row in `local_runs` with an active state (`intent`, `starting`, `running`) or
+    `updated_at > cutoff`, and any row in `worktrees` with `status = 'active'` or
+    `last_used_at > cutoff`. Returns None if db_path cannot be read."""
+    if not db_path.is_file():
+        return None
+    connection = None
+    try:
+        connection = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+        tables = {
+            row[0]
+            for row in connection.execute("select name from sqlite_master where type = 'table'").fetchall()
+        }
+        if "local_runs" not in tables and "worktrees" not in tables:
+            return None
+        held = set()
+        cutoff_ms = int(cutoff.astimezone(timezone.utc).timestamp() * 1000)
+
+        def add_path(wt: str) -> None:
+            try:
+                held.add(str(Path(wt).resolve()))
+            except OSError:
+                held.add(wt)
+
+        if "local_runs" in tables:
+            rows = connection.execute(
+                "select worktree_path, state, updated_at from local_runs "
+                "where worktree_path is not null and worktree_path != ''"
+            ).fetchall()
+            for wt, state, updated_at in rows:
+                if not isinstance(wt, str) or not wt:
+                    continue
+                if (
+                    state in ACTIVE_BOARD_RUN_STATES
+                    or not isinstance(updated_at, (int, float))
+                    or updated_at > cutoff_ms
+                ):
+                    add_path(wt)
+
+        if "worktrees" in tables:
+            rows = connection.execute(
+                "select path, status, last_used_at from worktrees "
+                "where path is not null and path != ''"
+            ).fetchall()
+            for wt, status, last_used_at in rows:
+                if not isinstance(wt, str) or not wt:
+                    continue
+                if (
+                    status == "active"
+                    or not isinstance(last_used_at, (int, float))
+                    or last_used_at > cutoff_ms
+                ):
+                    add_path(wt)
+    except (sqlite3.Error, OSError):
+        return None
+    finally:
+        if connection is not None:
+            connection.close()
+    return frozenset(held)
+
+
 def held_t3_worktrees(db_path: Path, cutoff: datetime) -> Optional[frozenset]:
     """Resolved worktree paths held by T3 Code: any thread with an active run, a pending
     runtime request, or an updated_at newer than cutoff. Returns None if db_path cannot be read."""
@@ -1717,30 +1993,41 @@ def sweep_merged_worktrees(
     config: Config, run: Runner, now: datetime, dry_run: bool = False,
     clock: Callable[[], float] = time.monotonic, limit: Optional[Limit] = None,
 ) -> list:
-    """Remove clean T3 worktrees that have been idle for >= worktree_idle_hours, are not
-    git-locked, hold no uncommitted changes or secret .env files, have no active/recent T3
-    thread, open file handles or running process, and whose HEAD is already an ancestor of
-    a remote base ref."""
+    """Remove clean worktrees across `$BOARD_HOME/worktrees/` and optional `~/.t3/worktrees/`
+    that have been idle for >= worktree_idle_hours, are not git-locked, hold no uncommitted
+    changes or secret .env files, have no active/recent daemon run (`daemon.db`) or optional
+    T3 thread (`statev2.sqlite` when present), no open file handles or running process, and
+    whose HEAD is already an ancestor of a remote base ref."""
     limit = limit or Limit()
-    if not config.prune_worktrees or config.worktrees is None or not config.worktrees.is_dir():
+    roots = worktree_roots(config)
+    if not config.prune_worktrees or not roots:
         return []
     idle_delta = timedelta(hours=config.worktree_idle_hours)
     cutoff_dt = now - idle_delta
     cutoff = cutoff_dt.timestamp()
-    held: frozenset = frozenset()
-    if config.t3_db is not None:
+    held: set = set()
+    if config.board_db is not None:
+        loaded = held_board_worktrees(config.board_db, cutoff_dt)
+        if loaded is None:
+            raise OSError(f"Board daemon database unreadable: {config.board_db}")
+        held.update(loaded)
+    if config.t3_db is not None and config.worktrees is not None and config.worktrees.is_dir():
         loaded = held_t3_worktrees(config.t3_db, cutoff_dt)
         if loaded is None:
             raise OSError(f"T3 state database unreadable: {config.t3_db}")
-        held = loaded
+        held.update(loaded)
     swept = []
+    seen_trees: set = set()
     base_refs_cache: dict = {}
     processes, held_open, taken = None, None, 0.0
-    for project in subfolders(config.worktrees):
-        for tree in subfolders(project):
+    for root in roots:
+        for tree in worktrees_under(root):
             if limit.passed():
                 return swept
             resolved = str(tree.resolve())
+            if resolved in seen_trees:
+                continue
+            seen_trees.add(resolved)
             if resolved in held:
                 continue
             gitdir = worktree_gitdir(tree)
@@ -2423,6 +2710,166 @@ def notify(run: Runner, config: Config, title: str, message: str) -> Optional[st
 
 
 @dataclass(frozen=True)
+class BoardDelivery:
+    ask_id: Optional[int] = None
+    error: Optional[str] = None
+    retry: bool = False
+    delivered: bool = False
+
+
+def _config_host(config: Config) -> str:
+    if config.board_host:
+        return config.board_host
+    return board_host_name(config.board_config)
+
+
+def _config_board_agent(config: Config) -> str:
+    if config.board_agent:
+        return config.board_agent
+    return board_agent_id(_config_host(config))
+
+
+def _unknown_register_flag(result: subprocess.CompletedProcess) -> bool:
+    if result.returncode == 0:
+        return False
+    output = f"{result.stderr or ''}\n{result.stdout or ''}"
+    return bool(UNKNOWN_REGISTER_RE.search(output))
+
+
+def _run_board_command(run: Runner, board: str, agent: str, subcmd_args: list) -> subprocess.CompletedProcess:
+    res = run([board, "--agent", agent, "--register", *subcmd_args], None)
+    if _unknown_register_flag(res):
+        return run([board, "--agent", agent, *subcmd_args], None)
+    return res
+
+
+def created_ask_id(stdout: str) -> Optional[int]:
+    """Return the positive integer `id` from the last JSON object line `board ask --json` printed."""
+    for line in reversed(stdout.splitlines()):
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            ask_id = data.get("id")
+            if isinstance(ask_id, int) and not isinstance(ask_id, bool) and ask_id > 0:
+                return ask_id
+    return None
+
+
+def _truncate_ask(text: str) -> str:
+    if len(text) <= MAX_ASK_CHARS:
+        return text
+    return text[: MAX_ASK_CHARS - 1].rstrip() + "…"
+
+
+def board_disk_message(level: str, free: float, config: Config) -> str:
+    host = _config_host(config)
+    prefix = "Critical disk space" if level == "critical" else "Low disk space"
+    return _truncate_ask(
+        f"{prefix} on {host}: {free:.1f} GB free on {config.volume}, "
+        f"{describe(level, config)} (low < {config.low_gb:g} GB, critical < {config.critical_gb:g} GB).\n\n"
+        "Idle Claude session scratch and idle Cargo target/ folders in agent worktrees will be swept next. "
+        "Run `disk_space_alert.py status` or inspect large folders on this host to free more space."
+    )
+
+
+def board_memory_message(title: str, body: str, config: Config) -> str:
+    host = _config_host(config)
+    return _truncate_ask(f"{title} on {host}\n\n{body}")
+
+
+def board_daily_error_message(
+    config: Config, failures: list, item_errors: dict, branch_errors: dict, cache_errors: dict
+) -> str:
+    host = _config_host(config)
+    parts = []
+    for failure in failures:
+        step = failure.get("step") or failure.get("sweep") or "step"
+        parts.append(f"- {step}: {failure.get('error', 'failed')}")
+    for path, err in list(item_errors.items())[:5]:
+        parts.append(f"- {path}: {err}")
+    for repo, err in list(branch_errors.items())[:5]:
+        parts.append(f"- branch prune {repo}: {err}")
+    for tool, err in list(cache_errors.items())[:5]:
+        parts.append(f"- cache {tool}: {err}")
+    detail = "\n".join(parts) if parts else "See ~/.local/state/disk-space-alert/events.jsonl."
+    return _truncate_ask(
+        f"Disk space daily cleanup had errors on {host}.\n\n{detail}\n\n"
+        "See ~/.local/state/disk-space-alert/events.jsonl for full details."
+    )
+
+
+def board_test_message(free: float, config: Config) -> str:
+    host = _config_host(config)
+    return _truncate_ask(
+        f"Test alert from disk-alert on {host}: {free:.1f} GB free on {config.volume}. "
+        "Tap Acknowledge to close this test alert."
+    )
+
+
+def withdraw_board_ask(run: Runner, config: Config, ask_id: int) -> Optional[str]:
+    """Withdraw a previously opened disk-alert ask on recovery or replacement."""
+    if not config.board:
+        return None
+    agent = _config_board_agent(config)
+    res = _run_board_command(run, config.board, agent, ["withdraw", "--json", str(ask_id)])
+    if res.returncode == 0:
+        return None
+    output = (res.stderr or res.stdout).strip()
+    if BOARD_ALREADY_CLOSED_RE.search(output):
+        return None
+    if res.returncode == TIMEOUT_EXIT:
+        return f"board withdraw {ask_id} timed out: {output or 'timed out'}"
+    return f"board withdraw {ask_id} exit {res.returncode}: {output}"
+
+
+def deliver_board(
+    run: Runner, config: Config, previous_ask_id: Optional[int], message: str
+) -> BoardDelivery:
+    """Deliver a zero-token alert via `board ask` (which pushes immediately to Telegram).
+
+    Best-effort withdraws any prior open ask from the same episode before opening a fresh
+    one so escalations and 24-hour reminders do not leave duplicate open asks. A timeout or
+    missing ask id is not retried in case the ask was created; outright failures set retry=True.
+    """
+    if not config.board:
+        return BoardDelivery(ask_id=previous_ask_id)
+    agent = _config_board_agent(config)
+    if previous_ask_id is not None:
+        withdraw_board_ask(run, config, previous_ask_id)
+    res = _run_board_command(
+        run,
+        config.board,
+        agent,
+        [
+            "ask",
+            "--board",
+            config.board_slug,
+            "--kind",
+            "action",
+            "--option",
+            "Acknowledge",
+            "--json",
+            "--",
+            _truncate_ask(message),
+        ],
+    )
+    output = (res.stderr or res.stdout).strip()
+    if res.returncode == 0:
+        ask_id = created_ask_id(res.stdout)
+        if ask_id is not None:
+            return BoardDelivery(ask_id=ask_id, delivered=True)
+        return BoardDelivery(
+            error=f"board ask printed no ask id, not retrying: {res.stdout.strip()[:200]}"
+        )
+    if res.returncode == TIMEOUT_EXIT:
+        detail = output or "timed out"
+        return BoardDelivery(error=f"board ask {detail}, not retrying in case it went through")
+    return BoardDelivery(error=f"board ask exit {res.returncode}: {output}", retry=True)
+
+
+@dataclass(frozen=True)
 class Delivery:
     thread_id: Optional[str] = None
     error: Optional[str] = None
@@ -2509,27 +2956,63 @@ def check(
             "Disk space recovered",
             f"{free:.1f} GB free on {config.volume}; the low-space alert has cleared.",
         )
+        if config.board and state.ask_id is not None:
+            record["board_error"] = withdraw_board_ask(run, config, state.ask_id)
         return State(), record
 
     title = thread_title(level, free)
-    delivery = deliver(
-        run,
-        config,
-        state.thread_id,
-        title,
-        start_message(level, free, config),
-        update_message(level, free, config),
-    )
+    if event == "retry":
+        delivery = (
+            deliver(
+                run,
+                config,
+                state.thread_id,
+                title,
+                start_message(level, free, config),
+                update_message(level, free, config),
+            )
+            if state.pending
+            else Delivery(thread_id=state.thread_id)
+        )
+        board_delivery = (
+            deliver_board(run, config, state.ask_id, board_disk_message(level, free, config))
+            if state.board_pending
+            else BoardDelivery(ask_id=state.ask_id)
+        )
+    else:
+        delivery = deliver(
+            run,
+            config,
+            state.thread_id,
+            title,
+            start_message(level, free, config),
+            update_message(level, free, config),
+        )
+        board_delivery = deliver_board(
+            run, config, state.ask_id, board_disk_message(level, free, config)
+        )
+
     record["thread_id"] = delivery.thread_id
     record["t3_error"] = delivery.error
+    if config.board or state.ask_id is not None or board_delivery.error is not None:
+        record["ask_id"] = board_delivery.ask_id
+        record["board_error"] = board_delivery.error
     new_state = State(
         level=level,
         thread_id=state.thread_id if delivery.retry else delivery.thread_id,
         last_alert_at=state.last_alert_at,
         pending=delivery.retry,
+        ask_id=state.ask_id if board_delivery.retry else board_delivery.ask_id,
+        board_pending=board_delivery.retry,
     )
     if event != "retry":
         body = f"{free:.1f} GB free on {config.volume}, {describe(level, config)}."
+        if board_delivery.retry:
+            body += " Board/Telegram alert could not be reached; retrying."
+        elif board_delivery.error and not board_delivery.delivered:
+            body += " Board/Telegram alert may not have been delivered; see events.jsonl."
+        elif config.board:
+            body += " Sent to board/Telegram."
         if delivery.retry:
             body += " T3 Code could not be reached; retrying."
         elif delivery.error and not delivery.delivered:
@@ -2569,7 +3052,14 @@ def run_check(
     disk_level = "ok"
 
     if dry_run:
-        summary: dict = {"dry_run": True}
+        summary: dict = {
+            "dry_run": True,
+            "channels": {
+                "notify": bool(config.osascript),
+                "board": bool(config.board),
+                "t3": bool(config.t3),
+            },
+        }
         if measure is not None:
             free = measure()
             prev_disk = load_state(config.state_dir / "state.json")
@@ -2631,7 +3121,7 @@ def run_check(
         disk_level = state.level
         if record is not None:
             log(config, record)
-            failed = bool(record.get("t3_error") or record.get("notify_error"))
+            failed = bool(record.get("t3_error") or record.get("board_error") or record.get("notify_error"))
 
     if memory_config_error is not None:
         failed = True
@@ -2658,9 +3148,9 @@ def run_check(
             save_memory_state(mem_state_path, mem_state)
             if mem_record is not None:
                 log(config, mem_record)
-                failed = failed or bool(mem_record.get("notify_error"))
+                failed = failed or bool(mem_record.get("notify_error") or mem_record.get("board_error"))
 
-    if config.claude_tmp or config.worktrees:
+    if config.claude_tmp or config.worktrees or config.board_worktrees:
         # A sweep that fails must not stop the rest of the run. While space is ok it only
         # finishes what an earlier sweep left in the trash.
         with sweep_lock(config.state_dir) as acquired:
@@ -2832,6 +3322,15 @@ def run_daily(
                 "Disk space: daily cleanup had errors",
                 "Some daily cleanup steps failed; see ~/.local/state/disk-space-alert/events.jsonl.",
             )
+            if config.board:
+                deliver_board(
+                    run,
+                    config,
+                    None,
+                    board_daily_error_message(
+                        config, failures, item_errors, branch_errors, cache_errors
+                    ),
+                )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 1 if had_error else 0
 
@@ -2854,8 +3353,13 @@ def run_prune_branches(config: Config, run: Runner, now: datetime, dry_run: bool
 
 def run_test(config: Config, run: Runner, now: datetime) -> int:
     free = free_gb(config.volume)
+    board_delivery = deliver_board(run, config, None, board_test_message(free, config))
     delivery = deliver(run, config, None, "Disk space alert test", TEST_MESSAGE, TEST_MESSAGE)
     body = f"Test alert: {free:.1f} GB free on {config.volume}."
+    if board_delivery.error:
+        body += " Board/Telegram alert failed."
+    elif config.board:
+        body += " Board/Telegram alert sent."
     if delivery.error:
         body += " T3 Code did not confirm a thread."
     elif config.t3:
@@ -2865,13 +3369,15 @@ def run_test(config: Config, run: Runner, now: datetime) -> int:
         "at": now.isoformat(timespec="seconds"),
         "event": "test",
         "free_gb": round(free, 2),
+        "ask_id": board_delivery.ask_id,
+        "board_error": board_delivery.error,
         "thread_id": delivery.thread_id,
         "t3_error": delivery.error,
         "notify_error": notify_error,
     }
     append_event(config.state_dir, record)
     print(json.dumps(record, ensure_ascii=False))
-    return 1 if delivery.error or notify_error else 0
+    return 1 if board_delivery.error or delivery.error or notify_error else 0
 
 
 def plist_path() -> Path:
@@ -2886,6 +3392,7 @@ def launch_agent(
     uv: str, script: Path, state_dir: Path, low_gb: float, critical_gb: float,
     sweep_minutes: float = DEFAULT_SWEEP_MINUTES,
     config_file: Optional[Path] = None,
+    t3_notify: bool = False,
 ) -> dict:
     program_args = [
         uv,
@@ -2907,6 +3414,8 @@ def launch_agent(
     ]
     if config_file is not None:
         program_args.extend(["--config", str(config_file)])
+    if t3_notify:
+        program_args.append("--t3-notify")
     return {
         "Label": LABEL,
         "ProgramArguments": program_args,
@@ -2915,7 +3424,9 @@ def launch_agent(
         # Not Background: macOS throttles a background job's disk I/O and CPU while other
         # work runs, and under parallel builds that made one sweep take 20 minutes.
         "ProcessType": "Standard",
-        "EnvironmentVariables": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        "EnvironmentVariables": {
+            "PATH": f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin"
+        },
         "StandardOutPath": str(state_dir / "launchd.log"),
         "StandardErrorPath": str(state_dir / "launchd.log"),
     }
@@ -2978,6 +3489,7 @@ def install_plist(run: Runner, label: str, target: Path, agent: dict, dry_run: b
 def run_install(
     run: Runner, dry_run: bool, low_gb: float, critical_gb: float, sweep_minutes: float,
     config_file: Optional[Path] = None,
+    t3_notify: bool = False,
 ) -> int:
     uv = shutil.which("uv", path=DAILY_SEARCH_PATH) or shutil.which("uv")
     if uv is None:
@@ -2985,7 +3497,7 @@ def run_install(
         return 1
     agent = launch_agent(
         str(Path(uv).resolve()), Path(__file__).resolve(), DEFAULT_STATE_DIR,
-        low_gb, critical_gb, sweep_minutes, config_file=config_file,
+        low_gb, critical_gb, sweep_minutes, config_file=config_file, t3_notify=t3_notify,
     )
     return install_plist(run, LABEL, plist_path(), agent, dry_run)
 
@@ -3032,6 +3544,11 @@ def run_status(
         "free_gb": round(free, 2),
         "level_now": classify(free, state.level, config.low_gb, config.critical_gb),
         "thresholds_gb": {"low": config.low_gb, "critical": config.critical_gb},
+        "channels": {
+            "notify": bool(config.osascript),
+            "board": bool(config.board),
+            "t3": bool(config.t3),
+        },
         "state": asdict(state),
         "launch_agent_loaded": loaded,
         "daily_agent_loaded": daily_loaded,
@@ -3116,9 +3633,20 @@ def parse_args(argv: list) -> argparse.Namespace:
         command.add_argument("--low-gb", type=float, default=DEFAULT_LOW_GB)
         command.add_argument("--critical-gb", type=float, default=DEFAULT_CRITICAL_GB)
         command.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
-        command.add_argument("--t3", default=str(DEFAULT_T3), help="t3 CLI path")
+        command.add_argument(
+            "--t3-notify", action="store_true",
+            help="opt in to alerting through T3 Code scratch threads (off by default)",
+        )
+        command.add_argument("--t3", default=str(DEFAULT_T3), help="t3 CLI path (used with --t3-notify)")
         command.add_argument("--t3-project", default=str(DEFAULT_T3_PROJECT))
-        command.add_argument("--no-t3", action="store_true", help="skip T3 Code")
+        command.add_argument("--no-t3", action="store_true", help="skip T3 Code (default; overrides --t3-notify)")
+        command.add_argument(
+            "--board", default=None,
+            help="board CLI path for board/Telegram alerts (defaults to board on PATH or ~/.cargo/bin/board)",
+        )
+        command.add_argument("--board-slug", default=DEFAULT_BOARD_SLUG, help="board slug for alerts")
+        command.add_argument("--no-board", action="store_true", help="skip board/Telegram alerts")
+        command.add_argument("--board-config", type=Path, default=None)
         command.add_argument("--osascript", default=DEFAULT_OSASCRIPT)
         command.add_argument("--no-notify", action="store_true", help="skip macOS notifications")
         command.add_argument(
@@ -3133,8 +3661,12 @@ def parse_args(argv: list) -> argparse.Namespace:
         command.add_argument("--claude-projects", type=Path, default=DEFAULT_CLAUDE_PROJECTS)
         command.add_argument("--claude-sessions", type=Path, default=DEFAULT_CLAUDE_SESSIONS)
         command.add_argument(
+            "--board-worktrees", type=Path, default=None,
+            help="board daemon worktree folder (defaults to $BOARD_HOME/worktrees)",
+        )
+        command.add_argument(
             "--worktrees", type=Path, default=DEFAULT_WORKTREES,
-            help="T3 worktree folder whose idle cargo target folders are swept",
+            help="optional T3 worktree folder whose idle cargo target folders are swept",
         )
         command.add_argument(
             "--no-sweep", action="store_true", help="never remove session or target folders"
@@ -3167,15 +3699,19 @@ def parse_args(argv: list) -> argparse.Namespace:
     )
     check_command.add_argument(
         "--dry-run", action="store_true",
-        help="evaluate alerts and print JSON without writing state, notifying, messaging T3, or sweeping",
+        help="evaluate alerts and print JSON without writing state, notifying, messaging board/T3, or sweeping",
     )
-    add_common(commands.add_parser("test", help="send a test alert through both channels"))
+    add_common(commands.add_parser("test", help="send a test alert through active channels"))
     add_common(commands.add_parser("status", help="show the reading, state and agent"))
     install = commands.add_parser("install", help="write and load the LaunchAgent")
     install.add_argument("--dry-run", action="store_true", help="print the plist only")
     install.add_argument("--low-gb", type=float, default=DEFAULT_LOW_GB)
     install.add_argument("--critical-gb", type=float, default=DEFAULT_CRITICAL_GB)
     install.add_argument("--config", dest="config_file", type=Path, default=None)
+    install.add_argument(
+        "--t3-notify", action="store_true",
+        help="opt in to T3 Code scratch-thread alerts in the installed LaunchAgent",
+    )
     add_sweep_minutes(install)
     commands.add_parser("uninstall", help="unload and remove the LaunchAgent")
 
@@ -3200,13 +3736,21 @@ def parse_args(argv: list) -> argparse.Namespace:
     )
     daily_command.add_argument("--dry-run", action="store_true", help="preview without removing")
     daily_command.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
-    daily_command.add_argument("--t3-db", type=Path, default=DEFAULT_T3_DB)
-    daily_command.add_argument("--no-worktree-prune", action="store_true", help="skip removing merged T3 worktrees")
+    daily_command.add_argument(
+        "--board-db", type=Path, default=None,
+        help="board daemon SQLite DB (defaults to $BOARD_HOME/state/daemon.db when present)",
+    )
+    daily_command.add_argument(
+        "--t3-db", type=Path, default=None,
+        help="optional T3 state SQLite DB (auto-used only if ~/.t3/userdata/statev2.sqlite exists and --no-t3 is not set)",
+    )
+    daily_command.add_argument("--no-t3", action="store_true", help="skip optional T3 statev2.sqlite lookup")
+    daily_command.add_argument("--no-worktree-prune", action="store_true", help="skip removing merged worktrees")
     daily_command.add_argument("--no-branch-prune", action="store_true", help="skip pruning merged local branches")
     daily_command.add_argument("--config-repo", type=Path, default=DEFAULT_CONFIG_REPO)
     daily_command.add_argument("--no-default-repos", action="store_true", help="skip default ~/.config, repos.txt and board config repo discovery")
     daily_command.add_argument("--repos-file", type=Path, default=DEFAULT_REPOS_FILE)
-    daily_command.add_argument("--board-config", type=Path, default=DEFAULT_BOARD_CONFIG)
+    daily_command.add_argument("--board-config", type=Path, default=None)
     daily_command.add_argument("--repo", dest="branch_repos", action="append", type=Path, default=[], help="extra repository to prune merged branches in (repeatable)")
     daily_command.add_argument("--branch-min-age-hours", type=positive, default=DEFAULT_BRANCH_MIN_AGE_HOURS)
     daily_command.add_argument("--bun-cache", type=Path, default=DEFAULT_BUN_CACHE)
@@ -3215,6 +3759,9 @@ def parse_args(argv: list) -> argparse.Namespace:
     daily_command.add_argument("--brew-prune-days", type=non_negative_int, default=DEFAULT_BREW_PRUNE_DAYS)
     daily_command.add_argument("--worktree-idle-hours", type=positive, default=DEFAULT_WORKTREE_IDLE_HOURS)
     daily_command.add_argument("--target-idle-hours", type=positive, default=DEFAULT_DAILY_TARGET_IDLE_HOURS)
+    daily_command.add_argument("--board", default=None, help="board CLI path for failure alerts")
+    daily_command.add_argument("--board-slug", default=DEFAULT_BOARD_SLUG, help="board slug for alerts")
+    daily_command.add_argument("--no-board", action="store_true", help="skip board/Telegram alerts")
     daily_command.add_argument("--osascript", default=DEFAULT_OSASCRIPT)
     daily_command.add_argument("--no-notify", action="store_true", help="skip macOS notifications")
     add_sweep(daily_command, DEFAULT_DAILY_SWEEP_MINUTES)
@@ -3227,7 +3774,7 @@ def parse_args(argv: list) -> argparse.Namespace:
     prune_branches_command.add_argument("--config-repo", type=Path, default=DEFAULT_CONFIG_REPO)
     prune_branches_command.add_argument("--no-default-repos", action="store_true", help="skip default ~/.config, repos.txt and board config repo discovery")
     prune_branches_command.add_argument("--repos-file", type=Path, default=DEFAULT_REPOS_FILE)
-    prune_branches_command.add_argument("--board-config", type=Path, default=DEFAULT_BOARD_CONFIG)
+    prune_branches_command.add_argument("--board-config", type=Path, default=None)
     prune_branches_command.add_argument("--repo", dest="branch_repos", action="append", type=Path, default=[], help="repository to prune merged branches in (repeatable)")
     prune_branches_command.add_argument("--branch-min-age-hours", type=positive, default=DEFAULT_BRANCH_MIN_AGE_HOURS)
 
@@ -3243,7 +3790,7 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
     if args.command == "install":
         return run_install(
             run, args.dry_run, args.low_gb, args.critical_gb, args.sweep_minutes,
-            config_file=args.config_file,
+            config_file=args.config_file, t3_notify=args.t3_notify,
         )
     if args.command == "uninstall":
         return run_uninstall(run)
@@ -3255,11 +3802,12 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
     if args.command == "uninstall-daily":
         return run_uninstall_daily(run)
     if args.command == "prune-branches":
+        board_config = args.board_config if args.board_config is not None else default_board_config()
         config = Config(
             prune_branches=True,
             config_repo=None if args.no_default_repos else args.config_repo,
             repos_file=None if args.no_default_repos else args.repos_file,
-            board_config=None if args.no_default_repos else args.board_config,
+            board_config=None if args.no_default_repos else board_config,
             branch_repos=tuple(args.branch_repos),
             branch_min_age_hours=args.branch_min_age_hours,
         )
@@ -3272,10 +3820,14 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
     )
     dry_run = args.command == "check" and bool(args.dry_run)
     simulated = disk_simulated or memory_simulated
+    resolved_board_worktrees = (
+        args.board_worktrees if args.board_worktrees is not None else default_board_worktrees()
+    )
     claude_tmp = None if args.no_sweep or simulated or dry_run else args.claude_tmp
     worktrees = None if args.no_sweep or simulated or dry_run else args.worktrees
+    board_worktrees = None if args.no_sweep or simulated or dry_run else resolved_board_worktrees
     if args.command == "sweep":
-        if claude_tmp is None:
+        if args.no_sweep:
             return 0
         config = Config(
             state_dir=args.state_dir,
@@ -3283,25 +3835,47 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
             claude_projects=args.claude_projects,
             claude_sessions=args.claude_sessions,
             worktrees=worktrees,
+            board_worktrees=board_worktrees,
             sweep_minutes=args.sweep_minutes,
         )
         return run_sweep(config, run, now, args.dry_run)
     if args.command == "daily":
+        board_config = args.board_config if args.board_config is not None else default_board_config()
+        if args.no_worktree_prune:
+            board_db = None
+            t3_db = None
+        else:
+            if args.board_db is not None:
+                board_db = args.board_db
+            else:
+                candidate_board_db = default_board_db()
+                board_db = candidate_board_db if candidate_board_db.exists() else None
+            if args.no_t3:
+                t3_db = None
+            elif args.t3_db is not None:
+                t3_db = args.t3_db
+            else:
+                t3_db = DEFAULT_T3_DB if DEFAULT_T3_DB.exists() else None
+        board_cli = None if args.no_board else resolve_board_cli(args.board)
         config = Config(
             state_dir=args.state_dir,
+            board=board_cli,
+            board_slug=args.board_slug,
             osascript=None if args.no_notify else args.osascript,
             claude_tmp=None if args.no_sweep else args.claude_tmp,
             claude_projects=args.claude_projects,
             claude_sessions=args.claude_sessions,
             worktrees=args.worktrees,
+            board_worktrees=resolved_board_worktrees,
             sweep_targets_enabled=not args.no_sweep,
             sweep_minutes=args.sweep_minutes,
-            t3_db=None if args.no_worktree_prune else args.t3_db,
+            board_db=board_db,
+            t3_db=t3_db,
             prune_worktrees=not args.no_worktree_prune,
             prune_branches=not args.no_branch_prune,
             config_repo=None if args.no_default_repos else args.config_repo,
             repos_file=None if args.no_default_repos else args.repos_file,
-            board_config=None if args.no_default_repos else args.board_config,
+            board_config=None if args.no_default_repos else board_config,
             branch_repos=tuple(args.branch_repos),
             branch_min_age_hours=args.branch_min_age_hours,
             bun_cache=args.bun_cache,
@@ -3324,18 +3898,25 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
         except ConfigError as error:
             memory_config_error = str(error)
 
+    board_config = args.board_config if args.board_config is not None else default_board_config()
+    board_cli = None if args.no_board else resolve_board_cli(args.board)
+    t3_cli = args.t3 if (args.t3_notify and not args.no_t3) else None
     config = Config(
         volume=args.volume,
         low_gb=args.low_gb,
         critical_gb=args.critical_gb,
         state_dir=args.state_dir,
-        t3=None if args.no_t3 else args.t3,
+        t3=t3_cli,
         t3_project=args.t3_project,
+        board=board_cli,
+        board_slug=args.board_slug,
+        board_config=board_config,
         osascript=None if args.no_notify else args.osascript,
         claude_tmp=claude_tmp,
         claude_projects=args.claude_projects,
         claude_sessions=args.claude_sessions,
         worktrees=worktrees,
+        board_worktrees=board_worktrees,
         sweep_minutes=args.sweep_minutes,
         memory=memory_config,
     )

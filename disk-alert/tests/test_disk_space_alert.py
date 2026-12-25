@@ -21,15 +21,22 @@ alert = importlib.util.module_from_spec(spec)
 # dataclasses resolve string annotations through sys.modules.
 sys.modules[spec.name] = alert
 spec.loader.exec_module(alert)
-# No test may reach the real Claude Code folders: the defaults point at an empty folder.
+# No test may reach the real Claude Code, T3, or agent-board folders: the defaults point at an empty sandbox.
 SANDBOX = tempfile.TemporaryDirectory()
 alert.DEFAULT_CLAUDE_TMP = Path(SANDBOX.name) / "claude-tmp"
 alert.DEFAULT_CLAUDE_PROJECTS = Path(SANDBOX.name) / "projects"
 alert.DEFAULT_CLAUDE_SESSIONS = Path(SANDBOX.name) / "sessions"
 alert.DEFAULT_WORKTREES = Path(SANDBOX.name) / "worktrees"
 alert.DEFAULT_T3_DB = Path(SANDBOX.name) / "statev2.sqlite"
+alert.DEFAULT_BOARD_HOME = Path(SANDBOX.name) / "agent-board"
+alert.DEFAULT_BOARD_WORKTREES = alert.DEFAULT_BOARD_HOME / "worktrees"
+alert.DEFAULT_BOARD_DB = alert.DEFAULT_BOARD_HOME / "state" / "daemon.db"
+alert.DEFAULT_BOARD_CONFIG = alert.DEFAULT_BOARD_HOME / "config.toml"
+alert.DEFAULT_BOARD = Path(SANDBOX.name) / "absent-board"
+alert.BOARD_SEARCH_PATH = str(Path(SANDBOX.name) / "empty-bin")
 alert.DEFAULT_BUN_CACHE = Path(SANDBOX.name) / "bun-cache"
 alert.DEFAULT_PLAYWRIGHT_CACHE = Path(SANDBOX.name) / "ms-playwright"
+os.environ.pop("BOARD_HOME", None)
 
 NOW = datetime(2026, 11, 7, 12, 0, tzinfo=timezone.utc)
 THREAD = "mcp:11111111-2222-3333-4444-555555555555"
@@ -596,7 +603,10 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(config.claude_projects, alert.DEFAULT_CLAUDE_PROJECTS)
         self.assertEqual(config.claude_sessions, alert.DEFAULT_CLAUDE_SESSIONS)
         self.assertTrue(str(config.claude_projects).startswith(SANDBOX.name))
+        self.assertIsNone(config.t3)
+        self.assertIsNone(config.board)
         self.assertIsNone(config.worktrees)
+        self.assertIsNone(config.board_worktrees)
 
     def test_sizes_read_in_megabytes_below_a_gigabyte(self):
         self.assertEqual(alert.format_size(20_000_000), "20 MB")
@@ -950,12 +960,13 @@ class CommandLineTest(unittest.TestCase):
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
         return str(path)
 
-    def check(self, free):
+    def check(self, free, extra=()):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = alert.main(
                 ["check", "--free-gb", str(free), "--state-dir", str(self.state_dir),
-                 "--t3", self.t3, "--t3-project", "/scratch", "--osascript", self.osascript]
+                 "--t3-notify", "--t3", self.t3, "--t3-project", "/scratch",
+                 "--osascript", self.osascript, *extra]
             )
         return code, out.getvalue()
 
@@ -1005,10 +1016,72 @@ class CommandLineTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             code = alert.main(
                 ["check", "--free-gb", "25", "--state-dir", str(self.state_dir),
-                 "--t3", str(self.root / "absent"), "--osascript", self.osascript]
+                 "--t3-notify", "--t3", str(self.root / "absent"), "--osascript", self.osascript]
             )
         self.assertEqual(code, 1)
         self.assertIn("start exit 127", json.loads(out.getvalue())["t3_error"])
+
+    def test_default_check_skips_t3_and_uses_native_notify_and_board(self):
+        board_bin = self.fake_program(
+            "board",
+            f"""
+            printf 'board %s\\n' "$*" >> '{self.log}'
+            case " $* " in
+              *" ask "*) echo '{{"id": 77, "status": "open"}}' ;;
+              *" withdraw "*) echo '{{"id": 77, "status": "withdrawn"}}' ;;
+            esac
+            """,
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = alert.main(
+                ["check", "--free-gb", "25", "--state-dir", str(self.state_dir),
+                 "--t3", str(self.root / "absent-t3"),
+                 "--board", board_bin, "--board-slug", "dotfiles",
+                 "--osascript", self.osascript]
+            )
+        self.assertEqual(code, 0)
+        record = json.loads(out.getvalue())
+        self.assertEqual(record["event"], "escalated")
+        self.assertIsNone(record["t3_error"])
+        self.assertIsNone(record["thread_id"])
+        self.assertEqual(record["ask_id"], 77)
+        self.assertIsNone(record["board_error"])
+        log_text = self.log.read_text()
+        self.assertNotIn("thread start", log_text)
+        self.assertIn("board --agent script:disk-alert-", log_text)
+        self.assertIn("--register ask --board dotfiles --kind action --option Acknowledge --json --", log_text)
+        self.assertIn("Sent to board/Telegram.", log_text)
+
+        # --no-t3 overrides --t3-notify.
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            code2 = alert.main(
+                ["check", "--free-gb", "15", "--state-dir", str(self.state_dir),
+                 "--t3-notify", "--no-t3", "--t3", str(self.root / "absent-t3"),
+                 "--board", board_bin, "--osascript", self.osascript]
+            )
+        self.assertEqual(code2, 0)
+        rec2 = json.loads(out2.getvalue())
+        self.assertIsNone(rec2["t3_error"])
+        self.assertEqual(rec2["ask_id"], 77)
+
+        # Recovery withdraws the open board ask and resets state.
+        out3 = io.StringIO()
+        with contextlib.redirect_stdout(out3):
+            code3 = alert.main(
+                ["check", "--free-gb", "45", "--state-dir", str(self.state_dir),
+                 "--board", board_bin, "--osascript", self.osascript]
+            )
+        self.assertEqual(code3, 0)
+        rec3 = json.loads(out3.getvalue())
+        self.assertEqual(rec3["event"], "recovered")
+        self.assertIsNone(rec3["board_error"])
+        self.assertIn("withdraw --json 77", self.log.read_text())
+        saved = json.loads((self.state_dir / "state.json").read_text())
+        self.assertEqual(saved["level"], "ok")
+        self.assertIsNone(saved["ask_id"])
+        self.assertFalse(saved["board_pending"])
 
     def idle_session(self):
         claude_tmp = self.root / "claude-tmp"
@@ -2879,6 +2952,487 @@ class MemorySwapAlertTest(unittest.TestCase):
                 )
             self.assertEqual(code, 0)
             self.assertTrue(folder.exists())
+
+
+def init_board_db(db_path: Path, local_runs=(), worktrees=()):
+    import sqlite3
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE local_runs (
+                run_id TEXT PRIMARY KEY,
+                worktree_path TEXT,
+                state TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE worktrees (
+                id TEXT PRIMARY KEY,
+                path TEXT NOT NULL,
+                status TEXT NOT NULL,
+                last_used_at INTEGER NOT NULL
+            );
+            """
+        )
+        for rid, wt, state, updated_at in local_runs:
+            conn.execute(
+                "INSERT INTO local_runs VALUES (?, ?, ?, ?)",
+                (rid, str(wt) if wt is not None else None, state, updated_at),
+            )
+        for wid, wt, status, last_used_at in worktrees:
+            conn.execute(
+                "INSERT INTO worktrees VALUES (?, ?, ?, ?)",
+                (wid, str(wt), status, last_used_at),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class BoardAlertTest(unittest.TestCase):
+    """Native macOS + board/Telegram alerts by default, with --t3-notify opt-in."""
+
+    def make_board_runner(self, ask_codes=None, withdraw_code=0, withdraw_stderr="", notify_code=0,
+                          reject_register=False):
+        calls = []
+        ask_iter = iter(ask_codes if ask_codes is not None else [0] * 10)
+        next_id = [100]
+
+        def runner(args, input_text=None):
+            calls.append((list(args), input_text))
+            if args[0] == "board":
+                if reject_register and "--register" in args:
+                    return subprocess.CompletedProcess(
+                        args, 2, "", "error: unexpected argument '--register' found"
+                    )
+                if "ask" in args:
+                    code = next(ask_iter, 0)
+                    if code == 0:
+                        next_id[0] += 1
+                        return subprocess.CompletedProcess(
+                            args, 0, json.dumps({"id": next_id[0], "status": "open"}) + "\n", ""
+                        )
+                    if code == alert.TIMEOUT_EXIT:
+                        return subprocess.CompletedProcess(args, alert.TIMEOUT_EXIT, "", "timed out after 90 seconds")
+                    return subprocess.CompletedProcess(args, code, "", "server unreachable")
+                if "withdraw" in args:
+                    return subprocess.CompletedProcess(args, withdraw_code, "{}", withdraw_stderr)
+            if args[0] == "osascript":
+                return subprocess.CompletedProcess(args, notify_code, "", "notification refused")
+            if args[0] == "top":
+                return subprocess.CompletedProcess(args, 0, MemorySwapAlertTest.SAMPLE_TOP, "")
+            if args[0] == "ps":
+                return subprocess.CompletedProcess(args, 0, MemorySwapAlertTest.SAMPLE_PS, "")
+            if args[0] == "lsof":
+                return subprocess.CompletedProcess(args, 1, MemorySwapAlertTest.SAMPLE_LSOF, "")
+            if args[0] == "sysctl":
+                out = (
+                    "vm.swapusage: total = 4096.00M  used = 1024.00M  free = 3072.00M\n"
+                    "kern.memorystatus_vm_pressure_level: 1\n"
+                )
+                return subprocess.CompletedProcess(args, 0, out, "")
+            if args[0] == "launchctl":
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        return runner, calls
+
+    def test_board_agent_id_host_qualification_and_config_device(self):
+        self.assertEqual(alert.board_agent_id("yizhemacbook-pro"), "script:disk-alert-yizhemacbook-pro")
+        self.assertEqual(alert.board_agent_id("Workstation_Air.local"), "script:disk-alert-workstation-air")
+        long_id = alert.board_agent_id("a-very-long-macbook-hostname-that-exceeds-forty-characters")
+        self.assertTrue(long_id.startswith("script:disk-alert-"))
+        self.assertLessEqual(len(long_id.removeprefix("script:")), alert.MAX_AGENT_NATIVE_LEN)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            cfg.write_text('device = "pro-host"\n')
+            self.assertEqual(alert.board_host_name(cfg), "pro-host")
+
+    def test_board_disk_escalation_replaces_ask_and_recovery_withdraws(self):
+        runner, calls = self.make_board_runner()
+        config = alert.Config(
+            t3=None,
+            board="board",
+            board_slug="dotfiles",
+            board_host="pro-host",
+            osascript="osascript",
+        )
+        # First alert (ok -> low): board ask + macOS notification, zero t3 calls.
+        state, rec = alert.check(25.0, alert.State(), NOW, config, runner)
+        self.assertEqual(state.level, "low")
+        self.assertEqual(state.ask_id, 101)
+        self.assertFalse(state.board_pending)
+        self.assertIsNone(rec["board_error"])
+        self.assertIsNone(rec["t3_error"])
+        self.assertEqual([c[0][0] for c in calls], ["board", "osascript"])
+        self.assertIn("Sent to board/Telegram.", calls[-1][0][-1])
+        self.assertNotIn("T3 Code", calls[-1][0][-1])
+
+        # Escalation (low -> critical): withdraws ask 101, creates ask 102, notifies macOS.
+        calls.clear()
+        state, rec = alert.check(15.0, state, NOW + timedelta(minutes=10), config, runner)
+        self.assertEqual(state.level, "critical")
+        self.assertEqual(state.ask_id, 102)
+        self.assertEqual([c[0][0] for c in calls], ["board", "board", "osascript"])
+        self.assertIn("withdraw", calls[0][0])
+        self.assertIn("101", calls[0][0])
+        self.assertIn("ask", calls[1][0])
+
+        # Recovery withdraws ask 102 and resets state.
+        calls.clear()
+        state, rec = alert.check(40.0, state, NOW + timedelta(minutes=20), config, runner)
+        self.assertEqual(state, alert.State())
+        self.assertEqual(rec["event"], "recovered")
+        self.assertIsNone(rec["board_error"])
+        self.assertEqual([c[0][0] for c in calls], ["osascript", "board"])
+        self.assertIn("withdraw", calls[1][0])
+        self.assertIn("102", calls[1][0])
+
+        # Already-answered ask on recovery produces no error.
+        closed_runner, _ = self.make_board_runner(withdraw_code=1, withdraw_stderr="ask 102 is already answered")
+        _, rec_closed = alert.check(40.0, alert.State("low", None, NOW.isoformat(), False, 102, False), NOW, config, closed_runner)
+        self.assertIsNone(rec_closed["board_error"])
+
+    def test_board_outage_retries_quietly_and_timeout_or_no_id_does_not_retry(self):
+        runner, calls = self.make_board_runner(ask_codes=[1, 0])
+        config = alert.Config(t3=None, board="board", board_host="pro-host", osascript="osascript")
+        state, rec = alert.check(25.0, alert.State(), NOW, config, runner)
+        self.assertTrue(state.board_pending)
+        self.assertIsNone(state.ask_id)
+        self.assertIn("board ask exit 1", rec["board_error"])
+        self.assertIn("could not be reached; retrying", calls[-1][0][-1])
+
+        # Retry succeeds without repeating macOS notification.
+        calls.clear()
+        state, rec = alert.check(25.0, state, NOW + timedelta(minutes=10), config, runner)
+        self.assertEqual(rec["event"], "retry")
+        self.assertFalse(state.board_pending)
+        self.assertEqual(state.ask_id, 101)
+        self.assertEqual([c[0][0] for c in calls], ["board"])
+
+        # Timeout does not retry.
+        timeout_runner, _ = self.make_board_runner(ask_codes=[alert.TIMEOUT_EXIT])
+        st_to, rec_to = alert.check(25.0, alert.State(), NOW, config, timeout_runner)
+        self.assertFalse(st_to.board_pending)
+        self.assertIn("not retrying", rec_to["board_error"])
+
+        # Fallback without --register works on older board CLIs.
+        old_runner, old_calls = self.make_board_runner(reject_register=True)
+        st_old, rec_old = alert.check(25.0, alert.State(), NOW, config, old_runner)
+        self.assertEqual(st_old.ask_id, 101)
+        self.assertIsNone(rec_old["board_error"])
+        self.assertIn("--register", old_calls[0][0])
+        self.assertNotIn("--register", old_calls[1][0])
+
+    def test_memory_alert_uses_board_with_retry_and_recovery_and_no_spam_on_notify_fail(self):
+        mem_cfg = alert.MemoryConfig(6.0, 1.0, 4, 24.0, 3)
+        config = alert.Config(t3=None, board="board", board_host="air-host", osascript="osascript", memory=mem_cfg)
+
+        # Outright board failure sets board_pending and retries quietly on next check.
+        runner, calls = self.make_board_runner(ask_codes=[1, 0])
+        state, rec = alert.check_memory(alert.MemoryReading(7.8, 1, 8.0), alert.MemoryState(), NOW, config, runner)
+        self.assertEqual(state.level, "high")
+        self.assertTrue(state.board_pending)
+        self.assertIn("board ask exit 1", rec["board_error"])
+        self.assertEqual([c[0][0] for c in calls], ["top", "ps", "lsof", "osascript", "board"])
+
+        calls.clear()
+        state, rec = alert.check_memory(
+            alert.MemoryReading(7.8, 1, 8.0), state, NOW + timedelta(minutes=10), config, runner
+        )
+        self.assertEqual(rec["event"], "memory_retry")
+        self.assertFalse(state.board_pending)
+        self.assertEqual(state.ask_id, 101)
+        self.assertNotIn("osascript", [c[0][0] for c in calls])
+
+        # Recovery withdraws ask 101.
+        calls.clear()
+        state, rec = alert.check_memory(
+            alert.MemoryReading(2.0, 1, 8.0), state, NOW + timedelta(minutes=20), config, runner
+        )
+        self.assertEqual(state, alert.MemoryState())
+        self.assertIsNone(rec["board_error"])
+        self.assertEqual([c[0][0] for c in calls], ["osascript", "board"])
+        self.assertIn("withdraw", calls[1][0])
+
+        # If osascript fails while board succeeds, retrying osascript next check does not spam board.
+        fail_notify_runner, fail_calls = self.make_board_runner(notify_code=1)
+        st1, rec1 = alert.check_memory(alert.MemoryReading(7.8, 1, 8.0), alert.MemoryState(), NOW, config, fail_notify_runner)
+        self.assertEqual(st1.level, "ok")
+        self.assertEqual(st1.ask_id, 101)
+        self.assertEqual(sum(1 for c in fail_calls if c[0][0] == "board"), 1)
+
+        ok_notify_runner, ok_calls = self.make_board_runner(notify_code=0)
+        st2, rec2 = alert.check_memory(
+            alert.MemoryReading(7.8, 1, 8.0), st1, NOW + timedelta(minutes=10), config, ok_notify_runner
+        )
+        self.assertEqual(st2.level, "high")
+        self.assertEqual(st2.ask_id, 101)
+        self.assertEqual(sum(1 for c in ok_calls if c[0][0] == "board"), 0)
+
+    def test_test_status_dry_run_and_install_defaults_have_zero_t3_dependency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            runner, calls = self.make_board_runner()
+
+            # `test` uses board + osascript by default, never t3.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["test", "--volume", "/", "--state-dir", str(state_dir),
+                     "--board", "board", "--osascript", "osascript", "--t3", "/nonexistent/t3"],
+                    run=runner,
+                    now=NOW,
+                )
+            self.assertEqual(code, 0)
+            rec = json.loads(out.getvalue())
+            self.assertEqual(rec["ask_id"], 101)
+            self.assertIsNone(rec["t3_error"])
+            self.assertEqual([c[0][0] for c in calls], ["board", "osascript"])
+
+            # `check --dry-run` and `status` report channels with t3=False by default.
+            calls.clear()
+            out_dry = io.StringIO()
+            with contextlib.redirect_stdout(out_dry):
+                rc_dry = alert.main(
+                    ["check", "--dry-run", "--free-gb", "25", "--state-dir", str(state_dir),
+                     "--board", "board", "--osascript", "osascript"],
+                    run=runner,
+                    now=NOW,
+                )
+            self.assertEqual(rc_dry, 0)
+            dry_payload = json.loads(out_dry.getvalue())
+            self.assertEqual(dry_payload["channels"], {"notify": True, "board": True, "t3": False})
+            self.assertEqual(calls, [])
+
+            out_status = io.StringIO()
+            with contextlib.redirect_stdout(out_status):
+                rc_status = alert.main(
+                    ["status", "--volume", "/", "--state-dir", str(state_dir), "--board", "board"],
+                    run=runner,
+                    now=NOW,
+                )
+            self.assertEqual(rc_status, 0)
+            status_payload = json.loads(out_status.getvalue())
+            self.assertEqual(status_payload["channels"], {"notify": True, "board": True, "t3": False})
+
+            # `install --dry-run` defaults to no --t3-notify and includes ~/.cargo/bin in PATH.
+            out_plist = io.StringIO()
+            with contextlib.redirect_stdout(out_plist):
+                rc_inst = alert.main(["install", "--dry-run"], run=runner)
+            self.assertEqual(rc_inst, 0)
+            plist = plistlib.loads(out_plist.getvalue().encode())
+            self.assertNotIn("--t3-notify", plist["ProgramArguments"])
+            self.assertIn(".cargo/bin", plist["EnvironmentVariables"]["PATH"])
+
+            out_plist_t3 = io.StringIO()
+            with contextlib.redirect_stdout(out_plist_t3):
+                rc_inst_t3 = alert.main(["install", "--dry-run", "--t3-notify"], run=runner)
+            self.assertEqual(rc_inst_t3, 0)
+            plist_t3 = plistlib.loads(out_plist_t3.getvalue().encode())
+            self.assertIn("--t3-notify", plist_t3["ProgramArguments"])
+
+
+class BoardWorktreeSweepTest(unittest.TestCase):
+    """Dual-root sweeping across $BOARD_HOME/worktrees and optional ~/.t3/worktrees without requiring statev2.sqlite."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.origin = self.root / "origin.git"
+        self.repo = self.root / "repo"
+        self.board_home = self.root / "board-home"
+        self.board_worktrees = self.board_home / "worktrees"
+        self.board_db = self.board_home / "state" / "daemon.db"
+        self.t3_worktrees = self.root / "t3-worktrees"
+        self.now = datetime.now(timezone.utc) + timedelta(days=5)
+        self.old_ms = int((self.now - timedelta(days=3)).timestamp() * 1000)
+        self.recent_ms = int((self.now - timedelta(hours=2)).timestamp() * 1000)
+        self.git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z",
+            "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",
+        }
+        self._git(self.root, "init", "--bare", "-b", "main", str(self.origin))
+        self._git(self.root, "clone", str(self.origin), str(self.repo))
+        (self.repo / "README.md").write_text("hello\n")
+        (self.repo / ".gitignore").write_text("target/\n")
+        self._git(self.repo, "add", ".")
+        self._git(self.repo, "commit", "-m", "initial")
+        self._git(self.repo, "push", "-u", "origin", "main")
+        self._git(self.repo, "remote", "set-head", "origin", "main")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _git(self, cwd: Path, *args: str):
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            env=self.git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    def add_wt(self, root: Path, project: str, name: str) -> Path:
+        path = root / project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._git(self.repo, "worktree", "add", "--detach", str(path), "HEAD")
+        return path
+
+    def make_target(self, folder: Path) -> Path:
+        (folder / "debug" / "deps").mkdir(parents=True)
+        (folder / "debug" / "deps" / "libx.rlib").write_bytes(b"x" * 8192)
+        (folder / "CACHEDIR.TAG").write_bytes(alert.CARGO_TAG + b"\n")
+        return folder
+
+    def make_runner(self, ps="/sbin/launchd\n", lsof="p1\nn/\n"):
+        def run(args, input_text):
+            if args[0] == "ps":
+                return subprocess.CompletedProcess(args, 0, ps, "")
+            if args[0] == "lsof":
+                return subprocess.CompletedProcess(args, 1, lsof, "")
+            return alert.run_command(args, input_text)
+        return run
+
+    def test_sweeps_idle_targets_across_board_and_t3_worktrees_skipping_build_cache(self):
+        board_wt = self.add_wt(self.board_worktrees, "github.com-syz51-repo", "run-1")
+        t3_wt = self.add_wt(self.t3_worktrees, ".config", "t3-1")
+        board_target = self.make_target(board_wt / "target")
+        t3_target = self.make_target(t3_wt / "target")
+        cache_target = self.make_target(
+            self.board_worktrees / ".build-cache" / "github.com-syz51-repo" / "task-1" / "target"
+        )
+        config = alert.Config(
+            state_dir=self.root / "state",
+            board_worktrees=self.board_worktrees,
+            worktrees=self.t3_worktrees,
+            osascript=None,
+        )
+        swept = alert.sweep_targets(config, self.make_runner(), self.now, level="low")
+        self.assertEqual(sorted(item.path for item in swept), sorted([str(board_target), str(t3_target)]))
+        self.assertFalse((board_target / "debug").exists())
+        self.assertFalse((t3_target / "debug").exists())
+        # Daemon CoW .build-cache must never be touched.
+        self.assertTrue((cache_target / "debug" / "deps" / "libx.rlib").exists())
+
+    def test_daily_sweeps_clean_merged_worktrees_across_both_roots_without_statev2_sqlite(self):
+        board_wt = self.add_wt(self.board_worktrees, "github.com-syz51-repo", "run-old")
+        t3_wt = self.add_wt(self.t3_worktrees, "repo", "t3-old")
+        # Also create .build-cache entry to ensure worktree prune skips it.
+        build_cache = self.board_worktrees / ".build-cache" / "github.com-syz51-repo" / "task-9"
+        build_cache.mkdir(parents=True)
+        (build_cache / "marker").write_text("keep\n")
+
+        with mock.patch.dict(os.environ, {"BOARD_HOME": str(self.board_home)}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["daily", "--state-dir", str(self.root / "state"),
+                     "--worktrees", str(self.t3_worktrees),
+                     "--claude-tmp", str(self.root / "no-tmp"),
+                     "--bun-cache", str(self.root / "no-bun"),
+                     "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-branch-prune", "--no-board", "--no-notify"],
+                    run=self.make_runner(),
+                    now=self.now,
+                )
+        self.assertEqual(code, 0)
+        summary = json.loads(out.getvalue())
+        self.assertEqual(summary["failures"], [])
+        self.assertEqual(sorted(item["path"] for item in summary["worktrees"]), sorted([str(board_wt), str(t3_wt)]))
+        self.assertFalse(board_wt.exists())
+        self.assertFalse(t3_wt.exists())
+        self.assertTrue((build_cache / "marker").exists())
+
+    def test_daemon_db_holds_active_and_recent_worktrees_and_fails_closed_when_corrupt(self):
+        active_run_wt = self.add_wt(self.board_worktrees, "repo", "run-active")
+        recent_run_wt = self.add_wt(self.board_worktrees, "repo", "run-recent")
+        active_wt_row = self.add_wt(self.board_worktrees, "repo", "wt-active-row")
+        old_finished_wt = self.add_wt(self.board_worktrees, "repo", "run-old-done")
+        init_board_db(
+            self.board_db,
+            local_runs=[
+                ("r1", active_run_wt, "running", self.old_ms),
+                ("r2", recent_run_wt, "finished", self.recent_ms),
+                ("r3", old_finished_wt, "finished", self.old_ms),
+            ],
+            worktrees=[
+                ("w1", active_wt_row, "active", self.old_ms),
+                ("w2", old_finished_wt, "released", self.old_ms),
+            ],
+        )
+        config = alert.Config(
+            state_dir=self.root / "state",
+            board_worktrees=self.board_worktrees,
+            board_db=self.board_db,
+            osascript=None,
+        )
+        swept = alert.sweep_merged_worktrees(config, self.make_runner(), self.now, dry_run=False)
+        self.assertEqual([item.path for item in swept], [str(old_finished_wt)])
+        self.assertTrue(active_run_wt.exists() and recent_run_wt.exists() and active_wt_row.exists())
+        self.assertFalse(old_finished_wt.exists())
+
+        # Corrupt daemon.db fails closed.
+        self.board_db.write_text("not a sqlite database")
+        with self.assertRaises(OSError):
+            alert.sweep_merged_worktrees(config, self.make_runner(), self.now, dry_run=False)
+
+    def test_daily_no_t3_skips_corrupt_statev2_and_failure_alerts_board(self):
+        t3_wt = self.add_wt(self.t3_worktrees, "repo", "t3-clean")
+        corrupt_t3_db = self.root / "corrupt-statev2.sqlite"
+        corrupt_t3_db.write_text("corrupt")
+
+        with mock.patch.object(alert, "DEFAULT_T3_DB", corrupt_t3_db):
+            # --no-t3 skips statev2.sqlite even if present and corrupt.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["daily", "--dry-run", "--no-t3", "--state-dir", str(self.root / "state"),
+                     "--board-worktrees", str(self.board_worktrees),
+                     "--worktrees", str(self.t3_worktrees),
+                     "--claude-tmp", str(self.root / "no-tmp"),
+                     "--bun-cache", str(self.root / "no-bun"),
+                     "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-branch-prune", "--no-board", "--no-notify"],
+                    run=self.make_runner(),
+                    now=self.now,
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual([item["path"] for item in json.loads(out.getvalue())["worktrees"]], [str(t3_wt)])
+
+            # Without --no-t3, a corrupt existing statev2.sqlite fails closed and notifies board + osascript.
+            board_calls = []
+
+            def failing_daily_runner(args, input_text):
+                if args[0] in ("board", "osascript"):
+                    board_calls.append(list(args))
+                    return subprocess.CompletedProcess(args, 0, '{"id": 55, "status": "open"}\n', "")
+                return self.make_runner()(args, input_text)
+
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                code2 = alert.main(
+                    ["daily", "--state-dir", str(self.root / "state"),
+                     "--board-worktrees", str(self.board_worktrees),
+                     "--worktrees", str(self.t3_worktrees),
+                     "--claude-tmp", str(self.root / "no-tmp"),
+                     "--bun-cache", str(self.root / "no-bun"),
+                     "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-branch-prune", "--board", "board", "--osascript", "osascript"],
+                    run=failing_daily_runner,
+                    now=self.now,
+                )
+            self.assertEqual(code2, 1)
+            self.assertEqual([c[0] for c in board_calls], ["osascript", "board"])
+            self.assertIn("worktrees", board_calls[1][-1])
+            self.assertTrue(t3_wt.exists())
 
 
 if __name__ == "__main__":
