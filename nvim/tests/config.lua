@@ -131,6 +131,9 @@ test("keymaps and autocmds load cleanly", function()
   assert_true(save and save.rhs ~= nil, "<C-s> mapped in normal mode")
   local comment = vim.fn.maparg("<C-/>", "n", false, true)
   assert_eq(comment.rhs, "gcc", "<C-/> mapped to gcc")
+  local quit_all = vim.fn.maparg(" qq", "n", false, true)
+  assert_eq(quit_all.rhs, "<cmd>qa<cr>", "<leader>qq mapped to quit all")
+  assert_eq(quit_all.desc, "Quit all", "<leader>qq desc")
 
   -- <leader>bo deletes other clean listed buffers without deleting the current buffer.
   local other_clean = vim.api.nvim_create_buf(true, false)
@@ -330,6 +333,14 @@ test("plugin specs are valid tables with expected architecture invariants", func
   assert_eq(plugins["catppuccin/nvim"].opts.auto_integrations, false, "catppuccin disables auto_integrations to avoid vim.pack.get()")
   assert_eq(plugins["catppuccin/nvim"].opts.integrations.mason, true, "catppuccin enables mason integration explicitly")
   assert_eq(plugins["nvim-mini/mini.ai"].enabled, false, "mini.ai disabled")
+  local has_quit_group = false
+  for _, entry in ipairs(plugins["folke/which-key.nvim"].opts.spec) do
+    if entry[1] == "<leader>q" and entry.group == "quit" then
+      has_quit_group = true
+      break
+    end
+  end
+  assert_true(has_quit_group, "which-key registers <leader>q quit group")
 end)
 
 print(string.format("\n%d passed, %d failed", passed, failed))
