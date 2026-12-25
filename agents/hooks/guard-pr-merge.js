@@ -68,7 +68,8 @@ const MERGE_FLAGS = new Set(["--admin", "--auto", "--disable-auto", "--delete-br
 const MERGE_VALUE_FLAGS = new Set(["--author-email", "--body", "--body-file", "--match-head-commit", "--subject", "--repo"]);
 const SHORT_FLAGS = { A: "--author-email", b: "--body", F: "--body-file", t: "--subject", R: "--repo", d: "--delete-branch",
   m: "--merge", r: "--rebase", s: "--squash", h: "--help" };
-// pflag's false spellings for a boolean option given as --flag=value.
+// pflag's boolean spellings for an option given as --flag=value.
+const TRUE = new Set(["1", "t", "T", "true", "TRUE", "True"]);
 const FALSE = new Set(["0", "f", "F", "false", "FALSE", "False"]);
 const PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
 // gh merges at once, without enabling auto-merge, when the pull request is in one of these states.
@@ -152,7 +153,8 @@ export function parseMerge(args, repo) {
       if (MERGE_VALUE_FLAGS.has(name)) {
         set(name, equals === -1 ? args[++i] : arg.slice(equals + 1), i);
       } else if (MERGE_FLAGS.has(name)) {
-        set(name, equals === -1 || !FALSE.has(arg.slice(equals + 1)), i);
+        const inline = equals === -1 ? undefined : arg.slice(equals + 1);
+        set(name, inline === undefined || (name === "--disable-auto" ? TRUE.has(inline) : !FALSE.has(inline)), i);
       } else merge.unknown ??= arg;
     } else if (arg.startsWith("-") && arg.length > 1) {
       for (let k = 1; k < arg.length; k += 1) {
@@ -176,8 +178,8 @@ export function parseMerge(args, repo) {
   merge.selector = args[merge.selectorIndex];
   // Unquoted, a word the shell fills in can become no word or several and shift the others, and
   // the parser has dropped the quotes, so any such word hides what the merge does.
-  // A glob in the selector or repository can match a file name and become another value.
-  merge.unresolved = args.find(expands) ?? [merge.selector, merge.repo].find((word) => word !== undefined && GLOB.test(word));
+  // A glob in a positional or repository can match a file name and become another value or option.
+  merge.unresolved = args.find(expands) ?? [...positionals.map((index) => args[index]), merge.repo].find((word) => word !== undefined && GLOB.test(word));
   return merge;
 }
 
@@ -1324,10 +1326,18 @@ const isApiMerge = (words, source) =>
   || (words.includes("api") && MERGE_MUTATIONS.test(source));
 
 /**
+ * Whether parsed `gh pr merge` options strictly disable auto-merge without merging: no unresolved
+ * expansions or globs, no unknown options, no `--admin`, `--disable-auto` enabled, and no `--auto`.
+ */
+const isDisableAutoOnly = (merge) =>
+  merge.unresolved === undefined && merge.unknown === undefined && !merge.admin && merge.disableAuto && !merge.auto;
+
+/**
  * Checks gh command `words` (after `findMergeViolation` has already checked `isApiMerge`).
  * Returns why it must not run, or undefined. A `gh pr merge` that passes the checks on its words
  * is added to `merges` with a `check()` that queries GitHub, so the caller can first see the rest
- * of the command.
+ * of the command; a literal, non-`--admin` `--disable-auto` without `--auto` is skipped so it can
+ * chain with git/gh mutations while still counting as a mover alongside any real `gh pr merge`.
  */
 function ghCommand(words, dir, query, state, merges, context) {
   const fail = (reason) => `${quoted(words)}: ${reason}`;
@@ -1341,6 +1351,7 @@ function ghCommand(words, dir, query, state, merges, context) {
   if (subcommand !== "merge") return undefined;
   if (repo !== undefined && expands(repo)) return fail(`the shell fills in the repository \`${repo}\`. Write it out literally.`);
   const merge = parseMerge(words.slice(next), repo);
+  if (isDisableAutoOnly(merge)) return undefined;
   merges.push({
     words,
     merge,
