@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,7 +55,8 @@ if (command === "review") console.log(JSON.stringify({ days: 7, costUSD: 3.5, re
   { board: "dotfiles", repo: "github.com/o/dotfiles", base: "a".repeat(40), head: "b".repeat(40), commits: 12, recipe: "high effort → 8 inline angles", reviewCostUSD: 2.5, verifyCostUSD: 1, error: null,
     confirmed: [{ title: "Fix the lock race", location: "lib/lock.js:9", task: "dotfiles-9" }], rejected: [{ summary: "Unused import", location: "a.js:1", reason: "Used on line 40." }] },
   { board: "agent-board", repo: "github.com/o/agent-board", base: "c".repeat(40), head: "c".repeat(40), commits: 0, recipe: null, reviewCostUSD: 0, verifyCostUSD: 0, error: null, confirmed: [], rejected: [] } ] }));
-if (command === "propose") console.log("Nothing qualifies.");
+if (command === "propose") console.log(process.env.FAKE_PROPOSE_OUT ?? "Nothing qualifies.");
+if (process.env["FAKE_STDERR_" + command]) console.error(process.env["FAKE_STDERR_" + command]);
 process.exit(Number(process.env["FAKE_EXIT_" + command] ?? 0));
 `);
   return path;
@@ -226,19 +227,62 @@ describe("runWeekly", () => {
     expect(summary).toMatch(/- Unavailable: .*decisions\.jsonl:2: malformed/);
   }, 45_000);
 
-  test("unaccepted audit findings mark the run as needing attention", async () => {
-    setEnv({ FAKE_EXIT_audit: "1" });
-    expect(await runWeekly({ pr: false })).toBe(1);
-    const last = JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8"));
-    expect(readFileSync(last.summary, "utf8")).toContain("## audit: ATTENTION (exit 1");
+  test("unaccepted audit findings mark the run as needing attention and log a stderr summary", async () => {
+    const errors = [];
+    const errSpy = spyOn(console, "error").mockImplementation((...args) => errors.push(args.join(" ")));
+    try {
+      setEnv({ FAKE_EXIT_audit: "1" });
+      expect(await runWeekly({ pr: false })).toBe(1);
+      const last = JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8"));
+      expect(readFileSync(last.summary, "utf8")).toContain("## audit: ATTENTION (exit 1");
+      const logged = errors.join("\n");
+      expect(logged).toContain("Needs attention: audit");
+      expect(logged).toContain(`(report: ${last.summary})`);
+      expect(logged).toContain("audit: ATTENTION (exit 1");
+      expect(logged).toContain("Unaccepted findings: 1 high, 0 medium, 0 low");
+      expect(logged).toContain("Unsandboxed review");
+    } finally {
+      errSpy.mockRestore();
+    }
   }, WEEKLY_TIMEOUT);
 
-  test("a failing step is reported, the rest still run, and the run exits 1", async () => {
-    setEnv({ FAKE_EXIT_score: "4" });
-    expect(await runWeekly({ pr: false })).toBe(1);
-    expect(calls().map(([command]) => command)).toEqual(["metrics", "audit", "score", "board", "evolve", "review", "propose"]);
-    const last = JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8"));
-    expect(readFileSync(last.summary, "utf8")).toContain("## score: FAILED (exit 4");
+  test("a failing step is reported, logged to stderr, the rest still run, and the run exits 1", async () => {
+    const errors = [];
+    const errSpy = spyOn(console, "error").mockImplementation((...args) => errors.push(args.join(" ")));
+    try {
+      setEnv({ FAKE_EXIT_score: "4", FAKE_STDERR_score: "judge subprocess crashed" });
+      expect(await runWeekly({ pr: false })).toBe(1);
+      expect(calls().map(([command]) => command)).toEqual(["metrics", "audit", "score", "board", "evolve", "review", "propose"]);
+      const last = JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8"));
+      expect(readFileSync(last.summary, "utf8")).toContain("## score: FAILED (exit 4");
+      const logged = errors.join("\n");
+      expect(logged).toContain("Failed: score");
+      expect(logged).toContain("score: FAILED (exit 4");
+      expect(logged).toContain("judge subprocess crashed");
+    } finally {
+      errSpy.mockRestore();
+    }
+  }, WEEKLY_TIMEOUT);
+
+  test("a failed text step with empty stderr logs its stdout tail to stderr, and a healthy run writes nothing to stderr", async () => {
+    const errors = [];
+    const errSpy = spyOn(console, "error").mockImplementation((...args) => errors.push(args.join(" ")));
+    try {
+      expect(await runWeekly({ pr: false })).toBe(0);
+      expect(errors).toEqual([]);
+
+      setEnv({
+        FAKE_EXIT_propose: "1",
+        FAKE_PROPOSE_OUT: "Proposing for work-board...\n  error: main of agent-board missing required files\n  cost: $0.00",
+      });
+      expect(await runWeekly({ pr: false })).toBe(1);
+      const logged = errors.join("\n");
+      expect(logged).toContain("Failed: propose");
+      expect(logged).toContain("propose: FAILED (exit 1");
+      expect(logged).toContain("error: main of agent-board missing required files");
+    } finally {
+      errSpy.mockRestore();
+    }
   }, WEEKLY_TIMEOUT);
 
   test("a failing board command fails the board step in the report, and the proposals still run", async () => {

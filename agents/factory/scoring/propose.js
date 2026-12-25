@@ -34,7 +34,7 @@ scored sessions, as a draft PR.
                     the dimensions left over qualify again next run
   --repo PATH       repository to clone (default: the one holding this file)
   --board-snapshot PATH
-                    also propose changes to the work board's defaults, coordinator
+                    also propose changes to the work board's defaults, worker
                     prompt and rule from this snapshot (written by the board command)
   --board-repo URL  agent-board repository to clone (default ${BOARD_REPO})
   --board-base NAME agent-board base branch (default main)

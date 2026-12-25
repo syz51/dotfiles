@@ -173,6 +173,31 @@ function renderSummary(run) {
 }
 
 
+function errorSummary(run, path) {
+  const problems = run.steps.filter((step) => failed(step) || needsAttention(step));
+  if (!problems.length) return "";
+  const failures = problems.filter(failed).map((step) => step.name);
+  const attention = problems.filter(needsAttention).map((step) => step.name);
+  const headline = [
+    failures.length && `Failed: ${failures.join(", ")}`,
+    attention.length && `Needs attention: ${attention.join(", ")}`,
+  ].filter(Boolean).join("; ");
+  const lines = [`[${run.finishedAt}] Factory weekly run: ${headline} (report: ${path})`];
+  for (const step of problems) {
+    lines.push(`  - ${step.name}: ${stepStatus(step)} (exit ${step.code ?? "none"}, ${Math.round(step.durationMs / 1000)} s)`);
+    if (step.error) lines.push(`    error: ${step.error}`);
+    for (const line of step.highlights ?? []) lines.push(`    ${line.replace(/^- /, "")}`);
+    if (step.stderr) {
+      for (const line of step.stderr.split("\n").filter((l) => l.trim()).slice(-5)) lines.push(`    ${line}`);
+    }
+    if (step.output) {
+      for (const line of step.output.split("\n").filter((l) => l.trim()).slice(-5)) lines.push(`    ${line}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+
 // The steps' environment: no variables of a parent Claude Code session, but the factory's
 // own settings and CLAUDE_CONFIG_DIR, so the steps read the same setup as this run.
 export function stepEnv(base = process.env) {
@@ -237,6 +262,7 @@ export async function runWeekly({ pr = true, scoreUsd, sample, dest, sync = true
     const attention = run.steps.filter(needsAttention).map((step) => step.name);
     console.log(path);
     const message = [failures.length && `Failed: ${failures.join(", ")}`, attention.length && `Needs attention: ${attention.join(", ")}`].filter(Boolean).join("; ");
+    if (message) console.error(errorSummary(run, path));
     if (notifyDone) await notify("Factory weekly run", message || "Report ready");
     return failures.length || attention.length ? 1 : 0;
   } finally {
@@ -347,4 +373,4 @@ export async function run(argv) {
 }
 
 // Exposed for tests.
-export const internal = { renderSummary, highlights, acquireLock };
+export const internal = { renderSummary, errorSummary, highlights, acquireLock };
