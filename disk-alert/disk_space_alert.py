@@ -10,10 +10,12 @@ staying low alerts again every 24 hours. A level only eases once free space is
 Each alert posts a macOS notification and messages T3 Code. The first alert of an
 episode starts a thread in the T3 project at `~/.t3/scratch` ("No project") that
 asks for a read-only look at where the space went; later alerts in the same
-episode go to that thread. When `t3` fails outright, every later check retries
-until the message gets through, without repeating the notification; a start that
-timed out or printed no thread id is not retried, since it may have gone through.
-Recovering to `ok` posts one notification and ends the episode.
+episode go to that thread, starting a new one only when sending fails outright.
+When `t3` fails outright, every later check retries until the message gets
+through, without repeating the notification. A send that timed out may have gone
+through, so it starts no new thread, keeps the existing thread id, records the
+error, and is not retried; likewise, a start that timed out or printed no thread
+id is not retried. Recovering to `ok` posts one notification and ends the episode.
 
 While space is low, each check, after it has alerted, removes the scratch folders of idle Claude Code
 sessions, `/private/tmp/claude-<uid>/<project>/<session id>`: those whose folder,
@@ -1893,6 +1895,7 @@ class Delivery:
     thread_id: Optional[str] = None
     error: Optional[str] = None
     retry: bool = False
+    delivered: bool = False
 
 
 def started_thread_id(stdout: str) -> Optional[str]:
@@ -1912,7 +1915,10 @@ def deliver(
 ) -> Delivery:
     """Message the episode's T3 thread, starting one when needed.
 
-    Only a start that failed outright is retried. A start that timed out or printed
+    A send that timed out may have gone through, so it starts no new thread, keeps
+    the existing thread id, records the error, and is not retried. An outright send
+    failure falls back to starting a new thread while still recording the send error.
+    Only a start that failed outright is retried; a start that timed out or printed
     no thread id may still have created a thread, so retrying it every check could
     flood T3 with duplicates.
     """
@@ -1922,8 +1928,15 @@ def deliver(
     if thread_id:
         sent = run([config.t3, "thread", "send", "--json", thread_id, "-"], update)
         if sent.returncode == 0:
-            return Delivery(thread_id=thread_id)
-        errors.append(f"send exit {sent.returncode}: {(sent.stderr or sent.stdout).strip()}")
+            return Delivery(thread_id=thread_id, delivered=True)
+        send_output = (sent.stderr or sent.stdout).strip()
+        if sent.returncode == TIMEOUT_EXIT:
+            detail = send_output or "timed out"
+            errors.append(
+                f"send {detail}, not starting a new thread or retrying in case it went through"
+            )
+            return Delivery(thread_id=thread_id, error="; ".join(errors))
+        errors.append(f"send exit {sent.returncode}: {send_output}")
     started = run(
         [config.t3, "thread", "start", "--json", "--title", title, config.t3_project, "-"],
         first,
@@ -1932,11 +1945,12 @@ def deliver(
     if started.returncode == 0:
         new_id = started_thread_id(started.stdout)
         if new_id:
-            return Delivery(thread_id=new_id)
+            return Delivery(thread_id=new_id, error="; ".join(errors) or None, delivered=True)
         errors.append(f"start printed no thread id, not retrying: {started.stdout.strip()[:200]}")
         return Delivery(error="; ".join(errors))
     if started.returncode == TIMEOUT_EXIT:
-        errors.append(f"start {output}, not retrying in case it went through")
+        detail = output or "timed out"
+        errors.append(f"start {detail}, not retrying in case it went through")
         return Delivery(error="; ".join(errors))
     errors.append(f"start exit {started.returncode}: {output}")
     return Delivery(error="; ".join(errors), retry=True)
@@ -1986,7 +2000,7 @@ def check(
         body = f"{free:.1f} GB free on {config.volume}, {describe(level, config)}."
         if delivery.retry:
             body += " T3 Code could not be reached; retrying."
-        elif delivery.error:
+        elif delivery.error and not delivery.delivered:
             body += " T3 Code may not have received it; see events.jsonl."
         elif config.t3:
             body += " Details in T3 Code."

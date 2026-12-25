@@ -55,9 +55,19 @@ class FakeRunner:
             return subprocess.CompletedProcess(args, 1, self.lsof, "lsof: WARNING")
         if args[1:3] == ["thread", "start"]:
             out = self.start_stdout if self.start_code == 0 else ""
-            return subprocess.CompletedProcess(args, self.start_code, out, "server unreachable")
+            err = (
+                f"timed out after {alert.COMMAND_TIMEOUT_SECONDS} seconds"
+                if self.start_code == alert.TIMEOUT_EXIT
+                else "server unreachable"
+            )
+            return subprocess.CompletedProcess(args, self.start_code, out, err)
         if args[1:3] == ["thread", "send"]:
-            return subprocess.CompletedProcess(args, self.send_code, "{}", "Thread was not found.")
+            err = (
+                f"timed out after {alert.COMMAND_TIMEOUT_SECONDS} seconds"
+                if self.send_code == alert.TIMEOUT_EXIT
+                else "Thread was not found."
+            )
+            return subprocess.CompletedProcess(args, self.send_code, "{}", err)
         return subprocess.CompletedProcess(args, self.notify_code, "", "notification refused")
 
     def kinds(self):
@@ -158,6 +168,37 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(state.thread_id, THREAD)
         self.assertFalse(state.pending)
         self.assertEqual(record["event"], "reminder")
+        self.assertEqual(record["thread_id"], THREAD)
+        self.assertIn("send exit 1: Thread was not found.", record["t3_error"])
+        self.assertIn("Details in T3 Code.", run.calls[-1][0][-1])
+
+    def test_send_timeout_starts_no_thread_keeps_thread_id_and_records_error(self):
+        run = FakeRunner(send_code=alert.TIMEOUT_EXIT)
+        previous = alert.State("low", THREAD, (NOW - timedelta(hours=1)).isoformat(), False)
+        state, record = alert.check(15.0, previous, NOW, CONFIG, run)
+        self.assertEqual(run.kinds(), ["send", "notify"])
+        self.assertEqual(state.level, "critical")
+        self.assertEqual(state.thread_id, THREAD)
+        self.assertFalse(state.pending)
+        self.assertEqual(record["thread_id"], THREAD)
+        self.assertIn("send timed out", record["t3_error"])
+        self.assertIn("not starting a new thread or retrying", record["t3_error"])
+        self.assertIn("may not have received it", run.calls[-1][0][-1])
+        later, later_record = alert.check(15.0, state, NOW + timedelta(minutes=10), CONFIG, run)
+        self.assertEqual(run.kinds(), ["send", "notify"])
+        self.assertEqual(later.thread_id, THREAD)
+        self.assertFalse(later.pending)
+        self.assertIsNone(later_record)
+
+    def test_retry_send_timeout_starts_no_thread_and_clears_pending(self):
+        run = FakeRunner(send_code=alert.TIMEOUT_EXIT)
+        pending = alert.State("low", THREAD, NOW.isoformat(), True)
+        state, record = alert.check(25.0, pending, NOW + timedelta(minutes=10), CONFIG, run)
+        self.assertEqual(run.kinds(), ["send"])
+        self.assertEqual(state.thread_id, THREAD)
+        self.assertFalse(state.pending)
+        self.assertEqual(record["thread_id"], THREAD)
+        self.assertIn("send timed out", record["t3_error"])
 
     def test_unreachable_t3_marks_pending_and_says_so(self):
         run = FakeRunner(start_code=1)
