@@ -98,12 +98,16 @@ function parsePush(args) {
 }
 
 /** The branch a refspec destination names: { all }, { name }, { other } for tags and other refs, or { unknown }. */
-function branchOf(target, current, pushTarget) {
-  if (target.startsWith("refs/") && !target.startsWith("refs/heads/")) return { other: true };
+export function branchOf(target, current, pushTarget) {
+  if ((target.startsWith("refs/") && !target.startsWith("refs/heads/")) || target.startsWith("tags/") || target.startsWith("remotes/")) {
+    return { other: true };
+  }
   if (target.includes("*")) return { all: true };
   if (target === "@{push}") return pushTarget();
   if (target === "HEAD" || target === "@") return current();
-  return { name: target.startsWith("refs/heads/") ? target.slice("refs/heads/".length) : target };
+  if (target.startsWith("refs/heads/")) return { name: target.slice("refs/heads/".length) };
+  if (target.startsWith("heads/")) return { name: target.slice("heads/".length) };
+  return { name: target };
 }
 
 /**
