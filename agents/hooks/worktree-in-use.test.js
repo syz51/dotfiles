@@ -7,6 +7,8 @@ import {
   buildCallerProcessTree,
   canonicalPath,
   createWorktreeInUseChecker,
+  defaultBoardDaemonDbPath,
+  defaultListBoardActiveWorktrees,
   defaultListT3ActiveWorktrees,
   isAtOrUnder,
   parseLsofCwdOutput,
@@ -149,6 +151,103 @@ describe("lsof and ps parsers and process tree exclusion", () => {
     expect(tree.has(50)).toBe(false);
     expect(tree.has(60)).toBe(false);
     expect(tree.has(1)).toBe(false);
+  });
+});
+
+describe("defaultListBoardActiveWorktrees", () => {
+  test("defaultBoardDaemonDbPath respects BOARD_HOME and defaults to ~/.local/share/agent-board/state/daemon.db", () => {
+    expect(defaultBoardDaemonDbPath({ home: "/Users/alice", env: {} })).toBe(
+      "/Users/alice/.local/share/agent-board/state/daemon.db",
+    );
+    expect(defaultBoardDaemonDbPath({ home: "/Users/alice", env: { BOARD_HOME: "/custom/board" } })).toBe(
+      "/custom/board/state/daemon.db",
+    );
+  });
+
+  test("returns [] cleanly when daemon.db does not exist", () => {
+    expect(defaultListBoardActiveWorktrees({ dbPath: join(root, "no-daemon.db") })).toEqual([]);
+  });
+
+  test("throws when daemon.db exists but is corrupt", () => {
+    const corrupt = join(root, "corrupt-daemon.db");
+    writeFileSync(corrupt, "not a sqlite database");
+    expect(() => defaultListBoardActiveWorktrees({ dbPath: corrupt })).toThrow();
+  });
+
+  test("reads active local_runs (intent/starting/running) with aliases and active worktrees while ignoring terminal states", () => {
+    const dbFile = join(root, "daemon.db");
+    const db = new Database(dbFile);
+    db.run(`
+      CREATE TABLE local_runs (
+        run_id TEXT PRIMARY KEY,
+        task_id TEXT,
+        board TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        runner TEXT NOT NULL,
+        session_id TEXT,
+        worktree_path TEXT,
+        branch TEXT,
+        cost_units INTEGER NOT NULL DEFAULT 2,
+        pid INTEGER,
+        state TEXT NOT NULL,
+        lease_expires_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        meta_json TEXT
+      );
+      CREATE TABLE local_run_session_aliases (
+        session_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, run_id)
+      );
+      CREATE TABLE worktrees (
+        id TEXT PRIMARY KEY,
+        repo_slug TEXT NOT NULL,
+        repo_root TEXT NOT NULL,
+        path TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        base TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL
+      );
+    `);
+
+    const insertRun = db.query(`
+      INSERT INTO local_runs (run_id, task_id, board, kind, runner, session_id, worktree_path, state, created_at, updated_at, meta_json)
+      VALUES (?, ?, 'dotfiles', 'worker', 'acp', ?, ?, ?, 1, 1, ?)
+    `);
+    insertRun.run("run-intent", "dotfiles-1", "sess-intent", "/wt/board-intent", "intent", null);
+    insertRun.run("run-starting", "dotfiles-2", "sess-starting", "/wt/board-starting", "starting", JSON.stringify({ previous_session_ids: ["prev-s1"] }));
+    insertRun.run("run-running", "dotfiles-3", "sess-running", "/wt/board-running", "running", null);
+    insertRun.run("run-finished", "dotfiles-4", "sess-finished", "/wt/board-finished", "finished", null);
+    insertRun.run("run-failed", "dotfiles-5", "sess-failed", "/wt/board-failed", "failed", null);
+    insertRun.run("run-cancelled", "dotfiles-6", "sess-cancelled", "/wt/board-cancelled", "cancelled", null);
+    insertRun.run("run-orphaned", "dotfiles-7", "sess-orphaned", "/wt/board-orphaned", "orphaned", null);
+    db.run("INSERT INTO local_run_session_aliases VALUES ('alias-s2', 'run-running', 1)");
+
+    const insertWt = db.query(`
+      INSERT INTO worktrees (id, repo_slug, repo_root, path, branch, base, status, created_at, last_used_at)
+      VALUES (?, 'github.com-syz51-dotfiles', '/repo', ?, 'b', 'origin/main', ?, 1, 1)
+    `);
+    insertWt.run("github.com-syz51-dotfiles/run-running", "/wt/board-running", "active");
+    insertWt.run("github.com-syz51-dotfiles/wt-orphan-active", "/wt/board-wt-only", "active");
+    insertWt.run("github.com-syz51-dotfiles/wt-released", "/wt/board-released", "released");
+    insertWt.run("github.com-syz51-dotfiles/wt-dirty", "/wt/board-dirty", "dirty_skipped");
+    insertWt.run("github.com-syz51-dotfiles/wt-kept", "/wt/board-kept", "kept");
+    db.close();
+
+    const active = defaultListBoardActiveWorktrees({ dbPath: dbFile });
+    const runs = active.filter((e) => e.kind === "run");
+    const wts = active.filter((e) => e.kind === "worktree");
+    expect(runs.map((r) => r.runId).sort()).toEqual(["run-intent", "run-running", "run-starting"]);
+    expect(runs.find((r) => r.runId === "run-starting").sessionAliases).toEqual(["prev-s1"]);
+    expect(runs.find((r) => r.runId === "run-running").sessionAliases).toEqual(["alias-s2"]);
+    expect(wts.map((w) => w.worktreeId).sort()).toEqual([
+      "github.com-syz51-dotfiles/run-running",
+      "github.com-syz51-dotfiles/wt-orphan-active",
+    ]);
   });
 });
 
@@ -381,13 +480,18 @@ describe("createWorktreeInUseChecker", () => {
     expect(dbFailChecker.check("/wt/proc-busy")).toContain("PID 888 (claude)");
   });
 
-  test("caches lsof and T3 queries across multiple checks in one invocation", () => {
+  test("caches lsof, board daemon, and T3 queries across multiple checks in one invocation", () => {
     let procCalls = 0;
+    let boardCalls = 0;
     let t3Calls = 0;
     const checker = createWorktreeInUseChecker({
       callerPid: 300,
       listProcessCwds: () => {
         procCalls += 1;
+        return [];
+      },
+      listBoardActiveWorktrees: () => {
+        boardCalls += 1;
         return [];
       },
       listT3ActiveWorktrees: () => {
@@ -398,6 +502,75 @@ describe("createWorktreeInUseChecker", () => {
     expect(checker.check("/wt/a")).toBeUndefined();
     expect(checker.check("/wt/b")).toBeUndefined();
     expect(procCalls).toBe(1);
+    expect(boardCalls).toBe(1);
     expect(t3Calls).toBe(1);
+  });
+
+  test("checks daemon.db first without ~/.t3/ present, excludes caller run/session, deduplicates with optional statev2.sqlite, and fails open independently", () => {
+    const checker = createWorktreeInUseChecker({
+      callerPid: 300,
+      callerPpid: 200,
+      callerThreadId: "antigravity:conv-self",
+      callerRunId: "run-self",
+      listProcessCwds: () => [],
+      listBoardActiveWorktrees: () => [
+        { kind: "run", runId: "run-self", sessionId: "conv-self", sessionAliases: [], taskId: "dotfiles-1", status: "running", worktreePath: "/wt/own" },
+        { kind: "worktree", worktreeId: "repo/run-self", runId: "run-self", status: "active", worktreePath: "/wt/own" },
+        { kind: "run", runId: "run-other", sessionId: "mcp:shared-session", sessionAliases: ["alias-prev"], taskId: "dotfiles-2", status: "running", worktreePath: "/wt/shared" },
+        { kind: "worktree", worktreeId: "repo/run-other", runId: "run-other", status: "active", worktreePath: "/wt/shared" },
+        { kind: "worktree", worktreeId: "repo/wt-only", runId: "", status: "active", worktreePath: "/wt/wt-only" },
+      ],
+      listT3ActiveWorktrees: () => [
+        // Same session as run-other -> deduplicated to board run entry
+        { threadId: "mcp:shared-session", status: "running", title: "Shared", worktreePath: "/wt/shared" },
+        // Interactive T3-only thread -> still blocks as optional fallback
+        { threadId: "mcp:interactive-only", status: "waiting", title: "Interactive", worktreePath: "/wt/t3-only" },
+      ],
+    });
+
+    // Caller's own board run + worktree -> allowed
+    expect(checker.check("/wt/own")).toBeUndefined();
+    // Active board run on /wt/shared -> blocked once via board run (not duplicated with T3 thread or worktree row)
+    const shared = checker.check("/wt/shared");
+    expect(shared).toContain("active board run(s)/worktree(s): `run-other` (running, task dotfiles-2)");
+    expect(shared).not.toContain("active T3 thread");
+    expect(shared).not.toContain("worktree `repo/run-other`");
+    // Active daemon worktree without a local_runs row -> blocked
+    expect(checker.check("/wt/wt-only")).toContain("worktree `repo/wt-only` (active)");
+    // Interactive T3-only thread -> still blocked via optional fallback
+    expect(checker.check("/wt/t3-only")).toContain("active T3 thread(s): `mcp:interactive-only` (waiting)");
+
+    // Corrupt daemon.db fails open with warning while still allowing T3/lsof checks to block
+    const boardWarnings = [];
+    const boardFailChecker = createWorktreeInUseChecker({
+      callerPid: 300,
+      listProcessCwds: () => [],
+      listBoardActiveWorktrees: () => {
+        throw new Error("daemon.db malformed");
+      },
+      listT3ActiveWorktrees: () => [
+        { threadId: "mcp:fallback", status: "running", title: "Fallback", worktreePath: "/wt/t3-busy" },
+      ],
+      onWarning: (msg) => boardWarnings.push(msg),
+    });
+    expect(boardFailChecker.check("/wt/free")).toBeUndefined();
+    expect(boardWarnings).toHaveLength(1);
+    expect(boardWarnings[0]).toContain("daemon.db malformed");
+    expect(boardFailChecker.check("/wt/t3-busy")).toContain("`mcp:fallback` (running)");
+    expect(boardWarnings).toHaveLength(1);
+
+    // Without ~/.t3/ (missing statev2.sqlite), daemon.db still enforces full protection with zero warnings
+    const noT3Warnings = [];
+    const noT3Checker = createWorktreeInUseChecker({
+      callerPid: 300,
+      listProcessCwds: () => [],
+      listBoardActiveWorktrees: () => [
+        { kind: "run", runId: "run-acp-only", sessionId: "conv-acp", sessionAliases: [], taskId: "dotfiles-1088", status: "running", worktreePath: "/wt/acp-live" },
+      ],
+      t3StateDbPath: join(root, "missing-t3", "statev2.sqlite"),
+      onWarning: (msg) => noT3Warnings.push(msg),
+    });
+    expect(noT3Checker.check("/wt/acp-live")).toContain("`run-acp-only` (running, task dotfiles-1088)");
+    expect(noT3Warnings).toEqual([]);
   });
 });

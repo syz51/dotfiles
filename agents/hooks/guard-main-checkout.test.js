@@ -1181,11 +1181,81 @@ describe("hook process", () => {
     writeFileSync(join(corruptT3Home, "userdata", "statev2.sqlite"), "corrupt-data");
     const dbWarn = run(`git worktree remove ${linked}`, main, otherTmp, {
       PATH: emptyLsofPath,
+      BOARD_HOME: join(root, "missing-board-home"),
       T3CODE_HOME: corruptT3Home,
     });
     expect(dbWarn.code).toBe(0);
     expect(dbWarn.stderr).toContain("Warning (guard-main-checkout)");
     expect(dbWarn.stderr).toContain("fail open");
+
+    // Active board daemon.db local_runs/worktrees -> refused even with ~/.t3/ completely absent
+    const boardHome = join(root, "board-active-home");
+    mkdirSync(join(boardHome, "state"), { recursive: true });
+    const daemonDb = new Database(join(boardHome, "state", "daemon.db"));
+    daemonDb.run(`
+      CREATE TABLE local_runs (
+        run_id TEXT PRIMARY KEY,
+        task_id TEXT,
+        board TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        runner TEXT NOT NULL,
+        session_id TEXT,
+        worktree_path TEXT,
+        state TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        meta_json TEXT
+      );
+      CREATE TABLE worktrees (
+        id TEXT PRIMARY KEY,
+        repo_slug TEXT NOT NULL,
+        repo_root TEXT NOT NULL,
+        path TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        base TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL
+      );
+    `);
+    daemonDb.query(
+      "INSERT INTO local_runs VALUES ('run-acp-1088', 'dotfiles-1088', 'dotfiles', 'worker', 'acp', 'conv-acp-other', ?, 'running', 1, 1, NULL)",
+    ).run(linked);
+    daemonDb.close();
+
+    const boardBlocked = run(`git worktree remove --force ${linked}`, main, otherTmp, {
+      PATH: emptyLsofPath,
+      BOARD_HOME: boardHome,
+      T3CODE_HOME: join(root, "nonexistent-t3-home"),
+      T3CODE_THREAD_ID: "",
+      ANTIGRAVITY_CONVERSATION_ID: "conv-acp-caller",
+    });
+    expect(boardBlocked.code).toBe(2);
+    expect(boardBlocked.stderr).toContain("run-acp-1088");
+
+    // Same ACP session as caller -> allowed without ~/.t3/
+    const boardSelf = run(`git worktree remove --force ${linked}`, main, otherTmp, {
+      PATH: emptyLsofPath,
+      BOARD_HOME: boardHome,
+      T3CODE_HOME: join(root, "nonexistent-t3-home"),
+      T3CODE_THREAD_ID: "",
+      ANTIGRAVITY_CONVERSATION_ID: "conv-acp-other",
+    });
+    expect(boardSelf).toEqual({ code: 0, stderr: "" });
+
+    // Corrupt daemon.db -> allowed with warning (fail open)
+    const corruptBoardHome = join(root, "board-corrupt-home");
+    mkdirSync(join(corruptBoardHome, "state"), { recursive: true });
+    writeFileSync(join(corruptBoardHome, "state", "daemon.db"), "corrupt-daemon-db");
+    const boardWarn = run(`git worktree remove ${linked}`, main, otherTmp, {
+      PATH: emptyLsofPath,
+      BOARD_HOME: corruptBoardHome,
+      T3CODE_HOME: join(root, "nonexistent-t3-home"),
+      T3CODE_THREAD_ID: "",
+    });
+    expect(boardWarn.code).toBe(0);
+    expect(boardWarn.stderr).toContain("Warning (guard-main-checkout)");
+    expect(boardWarn.stderr).toContain("fail open");
   });
 });
 

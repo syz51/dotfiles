@@ -12,7 +12,7 @@ import { hostId, sanitizeHost } from "./host.js";
 import { fromLitellm, litellmFetchedAt, LITELLM_FILE, LITELLM_URL, MAX_AGE_MS, refreshLitellm } from "./litellm.js";
 import { normalizeUsage, priceSource, requestCost } from "./pricing.js";
 import { appendJsonl, readJsonl, readJson, stateDir, statePath, writeJsonAtomic } from "./state.js";
-import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns, extractAntigravityBranch, extractAntigravityCwd, extractAntigravityPrLinks, isAntigravityToolError, loadAntigravitySessions } from "./antigravity.js";
+import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns, extractAntigravityBranch, extractAntigravityCwd, extractAntigravityEntrypoint, extractAntigravityPrLinks, isAntigravityToolError, loadAntigravitySessions } from "./antigravity.js";
 import { sessionPrs } from "../metrics/prs.js";
 import { Transcript, usage, writeProjects } from "./testing/transcripts.js";
 import * as transcripts from "./transcripts.js";
@@ -1478,6 +1478,52 @@ describe("antigravity brain roots and deduplication", () => {
       { url: "https://github.com/o/r/pull/500", number: 500, repository: "o/r", at: "2026-12-25T09:02:00Z" },
       { url: "https://github.com/o/r/pull/501", number: 501, repository: "o/r", at: "2026-12-25T09:04:00Z" },
     ]);
+  });
+
+  test("loadAntigravitySessions reports accurate entrypoints for T3, standalone antigravity-cli, non-T3 ACP, and custom roots", () => {
+    const fakeHome = join(scratch, "ep-home");
+    const t3Brain = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "hash-1", "antigravity-acp", "brain");
+    const customT3Home = join(scratch, "custom-t3");
+    const customT3Brain = join(customT3Home, "userdata", "providers", "antigravity", "hash-2", "antigravity-acp", "brain");
+    const cliBrain = join(fakeHome, ".gemini", "antigravity-cli", "brain");
+    const acpBrain = join(scratch, "standalone-host", "antigravity-acp", "brain");
+    const genericBrain = join(scratch, "custom-brain");
+
+    const writeSession = (brainRoot, id, records) => {
+      const logs = join(brainRoot, id, ".system_generated", "logs");
+      mkdirSync(logs, { recursive: true });
+      writeFileSync(join(logs, "transcript.jsonl"), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    };
+
+    const plainPrompt = { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-25T10:00:00Z", content: "<USER_REQUEST>\nHello\n</USER_REQUEST>" };
+    const t3Prompt = { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-25T10:00:00Z", content: "<USER_REQUEST>\n<t3_code_instructions>...</t3_code_instructions>\n<user_request>Hello</user_request>\n</USER_REQUEST>" };
+
+    writeSession(t3Brain, "conv-t3-path", [plainPrompt]);
+    writeSession(customT3Brain, "conv-t3-custom-home", [plainPrompt]);
+    writeSession(cliBrain, "conv-cli", [plainPrompt]);
+    writeSession(cliBrain, "conv-cli-t3-tag", [t3Prompt]);
+    writeSession(acpBrain, "conv-acp", [plainPrompt]);
+    writeSession(genericBrain, "conv-generic", [plainPrompt]);
+    writeSession(genericBrain, "conv-explicit", [{ ...plainPrompt, entrypoint: "orca-acp" }]);
+
+    const sessions = loadAntigravitySessions({
+      roots: [t3Brain, customT3Brain, cliBrain, acpBrain, genericBrain],
+      env: { T3CODE_HOME: customT3Home },
+    });
+    const epById = Object.fromEntries(sessions.map((s) => [s.id, s.entrypoint]));
+    expect(epById).toEqual({
+      "conv-t3-path": "t3-code",
+      "conv-t3-custom-home": "t3-code",
+      "conv-cli": "antigravity-cli",
+      "conv-cli-t3-tag": "t3-code",
+      "conv-acp": "antigravity-acp",
+      "conv-generic": "antigravity",
+      "conv-explicit": "orca-acp",
+    });
+
+    expect(extractAntigravityEntrypoint([plainPrompt], { file: "/Users/me/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl" })).toBe("antigravity-cli");
+    expect(extractAntigravityEntrypoint([plainPrompt], { file: "/opt/host/antigravity-acp/brain/c2/.system_generated/logs/transcript.jsonl" })).toBe("antigravity-acp");
+    expect(extractAntigravityEntrypoint([plainPrompt], { file: "/Users/me/.t3/userdata/providers/antigravity/abc/antigravity-acp/brain/c3/.system_generated/logs/transcript.jsonl" })).toBe("t3-code");
   });
 });
 

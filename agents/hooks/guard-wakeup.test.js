@@ -3313,3 +3313,49 @@ test("run_workflow ignores synchronous completions, tracks RUNNING bg task IDs u
     expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
   });
 });
+
+test("enforces identical phantom-wait guards without ~/.t3/ or T3CODE_* env on standalone antigravity-cli / ACP transcripts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "guard-wakeup-no-t3-"));
+  const noT3Env = {
+    HOME: dir,
+    T3CODE_HOME: join(dir, "missing-t3"),
+    T3CODE_THREAD_ID: "",
+    BOARD_HOME: join(dir, "board"),
+  };
+  try {
+    const bareTranscript = [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>\nDeploy when ready\n</USER_REQUEST>" },
+      { type: "PLANNER_RESPONSE", content: "Checking back in 3 minutes to verify the deploy." },
+    ];
+    withTranscript(bareTranscript, (tp) => {
+      const timerBlocked = runHook(
+        { last_assistant_message: "Checking back in 3 minutes to verify the deploy.", transcript_path: tp },
+        noT3Env,
+      );
+      expect(timerBlocked.code).toBe(2);
+      expect(timerBlocked.stderr).toContain("guard-wakeup hook");
+
+      const asyncBlocked = runHook(
+        { last_assistant_message: "I'll deploy once the CI build completes.", transcript_path: tp },
+        noT3Env,
+      );
+      expect(asyncBlocked.code).toBe(2);
+      expect(asyncBlocked.stderr).toContain("guard-wakeup hook");
+    });
+
+    const scheduledTranscript = [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>\nDeploy when ready\n</USER_REQUEST>" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "schedule", args: { DurationSeconds: "180", Prompt: '"Check CI"' } }] },
+      { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv-cli/task-1\nTask Description: Timer: 180s" },
+    ];
+    withTranscript(scheduledTranscript, (tp) => {
+      const allowed = runHook(
+        { last_assistant_message: "Checking back in 3 minutes to verify the deploy.", transcript_path: tp },
+        noT3Env,
+      );
+      expect(allowed.code).toBe(0);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
