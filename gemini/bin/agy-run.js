@@ -196,6 +196,34 @@ export function normalizeModel(model) {
   return model;
 }
 
+export function isSafeConversationId(conversationId) {
+  if (typeof conversationId !== "string") return false;
+  if (!conversationId || !conversationId.trim() || conversationId === "." || conversationId === "..") {
+    return false;
+  }
+  if (
+    conversationId.includes("/") ||
+    conversationId.includes("\\") ||
+    conversationId.includes("\0")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function removePersistedSession(home, conversationId) {
+  if (!isSafeConversationId(conversationId)) return false;
+  const brainRoot = resolve(home, ".gemini", "antigravity-cli", "brain");
+  const sessionDir = resolve(brainRoot, conversationId);
+  if (dirname(sessionDir) !== brainRoot) return false;
+  try {
+    rmSync(sessionDir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function materializePromptAndAttachments(prompt, contentBlocks, tempRoot) {
   const textParts = [];
   const attachmentPaths = [];
@@ -485,6 +513,7 @@ export async function runAgyPrompt({
   tools,
   settings,
   strictMcp = false,
+  noSessionPersistence = false,
   addDirs = [],
   timeoutMs = DEFAULT_TIMEOUT_MS,
   env = process.env,
@@ -525,6 +554,10 @@ export async function runAgyPrompt({
 
   let proc;
   let timer;
+  let conversationId = null;
+  let procClosed = false;
+  let procClosePromise = null;
+  let flushStdout = null;
   try {
     const workDir = preflightPolicy.noTools
       ? join(tempRoot, "empty-work")
@@ -718,7 +751,6 @@ export async function runAgyPrompt({
     });
 
     let collectedText = "";
-    let conversationId = null;
     let terminalResult = null;
     let toolViolation = null;
     let stdoutLineBuf = "";
@@ -792,6 +824,8 @@ export async function runAgyPrompt({
       }
     };
 
+    flushStdout = () => parseLines(true);
+
     proc.stdout.on("data", (chunk) => {
       stdoutLineBuf += chunk.toString("utf8");
       parseLines(false);
@@ -799,6 +833,11 @@ export async function runAgyPrompt({
 
     // Attach error/close handlers before writing stdin so early-exit EPIPE never goes unhandled.
     proc.stdin.on("error", () => {});
+
+    let resolveProcClose;
+    procClosePromise = new Promise((res) => {
+      resolveProcClose = res;
+    });
 
     const completionPromise = new Promise((resolveDone, rejectDone) => {
       timer = setTimeout(() => {
@@ -808,9 +847,15 @@ export async function runAgyPrompt({
         rejectDone(new Error(`agy-run timed out after ${timeoutMs}ms`));
       }, remainingTimeoutMs);
 
-      proc.on("error", (err) => rejectDone(err));
+      proc.on("error", (err) => {
+        procClosed = true;
+        resolveProcClose();
+        rejectDone(err);
+      });
       proc.on("close", (code, signal) => {
+        procClosed = true;
         parseLines(true);
+        resolveProcClose();
         resolveDone({ code, signal });
       });
     });
@@ -872,10 +917,32 @@ export async function runAgyPrompt({
     };
   } finally {
     if (timer) clearTimeout(timer);
-    if (proc && !proc.killed) {
-      try {
-        proc.kill("SIGTERM");
-      } catch {}
+    if (proc && !procClosed) {
+      if (!proc.killed) {
+        try {
+          proc.kill("SIGTERM");
+        } catch {}
+      }
+      await new Promise((res) => {
+        const killTimer = setTimeout(() => {
+          if (!procClosed) {
+            try {
+              proc.kill("SIGKILL");
+            } catch {}
+          }
+          res();
+        }, 500);
+        procClosePromise.then(() => {
+          clearTimeout(killTimer);
+          res();
+        });
+      });
+    }
+    if (flushStdout) {
+      flushStdout();
+    }
+    if (noSessionPersistence && conversationId) {
+      removePersistedSession(home, conversationId);
     }
     try {
       rmSync(tempRoot, { recursive: true, force: true });
@@ -1031,6 +1098,7 @@ if (import.meta.main) {
       tools: values.tools,
       settings: values.settings,
       strictMcp: Boolean(values["strict-mcp-config"]),
+      noSessionPersistence: Boolean(values["no-session-persistence"]),
       addDirs: values["add-dir"] || [],
       timeoutMs: values.timeout ? Number(values.timeout) : DEFAULT_TIMEOUT_MS,
     });
