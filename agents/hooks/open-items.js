@@ -389,8 +389,13 @@ export function unfiledItems(items, slugs) {
 }
 
 /** The board's JSON answer to `args` in `cwd`, or undefined when it fails or is not JSON. */
-function ask(board, args, cwd) {
-  const run = Bun.spawnSync([board, ...args, "--json"], { cwd, timeout: 3000, stderr: "ignore" });
+export function ask(board, args, cwd) {
+  let run;
+  try {
+    run = Bun.spawnSync([board, ...args, "--json"], { cwd, timeout: 3000, stderr: "ignore" });
+  } catch {
+    return undefined; // Missing cwd or unusable board binary: fail open.
+  }
   if (run.exitCode !== 0) return undefined;
   try {
     return JSON.parse(run.stdout.toString());
