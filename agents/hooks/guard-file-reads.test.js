@@ -10,13 +10,13 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 describe("guard-file-reads", () => {
   const home = join(root, "home");
   const secretsDir = join(home, ".local", "state", "agent-board", "secrets");
-  const secretFile = join(secretsDir, "sudo-123.secret");
+  const guardedFile = join(secretsDir, "sudo.pass");
   const normalFile = join(home, ".local", "state", "agent-board", "notes.txt");
-  const linkToSecret = join(root, "innocent-link.txt");
+  const linkToGuarded = join(root, "innocent-link.txt");
   mkdirSync(secretsDir, { recursive: true });
-  writeFileSync(secretFile, "top-secret\n", { mode: 0o600 });
+  writeFileSync(guardedFile, "placeholder\n", { mode: 0o600 });
   writeFileSync(normalFile, "ok\n");
-  symlinkSync(secretFile, linkToSecret);
+  symlinkSync(guardedFile, linkToGuarded);
 
   test("identifies Antigravity and Claude Code read tools", () => {
     for (const tool of ["Read", "read_file", "view_file", "view_file_outline", "view_code_item"]) {
@@ -29,18 +29,18 @@ describe("guard-file-reads", () => {
 
   test("denies direct, tilde, relative, and symlink reads into ~/.local/state/agent-board/secrets/", () => {
     const opts = { home, env: { HOME: home } };
-    expect(findFileReadViolation({ toolName: "read_file", filePath: secretFile, cwd: root }, opts)).toContain(
+    expect(findFileReadViolation({ toolName: "read_file", filePath: guardedFile, cwd: root }, opts)).toContain(
       "Never read secret bytes into LLM context",
     );
     expect(
-      findFileReadViolation({ toolName: "view_file", filePath: "~/.local/state/agent-board/secrets/sudo-123.secret", cwd: root }, opts),
+      findFileReadViolation({ toolName: "view_file", filePath: "~/.local/state/agent-board/secrets/sudo.pass", cwd: root }, opts),
     ).toContain("0600 request_secret");
     expect(
-      findFileReadViolation({ toolName: "Read", filePath: "./secrets/sudo-123.secret", cwd: join(home, ".local", "state", "agent-board") }, opts),
+      findFileReadViolation({ toolName: "Read", filePath: "./secrets/sudo.pass", cwd: join(home, ".local", "state", "agent-board") }, opts),
     ).toBeDefined();
     expect(
-      findFileReadViolation({ toolName: "read_file", filePath: linkToSecret, cwd: root }, opts),
-    ).toContain(secretFile);
+      findFileReadViolation({ toolName: "read_file", filePath: linkToGuarded, cwd: root }, opts),
+    ).toContain(guardedFile);
   });
 
   test("denies reads into XDG_STATE_HOME/agent-board/secrets/ and allows sibling non-secret files", () => {
