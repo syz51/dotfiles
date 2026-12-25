@@ -42,6 +42,17 @@ describe("package-runner", () => {
     "vpx check.js",
     "bunx --cwd app npm install",
     "ssh host 'npm ci'",
+    "ssh host 'pip install requests'",
+    "ssh host 'pytest -q'",
+    "ssh host 'py.test -q'",
+    "ssh host 'ipython'",
+    "ssh host 'pypy3 check.py'",
+    "ssh host 'python3 -m pip install requests'",
+    "ssh host 'python3 -m pytest -q'",
+    "ssh -o ProxyCommand='python3 proxy.py' host ls",
+    "ssh -o LocalCommand='python3 local.py' host ls",
+    "ssh -o KnownHostsCommand='python3 kh.py' host ls",
+    "ssh host cat x.json | python3 -c 'import json'",
     "pip install requests",
     "pytest -q",
     "python3 script.py",
@@ -87,6 +98,15 @@ describe("package-runner", () => {
     "command -V pip",
     "command -pv npm >/dev/null || echo missing",
     "type python3; which pip; hash pytest",
+    // Bare or path-qualified python/python3 interpreter invocations over ssh are allowed.
+    "ssh host python script.py",
+    "ssh host python3 -c 'import json, sys; print(json.load(sys.stdin))'",
+    "ssh host /usr/bin/python3 check.py",
+    "ssh host python3.12 - <<'EOF'\nprint(1)\nEOF",
+    "ssh -o RemoteCommand='python3 x.py' host",
+    "echo 'python3 x.py' | ssh host",
+    "ssh host 'python3 -m json.tool'",
+    "vpx -c 'ssh host python3 x.py'",
   ])("passes %p", (command) => {
     expect(packageRunner(actions([bash(command)])).verdict).toBe("pass");
   });

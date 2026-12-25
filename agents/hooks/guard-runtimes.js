@@ -1,27 +1,32 @@
-// Claude Code PreToolUse hook for the Bash tool. Enforces the runtime rule in
-// ~/.gemini/config/GEMINI.md: Python runs through `uv run` and JavaScript through `bun`, `bunx`
-// or Vite+ (`vp`), so a command that starts python (ipython, pypy), pip, pytest, node or
-// another JavaScript package manager (npm, npx, pnpm, pnpx, yarn, corepack) is blocked,
-// here or over `ssh`. So is a launcher that starts such a tool: `bunx`, `bun x`, `vpx`,
-// `vp exec` or `vp env exec` running it, `vp node` and `vpx <script file>`, which run
-// Node.js, and `vp dlx` and Vite+'s package-management commands, which run the project's
-// package manager (pnpm when no lockfile names one). The `codex` CLI is blocked the same
-// way: the user has only a Claude plan, so no session may start Codex or its models.
-// Commands that select a disallowed Claude model (Sonnet, or any Fable other than 5.2) via
-// `--model`/`--fallback-model` (space or `=`) or `ANTHROPIC_MODEL`/`CLAUDE_MODEL`
-// environment assignments (including `export`/`declare`/`typeset`) are blocked too, so a
-// stale brief cannot start paid Sonnet or old-Fable calls.
+// Claude Code / Antigravity / Codex PreToolUse hook for shell commands. Enforces the runtime
+// rule in ~/.gemini/config/GEMINI.md: locally, Python runs through `uv run` and JavaScript
+// through `bun`, `bunx` or Vite+ (`vp`), so a command that starts python (ipython, pypy),
+// pip, pytest, node or another JavaScript package manager (npm, npx, pnpm, pnpx, yarn,
+// corepack) is blocked. Over `ssh` (`remote === true`), bare or path-qualified `python` /
+// `python3` interpreter invocations (e.g. `python`, `python3`, `/usr/bin/python3`,
+// `python3.12`) are allowed so remote Linux system scripts work without local macOS `uv`,
+// while `pip`, `pytest`/`py.test`, `ipython`, `pypy` (including `python3 -m pip`/`pytest`/
+// `ipython`), JS runtimes/package managers, `codex`, disallowed Claude models, and local
+// `ssh` options (`ProxyCommand`, `LocalCommand`, `KnownHostsCommand`) stay blocked. So does
+// a launcher that starts a blocked tool: `bunx`, `bun x`, `vpx`, `vp exec` or `vp env exec`
+// running it, `vp node` and `vpx <script file>`, which run Node.js, and `vp dlx` and
+// Vite+'s package-management commands, which run the project's package manager (pnpm when no
+// lockfile names one). The `codex` CLI is blocked the same way: no session may start Codex
+// or its models. Commands that select a disallowed Claude model (Sonnet, or any Fable other
+// than 5.2) via `--model`/`--fallback-model` (space or `=`) or `ANTHROPIC_MODEL`/
+// `CLAUDE_MODEL` environment assignments (including `export`/`declare`/`typeset`) are
+// blocked too, so a stale brief cannot start paid Sonnet or old-Fable calls.
 // BUN_OPTIONS=--bun (set in ~/.zshenv) makes bun run and bunx use bun for tools whose
 // shebang names node. `uv run python`, `uv pip`, `bun run`, `vp check`, `vp test` and
 // words that only mention a runtime (`grep python`, `command -v node`, `ls ~/.codex`)
 // still run, and so does a bare version probe: argv of exactly `python3 --version` or `-V`
 // (also pypy, a path such as /usr/bin/python3, and node with `-v`), here or over ssh,
 // which runs no user code. A probe with any other word, or through a launcher, is blocked.
-// Exit 2 blocks the command and shows stderr to Claude; a crash is a
-// non-blocking hook error, so the guard fails open. shell.js follows the shell syntax
-// around a command (wrappers, `sh -c`, `find -exec`, `ssh`) but cannot see into script
-// files, package scripts or expanded variables. A Python block over ssh names what works on
-// a remote host instead: `jq` for JSON, or `uv run --no-project python` where uv is there.
+// Exit 2 blocks the command and shows stderr to the harness; a crash is a non-blocking hook
+// error, so the guard fails open. shell.js follows the shell syntax around a command
+// (wrappers, `sh -c`, `find -exec`, `ssh`) but cannot see into script files, package scripts
+// or expanded variables. A Python tool block over ssh names `uv pip` and `uv run` where uv
+// is installed there.
 // One exception: node, also through these launchers, may run in a checkout of a repository
 // that node-repos.json lists, such as T3 Code, whose server needs Node.js. A checkout is a
 // git repository whose origin or upstream remote is such a repository, decided from each
@@ -34,7 +39,38 @@ import { basename, dirname, join } from "node:path";
 import { changeDirectory, visitCommands } from "./shell.js";
 
 // Case-insensitive: the default macOS volume runs PYTHON3 as python3.
+const PYTHON_INTERPRETER = /^python(?:\d+(?:\.\d+)*)?$/i;
+const PYTHON_TOOL = /^(?:pip|pypy|ipython)(?:\d+(?:\.\d+)*)?$|^(?:pytest|py\.test)$/i;
 const PYTHON = /^(?:python|pip|pypy|ipython)(?:\d+(?:\.\d+)*)?$|^(?:pytest|py\.test)$/i;
+// A banned Python tool invoked via `python3 -m <module>` over ssh (e.g. `python3 -m pip`,
+// `python3 -I -m pytest`, `python3 -mpip`). Stops at `-c`, `--`, `-`, or a script path.
+const BLOCKED_PYTHON_MODULE = /^(pip|pytest|ipython)(?:\.|$)/i;
+const PYTHON_VALUE_OPTIONS = new Set(["-W", "-X", "--check-hash-based-pycs"]);
+function blockedPythonModule(words) {
+  if (!words) return undefined;
+  for (let i = 1; i < words.length; i++) {
+    const word = words[i];
+    if (word === "--" || word === "-" || !word.startsWith("-")) return undefined;
+    if (word.startsWith("--")) {
+      if (PYTHON_VALUE_OPTIONS.has(word)) i++;
+      continue;
+    }
+    for (let j = 1; j < word.length; j++) {
+      const flag = word[j];
+      if (flag === "c") return undefined;
+      if (flag === "W" || flag === "X") {
+        if (j === word.length - 1) i++;
+        break;
+      }
+      if (flag === "m") {
+        const mod = j < word.length - 1 ? word.slice(j + 1) : words[i + 1];
+        const match = mod && BLOCKED_PYTHON_MODULE.exec(mod);
+        return match ? match[1].toLowerCase() : undefined;
+      }
+    }
+  }
+  return undefined;
+}
 // node and every JavaScript package manager but bun. Vite+ is a launcher, handled below.
 const JS_TOOL = /^(?:node|nodejs|npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack)$/i;
 const NODE = /^node(?:js)?$/i;
@@ -143,26 +179,27 @@ function handOff(words) {
 }
 
 // Both return the tool `words`, run in `dir`, must not start, as { tool, via, remote }, or
-// undefined; via names the launcher that starts it, remote says a launcher's shell script runs it over ssh, and `pattern(tool, dir, words)` says
+// undefined; via names the launcher that starts it, remote says a launcher's shell script runs it over ssh, and `pattern(tool, dir, words, context)` says
 // whether a tool is banned there (words is undefined for a `-p` package). The scoring's package-runner detector reuses blockedRuntime for
 // the uv and bun rule, so the Codex check stays separate, and only blockedRuntime counts a Vite+ command that runs the project's package manager.
-function find(words, dir, pattern, packageManagers) {
+function find(words, dir, pattern, packageManagers, remote = false) {
   let via;
   let isPackage = false;
   for (let depth = 0; words.length > 0 && depth < 8; depth++) {
     const name = isPackage ? words[0] : basename(words[0]);
-    if (pattern(name, dir, words)) return { tool: name, via };
+    const match = pattern(name, dir, words, { remote, isPackage });
+    if (match) return { tool: typeof match === "string" ? match : name, via };
     const next = handOff(words);
     if (!next) return undefined;
     if (packageManagers && next.packageManager) return { tool: next.packageManager, via };
     via = next.via;
     for (const cwd of next.cwds) dir = changeDirectory(dir, cwd);
-    const tool = next.packages.find((name) => pattern(name, dir, undefined));
+    const tool = next.packages.find((pkg) => pattern(pkg, dir, undefined, { remote, isPackage: true }));
     if (tool) return { tool, via };
     if (next.script !== undefined) {
-      const inner = visitCommands(next.script, dir, (command, where, { remote }) => {
-        const found = find(command, where, pattern, packageManagers);
-        return found && { ...found, remote: found.remote || remote };
+      const inner = visitCommands(next.script, dir, (command, where, { remote: innerRemote }) => {
+        const found = find(command, where, pattern, packageManagers, remote || innerRemote);
+        return found && { ...found, remote: found.remote || innerRemote };
       });
       return inner && { tool: inner.tool, via: inner.via ?? via, remote: inner.remote };
     }
@@ -197,11 +234,28 @@ export function nodeCheckout(dir) {
 }
 
 /**
- * The banned runtime `words` starts in the directory `dir`. node is not banned where
- * `allowsNode(dir)`, unless it runs a banned package manager's script.
+ * The banned runtime `words` starts in the directory `dir` (here or on another host when
+ * `remote`). node is not banned locally where `allowsNode(dir)`, unless it runs a banned
+ * package manager's script. Bare or path-qualified python/python3 interpreter invocations
+ * are allowed when `remote` is true unless they invoke a banned Python tool via `-m`.
  */
-export const blockedRuntime = (words, dir, allowsNode = nodeCheckout) => find(words, dir, (tool, where, run) => PYTHON.test(tool)
-  || (JS_TOOL.test(tool) && !(NODE.test(tool) && !run?.slice(1).some((word) => PACKAGE_MANAGER_SCRIPT.test(word)) && allowsNode(where))), true);
+export const blockedRuntime = (words, dir, allowsNode = nodeCheckout, { remote = false } = {}) => find(
+  words,
+  dir,
+  (tool, where, run, { remote: isRemote, isPackage }) => {
+    if (PYTHON_TOOL.test(tool)) return true;
+    if (PYTHON_INTERPRETER.test(tool)) {
+      if (isRemote && !isPackage) return blockedPythonModule(run) ?? false;
+      return true;
+    }
+    if (JS_TOOL.test(tool)) {
+      return !(NODE.test(tool) && !isRemote && !run?.slice(1).some((word) => PACKAGE_MANAGER_SCRIPT.test(word)) && allowsNode(where));
+    }
+    return false;
+  },
+  true,
+  remote,
+);
 export const codexLaunch = (words) => find(words, undefined, (tool) => CODEX.test(tool), false);
 
 function disallowedModelAssignment(assignments) {
@@ -305,7 +359,7 @@ export function runtimeViolation(words, dir, { remote = false, assignments = [] 
   if (versionProbe(words)) return undefined;
   // node-repos.json names local checkouts, so a command on another host, even one that
   // `bun --cwd` moves to a path that exists here, gets no exception.
-  const blocked = (remote ? blockedRuntime(words, undefined, () => false) : blockedRuntime(words, dir)) ?? codexLaunch(words);
+  const blocked = (remote ? blockedRuntime(words, undefined, () => false, { remote: true }) : blockedRuntime(words, dir)) ?? codexLaunch(words);
   if (!blocked) {
     const denied = disallowedModel(words, assignments);
     return denied ? formatModelViolation(denied, words) : undefined;
@@ -313,9 +367,10 @@ export function runtimeViolation(words, dir, { remote = false, assignments = [] 
   const { tool, via } = blocked;
   const command = `\`${words.join(" ")}\``;
   if (PYTHON.test(tool) && (remote || blocked.remote)) {
-    return `${command} runs ${tool}${via ? ` through ${via}` : ""} on the remote host over ssh. Python runs through uv there too. `
-      + "Read JSON there with `jq` instead, or run `uv run --no-project python …`, `uv pip …` or "
-      + "`uv run --no-project --with pytest pytest …` where uv is on that host.";
+    return `${command} runs ${tool}${via ? ` through ${via}` : ""} on the remote host over ssh. `
+      + "Python packaging and test tools run through uv there too: use `uv pip …`, "
+      + "`uv run --no-project --with pytest pytest …`, or `uv run --no-project python …` where uv is on that host "
+      + "(bare `python`/`python3` is allowed over ssh for remote system scripts).";
   }
   if (PYTHON.test(tool)) {
     return `${command} runs ${tool}${via ? ` through ${via}` : " directly"}. Run Python through uv instead: \`uv run --no-project python …\`, `
