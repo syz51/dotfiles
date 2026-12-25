@@ -128,13 +128,19 @@ function ansiCQuote(source, start) {
   return { text: unknown ? `$${text}` : text, end: j < source.length ? j + 1 : source.length };
 }
 
+function pushSub(substitutions, substitutionSpans, body, bodySpan) {
+  if (!substitutions) return;
+  substitutions.push(body);
+  substitutionSpans?.push(bodySpan);
+}
+
 /**
  * The double-quoted `"…"` string starting at `start`: its text (with double-quote escapes
  * removed and substitutions or parameter expansions kept raw) and the index just past the
  * closing quote (or source.length when unclosed). When `substitutions` is given, any command
  * substitution inside the string (including inside nested `${…}`) is appended to it.
  */
-function doubleQuote(source, start, substitutions) {
+function doubleQuote(source, start, substitutions, substitutionSpans) {
   let j = start + 1;
   let text = "";
   while (j < source.length && source[j] !== '"') {
@@ -142,23 +148,23 @@ function doubleQuote(source, start, substitutions) {
       if (source[j + 1] !== "\n") text += source[j + 1];
       j += 2;
     } else if (source[j] === "$" && source[j + 1] === "{") {
-      const { end } = parameterExpansion(source, j, true, substitutions);
+      const { end } = parameterExpansion(source, j, true, substitutions, substitutionSpans);
       text += source.slice(j, end);
       j = end;
     } else if (source[j] === "$" && source[j + 1] === "(" && source[j + 2] === "(") {
-      const arithEnd = arithmetic(source, j + 1, substitutions);
+      const arithEnd = arithmetic(source, j + 1, substitutions, substitutionSpans);
       if (arithEnd !== undefined) {
         text += source.slice(j, arithEnd);
         j = arithEnd;
       } else {
-        const { body, end } = substitution(source, j);
-        substitutions?.push(body);
+        const { body, end, bodySpan } = substitution(source, j);
+        pushSub(substitutions, substitutionSpans, body, bodySpan);
         text += source.slice(j, end);
         j = end;
       }
     } else if ((source[j] === "$" && source[j + 1] === "(") || source[j] === "`") {
-      const { body, end } = substitution(source, j);
-      substitutions?.push(body);
+      const { body, end, bodySpan } = substitution(source, j);
+      pushSub(substitutions, substitutionSpans, body, bodySpan);
       text += source.slice(j, end);
       j = end;
     } else {
@@ -176,26 +182,26 @@ function doubleQuote(source, start, substitutions) {
  * (`doubleQuoted`), single quotes are literal as in POSIX and zsh, while nested double quotes
  * still quote `}`.
  */
-function parameterExpansion(source, start, doubleQuoted, substitutions) {
+function parameterExpansion(source, start, doubleQuoted, substitutions, substitutionSpans) {
   let j = start + 2;
   while (j < source.length) {
     const c = source[j];
     if (c === "}") return { end: j + 1 };
     if (c === "\\") j += 2;
-    else if (c === "$" && source[j + 1] === "{") j = parameterExpansion(source, j, doubleQuoted, substitutions).end;
+    else if (c === "$" && source[j + 1] === "{") j = parameterExpansion(source, j, doubleQuoted, substitutions, substitutionSpans).end;
     else if (c === "$" && source[j + 1] === "(" && source[j + 2] === "(") {
-      const arithEnd = arithmetic(source, j + 1, substitutions);
+      const arithEnd = arithmetic(source, j + 1, substitutions, substitutionSpans);
       if (arithEnd !== undefined) j = arithEnd;
       else {
-        const { body, end } = substitution(source, j);
-        substitutions?.push(body);
+        const { body, end, bodySpan } = substitution(source, j);
+        pushSub(substitutions, substitutionSpans, body, bodySpan);
         j = end;
       }
     } else if ((c === "$" && source[j + 1] === "(") || c === "`") {
-      const { body, end } = substitution(source, j);
-      substitutions?.push(body);
+      const { body, end, bodySpan } = substitution(source, j);
+      pushSub(substitutions, substitutionSpans, body, bodySpan);
       j = end;
-    } else if (c === '"') j = doubleQuote(source, j, substitutions).end;
+    } else if (c === '"') j = doubleQuote(source, j, substitutions, substitutionSpans).end;
     else if (!doubleQuoted && c === "$" && source[j + 1] === "'") j = closeQuote(source, j + 1, "'", true) + 1;
     else if (!doubleQuoted && c === "'") j = closeQuote(source, j, "'", false) + 1;
     else j += 1;
@@ -302,30 +308,31 @@ function readHeredoc(source, start, delimiter, stripTabs, allowParenClose = fals
  * brackets, quotes, parameter expansions, and command substitutions so `<<` inside `a[1<<2]=3`
  * is not mistaken for a heredoc while still collecting any substitutions inside the subscript.
  */
-function arraySubscript(source, open, substitutions) {
+function arraySubscript(source, open, substitutions, substitutionSpans) {
   let depth = 1;
   const found = substitutions ? [] : undefined;
+  const foundSpans = substitutionSpans ? [] : undefined;
   let i = open + 1;
   while (i < source.length) {
     const c = source[i];
     if (c === "\\") i += 2;
     else if (c === "\n") return undefined;
     else if (c === "$" && source[i + 1] === "'") i = closeQuote(source, i + 1, "'", true) + 1;
-    else if (c === "$" && source[i + 1] === "{") i = parameterExpansion(source, i, false, found).end;
+    else if (c === "$" && source[i + 1] === "{") i = parameterExpansion(source, i, false, found, foundSpans).end;
     else if (c === "$" && source[i + 1] === "(") {
-      const arithEnd = source[i + 2] === "(" ? arithmetic(source, i + 1, found) : undefined;
+      const arithEnd = source[i + 2] === "(" ? arithmetic(source, i + 1, found, foundSpans) : undefined;
       if (arithEnd !== undefined) i = arithEnd;
       else {
-        const { body, end } = substitution(source, i);
-        found?.push(body);
+        const { body, end, bodySpan } = substitution(source, i);
+        pushSub(found, foundSpans, body, bodySpan);
         i = end;
       }
     } else if (c === "`") {
-      const { body, end } = substitution(source, i);
-      found?.push(body);
+      const { body, end, bodySpan } = substitution(source, i);
+      pushSub(found, foundSpans, body, bodySpan);
       i = end;
     } else if (c === "'") i = closeQuote(source, i, "'", false) + 1;
-    else if (c === '"') i = doubleQuote(source, i, found).end;
+    else if (c === '"') i = doubleQuote(source, i, found, foundSpans).end;
     else if (c === "[") {
       depth += 1;
       i += 1;
@@ -334,6 +341,7 @@ function arraySubscript(source, open, substitutions) {
         const after = i + 1;
         if (source[after] !== "=" && !(source[after] === "+" && source[after + 1] === "=")) return undefined;
         if (found) substitutions.push(...found);
+        if (foundSpans) substitutionSpans.push(...foundSpans);
         return after;
       }
       i += 1;
@@ -349,27 +357,28 @@ function arraySubscript(source, open, substitutions) {
  * outside `[…]` subscripts. Inside arithmetic, `<<` and `<<=` are bitwise shifts, not heredocs;
  * any nested command substitutions are appended to `substitutions` when matched.
  */
-function arithmetic(source, open, substitutions) {
+function arithmetic(source, open, substitutions, substitutionSpans) {
   let depth = 1;
   let brackets = 0;
   const found = substitutions ? [] : undefined;
+  const foundSpans = substitutionSpans ? [] : undefined;
   let i = open + 2;
   while (i < source.length) {
     const c = source[i];
     if (c === "\\") i += 2;
     else if (c === "$" && source[i + 1] === "'") i = closeQuote(source, i + 1, "'", true) + 1;
-    else if (c === "$" && source[i + 1] === "{") i = parameterExpansion(source, i, false, found).end;
+    else if (c === "$" && source[i + 1] === "{") i = parameterExpansion(source, i, false, found, foundSpans).end;
     else if (c === "$" && source[i + 1] === "(") {
-      const arithEnd = source[i + 2] === "(" ? arithmetic(source, i + 1, found) : undefined;
+      const arithEnd = source[i + 2] === "(" ? arithmetic(source, i + 1, found, foundSpans) : undefined;
       if (arithEnd !== undefined) i = arithEnd;
       else {
-        const { body, end } = substitution(source, i);
-        found?.push(body);
+        const { body, end, bodySpan } = substitution(source, i);
+        pushSub(found, foundSpans, body, bodySpan);
         i = end;
       }
     } else if (c === "`") {
-      const { body, end } = substitution(source, i);
-      found?.push(body);
+      const { body, end, bodySpan } = substitution(source, i);
+      pushSub(found, foundSpans, body, bodySpan);
       i = end;
     } else if (c === "[") {
       brackets += 1;
@@ -382,7 +391,7 @@ function arithmetic(source, open, substitutions) {
       i = closeQuote(source, i, "'", false) + 1;
     } else if (c === '"') {
       if (brackets === 0) return undefined;
-      i = doubleQuote(source, i, found).end;
+      i = doubleQuote(source, i, found, foundSpans).end;
     } else if (c === "(") {
       depth += 1;
       i += 1;
@@ -390,6 +399,7 @@ function arithmetic(source, open, substitutions) {
       if (depth === 1) {
         if (source[i + 1] !== ")") return undefined;
         if (found) substitutions.push(...found);
+        if (foundSpans) substitutionSpans.push(...foundSpans);
         return i + 2;
       }
       depth -= 1;
@@ -401,19 +411,20 @@ function arithmetic(source, open, substitutions) {
 
 /**
  * The command substitution `$(…)` or `` `…` `` (or process substitution `<(…)`, `>(…)`, `=(…)`)
- * starting at `start`: its script (`body`) and the index just past it (`end`). Tracks nested
- * quotes, expansions, arithmetic `$((…))`/`((…))`, `#` comments, `case … esac` patterns, and
- * `<<` / `<<-` heredoc bodies so quotes, parens, or backticks inside heredocs do not end or
- * swallow the substitution.
+ * starting at `start`: its script (`body`), the index just past it (`end`), and its direct
+ * source span (`bodySpan`, undefined for backticks, arithmetic, or unclosed substitutions).
+ * Tracks nested quotes, expansions, arithmetic `$((…))`/`((…))`, `#` comments, `case … esac`
+ * patterns, and `<<` / `<<-` heredoc bodies so quotes, parens, or backticks inside heredocs do
+ * not end or swallow the substitution.
  */
 function substitution(source, start) {
   if (source[start] === "`") {
     const close = closeQuote(source, start, "`", true);
-    return { body: source.slice(start + 1, close), end: close < source.length ? close + 1 : source.length };
+    return { body: source.slice(start + 1, close), end: close < source.length ? close + 1 : source.length, bodySpan: undefined };
   }
   if (source[start] === "$" && source[start + 1] === "(" && source[start + 2] === "(") {
     const arithEnd = arithmetic(source, start + 1);
-    if (arithEnd !== undefined) return { body: source.slice(start + 2, arithEnd - 1), end: arithEnd };
+    if (arithEnd !== undefined) return { body: source.slice(start + 2, arithEnd - 1), end: arithEnd, bodySpan: undefined };
   }
   let depth = 1;
   let cases = 0;
@@ -506,7 +517,7 @@ function substitution(source, start) {
         atWordStart = true;
         i += 1; // a case pattern
       } else if ((depth -= 1) === 0) {
-        return { body: source.slice(start + 2, i), end: i + 1 };
+        return { body: source.slice(start + 2, i), end: i + 1, bodySpan: { start: start + 2, end: i } };
       } else {
         atWordStart = true;
         i += 1;
@@ -519,7 +530,7 @@ function substitution(source, start) {
       i += 1;
     }
   }
-  return { body: source.slice(start + 2), end: source.length };
+  return { body: source.slice(start + 2), end: source.length, bodySpan: undefined };
 }
 
 /** The `$(…)` and `` `…` `` substitutions in text the shell expands outside quotes, such as a heredoc body: { start, end, body } each. */
@@ -559,10 +570,23 @@ function substitutionsIn(text) {
  */
 export function parseScript(source) {
   const commands = [];
-  const fresh = () => ({ argv: [], quoted: [], inputs: [], substitutions: [], processSubs: [], opens: 0, closes: 0 });
+  const fresh = () => ({
+    argv: [],
+    quoted: [],
+    spans: [],
+    inputs: [],
+    substitutions: [],
+    substitutionSpans: [],
+    processSubs: [],
+    processSubSpans: [],
+    opens: 0,
+    closes: 0,
+  });
   let current = fresh();
   let word;
   let wordQuoted = false;
+  let wordStart;
+  let wordEnd;
   let destination = "argv"; // where the next word goes: argv, drop (a redirection target), or input
   let heredocs = [];
   // Open `case` statements and `(` subshells, innermost last, so the `)` that ends a case
@@ -578,8 +602,10 @@ export function parseScript(source) {
   const endWord = () => {
     if (word === undefined) return;
     if (destination === "argv") {
+      const span = { start: wordStart, end: wordEnd };
       current.argv.push(word);
       current.quoted.push(wordQuoted);
+      current.spans.push(span);
       const first = firstWord(current.argv);
       if (!wordQuoted && word === "{" && first === "function") {
         // `function NAME … { …; }` defines a function, and zsh's `function { …; }` runs one
@@ -588,6 +614,7 @@ export function parseScript(source) {
         const start = current.argv.indexOf("function");
         current.argv.splice(start, Infinity, "{");
         current.quoted.splice(start, Infinity, false);
+        current.spans.splice(start, Infinity, span);
       } else if (!wordQuoted && word === "in" && first === "case" && current.argv.length === current.argv.indexOf("case") + 3) {
         nesting.push("case");
         pattern = current.argv.length;
@@ -603,6 +630,8 @@ export function parseScript(source) {
     destination = "argv";
     word = undefined;
     wordQuoted = false;
+    wordStart = undefined;
+    wordEnd = undefined;
   };
   const endCommand = (next) => {
     endWord();
@@ -614,9 +643,13 @@ export function parseScript(source) {
     } else if (commands.at(-1)?.next === ")") {
       // Words after `)`, such as a redirection target, belong to the subshell it closed.
       commands.at(-1).substitutions.push(...current.substitutions);
+      commands.at(-1).substitutionSpans.push(...current.substitutionSpans);
       commands.at(-1).processSubs.push(...current.processSubs);
+      commands.at(-1).processSubSpans.push(...current.processSubSpans);
       current.substitutions = [];
+      current.substitutionSpans = [];
       current.processSubs = [];
+      current.processSubSpans = [];
       commands.at(-1).next = next;
     } else if (current.substitutions.length > 0 || current.processSubs.length > 0) {
       commands.push({ ...current, next });
@@ -632,12 +665,17 @@ export function parseScript(source) {
     if (c === "\n") {
       endCommand("\n");
       i += 1;
-      for (const { delimiter, stripTabs, inputs, substitutions } of heredocs) {
+      for (const { delimiter, stripTabs, inputs, substitutions, substitutionSpans } of heredocs) {
         const { text, end } = readHeredoc(source, i, delimiter, stripTabs);
         i = end;
         inputs.push(text);
         // The shell expands substitutions in a heredoc whose delimiter is unquoted.
-        substitutions?.push(...substitutionsIn(text).map(({ body }) => body));
+        if (substitutions) {
+          for (const { body } of substitutionsIn(text)) {
+            substitutions.push(body);
+            substitutionSpans?.push(undefined);
+          }
+        }
       }
       heredocs = [];
     } else if (c === " " || c === "\t") {
@@ -648,46 +686,69 @@ export function parseScript(source) {
     } else if (c === "'") {
       const close = source.indexOf("'", i + 1);
       const stop = close === -1 ? source.length : close;
+      wordStart ??= i;
       word = (word ?? "") + source.slice(i + 1, stop);
       wordQuoted = true;
       i = stop + 1;
+      wordEnd = Math.min(i, source.length);
     } else if (c === '"') {
-      const { text, end } = doubleQuote(source, i, current.substitutions);
+      const { text, end } = doubleQuote(source, i, current.substitutions, current.substitutionSpans);
+      wordStart ??= i;
       word = (word ?? "") + text;
       wordQuoted = true;
       i = end;
+      wordEnd = end;
     } else if (c === "\\") {
       if (source[i + 1] !== "\n") {
+        wordStart ??= i;
         word = (word ?? "") + (source[i + 1] ?? "");
         wordQuoted = true;
+        i += 2;
+        wordEnd = Math.min(i, source.length);
+      } else {
+        if (word !== undefined) wordEnd = i + 2;
+        i += 2;
       }
-      i += 2;
     } else if (c === "$" && source[i + 1] === "'") {
       const { text, end } = ansiCQuote(source, i);
+      wordStart ??= i;
       word = (word ?? "") + text;
       wordQuoted = true;
       i = end;
+      wordEnd = end;
     } else if (c === "$" && source[i + 1] === "{") {
-      const { end } = parameterExpansion(source, i, false, current.substitutions);
+      const { end } = parameterExpansion(source, i, false, current.substitutions, current.substitutionSpans);
+      wordStart ??= i;
       word = (word ?? "") + source.slice(i, end);
       i = end;
+      wordEnd = end;
     } else if (c === "$" && source[i + 1] === "(" && source[i + 2] === "(") {
-      const arithEnd = arithmetic(source, i + 1, current.substitutions);
+      const arithEnd = arithmetic(source, i + 1, current.substitutions, current.substitutionSpans);
+      wordStart ??= i;
       if (arithEnd !== undefined) {
         word = (word ?? "") + source.slice(i, arithEnd);
         i = arithEnd;
+        wordEnd = arithEnd;
       } else {
-        const { body, end } = substitution(source, i);
-        current.substitutions.push(body);
+        const { body, end, bodySpan } = substitution(source, i);
+        pushSub(current.substitutions, current.substitutionSpans, body, bodySpan);
         word = (word ?? "") + source.slice(i, end);
         i = end;
+        wordEnd = end;
       }
     } else if (((c === "$" || c === "<" || c === ">" || (word === undefined && c === "=")) && source[i + 1] === "(") || c === "`") {
-      const { body, end } = substitution(source, i);
-      if (c === "<" || c === ">") current.processSubs.push(body);
-      else current.substitutions.push(body);
+      const { body, end, bodySpan } = substitution(source, i);
+      if (c === "<" || c === ">") {
+        current.processSubs.push(body);
+        current.processSubSpans.push(bodySpan);
+      } else {
+        current.substitutions.push(body);
+        current.substitutionSpans.push(bodySpan);
+      }
+      wordStart ??= i;
       word = (word ?? "") + source.slice(i, end);
       i = end;
+      wordEnd = end;
     } else if (c === "|" && inPattern()) {
       endWord(); // separates alternatives in a case pattern
       i += 1;
@@ -706,7 +767,7 @@ export function parseScript(source) {
       i += 1; // the optional `(` before a case pattern
     } else if (c === "(" && source[i + 1] === "(" && nesting.at(-1) !== "case"
       && (word === undefined || (!wordQuoted && (word === "{" || word === "!")))) {
-      const arithEnd = arithmetic(source, i, current.substitutions);
+      const arithEnd = arithmetic(source, i, current.substitutions, current.substitutionSpans);
       if (arithEnd !== undefined) {
         endWord();
         i = arithEnd;
@@ -726,6 +787,7 @@ export function parseScript(source) {
       endWord();
       current.argv.length = Math.min(current.argv.length, pattern);
       current.quoted.length = current.argv.length;
+      current.spans.length = current.argv.length;
       endCommand(";");
       pattern = undefined;
       i += 1;
@@ -754,6 +816,8 @@ export function parseScript(source) {
       if (word !== undefined && /^\d+$/.test(word)) {
         word = undefined; // descriptor number, as in 2>
         wordQuoted = false;
+        wordStart = undefined;
+        wordEnd = undefined;
       } else endWord();
       let operator = c;
       i += 1;
@@ -776,23 +840,28 @@ export function parseScript(source) {
             stripTabs: heredoc.stripTabs,
             inputs: current.inputs,
             substitutions: heredoc.quoted ? undefined : current.substitutions,
+            substitutionSpans: heredoc.quoted ? undefined : current.substitutionSpans,
           });
         }
       } else {
         destination = operator === "<<<" ? "input" : operator === "<" ? "stdin" : "drop";
       }
     } else if (c === "[" && word !== undefined && !wordQuoted && /^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) {
-      const subEnd = arraySubscript(source, i, current.substitutions);
+      const subEnd = arraySubscript(source, i, current.substitutions, current.substitutionSpans);
       if (subEnd !== undefined) {
         word += source.slice(i, subEnd);
         i = subEnd;
+        wordEnd = subEnd;
       } else {
         word += c;
         i += 1;
+        wordEnd = i;
       }
     } else {
+      wordStart ??= i;
       word = (word ?? "") + c;
       i += 1;
+      wordEnd = i;
     }
   }
   endCommand(undefined);
@@ -1109,7 +1178,7 @@ function isXargsReplaceOnly(rawArgs) {
  * Skips assignments, shell keywords, and wrappers, collecting command strings that wrappers run.
  * On another host (`remote`), a wrapper's directory change leaves the directory unknown.
  */
-function program(argv, dir, remote = false, dirs = undefined) {
+function program(argv, dir, remote = false, dirs = undefined, quoted = undefined, spans = undefined) {
   const chdir = (path) => { ({ dir, dirs } = moveDir(dir, dirs, path, remote)); };
   let appended = false; // xargs adds words read from standard input
   let xargsCount = 0; // number of xargs wrappers seen in this command
@@ -1121,7 +1190,9 @@ function program(argv, dir, remote = false, dirs = undefined) {
   let replace; // xargs' -I or -J string, which each input line replaces
   let filled = false; // the input fills in an `env -S` string, so it may supply any words
   let envDir; // the directory state an env started in while it parses its `env -S` words again
+  let rewroteArgv = false; // true once `env -S` synthesizes argv words outside the original spans
   const assignments = [];
+  const wrappers = [];
   const fill = (word) => (replace === undefined ? word : word.replaceAll(replace, FILLED));
   let i = 0;
   while (i < argv.length) {
@@ -1145,19 +1216,20 @@ function program(argv, dir, remote = false, dirs = undefined) {
         xargsReplaceOnly = false;
         if (argv.slice(i, i + step).some((word) => word.includes(replace))) filled = true;
       }
+      wrappers.push({ name: "coproc", options: [], rawArgs: argv.slice(i + 1, i + step) });
       i += step;
       continue;
     }
     if (name === "ssh") {
       const remote = sshProgram(argv, i, dir, dirs);
-      return { ...remote, appended, xargsReplaceOnly: false, repeating, assignments: assignments.map(fill) };
+      return { ...remote, appended, xargsReplaceOnly: false, repeating, assignments: assignments.map(fill), wrappers };
     }
     if (name === "watch") {
       // watch runs its remaining words through `sh -c`, or directly via exec with `-x`/`--exec`.
       const { next, options } = skipOptions(argv, i + 1, (option) => ["-n", "--interval", "-q", "--equexit"].includes(option));
       const exec = options.some(([option]) => option === "-x" || option === "--exec");
       const rest = argv.slice(next);
-      return { words: [], nested: [exec ? quote(rest) : rest.join(" ")], dir, dirs, appended, xargsReplaceOnly: false, reparses: true, repeating: true, assignments: assignments.map(fill) };
+      return { words: [], nested: [exec ? quote(rest) : rest.join(" ")], dir, dirs, appended, xargsReplaceOnly: false, reparses: true, repeating: true, assignments: assignments.map(fill), wrappers };
     }
     if (name === "command") {
       // `command -v NAME` and `command -V NAME` look a command up without running it.
@@ -1165,7 +1237,7 @@ function program(argv, dir, remote = false, dirs = undefined) {
       while (j < argv.length && /^-[A-Za-z]+$/.test(argv[j]) && !/[vV]/.test(argv[j])) j += 1;
       if (/^-[A-Za-z]*[vV]/.test(argv[j] ?? "")) {
         const commandFilled = replace !== undefined && argv.slice(i, j + 1).some((word) => word.includes(replace));
-        return { words: [], nested: [], dir, dirs, appended, xargsReplaceOnly: false, fills: filled || commandFilled, repeating, assignments: assignments.map(fill) };
+        return { words: [], nested: [], dir, dirs, appended, xargsReplaceOnly: false, fills: filled || commandFilled, repeating, assignments: assignments.map(fill), wrappers };
       }
     }
     if (!Object.hasOwn(WRAPPERS, name)) break;
@@ -1173,6 +1245,8 @@ function program(argv, dir, remote = false, dirs = undefined) {
     const values = WRAPPERS[name];
     const start = i;
     const { next, options } = skipOptions(argv, i + 1, (option) => values.includes(option));
+    const rawArgs = argv.slice(start + 1, next);
+    wrappers.push({ name, options, rawArgs });
     i = next;
     if (replace !== undefined) {
       const skipped = argv.slice(start, name === "timeout" ? Math.min(i + 1, argv.length) : i);
@@ -1199,6 +1273,7 @@ function program(argv, dir, remote = false, dirs = undefined) {
         const [, value = "", end] = split;
         if (replace !== undefined && value.includes(replace)) filled = true;
         argv = [argv[start], ...splitString(value), ...argv.slice(end)];
+        rewroteArgv = true;
         envDir = base;
         i = 0;
         continue;
@@ -1213,7 +1288,7 @@ function program(argv, dir, remote = false, dirs = undefined) {
       appended = true;
       repeating = true;
       xargsCount += 1;
-      xargsReplaceOnly = xargsCount === 1 && isXargsReplaceOnly(argv.slice(start + 1, next));
+      xargsReplaceOnly = xargsCount === 1 && isXargsReplaceOnly(rawArgs);
       for (const [option, value] of options) {
         if (option === "-I" || option === "-J" || option === "--replace") replace = value || "{}";
         else if (option === "-i") replace = "{}";
@@ -1226,7 +1301,9 @@ function program(argv, dir, remote = false, dirs = undefined) {
   const words = argv.slice(i).map(fill);
   // `fills`: the input fills in the command's name or an `env -S` string.
   const fills = filled || (words[0] ?? "").includes(FILLED);
-  return { words, nested: [], dir, dirs, appended, xargsReplaceOnly, bare, fills, repeating, assignments: assignments.map(fill) };
+  const commandSpan = !rewroteArgv && i < argv.length ? spans?.[i] : undefined;
+  const commandQuoted = !rewroteArgv && i < argv.length ? Boolean(quoted?.[i]) : true;
+  return { words, nested: [], dir, dirs, appended, xargsReplaceOnly, bare, fills, repeating, assignments: assignments.map(fill), wrappers, commandSpan, commandQuoted };
 }
 
 /** The scripts of `sh -c <script>` and fish's `--command` and `--init-command`, skipping options that take a value. */
@@ -1532,7 +1609,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         }
       }
     }
-    const run = program(command.argv, state.dir, here, state.dirs);
+    const run = program(command.argv, state.dir, here, state.dirs, command.quoted, command.spans);
     for (let k = 0; k < command.opens + (!command.quoted?.[0] && command.argv[0] === "{" ? 1 : 0); k += 1) groups.push([]);
     const text = run.words.length > 0 ? printed(run.words) : undefined;
     run.printed = text === undefined ? [] : [text];
@@ -1556,7 +1633,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     const background = pipeline.at(-1).command.next === "&";
     const readerInShell = reader !== -1 && !background && reader === pipeline.length - 1 && !here
       && sourceTarget(pipeline[reader].run.words) !== undefined;
-    for (const [index, { command: { argv, inputs, substitutions, processSubs }, meta: { grouped, piped, background: inBackground }, run: { words, nested, local, dir, dirs, remote, printed: text, appended, xargsReplaceOnly, reparses, bare, fills, repeating, assignments = [] }, before, beforeDirs }] of pipeline.entries()) {
+    for (const [index, { command: { argv, inputs, substitutions, substitutionSpans, processSubs, processSubSpans }, meta: { grouped, piped, background: inBackground }, run: { words, nested, local, dir, dirs, remote, printed: text, appended, xargsReplaceOnly, reparses, bare, fills, repeating, assignments = [], wrappers = [], commandSpan, commandQuoted }, before, beforeDirs }] of pipeline.entries()) {
       const name = words.length > 0 ? basename(words[0]) : "";
       const lastInShell = !background && index === pipeline.length - 1 && !here;
       const topLevel = depth === 0 && !grouped && !piped && !inBackground;
@@ -1567,8 +1644,28 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       // run on the remote host; its local options' commands run here. The words xargs adds to
       // ssh or watch join the script they run.
       const scripts = [
-        ...substitutions.map((script) => ({ script, dir: before, dirs: beforeDirs, remote: here, inheritShellState: true })),
-        ...processSubs.map((script) => ({ script, dir: before, dirs: beforeDirs, remote: here, piped: true, background: true, inheritShellState: true })),
+        ...substitutions.map((script, subIdx) => ({
+          script,
+          dir: before,
+          dirs: beforeDirs,
+          remote: here,
+          inheritShellState: true,
+          sourceOffset: state.sourceOffset !== undefined && substitutionSpans?.[subIdx]
+            ? state.sourceOffset + substitutionSpans[subIdx].start
+            : undefined,
+        })),
+        ...processSubs.map((script, subIdx) => ({
+          script,
+          dir: before,
+          dirs: beforeDirs,
+          remote: here,
+          piped: true,
+          background: true,
+          inheritShellState: true,
+          sourceOffset: state.sourceOffset !== undefined && processSubSpans?.[subIdx]
+            ? state.sourceOffset + processSubSpans[subIdx].start
+            : undefined,
+        })),
         ...nested.map((script) => ({ script, dir, dirs, remote: here || Boolean(remote), appended, inXargs: appended, repeating: repeating === true })),
         ...(local ?? []).map((entry) => ({ ...entry, remote: here, inXargs: appended, repeating: repeating === true })),
       ];
@@ -1597,7 +1694,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           repeating: targetRun.repeating === true,
         })));
       }
-      for (const { script, dir: where, dirs: whereDirs, remote: onRemote, appended: adds, inXargs: scriptInXargs, sameShell, inheritShellState, piped: scriptPiped, background: scriptBg, repeating: scriptRepeating } of scripts) {
+      for (const { script, dir: where, dirs: whereDirs, remote: onRemote, appended: adds, inXargs: scriptInXargs, sameShell, inheritShellState, piped: scriptPiped, background: scriptBg, repeating: scriptRepeating, sourceOffset: scriptSourceOffset } of scripts) {
         if (script === undefined) continue;
         const child = {
           dir: where,
@@ -1611,6 +1708,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           piped: piped || scriptPiped === true,
           background: inBackground || scriptBg === true,
           repeating: inRepeating || scriptRepeating === true,
+          sourceOffset: scriptSourceOffset,
           cdCount: 0,
           cdTargets: [],
           stackChanged: 0,
@@ -1761,7 +1859,23 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           state.cdTargets.push(...candidatesOf(state.dir, state.dirs));
         }
       } else if (words.length > 0) {
-        const violation = visit(words, dir, { appended: added || appended, xargsReplaceOnly: !added && !inXargs && xargsReplaceOnly === true, opaque: false, remote: here, topLevel, piped, background: inBackground, repeating: isRepeating, assignments, ...(dirs !== undefined && { dirs }) });
+        const span = state.sourceOffset !== undefined && commandSpan !== undefined
+          ? { start: state.sourceOffset + commandSpan.start, end: state.sourceOffset + commandSpan.end }
+          : undefined;
+        const violation = visit(words, dir, {
+          appended: added || appended,
+          xargsReplaceOnly: !added && !inXargs && xargsReplaceOnly === true,
+          opaque: false,
+          remote: here,
+          topLevel,
+          piped,
+          background: inBackground,
+          repeating: isRepeating,
+          assignments,
+          wrappers,
+          ...(dirs !== undefined && { dirs }),
+          ...(span !== undefined && { commandSpan: span, commandQuoted }),
+        });
         if (violation) return violation;
       } else if (assignments.length > 0 && onAssignments) {
         const violation = onAssignments(assignments, dir, { remote: here, words });
@@ -1801,5 +1915,5 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
  * more than eight levels deep returns `tooDeep`, which is undefined unless given.
  */
 export function visitCommands(source, cwd, visit, tooDeep, onAssignments) {
-  return inspect(source, { dir: cwd }, visit, 0, tooDeep, onAssignments);
+  return inspect(source, { dir: cwd, sourceOffset: 0 }, visit, 0, tooDeep, onAssignments);
 }

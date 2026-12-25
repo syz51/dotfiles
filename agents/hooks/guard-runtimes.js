@@ -36,7 +36,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { changeDirectory, visitCommands } from "./shell.js";
+import { changeDirectory, expands, visitCommands } from "./shell.js";
 
 // Case-insensitive: the default macOS volume runs PYTHON3 as python3.
 const PYTHON_INTERPRETER = /^python(?:\d+(?:\.\d+)*)?$/i;
@@ -400,8 +400,118 @@ export function runtimeViolation(words, dir, { remote = false, assignments = [] 
     + "project's lockfile selects another package manager.";
 }
 
+const BARE_PYTHON_WORD = /^python3?$/;
+const SAFE_PYTHON_BOOL_FLAGS = new Set(["B", "b", "E", "I", "O", "P", "q", "s", "S", "u", "v"]);
+const SAFE_PYTHON_VALUE_FLAGS = new Set(["W", "X"]);
+const SAFE_REWRITE_WRAPPERS = new Set([
+  "caffeinate",
+  "nice",
+  "no-session-env",
+  "nocorrect",
+  "noglob",
+  "nohup",
+  "stdbuf",
+  "time",
+  "timeout",
+]);
+const UNSAFE_REWRITE_ENV = /^(?:PATH|HOME|TMPDIR|USER|UV_.*|XDG_.*)$/;
+const UNSAFE_REWRITE_ASSIGNMENT = /^(?:PATH|HOME)=/;
+const UV_PYTHON_REPLACEMENT = "uv run --no-project python";
+const REWRITE_TOO_DEEP = Symbol("rewriteTooDeep");
+
+function isSafeRewriteWrapper(wrapper) {
+  if (SAFE_REWRITE_WRAPPERS.has(wrapper.name)) return true;
+  if (wrapper.name === "command") {
+    return !wrapper.options.some(([opt]) => opt === "-p");
+  }
+  if (wrapper.name === "env") {
+    if (wrapper.rawArgs.some((arg) => arg === "-" || expands(arg))) return false;
+    return wrapper.options.every(([opt, value]) => {
+      if (opt === "-C" || opt === "--chdir") return true;
+      if (opt === "-u" || opt === "--unset") {
+        return typeof value === "string" && value.length > 0 && !UNSAFE_REWRITE_ENV.test(value);
+      }
+      return false;
+    });
+  }
+  return false;
+}
+
+function isRewritablePythonArgs(words) {
+  for (let i = 1; i < words.length; i += 1) {
+    const word = words[i];
+    if (word === "-") return true;
+    if (word === "--" || !word.startsWith("-") || word.length < 2) return false;
+    if (word.startsWith("--")) return false;
+    for (let j = 1; j < word.length; j += 1) {
+      const ch = word[j];
+      if (ch === "c") {
+        return j < word.length - 1 || i + 1 < words.length;
+      }
+      if (SAFE_PYTHON_VALUE_FLAGS.has(ch)) {
+        if (j === word.length - 1) {
+          if (i + 1 >= words.length) return false;
+          i += 1;
+        }
+        break;
+      }
+      if (!SAFE_PYTHON_BOOL_FLAGS.has(ch)) return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Rewrites local bare unquoted `python` / `python3` invocations with `-c` or `-` (stdin/heredoc,
+ * allowing safe interpreter flags such as `-I`, `-u`, `-q`, `-s`, `-B`, `-E`) to
+ * `uv run --no-project python` using parser-verified direct command-word source spans.
+ * Covers standalone commands, pipelines, multi-statement scripts, and direct-syntax `$(…)` /
+ * `<(…)` substitutions. Leaves non-target and unsafe forms untouched (returning `null` when no
+ * rewritable invocation is found or parsing exceeds max depth) so the caller refuses them.
+ * Used only by Antigravity PreToolUse (`gemini/hooks/run-hook.js`); standalone CLI stays refuse-only.
+ */
+export function rewriteLocalBarePython(command, cwd) {
+  if (typeof command !== "string" || !/python/.test(command)) return null;
+  const spans = [];
+  const res = visitCommands(
+    command,
+    cwd,
+    (words, _dir, meta) => {
+      if (meta.remote || meta.opaque || meta.appended) return undefined;
+      if (meta.commandQuoted || !meta.commandSpan) return undefined;
+      if ((meta.assignments ?? []).some((entry) => UNSAFE_REWRITE_ASSIGNMENT.test(entry))) return undefined;
+      if (!(meta.wrappers ?? []).every(isSafeRewriteWrapper)) return undefined;
+      const { start, end } = meta.commandSpan;
+      if (start < 0 || end > command.length || start >= end) return undefined;
+      const raw = command.slice(start, end);
+      if (!BARE_PYTHON_WORD.test(raw) || raw !== words[0]) return undefined;
+      if (!isRewritablePythonArgs(words)) return undefined;
+      spans.push({ start, end });
+      return undefined;
+    },
+    REWRITE_TOO_DEEP,
+  );
+  if (res === REWRITE_TOO_DEEP || spans.length === 0) return null;
+
+  spans.sort((a, b) => a.start - b.start || a.end - b.end);
+  const unique = [];
+  for (const span of spans) {
+    const prev = unique.at(-1);
+    if (prev && prev.start === span.start && prev.end === span.end) continue;
+    if (prev && prev.end > span.start) return null;
+    unique.push(span);
+  }
+
+  let rewritten = command;
+  for (let i = unique.length - 1; i >= 0; i -= 1) {
+    const { start, end } = unique[i];
+    rewritten = `${rewritten.slice(0, start)}${UV_PYTHON_REPLACEMENT}${rewritten.slice(end)}`;
+  }
+  return rewritten === command ? null : rewritten;
+}
+
 export function findRuntimeViolation(command, cwd) {
-  if (!MENTION.test(command.replace(/["'\\]/g, ""))) return undefined;
+  if (!MENTION.test(command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, ""))) return undefined;
   return visitCommands(command, cwd, runtimeViolation, undefined, (assignments, _dir, { words }) => {
     const denied = disallowedModelAssignment(assignments);
     return denied ? formatModelViolation(denied, words) : undefined;
