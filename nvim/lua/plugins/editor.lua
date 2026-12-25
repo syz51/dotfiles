@@ -33,4 +33,12 @@ return {
     event = "InsertEnter",
     opts = {},
   },
+  {
+    "folke/persistence.nvim",
+    event = "BufReadPre",
+    opts = {},
+    keys = {
+      { "gs", function() require("persistence").select() end, desc = "Select session" },
+    },
+  },
 }

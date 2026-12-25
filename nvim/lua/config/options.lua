@@ -1,60 +1,60 @@
-local opt = vim.opt
+local o = vim.o
 
 -- Editing & indentation
-opt.expandtab = true
-opt.shiftwidth = 2
-opt.tabstop = 2
-opt.softtabstop = 2
-opt.shiftround = true
-opt.smartindent = true
-opt.wrap = false
-opt.linebreak = true
-opt.virtualedit = "block"
+o.expandtab = true
+o.shiftwidth = 2
+o.tabstop = 2
+o.softtabstop = 2
+o.shiftround = true
+o.smartindent = true
+o.wrap = false
+o.linebreak = true
+o.virtualedit = "block"
 
 -- UI & reading ergonomics
-opt.number = true
-opt.relativenumber = true
-opt.cursorline = true
-opt.signcolumn = "yes"
-opt.termguicolors = true
-opt.showmode = false
-opt.laststatus = 3
-opt.cmdheight = 0
-opt.pumheight = 12
-opt.scrolloff = 6
-opt.sidescrolloff = 8
-opt.list = true
-opt.listchars = { tab = "» ", trail = "·", nbsp = "␣" }
-opt.fillchars = { eob = " ", fold = " ", diff = "╱" }
-opt.winborder = "rounded"
-opt.smoothscroll = true
+o.number = true
+o.relativenumber = true
+o.cursorline = true
+o.signcolumn = "yes"
+o.termguicolors = true
+o.showmode = false
+o.laststatus = 3
+o.cmdheight = 0
+o.pumheight = 12
+o.scrolloff = 6
+o.sidescrolloff = 8
+o.list = true
+vim.opt.listchars = { tab = "» ", trail = "·", nbsp = "␣" }
+vim.opt.fillchars = { eob = " ", fold = " ", diff = "╱" }
+o.winborder = "rounded"
+o.smoothscroll = true
 
 -- Splits
-opt.splitbelow = true
-opt.splitright = true
-opt.splitkeep = "screen"
+o.splitbelow = true
+o.splitright = true
+o.splitkeep = "screen"
 
 -- Search
-opt.ignorecase = true
-opt.smartcase = true
-opt.inccommand = "nosplit"
-opt.grepprg = "rg --vimgrep --smart-case"
-opt.grepformat = "%f:%l:%c:%m"
+o.ignorecase = true
+o.smartcase = true
+o.inccommand = "nosplit"
+o.grepprg = "rg --vimgrep --smart-case"
+o.grepformat = "%f:%l:%c:%m"
 
 -- Persistence & responsiveness
-opt.undofile = true
-opt.undolevels = 10000
-opt.swapfile = false
-opt.updatetime = 200
-opt.timeoutlen = 300
-opt.confirm = true
-opt.autoread = true
-opt.mouse = "a"
+o.undofile = true
+o.undolevels = 10000
+o.swapfile = false
+o.updatetime = 200
+o.timeoutlen = 300
+o.confirm = true
+o.autoread = true
+o.mouse = "a"
 
 -- Folding (treesitter-backed via autocmds; open all folds by default)
-opt.foldlevel = 99
-opt.foldlevelstart = 99
-opt.foldenable = true
+o.foldlevel = 99
+o.foldlevelstart = 99
+o.foldenable = true
 
 -- Clipboard: system clipboard locally, write-only OSC 52 over SSH to avoid blocking paste reads.
 local M = {}
@@ -76,7 +76,7 @@ function M.setup_clipboard(env)
     end
     vim.g.clipboard = clipboard
   end
-  vim.opt.clipboard = "unnamedplus"
+  vim.o.clipboard = "unnamedplus"
 end
 
 M.setup_clipboard()

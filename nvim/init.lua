@@ -5,6 +5,7 @@ vim.g.maplocalleader = "\\"
 require("config.options")
 require("config.ui")
 require("config.statusline").setup()
+require("config.tabline").setup()
 require("config.keymaps")
 require("config.autocmds")
 require("config.lazy").setup()

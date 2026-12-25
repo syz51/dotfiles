@@ -9,7 +9,16 @@ return {
       explorer = { enabled = true, replace_netrw = true },
       indent = { enabled = true, animate = { enabled = false } },
       input = { enabled = true },
-      picker = { enabled = true },
+      picker = {
+        enabled = true,
+        sources = {
+          explorer = {
+            auto_close = true,
+            jump = { close = true },
+            layout = { preset = "default", preview = true },
+          },
+        },
+      },
       terminal = {
         enabled = true,
         win = {

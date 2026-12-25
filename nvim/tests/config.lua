@@ -112,6 +112,53 @@ test("statusline renders mode, git hunks, file flags, and diagnostics", function
   vim.api.nvim_buf_delete(pct_buf, { force = true })
 end)
 
+-- 2b. Native buffer tabline
+test("tabline renders listed buffers, duplicate names, modified dot, count, and click switch", function()
+  local tabline = require("config.tabline")
+  tabline.setup()
+  assert_eq(vim.o.showtabline, 2, "showtabline always visible")
+  assert_eq(vim.o.tabline, "%!v:lua.ConfigTabline()", "tabline option")
+
+  local created = {}
+  local function make_buf(path, lines)
+    local buf = vim.api.nvim_create_buf(true, false)
+    created[#created + 1] = buf
+    if path then
+      vim.api.nvim_buf_set_name(buf, path)
+    end
+    if lines then
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    end
+    return buf
+  end
+
+  local ok, err = pcall(function()
+    local a = make_buf("/tmp/alpha/shared.lua", { "dirty" })
+    local b = make_buf("/tmp/beta/shared.lua")
+    local c = make_buf("/tmp/100%file.lua")
+    vim.api.nvim_set_current_buf(a)
+
+    local rendered = tabline.render()
+    assert_true(rendered:find("%#TabLineSel#%" .. a .. "@v:lua.ConfigTablineClick@ alpha/shared.lua ● %X", 1, true) ~= nil, "active modified disambiguated tab")
+    assert_true(rendered:find("%#TabLine#%" .. b .. "@v:lua.ConfigTablineClick@ beta/shared.lua %X", 1, true) ~= nil, "inactive disambiguated tab")
+    assert_true(rendered:find("100%%file.lua", 1, true) ~= nil, "escapes % in tab label")
+    local listed = #vim.fn.getbufinfo({ buflisted = 1 })
+    assert_true(rendered:find(string.format(" %d bufs ", listed), 1, true) ~= nil, "renders open buffer count")
+
+    tabline.click(b)
+    assert_eq(vim.api.nvim_get_current_buf(), b, "click switches current buffer")
+  end)
+
+  for _, buf in ipairs(created) do
+    if vim.api.nvim_buf_is_valid(buf) then
+      pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    end
+  end
+  if not ok then
+    error(err)
+  end
+end)
+
 -- 3. Diagnostics UI (cmdline/messages handled by minimal noice.nvim)
 test("ui module configures diagnostics without enabling conflicting ui2", function()
   package.loaded["vim._core.ui2"] = nil
@@ -304,6 +351,7 @@ test("plugin specs are valid tables with expected architecture invariants", func
     "stevearc/conform.nvim",
     "lewis6991/gitsigns.nvim",
     "folke/which-key.nvim",
+    "folke/persistence.nvim",
     "folke/noice.nvim",
     "MeanderingProgrammer/render-markdown.nvim",
   }) do
@@ -330,6 +378,13 @@ test("plugin specs are valid tables with expected architecture invariants", func
   assert_eq(plugins["stevearc/conform.nvim"].opts.format_on_save, nil, "conform must stay format-on-demand")
   assert_eq(plugins["folke/snacks.nvim"].opts.dashboard.enabled, false, "snacks dashboard disabled")
   assert_eq(plugins["folke/snacks.nvim"].opts.notifier.enabled, false, "snacks notifier disabled")
+  assert_eq(
+    plugins["folke/snacks.nvim"].opts.picker.sources.explorer.layout,
+    { preset = "default", preview = true },
+    "snacks explorer uses floating default layout with preview"
+  )
+  assert_eq(plugins["folke/snacks.nvim"].opts.picker.sources.explorer.auto_close, true, "snacks explorer auto-closes")
+  assert_eq(plugins["folke/snacks.nvim"].opts.picker.sources.explorer.jump.close, true, "snacks explorer closes on jump")
   assert_eq(plugins["folke/noice.nvim"].opts.cmdline.view, "cmdline_popup", "noice uses floating cmdline_popup")
   assert_eq(plugins["folke/noice.nvim"].opts.presets.command_palette, true, "noice uses top command_palette preset")
   assert_eq(plugins["folke/noice.nvim"].opts.lsp.hover.enabled, false, "noice keeps LSP hover native")
@@ -346,6 +401,10 @@ test("plugin specs are valid tables with expected architecture invariants", func
     end
   end
   assert_true(has_quit_group, "which-key registers <leader>q quit group")
+  assert_eq(plugins["folke/persistence.nvim"].event, "BufReadPre", "persistence loads on BufReadPre")
+  assert_eq(#plugins["folke/persistence.nvim"].keys, 1, "persistence defines only gs")
+  assert_eq(plugins["folke/persistence.nvim"].keys[1][1], "gs", "persistence maps gs")
+  assert_eq(plugins["folke/persistence.nvim"].keys[1].desc, "Select session", "persistence gs desc")
 end)
 
 print(string.format("\n%d passed, %d failed", passed, failed))

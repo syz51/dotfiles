@@ -82,6 +82,6 @@ vim.api.nvim_create_autocmd("FileType", {
   group = group,
   pattern = { "markdown", "text", "gitcommit" },
   callback = function()
-    vim.opt_local.wrap = true
+    vim.wo[0][0].wrap = true
   end,
 })
