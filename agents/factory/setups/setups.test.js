@@ -178,4 +178,17 @@ verify = ["y"]
     registry.setup.find((entry) => entry.id === "other").owner = { repo: "r" };
     expect(problems(registry)).toEqual(["other: owner.board must be a board slug or <project>"]);
   });
+
+  test("t3 setup is optional rather than REQUIRED while remaining valid when registered", () => {
+    expect(REQUIRED).not.toContain("t3");
+    const withoutT3 = valid();
+    expect(withoutT3.setup.some((entry) => entry.id === "t3")).toBe(false);
+    expect(problems(withoutT3)).toEqual([]);
+
+    const withT3 = { setup: [...withoutT3.setup, setup("t3", { owner: { repo: "github.com/syz51/t3code", board: "t3code" } })] };
+    expect(problems(withT3)).toEqual([]);
+
+    const missingBoard = { setup: withoutT3.setup.filter((entry) => entry.id !== "board") };
+    expect(problems(missingBoard)).toEqual(["missing required setup board"]);
+  });
 });

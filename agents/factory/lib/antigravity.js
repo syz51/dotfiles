@@ -30,6 +30,10 @@ const PR_URL = /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)(?!\d)/g
 const PR_LINK_TOOL = /(?:^|[_.:/-])link_pull_requests?$/;
 const T3_PROXY_TOOLS = new Set(["mcp_t3-code_tool_call", "mcp__t3-code__tool_call", "mcp_t3_code_tool_call", "mcp__t3_code__tool_call"]);
 const MAX_MCP_PROXY_DEPTH = 4;
+const T3_INSTRUCTIONS_TAG = /<t3_code_instructions>/;
+const T3_PROVIDERS_BRAIN = /(?:^|\/)\.t3\/userdata\/providers\/antigravity\/[^/]+\/antigravity-acp\/brain(?:\/|$)/;
+const ACP_BRAIN = /(?:^|\/)antigravity-acp\/brain(?:\/|$)/;
+const CLI_BRAIN = /(?:^|\/)antigravity-cli\/brain(?:\/|$)/;
 
 const workspaceDbCache = new Map();
 export const FULL_TOOL_ARGS = Symbol("antigravityFullToolArgs");
@@ -505,7 +509,39 @@ export function readAntigravityRecords(file) {
   return { records, malformed };
 }
 
-export function loadAntigravitySessions({ since = -Infinity, until = Infinity, roots = antigravityBrainRoots() } = {}) {
+export function extractAntigravityEntrypoint(records, { file = null, env = process.env } = {}) {
+  const explicit = [];
+  let hasT3Instructions = false;
+  for (const r of records ?? []) {
+    if (typeof r?.entrypoint === "string" && r.entrypoint.trim()) {
+      explicit.push(r.entrypoint.trim());
+    }
+    if (!hasT3Instructions && r?.type === "USER_INPUT" && typeof r.content === "string" && T3_INSTRUCTIONS_TAG.test(r.content)) {
+      hasT3Instructions = true;
+    }
+  }
+  if (explicit.length) return mostCommon(explicit);
+  if (hasT3Instructions) return "t3-code";
+
+  if (typeof file === "string" && file) {
+    const normalized = file.replace(/\\/g, "/");
+    const t3Home = typeof env?.T3CODE_HOME === "string" && env.T3CODE_HOME.trim()
+      ? env.T3CODE_HOME.trim().replace(/\\/g, "/").replace(/\/+$/, "")
+      : null;
+    if (
+      (t3Home && normalized.startsWith(`${t3Home}/userdata/providers/antigravity/`))
+      || T3_PROVIDERS_BRAIN.test(normalized)
+    ) {
+      return "t3-code";
+    }
+    if (ACP_BRAIN.test(normalized)) return "antigravity-acp";
+    if (CLI_BRAIN.test(normalized)) return "antigravity-cli";
+  }
+
+  return "antigravity";
+}
+
+export function loadAntigravitySessions({ since = -Infinity, until = Infinity, roots = antigravityBrainRoots(), env = process.env } = {}) {
   const sessions = [];
   for (const { id, file, mtimeMs } of antigravityTranscriptFiles(roots)) {
     if (mtimeMs < since) continue;
@@ -575,6 +611,7 @@ export function loadAntigravitySessions({ since = -Infinity, until = Infinity, r
     const priced = priceRequests(requests);
     const cwd = extractAntigravityCwd(records, { file, id });
     const branch = extractAntigravityBranch(records);
+    const entrypoint = extractAntigravityEntrypoint(records, { file, env });
     sessions.push({
       harness: "antigravity",
       id,
@@ -582,7 +619,7 @@ export function loadAntigravitySessions({ since = -Infinity, until = Infinity, r
       project: cwd ? cwd.replace(/[^A-Za-z0-9]/g, "-") : "antigravity",
       cwd,
       branch,
-      entrypoint: "t3-code",
+      entrypoint,
       title: null,
       startedAt,
       endedAt,

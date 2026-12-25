@@ -1017,16 +1017,20 @@ function runInProcessPreToolUse(hookName, command, cwd, runners = {}, agyInput =
       const { defaultTempRoots, findMainCheckoutViolation } = loadHookModule("guard-main-checkout");
       const effectiveEnv = runners.env ?? process.env;
       const worktreeOptions = {
-        callerThreadId:
-          runners.callerThreadId !== undefined
-            ? runners.callerThreadId
-            : (typeof agyInput?.threadId === "string" && agyInput.threadId
-              ? agyInput.threadId
-              : effectiveEnv?.T3CODE_THREAD_ID),
         onWarning: runners.onWarning ?? ((message) => process.stderr.write(`${message}\n`)),
       };
+      if (runners.callerThreadId !== undefined) {
+        worktreeOptions.callerThreadId = runners.callerThreadId;
+      } else {
+        const inputSessionIds = [agyInput?.threadId, agyInput?.conversationId, agyInput?.sessionId]
+          .filter((id) => typeof id === "string" && id.trim());
+        if (inputSessionIds.length > 0) worktreeOptions.callerSessionIds = inputSessionIds;
+      }
+      if (runners.callerRunId !== undefined) worktreeOptions.callerRunId = runners.callerRunId;
       if (runners.listProcessCwds !== undefined) worktreeOptions.listProcessCwds = runners.listProcessCwds;
       if (runners.listProcessParents !== undefined) worktreeOptions.listProcessParents = runners.listProcessParents;
+      if (runners.listBoardActiveWorktrees !== undefined) worktreeOptions.listBoardActiveWorktrees = runners.listBoardActiveWorktrees;
+      if (runners.boardDaemonDbPath !== undefined) worktreeOptions.boardDaemonDbPath = runners.boardDaemonDbPath;
       if (runners.listT3ActiveWorktrees !== undefined) worktreeOptions.listT3ActiveWorktrees = runners.listT3ActiveWorktrees;
       if (runners.t3StateDbPath !== undefined) worktreeOptions.t3StateDbPath = runners.t3StateDbPath;
       if (runners.callerPid !== undefined) worktreeOptions.callerPid = runners.callerPid;

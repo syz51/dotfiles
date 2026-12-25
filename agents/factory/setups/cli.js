@@ -21,8 +21,9 @@ export const ID = /^[a-z0-9:_-]{1,40}$/;
 const CHANNELS = new Set(["board", "skill-notes"]);
 const FIELDS = new Set(["id", "title", "covers", "owner", "channel", "change", "verify"]);
 const OWNER_FIELDS = new Set(["repo", "board", "parent"]);
-// Ids every registry must have: the setups the feedback loop names in its instructions.
-export const REQUIRED = ["board", "instructions", "hooks", "settings", "work-stages", "factory", "storage", "t3", "project", "other"];
+// Ids every registry must have: the setups the feedback loop names in its instructions
+// (host/cockpit setups such as "t3" are optional).
+export const REQUIRED = ["board", "instructions", "hooks", "settings", "work-stages", "factory", "storage", "project", "other"];
 // The owner of a project's own setup: whichever project the report came from.
 const PROJECT = "<project>";
 const BOARD = /^[a-z0-9][a-z0-9-]*$/;

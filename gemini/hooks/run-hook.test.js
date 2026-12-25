@@ -3782,6 +3782,7 @@ esac
         env: {
           ...process.env,
           PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+          BOARD_HOME: join(root, "missing-board"),
           T3CODE_HOME: t3Home,
           T3CODE_THREAD_ID: "mcp:parent",
         },
@@ -3789,6 +3790,81 @@ esac
       expect(cliWarn.status).toBe(0);
       expect(JSON.parse(cliWarn.stdout)).toEqual({ decision: "allow" });
       expect(cliWarn.stderr).toContain("Warning (guard-main-checkout)");
+
+      // 7. Board daemon.db blocks active ACP worktree with zero ~/.t3/ present (dotfiles-1088)
+      writeFileSync(join(fakeBin, "lsof"), "#!/bin/sh\nexit 0\n");
+      const boardHome = join(root, "board-home");
+      mkdirSync(join(boardHome, "state"), { recursive: true });
+      const daemonDb = new Database(join(boardHome, "state", "daemon.db"));
+      daemonDb.run(`
+        CREATE TABLE local_runs (
+          run_id TEXT PRIMARY KEY,
+          task_id TEXT,
+          board TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          runner TEXT NOT NULL,
+          session_id TEXT,
+          worktree_path TEXT,
+          state TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          meta_json TEXT
+        );
+        CREATE TABLE worktrees (
+          id TEXT PRIMARY KEY,
+          repo_slug TEXT NOT NULL,
+          repo_root TEXT NOT NULL,
+          path TEXT NOT NULL,
+          branch TEXT NOT NULL,
+          base TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          last_used_at INTEGER NOT NULL
+        );
+      `);
+      daemonDb.query(
+        "INSERT INTO local_runs VALUES ('run-acp-live', 'dotfiles-1088', 'dotfiles', 'worker', 'acp', 'conv-worker-1', ?, 'running', 1, 1, NULL)",
+      ).run(wtDir);
+      daemonDb.close();
+
+      const noT3Home = join(root, "no-t3-installed");
+      const boardDeny = spawnSync(process.execPath, [script, "pre-tool-use", combined], {
+        input: JSON.stringify({
+          cwd: root,
+          conversationId: "conv-other",
+          toolCall: { id: "wt8", name: "run_command", args: { CommandLine: `git worktree remove --force ${wtDir}` } },
+        }),
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+          BOARD_HOME: boardHome,
+          T3CODE_HOME: noT3Home,
+          T3CODE_THREAD_ID: "",
+        },
+      });
+      expect(boardDeny.status).toBe(0);
+      const parsedBoardDeny = JSON.parse(boardDeny.stdout);
+      expect(parsedBoardDeny.decision).toBe("deny");
+      expect(parsedBoardDeny.reason).toContain("run-acp-live");
+
+      const boardSelfAllow = spawnSync(process.execPath, [script, "pre-tool-use", combined], {
+        input: JSON.stringify({
+          cwd: root,
+          conversationId: "conv-worker-1",
+          toolCall: { id: "wt9", name: "run_command", args: { CommandLine: `git worktree remove --force ${wtDir}` } },
+        }),
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+          BOARD_HOME: boardHome,
+          T3CODE_HOME: noT3Home,
+          T3CODE_THREAD_ID: "",
+        },
+      });
+      expect(boardSelfAllow.status).toBe(0);
+      expect(JSON.parse(boardSelfAllow.stdout)).toEqual({ decision: "allow" });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

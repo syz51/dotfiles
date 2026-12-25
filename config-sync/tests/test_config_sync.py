@@ -1473,6 +1473,21 @@ class GeminiMcpSyncTests(Sandbox):
         self.assertEqual(json.loads(self.live_mcp.read_text())["mcpServers"]["board"], self.BOARD)
         self.assertEqual(json.loads(self.live_mcp.read_text())["mcpServers"]["t3-code"], self.T3_CODE)
 
+    def test_regular_mcp_config_reconciles_cleanly_without_t3_code_or_t3_home(self):
+        self.commit_mcp({"board": self.BOARD, "desktop": self.DESKTOP})
+        git(self.repo, "pull", "-q", "--ff-only")
+        local_only = {"command": "/usr/local/bin/custom-mcp"}
+        self.write_live({"mcpServers": {"board": self.BOARD, "custom-local": local_only}})
+
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        live_data = json.loads(self.live_mcp.read_text())
+        self.assertEqual(live_data["mcpServers"], {"board": self.BOARD, "custom-local": local_only, "desktop": self.DESKTOP})
+        self.assertNotIn("t3-code", live_data["mcpServers"])
+        self.assertEqual(self.state_json()["gemini_mcp_servers"], ["board", "desktop"])
+        self.assertIn("added desktop; preserved custom-local", self.events()[-1]["gemini_mcp_synced"])
+
     def test_missing_wrong_broken_circular_and_directory_mcp_config_are_reported(self):
         self.commit_mcp({"board": self.BOARD})
         git(self.repo, "pull", "-q", "--ff-only")

@@ -699,6 +699,7 @@ describe("work board", () => {
 
   test("setups.toml registers required setups and routes external boards cleanly", () => {
     const setups = Object.fromEntries(Bun.TOML.parse(read("setups.toml")).setup.map((setup) => [setup.id, setup]));
+    expect(REQUIRED).not.toContain("t3");
     for (const id of [...REQUIRED, "work-stages"]) expect(setups[id], id).toBeDefined();
     expect(setups.t3.owner).toEqual({ repo: "github.com/syz51/t3code", board: "t3code" });
     expect(setups.t3.covers.filter(isPath)).toEqual([]);

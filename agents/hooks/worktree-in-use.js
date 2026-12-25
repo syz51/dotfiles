@@ -1,15 +1,21 @@
-// Detects active local processes and active T3 Code threads bound to a git worktree path so
-// `git worktree remove <path>` refuses to delete a worktree while another session still uses it
-// (dotfiles-423, board-feedback-650, -651, -1519).
+// Detects active local processes, active board daemon runs/worktrees, and optional active
+// T3 Code threads bound to a git worktree path so `git worktree remove <path>` refuses to
+// delete a worktree while another session still uses it (dotfiles-423, dotfiles-1088,
+// board-feedback-650, -651, -1519).
 //
-// Two independent checks run on each `git worktree remove` target:
+// Three independent checks run on each `git worktree remove` target:
 //   1. Active local processes via `lsof -n -P -a -d cwd -FpRcn`, excluding the caller's own
 //      process tree (ancestors and descendants of `callerPid`, bridged with `ps` when needed).
-//   2. Active T3 Code threads/runs via read-only `bun:sqlite` against `~/.t3/userdata/statev2.sqlite`
-//      (or `$T3CODE_HOME/userdata/statev2.sqlite`) if present, excluding `callerThreadId`.
+//   2. Active board daemon runs (`local_runs`) and active daemon-managed worktrees (`worktrees`)
+//      via read-only `bun:sqlite` against `$BOARD_HOME/state/daemon.db` (default
+//      `~/.local/share/agent-board/state/daemon.db`) if present, excluding the caller's own
+//      run/session.
+//   3. Optional fallback: active T3 Code threads/runs via read-only `bun:sqlite` against
+//      `~/.t3/userdata/statev2.sqlite` (or `$T3CODE_HOME/userdata/statev2.sqlite`) if present,
+//      excluding `callerThreadId`.
 //
-// Both checks fail open with a warning if the check itself errors, while staying independent so
-// an error in one check never prevents the other check from refusing an active worktree.
+// All checks fail open with a warning if the check itself errors, while staying independent so
+// an error in one check never prevents the other checks from refusing an active worktree.
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
@@ -18,6 +24,8 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { expands } from "./shell.js";
 
 const CASE_INSENSITIVE = process.platform === "darwin";
+const ACTIVE_BOARD_RUN_STATES = "'intent', 'starting', 'running'";
+const ACTIVE_BOARD_WORKTREE_STATUSES = "'active'";
 const ACTIVE_RUN_STATUSES = "'queued', 'preparing', 'starting', 'running', 'waiting'";
 const ACTIVE_TURN_STATUSES = "'starting', 'running', 'waiting'";
 const LSOF_TIMEOUT_MS = 5000;
@@ -302,6 +310,131 @@ export function buildCallerProcessTree(callerPid, ppidMap) {
   return excluded;
 }
 
+export function defaultBoardDaemonDbPath({ home = homedir(), env = process.env } = {}) {
+  const boardHome = typeof env?.BOARD_HOME === "string" && env.BOARD_HOME.trim()
+    ? env.BOARD_HOME.trim()
+    : join(home, ".local", "share", "agent-board");
+  return join(boardHome, "state", "daemon.db");
+}
+
+function parsePreviousSessionIds(metaJson) {
+  if (typeof metaJson !== "string" || !metaJson.trim()) return [];
+  try {
+    const parsed = JSON.parse(metaJson);
+    if (!Array.isArray(parsed?.previous_session_ids)) return [];
+    return parsed.previous_session_ids
+      .filter((id) => typeof id === "string" && id.trim())
+      .map((id) => id.trim());
+  } catch {
+    return [];
+  }
+}
+
+function extractRunIdFromWorktreeId(worktreeId) {
+  if (typeof worktreeId !== "string" || !worktreeId.trim()) return "";
+  const seg = worktreeId.trim().split("/").filter(Boolean).at(-1) ?? "";
+  return seg.startsWith("run-") ? seg : "";
+}
+
+/**
+ * Reads active board daemon runs (`local_runs`) and active daemon-managed worktrees (`worktrees`)
+ * from `$BOARD_HOME/state/daemon.db` in read-only mode. Returns `[]` cleanly when the database
+ * file does not exist; throws if it exists but cannot be opened or queried so the caller can fail
+ * open with a warning.
+ */
+export function defaultListBoardActiveWorktrees({ dbPath, home = homedir(), env = process.env } = {}) {
+  const file = dbPath !== undefined ? dbPath : defaultBoardDaemonDbPath({ home, env });
+  if (!file || !existsSync(file)) return [];
+
+  const db = new Database(file, { readonly: true });
+  try {
+    db.run(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+    const tables = new Set(
+      db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name),
+    );
+    const entries = [];
+
+    if (tables.has("local_runs")) {
+      const aliasesByRun = new Map();
+      if (tables.has("local_run_session_aliases")) {
+        const aliasRows = db.query(`
+          SELECT run_id, session_id
+          FROM local_run_session_aliases
+          WHERE run_id IS NOT NULL AND session_id IS NOT NULL
+        `).all();
+        for (const row of aliasRows) {
+          const runId = typeof row.run_id === "string" ? row.run_id.trim() : "";
+          const sid = typeof row.session_id === "string" ? row.session_id.trim() : "";
+          if (!runId || !sid) continue;
+          let set = aliasesByRun.get(runId);
+          if (!set) {
+            set = new Set();
+            aliasesByRun.set(runId, set);
+          }
+          set.add(sid);
+        }
+      }
+
+      const runRows = db.query(`
+        SELECT run_id, task_id, kind, runner, session_id, worktree_path, state, meta_json
+        FROM local_runs
+        WHERE state IN (${ACTIVE_BOARD_RUN_STATES})
+          AND worktree_path IS NOT NULL
+          AND trim(worktree_path) != ''
+      `).all();
+      for (const row of runRows) {
+        const runId = typeof row.run_id === "string" ? row.run_id.trim() : "";
+        const worktreePath = typeof row.worktree_path === "string" ? row.worktree_path.trim() : "";
+        if (!runId || !worktreePath) continue;
+        const sessionId = typeof row.session_id === "string" ? row.session_id.trim() : "";
+        const aliases = new Set(aliasesByRun.get(runId) ?? []);
+        for (const prev of parsePreviousSessionIds(row.meta_json)) aliases.add(prev);
+        if (sessionId) aliases.delete(sessionId);
+        entries.push({
+          kind: "run",
+          runId,
+          sessionId,
+          sessionAliases: [...aliases],
+          taskId: typeof row.task_id === "string" ? row.task_id.trim() : "",
+          runner: typeof row.runner === "string" ? row.runner.trim() : "",
+          status: typeof row.state === "string" && row.state.trim() ? row.state.trim() : "running",
+          worktreePath,
+        });
+      }
+    }
+
+    if (tables.has("worktrees")) {
+      const wtRows = db.query(`
+        SELECT id, repo_slug, path, branch, status
+        FROM worktrees
+        WHERE status IN (${ACTIVE_BOARD_WORKTREE_STATUSES})
+          AND path IS NOT NULL
+          AND trim(path) != ''
+      `).all();
+      for (const row of wtRows) {
+        const worktreeId = typeof row.id === "string" ? row.id.trim() : "";
+        const worktreePath = typeof row.path === "string" ? row.path.trim() : "";
+        if (!worktreeId || !worktreePath) continue;
+        entries.push({
+          kind: "worktree",
+          worktreeId,
+          runId: extractRunIdFromWorktreeId(worktreeId),
+          sessionId: "",
+          sessionAliases: [],
+          taskId: "",
+          runner: "daemon",
+          status: typeof row.status === "string" && row.status.trim() ? row.status.trim() : "active",
+          worktreePath,
+        });
+      }
+    }
+
+    return entries;
+  } finally {
+    db.close();
+  }
+}
+
 export function defaultT3StateDbPath({ home = homedir(), env = process.env } = {}) {
   const t3Home = env?.T3CODE_HOME || join(home, ".t3");
   return join(t3Home, "userdata", "statev2.sqlite");
@@ -461,6 +594,21 @@ function formatProcessList(processes, canonicalTarget, caseInsensitive = CASE_IN
   return shown.join(", ");
 }
 
+function formatBoardList(entries) {
+  const shown = entries.slice(0, MAX_REPORTED_ITEMS).map((entry) => {
+    const status = entry.status || "active";
+    if (entry.kind === "worktree") {
+      return `worktree \`${entry.worktreeId}\` (${status})`;
+    }
+    const detail = [status, entry.taskId ? `task ${entry.taskId}` : ""].filter(Boolean).join(", ");
+    return `\`${entry.runId}\` (${detail})`;
+  });
+  if (entries.length > MAX_REPORTED_ITEMS) {
+    shown.push(`and ${entries.length - MAX_REPORTED_ITEMS} more`);
+  }
+  return shown.join(", ");
+}
+
 function formatThreadList(threads) {
   const shown = threads.slice(0, MAX_REPORTED_ITEMS).map((thread) => {
     const status = thread.status || "active";
@@ -472,9 +620,49 @@ function formatThreadList(threads) {
   return shown.join(", ");
 }
 
+const AGENT_SESSION_PREFIX_RE = /^(?:t3|acp|antigravity|claude|codex|opencode):(.+)$/;
+
+function addSessionKeys(set, raw) {
+  if (typeof raw !== "string") return;
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  set.add(trimmed);
+  const match = AGENT_SESSION_PREFIX_RE.exec(trimmed);
+  if (match && match[1].trim()) set.add(match[1].trim());
+}
+
+function matchesSessionKeys(keys, raw) {
+  if (!keys || keys.size === 0 || typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (keys.has(trimmed)) return true;
+  const match = AGENT_SESSION_PREFIX_RE.exec(trimmed);
+  return Boolean(match && match[1].trim() && keys.has(match[1].trim()));
+}
+
+function isCallerBoardRun(entry, callerSessionKeys, callerRunId) {
+  if (callerRunId && entry.runId === callerRunId) return true;
+  if (entry.sessionId && matchesSessionKeys(callerSessionKeys, entry.sessionId)) return true;
+  if (entry.sessionAliases.some((alias) => matchesSessionKeys(callerSessionKeys, alias))) return true;
+  return false;
+}
+
+function isCallerBoardWorktree(entry, callerRunId, callerRuns, caseInsensitive) {
+  if (callerRunId && (entry.worktreeId === callerRunId || entry.worktreeId.endsWith(`/${callerRunId}`))) {
+    return true;
+  }
+  const wtNorm = normalizePath(entry.canonicalWorktreePath, caseInsensitive);
+  return callerRuns.some(
+    (run) =>
+      normalizePath(run.canonicalWorktreePath, caseInsensitive) === wtNorm
+      && (!entry.runId || run.runId === entry.runId),
+  );
+}
+
 /**
- * Creates a per-invocation worktree-in-use checker that caches `lsof`, `ps`, and T3 SQLite
- * results across multiple `git worktree remove` commands in one shell invocation.
+ * Creates a per-invocation worktree-in-use checker that caches `lsof`, `ps`, board daemon
+ * SQLite (`daemon.db`), and optional T3 SQLite (`statev2.sqlite`) results across multiple
+ * `git worktree remove` commands in one shell invocation.
  */
 export function createWorktreeInUseChecker(options = {}) {
   const home = options.home ?? homedir();
@@ -483,15 +671,28 @@ export function createWorktreeInUseChecker(options = {}) {
   const callerPpid = options.callerPpid !== undefined
     ? options.callerPpid
     : (callerPid === process.pid ? process.ppid : undefined);
-  const callerThreadId = options.callerThreadId !== undefined
-    ? options.callerThreadId
-    : (env?.T3CODE_THREAD_ID || undefined);
+  const callerRunId = options.callerRunId !== undefined
+    ? options.callerRunId
+    : (env?.BOARD_RUN_ID || undefined);
+  const callerSessionKeys = new Set();
+  if (options.callerThreadId !== undefined) {
+    addSessionKeys(callerSessionKeys, options.callerThreadId);
+  } else {
+    addSessionKeys(callerSessionKeys, env?.T3CODE_THREAD_ID);
+    addSessionKeys(callerSessionKeys, env?.ANTIGRAVITY_CONVERSATION_ID);
+    addSessionKeys(callerSessionKeys, env?.BOARD_SESSION_ID);
+  }
+  if (Array.isArray(options.callerSessionIds)) {
+    for (const id of options.callerSessionIds) addSessionKeys(callerSessionKeys, id);
+  }
   const listProcessCwds = options.listProcessCwds ?? defaultListProcessCwds;
   // Only fall back to live `ps` when using real `lsof` (or explicitly passed), so unit tests
   // with mocked `listProcessCwds` never collide with real host PIDs.
   const listProcessParents = options.listProcessParents !== undefined
     ? options.listProcessParents
     : (options.listProcessCwds === undefined ? defaultListProcessParents : null);
+  const listBoardActiveWorktrees = options.listBoardActiveWorktrees
+    ?? (() => defaultListBoardActiveWorktrees({ dbPath: options.boardDaemonDbPath, home, env }));
   const listT3ActiveWorktrees = options.listT3ActiveWorktrees
     ?? (() => defaultListT3ActiveWorktrees({ dbPath: options.t3StateDbPath, home, env }));
   const onWarning = typeof options.onWarning === "function" ? options.onWarning : () => {};
@@ -501,6 +702,9 @@ export function createWorktreeInUseChecker(options = {}) {
   let processError;
   let processWarned = false;
   let cachedParents;
+  let cachedBoardEntries;
+  let boardError;
+  let boardWarned = false;
   let cachedThreads;
   let threadError;
   let threadWarned = false;
@@ -539,6 +743,47 @@ export function createWorktreeInUseChecker(options = {}) {
       cachedParents = new Map();
     }
     return cachedParents;
+  };
+
+  const getBoardEntries = () => {
+    if (cachedBoardEntries !== undefined || boardError !== undefined) return cachedBoardEntries;
+    try {
+      const raw = listBoardActiveWorktrees();
+      if (!Array.isArray(raw)) throw new Error("board daemon active worktrees check returned non-array result");
+      cachedBoardEntries = raw
+        .filter((entry) => {
+          if (!entry || typeof entry.worktreePath !== "string" || !entry.worktreePath.trim()) return false;
+          if (entry.kind === "worktree") return typeof entry.worktreeId === "string" && entry.worktreeId.trim().length > 0;
+          return typeof entry.runId === "string" && entry.runId.trim().length > 0;
+        })
+        .map((entry) => {
+          const kind = entry.kind === "worktree" ? "worktree" : "run";
+          const worktreeId = typeof entry.worktreeId === "string" ? entry.worktreeId.trim() : "";
+          const runId = typeof entry.runId === "string" && entry.runId.trim()
+            ? entry.runId.trim()
+            : (kind === "worktree" ? extractRunIdFromWorktreeId(worktreeId) : "");
+          return {
+            kind,
+            worktreeId,
+            runId,
+            sessionId: typeof entry.sessionId === "string" ? entry.sessionId.trim() : "",
+            sessionAliases: Array.isArray(entry.sessionAliases)
+              ? entry.sessionAliases.filter((a) => typeof a === "string" && a.trim()).map((a) => a.trim())
+              : [],
+            taskId: typeof entry.taskId === "string" ? entry.taskId.trim() : "",
+            runner: typeof entry.runner === "string" ? entry.runner.trim() : "",
+            status: typeof entry.status === "string" && entry.status.trim()
+              ? entry.status.trim()
+              : (kind === "worktree" ? "active" : "running"),
+            worktreePath: entry.worktreePath.trim(),
+            canonicalWorktreePath: canonicalPath(entry.worktreePath.trim(), "/", home),
+          };
+        });
+      return cachedBoardEntries;
+    } catch (error) {
+      boardError = error instanceof Error ? error : new Error(String(error));
+      return undefined;
+    }
   };
 
   const getThreads = () => {
@@ -614,6 +859,49 @@ export function createWorktreeInUseChecker(options = {}) {
         }
       }
 
+      // Check $BOARD_HOME/state/daemon.db (local_runs/worktrees) first.
+      let blockingBoardEntries = [];
+      const blockingBoardSessionKeys = new Set();
+      const boardEntries = getBoardEntries();
+      if (boardError) {
+        if (!boardWarned) {
+          boardWarned = true;
+          onWarning(
+            `Warning (guard-main-checkout): could not check active board daemon runs/worktrees for \`git worktree remove\` (${canonicalTarget}): ${boardError.message}; allowing command unless another check blocks (fail open).`,
+          );
+        }
+      } else if (boardEntries) {
+        const matching = boardEntries.filter((entry) =>
+          isAtOrUnder(entry.canonicalWorktreePath, canonicalTarget, { caseInsensitive }),
+        );
+        const callerRuns = [];
+        const blockingRuns = [];
+        const matchingWorktrees = [];
+        for (const entry of matching) {
+          if (entry.kind === "worktree") {
+            matchingWorktrees.push(entry);
+          } else if (isCallerBoardRun(entry, callerSessionKeys, callerRunId)) {
+            callerRuns.push(entry);
+          } else {
+            blockingRuns.push(entry);
+            addSessionKeys(blockingBoardSessionKeys, entry.sessionId);
+            for (const alias of entry.sessionAliases) addSessionKeys(blockingBoardSessionKeys, alias);
+          }
+        }
+        const blockingWorktrees = matchingWorktrees.filter((wt) => {
+          if (isCallerBoardWorktree(wt, callerRunId, callerRuns, caseInsensitive)) return false;
+          const wtNorm = normalizePath(wt.canonicalWorktreePath, caseInsensitive);
+          const coveredByBlockingRun = blockingRuns.some(
+            (run) =>
+              (wt.runId && run.runId === wt.runId)
+              || (normalizePath(run.canonicalWorktreePath, caseInsensitive) === wtNorm && !wt.runId),
+          );
+          return !coveredByBlockingRun;
+        });
+        blockingBoardEntries = [...blockingRuns, ...blockingWorktrees];
+      }
+
+      // Optional fallback: check ~/.t3/userdata/statev2.sqlite when present.
       let blockingThreads = [];
       const threads = getThreads();
       if (threadError) {
@@ -625,16 +913,22 @@ export function createWorktreeInUseChecker(options = {}) {
         }
       } else if (threads) {
         blockingThreads = threads.filter((entry) => {
-          if (callerThreadId && entry.threadId === callerThreadId) return false;
+          if (matchesSessionKeys(callerSessionKeys, entry.threadId)) return false;
+          if (matchesSessionKeys(blockingBoardSessionKeys, entry.threadId)) return false;
           return isAtOrUnder(entry.canonicalWorktreePath, canonicalTarget, { caseInsensitive });
         });
       }
 
-      if (blockingProcesses.length === 0 && blockingThreads.length === 0) return undefined;
+      if (blockingProcesses.length === 0 && blockingBoardEntries.length === 0 && blockingThreads.length === 0) {
+        return undefined;
+      }
 
       const reasons = [];
       if (blockingProcesses.length > 0) {
         reasons.push(`running process(es): ${formatProcessList(blockingProcesses, canonicalTarget, caseInsensitive)}`);
+      }
+      if (blockingBoardEntries.length > 0) {
+        reasons.push(`active board run(s)/worktree(s): ${formatBoardList(blockingBoardEntries)}`);
       }
       if (blockingThreads.length > 0) {
         reasons.push(`active T3 thread(s): ${formatThreadList(blockingThreads)}`);
