@@ -211,9 +211,9 @@ ln -sfn ~/.config/shell/bin/tailscale ~/.local/bin/tailscale
 ```
 
 A process that an agent starts from its shell tool can inherit session
-variables (`CLAUDECODE`, `CLAUDE_*`, `AI_AGENT`, the hosting app's `T3CODE_*`, and
-headless `agy-run`'s `AGY_RUN_ACTIVE`; other `AGY_RUN_*` variables such as
-`AGY_RUN_POLICY_FILE` stay kept so policy enforcement cannot be stripped).
+variables (`CLAUDECODE`, `CLAUDE_*`, `AI_AGENT`, the hosting app's `T3CODE_*` and
+`T3_ACP_MCP_*`, and headless `agy-run`'s `AGY_RUN_ACTIVE`; other `AGY_RUN_*` variables
+such as `AGY_RUN_POLICY_FILE` stay kept so policy enforcement cannot be stripped).
 `agents/bin/no-session-env` runs its arguments without those variables and keeps the rest
 of the environment. Without arguments, it prints the cleaned environment. Put variables
 back as with `env`: `no-session-env CLAUDE_CONFIG_DIR=/cfg command`.
