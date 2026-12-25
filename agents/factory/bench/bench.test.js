@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { projectName } from "../../tests/lib/cleanup.js";
@@ -366,6 +366,82 @@ describe("runs", () => {
       { type: "assistant", message: { model: "a" } },
     ])).toEqual(["a"]);
   });
+
+  test("under default Antigravity provider, runOne accepts matching observed effort and flags mismatched or missing effort", async () => {
+    const fakeAgy = join(scratch, "fake-agy-bench");
+    writeFileSync(
+      fakeAgy,
+      `#!/usr/bin/env bun
+await Bun.stdin.text();
+const mode = process.env.FAKE_AGY_BENCH_MODE || "match";
+if (mode === "timeout") {
+  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "s-to", model: "gemini-4-neon", tools: [], mcp_servers: [] }));
+  process.stderr.write("agy-run error: agy-run timed out\\n");
+  process.exit(124);
+}
+const efforts = mode === "match" ? { high: 2 } : mode === "mismatch" ? { low: 1 } : undefined;
+const observedModel = mode === "mismatch" ? "gemini-4-neon-low" : mode === "match" ? "gemini-4-neon-high" : undefined;
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "s1", model: "gemini-4-neon", tools: [], mcp_servers: [] }));
+console.log(JSON.stringify({ type: "assistant", message: { role: "assistant", ...(observedModel ? { model: observedModel } : {}), content: [{ type: "text", text: "done" }] } }));
+console.log(JSON.stringify({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  duration_ms: 10,
+  num_turns: 2,
+  result: "done",
+  ...(efforts ? { efforts } : {}),
+  total_cost_usd: 0,
+  session_id: "s1",
+}));
+`,
+    );
+    chmodSync(fakeAgy, 0o755);
+    const benchCase = loadCase(writeCase(caseValue({ role: "main" })));
+    setEnv({
+      CLAUDE_FACTORY_BIN: undefined,
+      CLAUDE_FACTORY_PROVIDER: undefined,
+      CLAUDE_FACTORY_AGY_BIN: fakeAgy,
+      FAKE_AGY_BENCH_MODE: "match",
+    });
+
+    const matched = await runOne(benchCase, runOptions({ model: "gemini-4-neon", effort: "high" }));
+    expect(matched).toMatchObject({
+      pass: true,
+      infra: false,
+      error: null,
+      effortObserved: "high",
+      modelObserved: "gemini-4-neon-high",
+      costUSD: 0,
+    });
+
+    setEnv({ FAKE_AGY_BENCH_MODE: "mismatch" });
+    const mismatched = await runOne(benchCase, runOptions({ model: "gemini-4-neon", effort: "high" }));
+    expect(mismatched).toMatchObject({
+      pass: false,
+      infra: true,
+      effortObserved: "low",
+      error: "requested effort high but the session ran low",
+    });
+
+    setEnv({ FAKE_AGY_BENCH_MODE: "missing" });
+    const missing = await runOne(benchCase, runOptions({ model: "gemini-4-neon", effort: "high" }));
+    expect(missing).toMatchObject({
+      pass: false,
+      infra: true,
+      effortObserved: null,
+    });
+    expect(missing.error).toContain("recorded no effort");
+
+    setEnv({ FAKE_AGY_BENCH_MODE: "timeout" });
+    const timedOut = await runOne(benchCase, runOptions({ model: "gemini-4-neon", effort: "high" }));
+    expect(timedOut).toMatchObject({
+      pass: false,
+      infra: false,
+      effortObserved: null,
+    });
+    expect(timedOut.error).toContain("timed out");
+  }, BENCH_TIMEOUT);
 });
 
 describe("matrix", () => {

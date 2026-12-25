@@ -267,6 +267,90 @@ export function isSafeConversationId(conversationId) {
   return true;
 }
 
+const MODEL_EFFORT_RE = /-(none|low|medium|high|xhigh|max)$/i;
+
+function effortFromRecord(record) {
+  if (!record || typeof record !== "object") return null;
+  if (typeof record.effort === "string" && record.effort.trim()) {
+    return record.effort.trim().toLowerCase();
+  }
+  if (typeof record.model === "string") {
+    const match = MODEL_EFFORT_RE.exec(record.model.trim());
+    if (match) return match[1].toLowerCase();
+  }
+  return null;
+}
+
+function sanitizeEffortCounts(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const counts = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof key !== "string" || !key.trim()) continue;
+    const count = Number(value);
+    if (Number.isInteger(count) && count > 0) {
+      const name = key.trim().toLowerCase();
+      counts[name] = (counts[name] ?? 0) + count;
+    }
+  }
+  return Object.keys(counts).length ? counts : null;
+}
+
+export function readPersistedTranscriptTelemetry(home, conversationId, { extraHomes = [] } = {}) {
+  if (!isSafeConversationId(conversationId)) return { efforts: null, model: null };
+  for (const candidateHome of [home, ...extraHomes]) {
+    if (!candidateHome) continue;
+    const brainRoot = resolve(candidateHome, ".gemini", "antigravity-cli", "brain");
+    const sessionDir = resolve(brainRoot, conversationId);
+    if (dirname(sessionDir) !== brainRoot) continue;
+    const file = join(sessionDir, ".system_generated", "logs", "transcript.jsonl");
+    if (!existsSync(file)) continue;
+    let raw;
+    try {
+      raw = readFileSync(file, "utf8");
+    } catch {
+      return { efforts: null, model: null };
+    }
+    const effortsByStep = new Map();
+    const modelsByStep = new Map();
+    let lineNo = 0;
+    for (const line of raw.split("\n")) {
+      lineNo += 1;
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let record;
+      try {
+        record = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!record || typeof record !== "object" || record.type !== "PLANNER_RESPONSE") continue;
+      const key =
+        record.step_index !== undefined && record.step_index !== null
+          ? `step:${record.step_index}`
+          : `line:${lineNo}`;
+      const effort = effortFromRecord(record);
+      if (effort) effortsByStep.set(key, effort);
+      if (typeof record.model === "string" && record.model.trim()) {
+        modelsByStep.set(key, record.model.trim());
+      }
+    }
+    const effortCounts = {};
+    for (const effort of effortsByStep.values()) {
+      effortCounts[effort] = (effortCounts[effort] ?? 0) + 1;
+    }
+    const modelCounts = new Map();
+    for (const model of modelsByStep.values()) {
+      modelCounts.set(model, (modelCounts.get(model) ?? 0) + 1);
+    }
+    const topModel = [...modelCounts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+    return {
+      efforts: Object.keys(effortCounts).length ? effortCounts : null,
+      model: topModel,
+    };
+  }
+  return { efforts: null, model: null };
+}
+
 function removePersistedSession(home, conversationId) {
   if (!isSafeConversationId(conversationId)) return false;
   const brainRoot = resolve(home, ".gemini", "antigravity-cli", "brain");
@@ -620,6 +704,7 @@ export async function runAgyPrompt({
   let procClosed = false;
   let procClosePromise = null;
   let flushStdout = null;
+  let resolveObservedTelemetry = () => ({ efforts: null, model: null });
   try {
     const workDir = preflightPolicy.noTools
       ? join(tempRoot, "empty-work")
@@ -815,6 +900,30 @@ export async function runAgyPrompt({
 
     let terminalResult = null;
     let stdoutLineBuf = "";
+    const streamStepEfforts = new Map();
+    let streamStepSeq = 0;
+
+    resolveObservedTelemetry = ({ includeTerminalResult = true } = {}) => {
+      const fromTranscript = readPersistedTranscriptTelemetry(home, conversationId, {
+        extraHomes: minimalHome ? [minimalHome.isolatedHome] : [],
+      });
+      if (fromTranscript.efforts) return fromTranscript;
+      if (streamStepEfforts.size > 0) {
+        const counts = {};
+        for (const e of streamStepEfforts.values()) counts[e] = (counts[e] ?? 0) + 1;
+        return { efforts: counts, model: fromTranscript.model };
+      }
+      if (includeTerminalResult && terminalResult) {
+        const fromResultMap = sanitizeEffortCounts(terminalResult.efforts);
+        if (fromResultMap) return { efforts: fromResultMap, model: fromTranscript.model };
+        const fromResultSingle = effortFromRecord(terminalResult);
+        const turns = Number(terminalResult.num_turns);
+        if (fromResultSingle && Number.isInteger(turns) && turns > 0) {
+          return { efforts: { [fromResultSingle]: turns }, model: fromTranscript.model };
+        }
+      }
+      return fromTranscript;
+    };
 
     const handleStreamEvent = (msg) => {
       if (msg.event === "init") {
@@ -829,8 +938,18 @@ export async function runAgyPrompt({
         if (!conversationId && typeof step.conversation_id === "string" && step.conversation_id) {
           conversationId = step.conversation_id;
         }
-        if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
-          collectedText += step.text_delta;
+        if (step.step_type === "agent_response") {
+          if (typeof step.text_delta === "string") {
+            collectedText += step.text_delta;
+          }
+          const stepEffort = effortFromRecord(step);
+          if (stepEffort) {
+            const key =
+              step.step_index !== undefined && step.step_index !== null
+                ? `step:${step.step_index}`
+                : `seq:${++streamStepSeq}`;
+            streamStepEfforts.set(key, stepEffort);
+          }
         }
         if (step.step_type === "tool") {
           const toolName = step.tool_name || step.tool_info?.name || "";
@@ -971,11 +1090,15 @@ export async function runAgyPrompt({
       }
     }
 
+    const observed = resolveObservedTelemetry({ includeTerminalResult: true });
+
     return {
       text,
       structured_output: structuredOutput,
       model: resolvedModel,
+      ...(observed.model ? { observed_model: observed.model } : {}),
       effort: resolvedEffort,
+      ...(observed.efforts ? { efforts: observed.efforts } : {}),
       tools: policy.exposedClaudeTools,
       stop_reason: terminalResult?.status === "SUCCESS" ? "end_turn" : (terminalResult?.status || "end_turn"),
       duration_ms: Date.now() - startedAt,
@@ -1011,9 +1134,12 @@ export async function runAgyPrompt({
       flushStdout();
     }
     if (timeoutError && !toolViolation && (conversationId || collectedText)) {
+      const observed = resolveObservedTelemetry({ includeTerminalResult: false });
       timeoutError.partial = {
         session_id: conversationId || "",
         model: activeModel,
+        ...(observed.model ? { observed_model: observed.model } : {}),
+        ...(observed.efforts ? { efforts: observed.efforts } : {}),
         tools: activeTools,
         text: collectedText,
       };
@@ -1196,7 +1322,11 @@ if (import.meta.main) {
       };
       const assistant = {
         type: "assistant",
-        message: { role: "assistant", content: [{ type: "text", text: res.text }] },
+        message: {
+          role: "assistant",
+          ...(res.observed_model ? { model: res.observed_model } : {}),
+          content: [{ type: "text", text: res.text }],
+        },
       };
       const final = {
         type: "result",
@@ -1207,6 +1337,7 @@ if (import.meta.main) {
         result: res.text,
         structured_output: res.structured_output,
         ...(res.usage ? { usage: res.usage } : {}),
+        ...(res.efforts ? { efforts: res.efforts } : {}),
         total_cost_usd: 0,
         session_id: res.session_id,
       };
@@ -1224,13 +1355,18 @@ if (import.meta.main) {
         model: err.partial.model,
         tools: err.partial.tools,
         mcp_servers: [],
+        ...(err.partial.efforts ? { efforts: err.partial.efforts } : {}),
       };
       const lines = [JSON.stringify(init)];
       if (err.partial.text) {
         lines.push(
           JSON.stringify({
             type: "assistant",
-            message: { role: "assistant", content: [{ type: "text", text: err.partial.text }] },
+            message: {
+              role: "assistant",
+              ...(err.partial.observed_model ? { model: err.partial.observed_model } : {}),
+              content: [{ type: "text", text: err.partial.text }],
+            },
           }),
         );
       }

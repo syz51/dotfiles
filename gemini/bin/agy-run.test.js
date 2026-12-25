@@ -27,6 +27,7 @@ import {
   createMinimalGeminiHome,
   extractJsonFromText,
   isSafeConversationId,
+  readPersistedTranscriptTelemetry,
   runAgyPrompt,
   shouldIsolateGeminiConfig,
   verifyAgySignedIn,
@@ -205,9 +206,13 @@ const convId = behavior.conversationId ?? "conv-test-1";
 if (behavior.persistBrain && childHome) {
   const brainLogs = join(childHome, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs");
   mkdirSync(brainLogs, { recursive: true });
+  const records = [
+    { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-25T00:00:00Z", content: "hi" },
+    ...(Array.isArray(behavior.transcriptRecords) ? behavior.transcriptRecords : []),
+  ];
   writeFileSync(
     join(brainLogs, "transcript.jsonl"),
-    JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-25T00:00:00Z", content: "hi" }) + "\\n",
+    records.map((r) => JSON.stringify(r)).join("\\n") + "\\n",
   );
 }
 
@@ -1938,6 +1943,110 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },
     });
     expect(readFileSync(AGY_RUN, "utf8")).not.toContain("agent-skills");
+  });
+
+  test("emits observed efforts from persisted transcript before --no-session-persistence cleanup without fabricating missing effort", () => {
+    const home = createTestHome("effort-home");
+    const work = join(scratch, "work");
+    const brainDir = join(home, ".gemini", "antigravity-cli", "brain");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+
+    // 1. Matching multi-turn PLANNER_RESPONSE records (deduplicated by step_index) -> emits observed efforts and cleans up brain/<id>
+    {
+      const { bin } = createFakeAgyCli({
+        conversationId: "conv-effort-match",
+        persistBrain: true,
+        transcriptRecords: [
+          { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-high" },
+          { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-high" },
+          { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-high" },
+        ],
+        reply: "done",
+      });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--effort", "high", "--no-session-persistence", "--output-format", "stream-json"],
+        { input: "hi", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      const events = run.stdout.trim().split("\n").map((l) => JSON.parse(l));
+      expect(events[1]).toMatchObject({ type: "assistant", message: { model: "gemini-4-neon-high" } });
+      expect(events[2]).toMatchObject({ type: "result", subtype: "success", efforts: { high: 2 } });
+      expect(existsSync(join(brainDir, "conv-effort-match"))).toBe(false);
+    }
+
+    // 2. Mismatched and mixed observed efforts are reported verbatim, never overwritten with requested --effort
+    {
+      const { bin } = createFakeAgyCli({
+        conversationId: "conv-effort-mismatch",
+        persistBrain: true,
+        transcriptRecords: [
+          { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-low" },
+          { step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-medium" },
+        ],
+        reply: "done",
+      });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--effort", "high", "--no-session-persistence", "--output-format", "stream-json"],
+        { input: "hi", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      const events = run.stdout.trim().split("\n").map((l) => JSON.parse(l));
+      expect(events[2].efforts).toEqual({ low: 1, medium: 1 });
+    }
+
+    // 3. Transcript lacking PLANNER_RESPONSE effort or missing transcript -> omits efforts (no fabrication)
+    for (const [id, opts] of [
+      ["conv-effort-none", { persistBrain: true, transcriptRecords: [{ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon" }] }],
+      ["conv-effort-notx", { persistBrain: false }],
+    ]) {
+      const { bin } = createFakeAgyCli({ conversationId: id, reply: "done", ...opts });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--effort", "high", "--no-session-persistence", "--output-format", "stream-json"],
+        { input: "hi", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      const events = run.stdout.trim().split("\n").map((l) => JSON.parse(l));
+      expect(events[2].efforts).toBeUndefined();
+    }
+
+    // 4. Timeout after a PLANNER_RESPONSE turn emits observed efforts on partial init and still cleans up
+    {
+      const { bin } = createFakeAgyCli({
+        conversationId: "conv-effort-timeout-after",
+        persistBrain: true,
+        transcriptRecords: [{ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-low" }],
+        stepsBeforeHang: [{ step_index: 1, state: "RUNNING", step_type: "agent_response", text_delta: "partial" }],
+        hangMs: 10_000,
+      });
+      const run = spawnSync(
+        process.execPath,
+        [AGY_RUN, "--cwd", work, "--full-access", "--effort", "high", "--no-session-persistence", "--timeout", "350", "--output-format", "stream-json"],
+        { input: "slow", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
+      );
+      expect(run.status).toBe(AGY_TIMEOUT_EXIT_CODE);
+      const events = run.stdout.trim().split("\n").map((l) => JSON.parse(l));
+      expect(events[0]).toMatchObject({ type: "system", subtype: "init", efforts: { low: 1 } });
+      expect(events[1]).toMatchObject({ type: "assistant", message: { model: "gemini-4-neon-low" } });
+      expect(existsSync(join(brainDir, "conv-effort-timeout-after"))).toBe(false);
+    }
+
+    // 5. readPersistedTranscriptTelemetry handles explicit effort field, traversal ids, and extraHomes fallback
+    const extraHome = join(scratch, "extra-home");
+    const extraLogs = join(extraHome, ".gemini", "antigravity-cli", "brain", "conv-extra", ".system_generated", "logs");
+    mkdirSync(extraLogs, { recursive: true });
+    writeFileSync(
+      join(extraLogs, "transcript.jsonl"),
+      `${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", effort: "xhigh", model: "gemini-4-neon" })}\n`,
+    );
+    expect(readPersistedTranscriptTelemetry(home, "conv-extra", { extraHomes: [extraHome] })).toEqual({
+      efforts: { xhigh: 1 },
+      model: "gemini-4-neon",
+    });
+    expect(readPersistedTranscriptTelemetry(home, "../escape")).toEqual({ efforts: null, model: null });
   });
 });
 
