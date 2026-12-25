@@ -3963,4 +3963,84 @@ esac
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test("PreToolUse guard-runtimes blocks line-continued runtimes, models, and CRLF variants while allowing benign commands (dotfiles-944)", () => {
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-pr-merge,guard-asks";
+
+    const blocked = [
+      "py\\\nthon3 -c 1",
+      "co\\\ndex",
+      "np\\\nm install",
+      "no\\\nde app.js",
+      "claude -p --model son\\\nnet hi",
+      "claude -p --fallback-model fa\\\nble hi",
+      "ANTHROPIC_MODEL=son\\\nnet claude -p hi",
+      "export CLAUDE_MODEL=fa\\\nble",
+      "echo ok \\\r\npython3 foo.py",
+      "echo ok \\\r\npy\\\nthon3 -c 1",
+      "uv run --no-project \\\r\npython foo.py",
+      "echo ok \\\r\nco\\\ndex",
+      "echo ok \\\r\nclaude -p --model son\\\nnet hi",
+    ];
+    for (const spec of ["guard-runtimes", combined]) {
+      for (const CommandLine of blocked) {
+        const res = runAdaptedHook("pre-tool-use", spec, {
+          cwd: "/tmp",
+          toolCall: { id: `lc-deny-${spec}`, name: "run_command", args: { CommandLine } },
+        });
+        expect(res.decision, `${spec}: ${JSON.stringify(CommandLine)}`).toBe("deny");
+        expect(res.reason, `${spec}: ${JSON.stringify(CommandLine)}`).toContain("guard-runtimes");
+        expect(res.overwrite, `${spec}: ${JSON.stringify(CommandLine)}`).toBeUndefined();
+      }
+    }
+
+    const allowed = [
+      "echo py\\\nthon3",
+      "grep co\\\ndex README.md",
+      "echo --model son\\\nnet",
+      "uv run --no-project \\\npython -c 1",
+      "echo hello \\\r\nworld",
+      "echo py\\\r\nthon3",
+    ];
+    for (const spec of ["guard-runtimes", combined]) {
+      for (const CommandLine of allowed) {
+        expect(
+          runAdaptedHook("pre-tool-use", spec, {
+            cwd: "/tmp",
+            toolCall: { id: `lc-allow-${spec}`, name: "run_command", args: { CommandLine } },
+          }),
+          `${spec}: ${JSON.stringify(CommandLine)}`,
+        ).toEqual({ decision: "allow" });
+      }
+    }
+
+    // End-to-end CLI invocation of gemini/hooks/run-hook.js
+    const runHookScript = join(import.meta.dir, "run-hook.js");
+    const runCli = (CommandLine) => {
+      const res = spawnSync(process.execPath, [runHookScript, "pre-tool-use", combined], {
+        input: JSON.stringify({
+          cwd: "/tmp",
+          toolCall: { id: "cli-lc", name: "run_command", args: { CommandLine } },
+        }),
+        encoding: "utf8",
+        env: childEnv(process.env),
+      });
+      expect(res.status, JSON.stringify(CommandLine)).toBe(0);
+      return JSON.parse(res.stdout.trim());
+    };
+
+    for (const CommandLine of [
+      "py\\\nthon3 -c 1",
+      "co\\\ndex",
+      "ANTHROPIC_MODEL=son\\\nnet claude -p hi",
+      "echo ok \\\r\npy\\\nthon3 -c 1",
+    ]) {
+      const out = runCli(CommandLine);
+      expect(out.decision, JSON.stringify(CommandLine)).toBe("deny");
+      expect(out.reason, JSON.stringify(CommandLine)).toContain("guard-runtimes");
+      expect(out.overwrite, JSON.stringify(CommandLine)).toBeUndefined();
+    }
+
+    expect(runCli("uv run --no-project \\\npython -c 1")).toEqual({ decision: "allow" });
+  });
 });
