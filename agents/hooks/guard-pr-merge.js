@@ -52,7 +52,13 @@
 // GitHub's notices besides, counts as passed when a passing non-Actions check is named
 // "<context>: <job name>", such as "ci/circleci: build", or another passing Actions check on the
 // same head commit has the same workflow and job name; one GraphQL call reads those jobs'
-// steps and annotations, and only when every failed check is a failed Actions job. A merge it
+// steps and annotations, and only when every failed check is a failed Actions job. When a merge
+// relies on billing-skipped fallback checks (which test the head commit rather than GitHub's
+// synthetic merge commit) and checks otherwise pass, one REST call
+// (`repos/<owner>/<name>/compare/<head>...<base>?per_page=1`) verifies that the head commit
+// contains the current base branch (`ahead_by === 0`), failing closed on compare errors or
+// invalid/non-zero `ahead_by` and refusing behind-base before missing-pin without querying
+// branch protection or rulesets (which return HTTP 403 on private GitHub Free repos). A merge it
 // checks like a direct merge must pin the head commit it judged with --match-head-commit, so
 // GitHub refuses the merge if the head moves after the check; the refusal names the SHA and the
 // command to rerun. A pin that is not the head is refused for every merge. It fails closed:
@@ -811,6 +817,24 @@ function missingCi(query, dir, api, repo, owner, name, oid, base, rollup) {
 }
 
 /**
+ * How many commits `base` is ahead of `head` on `repo`, via GitHub's compare API
+ * (`repos/{owner}/{name}/compare/{head}...{base}?per_page=1`). Returns 0 when `head` contains
+ * current `base`, a positive integer when `base` has commits missing from `head`, and throws
+ * Refusal (fail closed) on missing refs, API errors, or missing/negative/non-integer `ahead_by`.
+ */
+function baseAheadOfHead(query, dir, api, repo, head, base) {
+  if (typeof head !== "string" || head === "" || typeof base !== "string" || base === "") {
+    throw new Refusal("the pull request response did not include headRefOid and baseRefName to verify base ancestry.");
+  }
+  const path = `${repo}/compare/${encodeURIComponent(head)}...${encodeURIComponent(base)}?per_page=1`;
+  const answer = query(dir, [...api, path], `compare ${head} with ${base}`);
+  if (!isPlainObject(answer) || typeof answer.ahead_by !== "number" || !Number.isInteger(answer.ahead_by) || answer.ahead_by < 0) {
+    throw new Refusal(`gh returned an invalid ahead_by (${String(answer?.ahead_by)}) when comparing ${head} with ${base}.`);
+  }
+  return answer.ahead_by;
+}
+
+/**
  * Checks the target repo's work board for an active `main-merge` sentinel lease.
  * Degrades safely (returns undefined) when `boardRunner` is unset, returns null (board missing or
  * AGENT_BOARD_HOOKS=off), or fails/returns invalid JSON when listing repo leases. Once an active
@@ -964,8 +988,10 @@ function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead
   }
   // The GraphQL call costs time and rate-limit points, so it runs only when billing can decide
   // the merge: every remaining failed check is a failed Actions job.
+  let billingSkipped = new Set();
   if (checks.failed.length > 0 && checks.failed.length === checks.actionsFailed) {
-    checks = classifyChecks(rollup, billingSkippedJobs(query, where, api, owner, name, head), actionsRuns);
+    billingSkipped = billingSkippedJobs(query, where, api, owner, name, head);
+    checks = classifyChecks(rollup, billingSkipped, actionsRuns);
   }
   const { pending, failed } = checks;
   if (failed.length > 0) {
@@ -1001,6 +1027,19 @@ function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead
       return `${pr}'s head commit has no check yet from ${list(missing)}, which run on every pull request, so CI may not have started. ${why}. Wait or watch (\`watch_pull_request\` in T3) for their checks to appear and pass, then merge (or leave a ready PR for the dispatcher).`;
     }
     return `${pr}'s head commit has no check yet from ${list(missing)}, which run on every pull request, so CI may not have started. Wait for their checks to appear and pass, then merge.`;
+  }
+  // Billing-skipped fallback checks (such as CircleCI or Tier-3 workflow_dispatch) test the PR
+  // head commit rather than GitHub's synthetic merge commit with the base branch, and private
+  // repositories on GitHub Free cannot enable branch protection or rulesets to report
+  // mergeStateStatus BEHIND. Verify base ancestry directly before allowing a fallback-backed
+  // merge, refusing behind-base before missing-pin without calling requiresChecks (which 403s on
+  // private Free repos).
+  if (billingSkipped.size > 0) {
+    const ahead = baseAheadOfHead(query, where, api, repo, head, view.baseRefName);
+    if (ahead > 0) {
+      return `${formatBehind(pr, view.baseRefName, view.url, false)} `
+        + `Its billing-skipped fallback checks tested the head commit, which does not contain current ${view.baseRefName} (${ahead} ${ahead === 1 ? "commit" : "commits"} ahead).`;
+    }
   }
   // GitHub refuses a merge whose --match-head-commit / expectedHeadSha is not the head, so a
   // commit pushed after this check cannot merge on the checks of the one before.

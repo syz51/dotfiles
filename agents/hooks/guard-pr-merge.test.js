@@ -75,9 +75,10 @@ const PR_WORKFLOW = "name: Checks\non: [push, pull_request]\njobs: {}\n";
 
 // A stubbed gh. `view` overrides the pull request fields; `branch`, `rules`, `workflows`, `ci`
 // (ciFiles' options, or a function returning gh's result), `actionsRuns` (the Actions runs REST
-// answer, or a function) and `graphql` (the failed-jobs query) are the API answers (undefined:
-// none). `calls` records { dir, args } for each call.
-function fakeGh({ view = {}, branch, rules, workflows, ci, actionsRuns, graphql, calls = [] } = {}) {
+// answer, or a function), `compare` (the base-ancestry compare REST answer, or a function), and
+// `graphql` (the failed-jobs query) are the API answers (undefined: none). `calls` records
+// { dir, args } for each call.
+function fakeGh({ view = {}, branch, rules, workflows, ci, actionsRuns, compare, graphql, calls = [] } = {}) {
   return (dir, args) => {
     calls.push({ dir, args });
     if (args[0] === "pr") return ok({ ...VIEW, ...view });
@@ -87,8 +88,18 @@ function fakeGh({ view = {}, branch, rules, workflows, ci, actionsRuns, graphql,
       if (graphql === undefined) throw new Error("unexpected GraphQL call");
       return typeof graphql === "function" ? graphql() : ok(graphql);
     }
-    if (path.includes("/rules/branches/")) return rules === undefined ? ok([]) : ok(rules);
-    if (path.includes("/branches/")) return ok(branch ?? { protection: { enabled: false } });
+    if (path.includes("/compare/")) {
+      if (typeof compare === "function") return compare(path, args);
+      return ok(compare ?? { ahead_by: 0, behind_by: 0, status: "identical" });
+    }
+    if (path.includes("/rules/branches/")) {
+      if (typeof rules === "function") return rules(path, args);
+      return rules === undefined ? ok([]) : ok(rules);
+    }
+    if (path.includes("/branches/")) {
+      if (typeof branch === "function") return branch(path, args);
+      return ok(branch ?? { protection: { enabled: false } });
+    }
     if (path.includes("/actions/workflows")) return workflows === undefined ? ok({ total_count: 0, workflows: [] }) : ok(workflows);
     if (path.includes("/actions/runs")) {
       if (typeof actionsRuns === "function") return actionsRuns();
@@ -1187,6 +1198,359 @@ describe("an Actions job GitHub never started for billing", () => {
     } finally {
       Date.now = realNow;
     }
+  });
+
+  // Fallback checks test the PR head rather than GitHub's merge commit, and private GitHub Free
+  // repos never set mergeStateStatus to BEHIND (dotfiles-1012).
+  describe("base ancestry check for billing-skipped fallback PRs (dotfiles-1012)", () => {
+    const compareCalls = (calls) => calls.filter((call) => typeof call.args[3] === "string" && call.args[3].includes("/compare/"));
+    const protectionCalls = (calls) => calls.filter((call) => typeof call.args[3] === "string" && (call.args[3].includes("/branches/") || call.args[3].includes("/rules/branches/")));
+    const freeRepo403 = () => ({ code: 1, stdout: "", stderr: "gh: Upgrade to GitHub Pro or make this repository public to enable this feature (HTTP 403)" });
+
+    test("allows Bash and MCP merges when ahead_by === 0 and queries /compare/{head}...{base}?per_page=1", () => {
+      for (const compare of [
+        { ahead_by: 0, behind_by: 0, status: "identical" },
+        { ahead_by: 0, behind_by: 4, status: "behind" },
+      ]) {
+        const bashCalls = [];
+        expect(verdict(pinned("gh pr merge 12 --squash"), {
+          view: { statusCheckRollup: [BUILD, FALLBACKS[0]] },
+          graphql: graph([billingRun(11)]),
+          compare,
+          calls: bashCalls,
+        })).toBeUndefined();
+        expect(compareCalls(bashCalls)).toEqual([
+          { dir: "/repo", args: ["api", "--hostname", "github.com", `repos/o/r/compare/${HEAD}...main?per_page=1`] },
+        ]);
+
+        const mcpCalls = [];
+        expect(findMcpMergeViolation(
+          { number: 12, expectedHeadSha: HEAD },
+          "/repo",
+          fakeGh({
+            view: { statusCheckRollup: [BUILD, FALLBACKS[0]] },
+            graphql: graph([billingRun(11)]),
+            compare,
+            calls: mcpCalls,
+          }),
+        )).toBeUndefined();
+        expect(compareCalls(mcpCalls)).toEqual([
+          { dir: "/repo", args: ["api", "--hostname", "github.com", `repos/o/r/compare/${HEAD}...main?per_page=1`] },
+        ]);
+      }
+
+      // Also checks base ancestry for Tier-3 workflow_dispatch fallbacks
+      const dispatchBuild = run("build", "COMPLETED", "SUCCESS", {
+        workflowName: "Checks",
+        detailsUrl: "https://github.com/o/r/actions/runs/8/job/21",
+      });
+      const dispatchCalls = [];
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [BUILD, dispatchBuild] },
+        graphql: graph([billingRun(11)]),
+        compare: { ahead_by: 0, behind_by: 2, status: "behind" },
+        calls: dispatchCalls,
+      })).toBeUndefined();
+      expect(compareCalls(dispatchCalls)).toHaveLength(1);
+    });
+
+    test("refuses Bash and MCP merges when ahead_by > 0 without calling requiresChecks (even on private Free repos)", () => {
+      const bashCalls = [];
+      const bashRefusal = verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [BUILD, FALLBACKS[0]] },
+        graphql: graph([billingRun(11)]),
+        compare: { ahead_by: 2, behind_by: 5, status: "diverged" },
+        branch: freeRepo403,
+        rules: freeRepo403,
+        calls: bashCalls,
+      });
+      expect(bashRefusal).toContain("pull request #12 is behind main. Update it first (`gh pr update-branch https://github.com/o/r/pull/12`), then wait for its checks to pass.");
+      expect(bashRefusal).toContain("billing-skipped fallback checks tested the head commit, which does not contain current main (2 commits ahead).");
+      expect(bashRefusal).not.toContain("--auto");
+      expect(protectionCalls(bashCalls)).toHaveLength(0);
+
+      // Singular commit phrasing
+      const singular = verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [BUILD, FALLBACKS[0]] },
+        graphql: graph([billingRun(11)]),
+        compare: { ahead_by: 1, behind_by: 0, status: "ahead" },
+        branch: freeRepo403,
+        rules: freeRepo403,
+      });
+      expect(singular).toContain("(1 commit ahead).");
+
+      const mcpCalls = [];
+      const mcpRefusal = findMcpMergeViolation(
+        { number: 12, expectedHeadSha: HEAD },
+        "/repo",
+        fakeGh({
+          view: { statusCheckRollup: [BUILD, FALLBACKS[0]] },
+          graphql: graph([billingRun(11)]),
+          compare: { ahead_by: 6, behind_by: 3, status: "diverged" },
+          branch: freeRepo403,
+          rules: freeRepo403,
+          calls: mcpCalls,
+        }),
+      );
+      expect(mcpRefusal).toContain("pull request #12 is behind main. Update it first (`gh pr update-branch https://github.com/o/r/pull/12`), then wait for its checks to pass.");
+      expect(mcpRefusal).toContain("billing-skipped fallback checks tested the head commit, which does not contain current main (6 commits ahead).");
+      expect(mcpRefusal).not.toContain("auto=true");
+      expect(protectionCalls(mcpCalls)).toHaveLength(0);
+
+      // Tier-3 workflow_dispatch fallback with ahead_by > 0 is also refused
+      const dispatchBuild = run("build", "COMPLETED", "SUCCESS", {
+        workflowName: "Checks",
+        detailsUrl: "https://github.com/o/r/actions/runs/8/job/21",
+      });
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [BUILD, dispatchBuild] },
+        graphql: graph([billingRun(11)]),
+        compare: { ahead_by: 3, behind_by: 1, status: "diverged" },
+        branch: freeRepo403,
+        rules: freeRepo403,
+      })).toContain("is behind main");
+    });
+
+    test("refuses behind-base before missing-pin and for --auto on CLEAN Free repos without calling requiresChecks", () => {
+      // Unpinned Bash merge: refuses behind-base rather than asking the agent to pin a stale head
+      const bashCalls = [];
+      const unpinnedBash = verdict("gh pr merge 12 --squash", {
+        view: { statusCheckRollup: [BUILD, FALLBACKS[0]] },
+        graphql: graph([billingRun(11)]),
+        compare: { ahead_by: 2, behind_by: 1, status: "diverged" },
+        branch: freeRepo403,
+        rules: freeRepo403,
+        calls: bashCalls,
+      });
+      expect(unpinnedBash).toContain("is behind main");
+      expect(unpinnedBash).not.toContain("--match-head-commit");
+      expect(protectionCalls(bashCalls)).toHaveLength(0);
+
+      // Unpinned MCP merge: refuses behind-base before missing expectedHeadSha
+      const mcpCalls = [];
+      const unpinnedMcp = findMcpMergeViolation(
+        { number: 12 },
+        "/repo",
+        fakeGh({
+          view: { statusCheckRollup: [BUILD, FALLBACKS[0]] },
+          graphql: graph([billingRun(11)]),
+          compare: { ahead_by: 2, behind_by: 1, status: "diverged" },
+          branch: freeRepo403,
+          rules: freeRepo403,
+          calls: mcpCalls,
+        }),
+      );
+      expect(unpinnedMcp).toContain("is behind main");
+      expect(unpinnedMcp).not.toContain("expectedHeadSha");
+      expect(protectionCalls(mcpCalls)).toHaveLength(0);
+
+      // --auto / auto: true on a CLEAN private Free repo still refuses behind-base without calling requiresChecks
+      const autoBashCalls = [];
+      const autoBash = verdict(pinned("gh pr merge 12 --auto --squash"), {
+        view: { mergeStateStatus: "CLEAN", statusCheckRollup: [BUILD, FALLBACKS[0]] },
+        graphql: graph([billingRun(11)]),
+        compare: { ahead_by: 2, behind_by: 1, status: "diverged" },
+        branch: freeRepo403,
+        rules: freeRepo403,
+        calls: autoBashCalls,
+      });
+      expect(autoBash).toContain("is behind main");
+      expect(protectionCalls(autoBashCalls)).toHaveLength(0);
+
+      const autoMcpCalls = [];
+      const autoMcp = findMcpMergeViolation(
+        { number: 12, auto: true, expectedHeadSha: HEAD },
+        "/repo",
+        fakeGh({
+          view: { mergeStateStatus: "CLEAN", statusCheckRollup: [BUILD, FALLBACKS[0]] },
+          graphql: graph([billingRun(11)]),
+          compare: { ahead_by: 2, behind_by: 1, status: "diverged" },
+          branch: freeRepo403,
+          rules: freeRepo403,
+          calls: autoMcpCalls,
+        }),
+      );
+      expect(autoMcp).toContain("is behind main");
+      expect(protectionCalls(autoMcpCalls)).toHaveLength(0);
+    });
+
+    test("URL-encodes slash-containing base branches in the compare endpoint", () => {
+      const base = "release/v2";
+      const okCalls = [];
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { baseRefName: base, statusCheckRollup: [BUILD, FALLBACKS[0]] },
+        graphql: graph([billingRun(11)]),
+        compare: { ahead_by: 0, behind_by: 1, status: "behind" },
+        calls: okCalls,
+      })).toBeUndefined();
+      expect(compareCalls(okCalls)).toEqual([
+        { dir: "/repo", args: ["api", "--hostname", "github.com", `repos/o/r/compare/${HEAD}...release%2Fv2?per_page=1`] },
+      ]);
+
+      const behindCalls = [];
+      const behind = findMcpMergeViolation(
+        { number: 12, expectedHeadSha: HEAD },
+        "/repo",
+        fakeGh({
+          view: { baseRefName: "fix/opencode-setup-complete", statusCheckRollup: [BUILD, FALLBACKS[0]] },
+          graphql: graph([billingRun(11)]),
+          compare: { ahead_by: 3, behind_by: 588, status: "diverged" },
+          calls: behindCalls,
+        }),
+      );
+      expect(behind).toContain("is behind fix/opencode-setup-complete");
+      expect(behind).toContain("(3 commits ahead)");
+      expect(compareCalls(behindCalls)).toEqual([
+        { dir: "/repo", args: ["api", "--hostname", "github.com", `repos/o/r/compare/${HEAD}...fix%2Fopencode-setup-complete?per_page=1`] },
+      ]);
+    });
+
+    test.each([
+      ["gh exits with HTTP 500", () => ({ code: 1, stdout: "", stderr: "gh: Internal Server Error (HTTP 500)" }), `gh could not compare ${HEAD} with main (gh: Internal Server Error (HTTP 500))`],
+      ["gh exits with HTTP 404", () => NOT_FOUND, `gh could not compare ${HEAD} with main (gh: Not Found (HTTP 404))`],
+      ["gh times out", () => { throw new Error("spawnSync gh ETIMEDOUT"); }, `gh could not compare ${HEAD} with main (spawnSync gh ETIMEDOUT)`],
+      ["gh returns non-JSON", () => ({ code: 0, stdout: "<html>", stderr: "" }), `not JSON when asked to compare ${HEAD} with main`],
+      ["ahead_by is missing", {}, "invalid ahead_by (undefined)"],
+      ["ahead_by is null", { ahead_by: null }, "invalid ahead_by (null)"],
+      ["ahead_by is negative", { ahead_by: -1 }, "invalid ahead_by (-1)"],
+      ["ahead_by is a float", { ahead_by: 1.5 }, "invalid ahead_by (1.5)"],
+      ["ahead_by is a string", { ahead_by: "0" }, "invalid ahead_by (0)"],
+      ["ahead_by is a boolean", { ahead_by: false }, "invalid ahead_by (false)"],
+      ["response is null", () => ({ code: 0, stdout: "null", stderr: "" }), "invalid ahead_by (undefined)"],
+      ["response is an array", () => ({ code: 0, stdout: "[]", stderr: "" }), "invalid ahead_by (undefined)"],
+    ])("fails closed for Bash and MCP when compare %s", (_, compare, reason) => {
+      const bashRes = verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [BUILD, FALLBACKS[0]] },
+        graphql: graph([billingRun(11)]),
+        compare,
+      });
+      expect(bashRes).toContain(reason);
+      expect(bashRes).toContain("The guard refuses a merge it cannot check");
+
+      const mcpRes = findMcpMergeViolation(
+        { number: 12, expectedHeadSha: HEAD },
+        "/repo",
+        fakeGh({
+          view: { statusCheckRollup: [BUILD, FALLBACKS[0]] },
+          graphql: graph([billingRun(11)]),
+          compare,
+        }),
+      );
+      expect(mcpRes).toContain(reason);
+      expect(mcpRes).toContain("The guard refuses a merge it cannot check");
+    });
+
+    test("fails closed when baseRefName is empty or the time budget is spent before compare", () => {
+      const noBase = verdict(pinned("gh pr merge 12 --squash"), {
+        view: { baseRefName: "", statusCheckRollup: [BUILD, FALLBACKS[0]] },
+        graphql: graph([billingRun(11)]),
+        compare: () => { throw new Error("compare should not be called without baseRefName"); },
+      });
+      expect(noBase).toContain("did not include headRefOid and baseRefName");
+
+      let now = 1000;
+      const realNow = Date.now;
+      Date.now = () => now;
+      try {
+        const gh = (dir, args) => {
+          if (args[0] === "pr") return ok({ ...VIEW, statusCheckRollup: [BUILD, FALLBACKS[0]] });
+          if (args[3] === "graphql" && isCiQuery(args)) {
+            now += 50;
+            return ok(ciFiles());
+          }
+          if (args[3] === "graphql") return ok(graph([billingRun(11)]));
+          throw new Error("no compare call after the budget");
+        };
+        expect(findMergeViolation(pinned("gh pr merge 12 --squash"), "/repo", gh, { budgetMs: 40 }))
+          .toContain(`gh ran out of time to compare ${HEAD} with main.`);
+      } finally {
+        Date.now = realNow;
+      }
+    });
+
+    test("makes zero compare calls on non-fallback, failing, pending, missing-CI, superseded, BEHIND, or DIRTY PRs", () => {
+      const forbidCompare = () => { throw new Error("unexpected compare call"); };
+
+      // Ordinary Tier-1 passing PR (Bash & MCP)
+      const calls = [];
+      expect(verdict(pinned("gh pr merge 12 --squash"), { compare: forbidCompare, calls })).toBeUndefined();
+      expect(findMcpMergeViolation(
+        { number: 12, expectedHeadSha: HEAD },
+        "/repo",
+        fakeGh({ compare: forbidCompare, calls }),
+      )).toBeUndefined();
+
+      // Failed non-billing Actions job
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [BUILD, FALLBACKS[0]] },
+        graphql: graph([graphRun(11, 2, [BILLING])]),
+        compare: forbidCompare,
+        calls,
+      })).toContain("Checks / build (FAILURE)");
+
+      // Billing-skipped job with missing fallback (failing)
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [BUILD] },
+        graphql: graph([billingRun(11)]),
+        compare: forbidCompare,
+        calls,
+      })).toContain("not started for billing");
+
+      // Billing-skipped job with pending fallback
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [BUILD, context("ci/circleci: build", "PENDING")] },
+        graphql: graph([billingRun(11)]),
+        compare: forbidCompare,
+        calls,
+      })).toContain("still running");
+
+      // Billing-skipped job whose fallback passed, but another expected workflow has no check yet
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [BUILD, FALLBACKS[0]] },
+        graphql: graph([billingRun(11)]),
+        ci: { files: { "lint.yml": "name: Lint\non: pull_request\njobs: {}\n" } },
+        workflows: { total_count: 1, workflows: [{ path: ".github/workflows/lint.yml", state: "active" }] },
+        compare: forbidCompare,
+        calls,
+      })).toContain('no check yet from workflow "Lint"');
+
+      // Already BEHIND or DIRTY
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { mergeStateStatus: "BEHIND", statusCheckRollup: [BUILD, FALLBACKS[0]] },
+        compare: forbidCompare,
+        calls,
+      })).toContain("is behind main");
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { mergeStateStatus: "DIRTY", statusCheckRollup: [BUILD, FALLBACKS[0]] },
+        compare: forbidCompare,
+        calls,
+      })).toContain("conflicts with main");
+
+      // Superseded FAILURE Actions job (resolved via actionsRuns, no billing-skipped fallback needed)
+      const earlierFail = run("build", "COMPLETED", "FAILURE", {
+        workflowName: "Checks",
+        detailsUrl: "https://github.com/o/r/actions/runs/7/job/11",
+        startedAt: "2026-12-20T10:00:00Z",
+      });
+      const laterPass = run("build", "COMPLETED", "SUCCESS", {
+        workflowName: "Checks",
+        detailsUrl: "https://github.com/o/r/actions/runs/8/job/12",
+        startedAt: "2026-12-20T10:05:00Z",
+      });
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [earlierFail, laterPass] },
+        actionsRuns: {
+          workflow_runs: [
+            { id: 7, head_sha: HEAD, event: "pull_request", run_started_at: "2026-12-20T10:00:00Z", workflow_id: 1, run_number: 1, html_url: "https://github.com/o/r/actions/runs/7" },
+            { id: 8, head_sha: HEAD, event: "pull_request", run_started_at: "2026-12-20T10:05:00Z", workflow_id: 1, run_number: 2, html_url: "https://github.com/o/r/actions/runs/8" },
+          ],
+        },
+        compare: forbidCompare,
+        calls,
+      })).toBeUndefined();
+
+      expect(compareCalls(calls)).toHaveLength(0);
+    });
   });
 });
 
@@ -2431,14 +2795,30 @@ describe("the hook", () => {
     expect(result.stderr).toContain("the guard failed");
   });
 
-  // The fake gh prints one reply to every call: the pull request's fields and the GraphQL answer.
-  test("passes a billing-skipped job with a GitHub notice, and refuses one with a warning or with steps", () => {
+  // The fake gh prints one reply to every call: the pull request's fields, the GraphQL answer, and compare's ahead_by.
+  test("passes a billing-skipped job with a GitHub notice, and refuses behind-base, invalid compare, warning, or steps", () => {
     const rollup = [job("Scan history", 11), context("ci/circleci: Scan history", "SUCCESS")];
-    const answer = (runs) => reply({ ...VIEW, statusCheckRollup: rollup, ...graph(runs) });
+    const answer = (runs, extra = { ahead_by: 0 }) => reply({ ...VIEW, statusCheckRollup: rollup, ...graph(runs), ...extra });
     answer([billingRun(11, NOTICE)]);
     rmSync(join(root, "log"), { force: true });
     expect(bash(pinned("gh pr merge 12 --squash"), { GH_REPO: "o/r" })).toEqual({ code: 0, stdout: "", stderr: "" });
-    expect(readFileSync(join(root, "log"), "utf8")).toContain("graphql");
+    const log = readFileSync(join(root, "log"), "utf8");
+    expect(log).toContain("graphql");
+    expect(log).toContain(`repos/o/r/compare/${HEAD}...main?per_page=1`);
+
+    // Behind-base fallback PR -> blocked with exit 2
+    answer([billingRun(11, NOTICE)], { ahead_by: 2 });
+    const behind = bash(pinned("gh pr merge 12 --squash"), { GH_REPO: "o/r" });
+    expect(behind.code).toBe(2);
+    expect(behind.stderr).toContain("pull request #12 is behind main.");
+    expect(behind.stderr).toContain("(2 commits ahead)");
+
+    // Missing ahead_by in compare response -> fail closed with exit 2
+    answer([billingRun(11, NOTICE)], {});
+    const invalidCompare = bash(pinned("gh pr merge 12 --squash"), { GH_REPO: "o/r" });
+    expect(invalidCompare.code).toBe(2);
+    expect(invalidCompare.stderr).toContain("invalid ahead_by (undefined)");
+
     for (const runs of [[billingRun(11, { ...NOTICE, annotationLevel: "WARNING" })], [graphRun(11, 2, [BILLING, NOTICE])]]) {
       answer(runs);
       const result = bash("gh pr merge 12 --squash", { GH_REPO: "o/r" });

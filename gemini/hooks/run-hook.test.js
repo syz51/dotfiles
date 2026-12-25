@@ -1197,7 +1197,7 @@ describe("Antigravity hook adapter", () => {
       headRefOid: HEAD,
       statusCheckRollup: [run("Portable tests", "COMPLETED", "SUCCESS")],
     };
-    const makeGh = ({ view = {}, branch, ci = {}, graphql, calls = [] } = {}) => (dir, args) => {
+    const makeGh = ({ view = {}, branch, ci = {}, graphql, compare, calls = [] } = {}) => (dir, args) => {
       calls.push({ dir, args });
       if (args[0] === "pr" && args[1] === "view") return ok({ ...VIEW, ...view });
       const path = args[3];
@@ -1222,6 +1222,9 @@ describe("Antigravity hook adapter", () => {
         });
       }
       if (path === "graphql") return ok(graphql);
+      if (path.includes("/compare/")) {
+        return typeof compare === "function" ? compare(path, args) : ok(compare ?? { ahead_by: 0, behind_by: 0, status: "identical" });
+      }
       if (path.includes("/rules/branches/")) return ok([]);
       if (path.includes("/branches/")) return ok(branch ?? { protection: { enabled: false } });
       if (path.includes("/actions/workflows")) return ok({ total_count: 0, workflows: [] });
@@ -1318,6 +1321,19 @@ describe("Antigravity hook adapter", () => {
         { view: { statusCheckRollup: [skippedJob, ctx("ci/circleci: build", "SUCCESS")] }, graphql: billingGraphql },
       ),
     ).toEqual({ decision: "allow" });
+
+    // Billing-skipped fallback PR whose head does not contain current base -> deny
+    const behindFallback = callMerge(
+      { number: 12, expectedHeadSha: HEAD },
+      {
+        view: { statusCheckRollup: [skippedJob, ctx("ci/circleci: build", "SUCCESS")] },
+        graphql: billingGraphql,
+        compare: { ahead_by: 2, behind_by: 1, status: "diverged" },
+      },
+    );
+    expect(behindFallback.decision).toBe("deny");
+    expect(behindFallback.reason).toContain("is behind main");
+    expect(behindFallback.reason).toContain("billing-skipped fallback checks");
 
     // Draft PR -> deny
     const draft = callMerge({ number: 12, expectedHeadSha: HEAD }, { view: { isDraft: true } });
