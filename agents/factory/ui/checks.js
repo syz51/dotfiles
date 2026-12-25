@@ -339,7 +339,7 @@ async function pageChecks(narrowWidth, minTapPx, proseMinCh, proseMaxCh, samples
   };
 }
 
-// Focus probe Step 1: record unfocused styles of visible focusable controls and open overlays.
+// Focus probe Step 1: record unfocused styles of Tab-focusable controls and open overlays.
 function focusProbeInit() {
   const opacity = (el) => {
     let value = 1;
@@ -350,6 +350,17 @@ function focusProbeInit() {
     const box = el.getBoundingClientRect();
     const style = getComputedStyle(el);
     return box.width > 1 && box.height > 1 && style.visibility === "visible" && style.display !== "none" && opacity(el) > 0;
+  };
+  const tabFocusable = (el) => {
+    const rawTab = el.getAttribute("tabindex");
+    if (rawTab !== null && parseInt(rawTab, 10) < 0) return false;
+    if (el.closest("[inert]")) return false;
+    if (el.tabIndex < 0 && !(el.hasAttribute("contenteditable") && el.isContentEditable)) return false;
+    const style = getComputedStyle(el);
+    if (style.display === "none" || style.visibility !== "visible") return false;
+    if (el.getClientRects().length === 0) return false;
+    if (typeof el.checkVisibility === "function" && !el.checkVisibility({ checkVisibilityCSS: true })) return false;
+    return true;
   };
   const describe = (el) =>
     `${el.tagName.toLowerCase()}${el.id ? `#${el.id}` : ""}${el.className && typeof el.className === "string" ? `.${el.className.trim().split(/\s+/).slice(0, 3).join(".")}` : ""}`.slice(0, 80);
@@ -367,7 +378,11 @@ function focusProbeInit() {
     document.activeElement.blur();
   }
 
-  const focusables = [...document.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled):not([type=hidden]), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')].filter(visible);
+  const focusables = [
+    ...document.querySelectorAll(
+      'a[href], button:not(:disabled), input:not(:disabled):not([type=hidden]), select:not(:disabled), textarea:not(:disabled), summary, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ].filter(tabFocusable);
   const baselines = new Map();
   for (const el of focusables) {
     const s = getComputedStyle(el);

@@ -8,6 +8,8 @@ import {
   aggregateJourneyChecks,
   checkTotals,
   evaluateScrollStability,
+  focusProbeInitExpression,
+  focusRingCheckExpression,
   MIN_MOBILE_TAP_PX,
   sumPhysicsDefects,
 } from "./checks.js";
@@ -2648,6 +2650,116 @@ describe.skipIf(!browsePath)("HTML Report Lightbox interactions in headless Chro
     } finally {
       await browser?.close();
       server?.stop(true);
+    }
+  }, 60_000);
+});
+
+describe.skipIf(!browsePath)("Layer 1 focusProbeInit & focusRingCheck in headless Chromium", () => {
+  test("records unfocused baselines for 1x1px sr-only skip links, <summary>, and [contenteditable], excludes hidden controls, and fails missing focus rings", async () => {
+    const playwright = await import(join(dirname(browsePath), "..", "node_modules", "playwright", "index.mjs"));
+    const browser = await playwright.chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      const runProbe = async (html) => {
+        await page.setContent(html, { waitUntil: "load" });
+        const init = await page.evaluate(focusProbeInitExpression());
+        await page.keyboard.press("Tab");
+        const check = await page.evaluate(focusRingCheckExpression());
+        return { init, check };
+      };
+
+      // 1. 1x1px sr-only skip link using a box-shadow focus ring passes focusRingCheck.
+      const srPass = await runProbe(`<!doctype html><html><head><style>
+        .sr-only {
+          position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+          overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%);
+          white-space: nowrap; border: 0; background: #fff; color: #111;
+        }
+        .sr-only:focus, .sr-only:focus-visible {
+          position: fixed; left: 12px; top: 12px; width: auto; height: auto;
+          margin: 0; padding: 8px 12px; overflow: visible; clip: auto; clip-path: none;
+          outline: none; box-shadow: 0 0 0 3px #2563eb;
+        }
+      </style></head><body>
+        <a id="skip" class="sr-only" href="#main">Skip to content</a>
+        <main id="main"><button type="button">Action</button></main>
+      </body></html>`);
+      expect(srPass.init.focusableCount).toBe(2);
+      expect(srPass.check).toEqual({ tested: true, count: 0, samples: [], focused: "a#skip.sr-only" });
+
+      // 2. <summary> using a box-shadow focus ring passes focusRingCheck.
+      const summaryPass = await runProbe(`<!doctype html><html><head><style>
+        summary { outline: none; }
+        summary:focus, summary:focus-visible { outline: none; box-shadow: 0 0 0 3px #2563eb; }
+      </style></head><body>
+        <details><summary id="disclosure">More details</summary><p>Body</p></details>
+      </body></html>`);
+      expect(summaryPass.init.focusableCount).toBe(1);
+      expect(summaryPass.check).toEqual({ tested: true, count: 0, samples: [], focused: "summary#disclosure" });
+
+      // 3. [contenteditable] using a box-shadow focus ring passes focusRingCheck.
+      const editablePass = await runProbe(`<!doctype html><html><head><style>
+        #editor { outline: none; padding: 8px; }
+        #editor:focus, #editor:focus-visible { outline: none; box-shadow: 0 0 0 3px #2563eb; }
+      </style></head><body>
+        <div id="editor" contenteditable="true">Editable note</div>
+      </body></html>`);
+      expect(editablePass.init.focusableCount).toBe(1);
+      expect(editablePass.check).toEqual({ tested: true, count: 0, samples: [], focused: "div#editor" });
+
+      // 4. Hidden-only page (display:none, visibility:hidden, hidden ancestors, closed <details> child,
+      //    inert ancestor, contenteditable="false", orphan <summary>, tabindex="-1") stays excluded from focusableCount.
+      const hiddenOnly = await runProbe(`<!doctype html><html><body>
+        <button style="display: none">Hidden self</button>
+        <div style="display: none"><a href="#x">Hidden ancestor display</a></div>
+        <button style="visibility: hidden">Visibility hidden self</button>
+        <div style="visibility: hidden"><button>Hidden ancestor visibility</button></div>
+        <div inert><button>Inert button</button></div>
+        <div contenteditable="false">Not editable</div>
+        <summary>Orphan summary</summary>
+        <a href="#x" tabindex="-1">Negative tabindex link</a>
+        <details><summary tabindex="-1">Untabbable summary</summary><button>Inside closed details</button></details>
+      </body></html>`);
+      expect(hiddenOnly.init.focusableCount).toBe(0);
+      expect(hiddenOnly.check).toEqual({ tested: false, count: 0, samples: [] });
+
+      // 5. Controls with NO visible focus ring still fail focusRingCheck.
+      const srFail = await runProbe(`<!doctype html><html><head><style>
+        .sr-only {
+          position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+          overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%);
+          white-space: nowrap; border: 0; outline: none; box-shadow: none;
+        }
+        .sr-only:focus, .sr-only:focus-visible { outline: none; box-shadow: none; }
+      </style></head><body>
+        <a id="skip-bad" class="sr-only" href="#main">Skip without ring</a>
+      </body></html>`);
+      expect(srFail.init.focusableCount).toBe(1);
+      expect(srFail.check.tested).toBe(true);
+      expect(srFail.check.count).toBe(1);
+      expect(srFail.check.samples[0]).toContain("a#skip-bad.sr-only has no visible keyboard focus ring");
+
+      const summaryFail = await runProbe(`<!doctype html><html><head><style>
+        summary, summary:focus, summary:focus-visible { outline: none; box-shadow: none; }
+      </style></head><body>
+        <details><summary id="summary-bad">No focus ring</summary><p>Body</p></details>
+      </body></html>`);
+      expect(summaryFail.init.focusableCount).toBe(1);
+      expect(summaryFail.check.tested).toBe(true);
+      expect(summaryFail.check.count).toBe(1);
+      expect(summaryFail.check.samples[0]).toContain("summary#summary-bad has no visible keyboard focus ring");
+
+      const btnFail = await runProbe(`<!doctype html><html><head><style>
+        button, button:focus, button:focus-visible { outline: none; box-shadow: none; }
+      </style></head><body>
+        <button id="btn-bad" type="button">No focus ring</button>
+      </body></html>`);
+      expect(btnFail.init.focusableCount).toBe(1);
+      expect(btnFail.check.tested).toBe(true);
+      expect(btnFail.check.count).toBe(1);
+      expect(btnFail.check.samples[0]).toContain("button#btn-bad has no visible keyboard focus ring");
+    } finally {
+      await browser.close();
     }
   }, 60_000);
 });
