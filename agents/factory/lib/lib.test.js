@@ -1531,10 +1531,12 @@ describe("antigravity brain roots and deduplication", () => {
     const cfgDir = join(fakeHome, ".config", "agents");
     const localDir = join(fakeHome, ".local", "state", "agents");
     const orcaBrain = join(fakeHome, ".orca", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain");
+    const orcaAgyBrain = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "trial-1", "brain");
     const t3Brain = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "h2", "antigravity-acp", "brain");
     mkdirSync(cfgDir, { recursive: true });
     mkdirSync(localDir, { recursive: true });
     mkdirSync(orcaBrain, { recursive: true });
+    mkdirSync(orcaAgyBrain, { recursive: true });
     mkdirSync(t3Brain, { recursive: true });
 
     writeFileSync(
@@ -1542,8 +1544,8 @@ describe("antigravity brain roots and deduplication", () => {
       'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = false\n[[cockpits]]\nid = "orca"\nenabled = true\n',
     );
     const env = { HOME: fakeHome };
-    // T3 is disabled by host overlay, so only Orca brain root is discovered.
-    expect(antigravityBrainRoots(env)).toEqual([orcaBrain]);
+    // T3 is disabled by host overlay, so only Orca brain roots (including macOS agy-sessions) are discovered.
+    expect(antigravityBrainRoots(env)).toEqual([orcaBrain, orcaAgyBrain]);
 
     const convLogs = join(orcaBrain, "conv-orca-1", ".system_generated", "logs");
     mkdirSync(convLogs, { recursive: true });
@@ -1560,10 +1562,19 @@ describe("antigravity brain roots and deduplication", () => {
     ];
     writeFileSync(join(convLogs, "transcript.jsonl"), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
 
+    const agyConvLogs = join(orcaAgyBrain, "conv-orca-agy-1", ".system_generated", "logs");
+    mkdirSync(agyConvLogs, { recursive: true });
+    const agyRecords = [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-25T10:01:00Z", content: "<user_request>Check Orca agy-sessions</user_request>" },
+    ];
+    writeFileSync(join(agyConvLogs, "transcript.jsonl"), agyRecords.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
     const sessions = loadAntigravitySessions({ env });
-    expect(sessions).toHaveLength(1);
-    expect(sessions[0].entrypoint).toBe("orca");
-    expect(sessions[0].cwd).toBe(join(fakeHome, ".orca", "worktrees", "dotfiles", "task-1"));
+    expect(sessions).toHaveLength(2);
+    const byId = Object.fromEntries(sessions.map((s) => [s.id, s]));
+    expect(byId["conv-orca-1"].entrypoint).toBe("orca");
+    expect(byId["conv-orca-1"].cwd).toBe(join(fakeHome, ".orca", "worktrees", "dotfiles", "task-1"));
+    expect(byId["conv-orca-agy-1"].entrypoint).toBe("orca");
   });
 });
 

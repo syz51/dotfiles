@@ -143,6 +143,7 @@ def default_fallback_registry() -> dict[str, Any]:
                 "transcript_globs": [
                     "~/.orca/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl",
                     "~/.orca/sessions/**/*.jsonl",
+                    "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
                 ],
                 "worktree_roots": ["~/.orca/worktrees"],
                 "noise_path_fragments": [".orca/userdata"],
