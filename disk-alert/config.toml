@@ -1,0 +1,23 @@
+# Thresholds and alert settings for disk-alert/disk_space_alert.py.
+# Host-specific overrides can be placed in ~/.local/state/disk-space-alert/config.toml
+# (or passed explicitly via --config).
+
+[memory]
+# Alert when `sysctl vm.swapusage` used swap exceeds this many GB (1024-based GiB).
+# On a 16 GB MacBook Air, steady-state swap stays around 0-3 GB; the 2026-11-12
+# low-swap event reached 7.8 GB before stopping an idle VM dropped it to 3.6 GB.
+swap_used_gb = 6.0
+
+# Clear a high-swap alert only once used swap drops this many GB below swap_used_gb,
+# preventing rapid flapping near the threshold.
+swap_hysteresis_gb = 1.0
+
+# Alert when `sysctl kern.memorystatus_vm_pressure_level` reaches or exceeds this
+# level (macOS DISPATCH_MEMORYPRESSURE_NORMAL=1, WARN=2, CRITICAL=4).
+pressure_critical_level = 4
+
+# Minimum hours between repeat notifications while the memory/swap alert stays active.
+remind_after_hours = 24.0
+
+# Number of largest processes by physical memory footprint to include in the notice.
+top_processes = 3

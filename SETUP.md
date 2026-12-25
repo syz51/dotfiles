@@ -1113,12 +1113,25 @@ fi
 
 ## Disk space alert
 
-`disk-alert/disk_space_alert.py` warns when the Data volume runs low on free space.
+`disk-alert/disk_space_alert.py` warns when the Data volume runs low on free space
+or when macOS approaches swap/memory exhaustion.
 The `com.syz51.disk-space-alert` LaunchAgent runs its `check` every 10 minutes. Below
 30 GB free (10^9 bytes, as `statvfs` reports space available to you) the level is
 low, and below 20 GB it is critical. Falling to a worse level alerts at once, and
 staying low or critical alerts again every 24 hours. A level eases only once free
 space is 2 GB above its threshold, so a reading that hovers near one does not flap.
+
+Each `check` also reads `sysctl vm.swapusage` and `kern.memorystatus_vm_pressure_level`
+against the thresholds configured in `disk-alert/config.toml` (with optional host-local
+overrides in `~/.local/state/disk-space-alert/config.toml` or `--config <path>`). It
+alerts via macOS notification (without spawning a T3 Code thread during memory pressure)
+when used swap exceeds `swap_used_gb` (default 6 GB, with 1 GB hysteresis) or when VM
+pressure reaches `pressure_critical_level` (4, critical), naming the three largest
+processes by physical memory footprint (`top -l 1 -o mem`) together with each one's
+working directory (`lsof`). Repeat memory notices are rate-limited (`remind_after_hours`,
+default 24 hours) via `~/.local/state/disk-space-alert/memory-state.json`, and
+`events.jsonl` logs `memory_escalated`, `memory_reminder`, `memory_recovered`, and
+`memory_error` records. Pass `--no-memory` to skip memory checks on a run.
 
 An alert posts a macOS notification and messages T3 Code. The first alert of an
 episode starts a thread in T3's "No project" (`~/.t3/scratch`), asking for a
@@ -1213,8 +1226,10 @@ them, and `uninstall` / `uninstall-daily` unload and remove them. To change a th
 or schedule, run `install` or `install-daily` again with the new options. Both
 LaunchAgents run with `ProcessType` Standard rather than Background, so macOS does not
 throttle sweeps. A one-off run with
-`check --free-gb 15 --state-dir <scratch folder>` simulates a reading without touching
-the real state.
+`check --free-gb 15 --state-dir <scratch folder>` simulates a disk reading without
+touching the real state, and `check --dry-run --swap-used-gb 8 --memory-pressure normal`
+or `check --dry-run --memory-pressure critical` previews a memory/swap alert without
+writing state, notifying, or sweeping.
 
 ## Verification
 
