@@ -884,8 +884,19 @@ describe("desktop MCP launcher", () => {
   });
 
   test("the verification suites and CI run the harness-neutral agents suites", () => {
-    expect(read("SETUP.md")).toMatch(/^bun test .* agents\/hooks agents\/tests agents\/factory$/m);
+    const setup = read("SETUP.md");
+    const agents = read("AGENTS.md");
+    expect(setup).toMatch(/^bun test .* agents\/hooks agents\/tests agents\/factory$/m);
     expect(read(".github/workflows/checks.yml")).toMatch(/^\s+bun test .* agents\/hooks agents\/tests agents\/factory$/m);
+    // Keep AGENTS.md's inline Verification command block in exact parity with SETUP.md
+    // so agents never have to read the full ~88 KB SETUP.md on Turn 1.
+    const extractVerificationBlock = (doc) => {
+      const m = doc.match(/## Verification[\s\S]*?```sh\n([\s\S]*?)\n```/);
+      return m ? m[1].trim() : null;
+    };
+    const setupBlock = extractVerificationBlock(setup);
+    expect(setupBlock).toBeTruthy();
+    expect(extractVerificationBlock(agents)).toBe(setupBlock);
   });
 });
 
