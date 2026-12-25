@@ -1940,3 +1940,109 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     expect(readFileSync(AGY_RUN, "utf8")).not.toContain("agent-skills");
   });
 });
+
+describe("extractJsonFromText", () => {
+  test("skips non-JSON fenced blocks and parses a subsequent json-tagged fence", () => {
+    const input = [
+      "Here is the code snippet:",
+      "```js",
+      "const x = 1;",
+      "console.log(x);",
+      "```",
+      "And the structured output:",
+      "```json",
+      '{"ok": true, "count": 2}',
+      "```",
+    ].join("\n");
+    expect(extractJsonFromText(input)).toEqual({ ok: true, count: 2 });
+
+    // Uppercase JSON tag, CRLF line endings, and info string metadata
+    expect(extractJsonFromText('```bash\necho hi\n```\r\n```JSON title="out.json"\r\n[1, 2]\r\n```')).toEqual([1, 2]);
+  });
+
+  test("prefers json-tagged fences over untagged and other-tagged fences, and handles multiple json fences", () => {
+    const jsThenJson = [
+      "```js",
+      '{"source": "js"}',
+      "```",
+      "```",
+      '{"source": "untagged"}',
+      "```",
+      "```json",
+      '{"source": "json"}',
+      "```",
+    ].join("\n");
+    expect(extractJsonFromText(jsThenJson)).toEqual({ source: "json" });
+
+    // Untagged preferred over other-tagged when no json-tagged fence is present
+    const jsThenUntagged = [
+      "```js",
+      '{"source": "js"}',
+      "```",
+      "```",
+      '{"source": "untagged"}',
+      "```",
+    ].join("\n");
+    expect(extractJsonFromText(jsThenUntagged)).toEqual({ source: "untagged" });
+
+    // Falls back to other-tagged fence when it is the only valid fenced JSON
+    expect(extractJsonFromText('```javascript\n{"only": true}\n```')).toEqual({ only: true });
+
+    // Invalid json fence skipped; multiple valid json fences pick the last valid one
+    expect(extractJsonFromText('```json\n{invalid\n```\n```json\n{"step": 1}\n```\n```json\n{"step": 2}\n```')).toEqual({ step: 2 });
+  });
+
+  test("falls through to brace/bracket and extractLastBalancedJson scanners when fences are non-JSON", () => {
+    // Non-JSON tagged fence followed by bare JSON (brace/bracket scanner)
+    const jsThenBare = [
+      "```js",
+      "const x = 1;",
+      "```",
+      '{"ok": true}',
+    ].join("\n");
+    expect(extractJsonFromText(jsThenBare)).toEqual({ ok: true });
+
+    // Untagged non-JSON fence containing braces followed by bare JSON (extractLastBalancedJson scanner)
+    const untaggedBracesThenBare = [
+      "```",
+      "function demo() { return 1; }",
+      "```",
+      '{"ok": false}',
+      '{"ok": true}',
+    ].join("\n");
+    expect(extractJsonFromText(untaggedBracesThenBare)).toEqual({ ok: true });
+
+    // JSON value containing triple backticks inside a json fence falls through cleanly
+    expect(extractJsonFromText('```json\n{"snippet": "```js\\nconst a = 1;\\n```"}\n```')).toEqual({
+      snippet: "```js\nconst a = 1;\n```",
+    });
+
+    // Inline fences and falsy JSON primitives
+    expect(extractJsonFromText('```json {"inline": true}```')).toEqual({ inline: true });
+    expect(extractJsonFromText('```{"inline": 1}```')).toEqual({ inline: 1 });
+    expect(extractJsonFromText("```json\nfalse\n```")).toBe(false);
+    expect(extractJsonFromText("```json\n0\n```")).toBe(0);
+    expect(extractJsonFromText("```json\nnull\n```")).toBeNull();
+  });
+
+  test("throws a descriptive error (not SyntaxError) when no valid JSON exists", () => {
+    const cases = [
+      "```js\nconst x = 1;\n```",
+      "```json\n{not valid json}\n```",
+      "```\njust plain text\n```\nstill not json",
+      "no fences and no json",
+      "   ",
+    ];
+    for (const bad of cases) {
+      let thrown;
+      try {
+        extractJsonFromText(bad);
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect(thrown).not.toBeInstanceOf(SyntaxError);
+      expect(thrown.message).toContain("Could not extract JSON from model output:");
+    }
+  });
+});
