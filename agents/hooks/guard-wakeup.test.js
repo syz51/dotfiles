@@ -2876,3 +2876,328 @@ test("diff-review edge cases for activeDelegates: failed task_status with error 
     expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
   });
 });
+
+test("Antigravity t3_thread_launch counts as async wakeup only when notifyOnCompletion is truthy and a run starts (direct, proxied, call_mcp_tool, and acp-mcp-call)", () => {
+  const agyMeta = "Created At: 2026-12-25T15:00:00+09:00\nCompleted At: 2026-12-25T15:00:02+09:00\n";
+  const launchedResult = JSON.stringify({
+    threadId: "t-worker-1",
+    link: "[Worker 1](t3-thread://v2/proj-1/t-worker-1)",
+    projectId: "proj-1",
+    modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+    runId: "run-worker-1",
+    status: "starting",
+  });
+  const idleResult = JSON.stringify({
+    threadId: "t-idle-1",
+    link: "[Idle](t3-thread://v2/proj-1/t-idle-1)",
+    projectId: "proj-1",
+    modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+    runId: null,
+    status: null,
+  });
+  const waitReply = "I'll resume once the launched worker thread finishes.";
+
+  // 1. Direct, double-underscore, bare, deferred tool_call (object & string args), and nested call_mcp_tool (board-feedback-1617)
+  const positiveCalls = [
+    { name: "mcp_t3-code_t3_thread_launch", args: { title: '"Worker 1"', message: '"Do work"', notifyOnCompletion: true } },
+    { name: "mcp_t3-code_t3_thread_launch", args: { title: '"Worker 1"', message: '"Do work"', notifyOnCompletion: "true" } },
+    { name: "mcp_t3-code_t3_thread_launch", args: { title: '"Worker 1"', message: '"Do work"', notifyOnCompletion: '"true"' } },
+    { name: "mcp__t3-code__t3_thread_launch", args: { title: '"Worker 1"', message: '"Do work"', notifyOnCompletion: true } },
+    { name: "t3_thread_launch", args: { title: '"Worker 1"', message: '"Do work"', notifyOnCompletion: true } },
+    { name: "mcp_t3-code_tool_call", args: { name: '"t3_thread_launch"', arguments: { title: "Worker 1", message: "Do work", notifyOnCompletion: true } } },
+    { name: "mcp_t3-code_tool_call", args: { name: '"t3_thread_launch"', arguments: '{"title":"Worker 1","message":"Do work","notifyOnCompletion":true}' } },
+    { name: "tool_call", args: { name: '"t3_thread_launch"', arguments: '{"title":"Worker 1","message":"Do work","notifyOnCompletion":true}' } },
+    {
+      name: "call_mcp_tool",
+      args: {
+        ServerName: '"t3-code"',
+        ToolName: '"tool_call"',
+        Arguments: '{"name":"t3_thread_launch","arguments":{"title":"Worker 1","message":"Do work","notifyOnCompletion":true}}',
+      },
+    },
+    {
+      name: "call_mcp_tool",
+      args: {
+        ServerName: '"t3-code"',
+        ToolName: '"t3_thread_launch"',
+        Arguments: '{"title":"Worker 1","message":"Do work","notifyOnCompletion":true}',
+      },
+    },
+  ];
+  for (const toolCall of positiveCalls) {
+    for (const content of [launchedResult, `${agyMeta}${launchedResult}`, `${agyMeta}${JSON.stringify(launchedResult)}`]) {
+      const transcript = [
+        { type: "USER_INPUT", content: "launch worker" },
+        { type: "PLANNER_RESPONSE", tool_calls: [toolCall] },
+        { type: "GENERIC", status: "DONE", content },
+      ];
+      withTranscript(transcript, (tp) => {
+        expect(activeWakeups(tp), `${toolCall.name}`).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+        expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(false);
+        // Does not satisfy a timed check-back promise
+        expect(checkStopWakeup({ last_assistant_message: "Checking back in 4 minutes.", transcript_path: tp }).block).toBe(true);
+      });
+    }
+  }
+
+  // 2. Negative cases: notifyOnCompletion false/absent/null, idle launch (runId: null), terminal status, or tool error
+  const negativeCases = [
+    [{ name: "mcp_t3-code_t3_thread_launch", args: { title: '"W"', message: '"Do work"' } }, { type: "GENERIC", status: "DONE", content: launchedResult }],
+    [{ name: "mcp_t3-code_t3_thread_launch", args: { title: '"W"', message: '"Do work"', notifyOnCompletion: false } }, { type: "GENERIC", status: "DONE", content: launchedResult }],
+    [{ name: "mcp_t3-code_t3_thread_launch", args: { title: '"W"', message: '"Do work"', notifyOnCompletion: "false" } }, { type: "GENERIC", status: "DONE", content: launchedResult }],
+    [{ name: "mcp_t3-code_t3_thread_launch", args: { title: '"W"', message: '"Do work"', notifyOnCompletion: null } }, { type: "GENERIC", status: "DONE", content: launchedResult }],
+    [{ name: "mcp_t3-code_tool_call", args: { name: '"t3_thread_launch"', arguments: { title: "W", message: "Do work", notifyOnCompletion: false } } }, { type: "GENERIC", status: "DONE", content: launchedResult }],
+    [
+      {
+        name: "call_mcp_tool",
+        args: {
+          ServerName: '"t3-code"',
+          ToolName: '"tool_call"',
+          Arguments: '{"name":"t3_thread_launch","arguments":{"title":"W","message":"Do work"}}',
+        },
+      },
+      { type: "GENERIC", status: "DONE", content: launchedResult },
+    ],
+    [{ name: "mcp_t3-code_t3_thread_launch", args: { title: '"Idle"', notifyOnCompletion: true } }, { type: "GENERIC", status: "DONE", content: idleResult }],
+    [{ name: "mcp_t3-code_t3_thread_launch", args: { title: '"Idle"', notifyOnCompletion: true } }, { type: "GENERIC", status: "DONE", content: `Launched:\n${idleResult}` }],
+    [{ name: "mcp_t3-code_t3_thread_launch", args: { title: '"Done"', message: '"Do work"', notifyOnCompletion: true } }, { type: "GENERIC", status: "DONE", content: '{"threadId":"t-done","runId":"r-1","status":"completed"}' }],
+    [{ name: "mcp_t3-code_t3_thread_launch", args: { title: '"Err"', message: '"Do work"', notifyOnCompletion: true } }, { type: "GENERIC", status: "ERROR", content: launchedResult }],
+    [{ name: "mcp_t3-code_t3_thread_launch", args: { title: '"Err"', message: '"Do work"', notifyOnCompletion: true } }, { type: "GENERIC", status: "DONE", content: '{"error":"invalid_request"}' }],
+    [{ name: "mcp_t3-code_t3_thread_launch", args: { title: '"Err"', message: '"Do work"', notifyOnCompletion: true } }, { type: "GENERIC", status: "DONE", content: '{"content":[{"type":"text","text":"failed"}],"isError":true}' }],
+  ];
+  for (const [toolCall, rec] of negativeCases) {
+    const transcript = [
+      { type: "USER_INPUT", content: "launch worker" },
+      { type: "PLANNER_RESPONSE", tool_calls: [toolCall] },
+      rec,
+    ];
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp), `${toolCall.name} ${rec.content}`).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(true);
+    });
+  }
+
+  // 3. ACP fallback via run_command (direct, proxied tool_call, piped stdin, and multi-JSON stdout)
+  const acpCmd = (tool, json) =>
+    JSON.stringify(`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call ${tool} '${json}'`);
+  for (const cmdLine of [
+    acpCmd("t3_thread_launch", '{"title":"Worker 1","message":"Do work","notifyOnCompletion":true}'),
+    acpCmd("tool_call", '{"name":"t3_thread_launch","arguments":{"title":"Worker 1","message":"Do work","notifyOnCompletion":true}}'),
+    JSON.stringify('printf \'{"title":"Worker 1","message":"Do work","notifyOnCompletion":true}\' | ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call t3_thread_launch -'),
+  ]) {
+    const transcript = [
+      { type: "USER_INPUT", content: "launch via acp" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: cmdLine } }] },
+      {
+        type: "GENERIC",
+        status: "DONE",
+        content: `Command exited with code 0.\n\nCommand output:\n{"debug":"ignored"}\n${launchedResult}`,
+      },
+    ];
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp), cmdLine).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(false);
+    });
+  }
+
+  // ACP fallback negative cases: notifyOnCompletion false, runId null, exit code 1, isError true
+  for (const [cmdLine, content] of [
+    [
+      acpCmd("t3_thread_launch", '{"title":"W","message":"Do work","notifyOnCompletion":false}'),
+      `Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":${launchedResult},"isError":false}`,
+    ],
+    [
+      acpCmd("t3_thread_launch", '{"title":"W","notifyOnCompletion":true}'),
+      `Command exited with code 0.\n\nCommand output:\n{"content":[],"structuredContent":${idleResult},"isError":false}`,
+    ],
+    [
+      acpCmd("t3_thread_launch", '{"title":"W","message":"Do work","notifyOnCompletion":true}'),
+      `Command exited with code 1.\n\nCommand output:\n{"content":[],"structuredContent":${launchedResult},"isError":false}`,
+    ],
+    [
+      acpCmd("t3_thread_launch", '{"title":"W","message":"Do work","notifyOnCompletion":true}'),
+      'Command exited with code 0.\n\nCommand output:\n{"content":[{"type":"text","text":"failed"}],"isError":true}',
+    ],
+  ]) {
+    const transcript = [
+      { type: "USER_INPUT", content: "launch via acp" },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: cmdLine } }] },
+      { type: "GENERIC", status: "DONE", content },
+    ];
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp), content).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+    });
+  }
+});
+
+test("Claude Code t3_thread_launch counts as async wakeup only when notifyOnCompletion is true and a run starts (direct, proxied, and Bash acp-mcp-call)", () => {
+  const launchedResult = '{"threadId":"t-cc-1","link":"[Worker](t3-thread://v2/p/t-cc-1)","projectId":"p","runId":"r-1","status":"starting"}';
+  const idleResult = '{"threadId":"t-cc-idle","projectId":"p","runId":null,"status":null}';
+  const waitReply = "Waiting for the launched thread to finish before deploying.";
+
+  // Positive: direct, proxied (object & JSON-string args), and Bash acp-mcp-call
+  const positiveTranscripts = [
+    [
+      { type: "user", message: { role: "user", content: "Launch worker" } },
+      { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "l1", name: "mcp__t3-code__t3_thread_launch", input: { title: "W", message: "go", notifyOnCompletion: true } }] } },
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "l1", content: launchedResult }] } },
+    ],
+    [
+      { type: "user", message: { role: "user", content: "Launch worker" } },
+      { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "l2", name: "mcp__t3-code__tool_call", input: { name: "t3_thread_launch", arguments: { title: "W", message: "go", notifyOnCompletion: true } } }] } },
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "l2", content: launchedResult }] } },
+    ],
+    [
+      { type: "user", message: { role: "user", content: "Launch worker" } },
+      { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "l3", name: "mcp__t3-code__tool_call", input: { name: "t3_thread_launch", arguments: '{"title":"W","message":"go","notifyOnCompletion":true}' } }] } },
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "l3", content: launchedResult }] } },
+    ],
+    [
+      { type: "user", message: { role: "user", content: "Launch worker via bash" } },
+      {
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [{
+            type: "tool_use",
+            id: "l4",
+            name: "Bash",
+            input: { command: 'ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call t3_thread_launch \'{"title":"W","message":"go","notifyOnCompletion":true}\'' },
+          }],
+        },
+      },
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "l4", content: `{"content":[],"structuredContent":${launchedResult},"isError":false}` }] } },
+    ],
+  ];
+  for (const transcript of positiveTranscripts) {
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+      expect(runHook({ last_assistant_message: waitReply, transcript_path: tp }).code).toBe(0);
+    });
+  }
+
+  // Negative: notifyOnCompletion absent, false, runId null, or is_error true
+  for (const [toolUse, toolResult] of [
+    [{ type: "tool_use", id: "n1", name: "mcp__t3-code__t3_thread_launch", input: { title: "W", message: "go" } }, { type: "tool_result", tool_use_id: "n1", content: launchedResult }],
+    [{ type: "tool_use", id: "n2", name: "mcp__t3-code__t3_thread_launch", input: { title: "W", message: "go", notifyOnCompletion: false } }, { type: "tool_result", tool_use_id: "n2", content: launchedResult }],
+    [{ type: "tool_use", id: "n3", name: "mcp__t3-code__tool_call", input: { name: "t3_thread_launch", arguments: { title: "W", message: "go", notifyOnCompletion: false } } }, { type: "tool_result", tool_use_id: "n3", content: launchedResult }],
+    [{ type: "tool_use", id: "n4", name: "mcp__t3-code__t3_thread_launch", input: { title: "W", notifyOnCompletion: true } }, { type: "tool_result", tool_use_id: "n4", content: idleResult }],
+    [{ type: "tool_use", id: "n5", name: "mcp__t3-code__t3_thread_launch", input: { title: "W", message: "go", notifyOnCompletion: true } }, { type: "tool_result", tool_use_id: "n5", is_error: true, content: launchedResult }],
+  ]) {
+    const transcript = [
+      { type: "user", message: { role: "user", content: "Launch worker" } },
+      { type: "assistant", message: { role: "assistant", content: [toolUse] } },
+      { type: "user", message: { role: "user", content: [toolResult] } },
+    ];
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(runHook({ last_assistant_message: waitReply, transcript_path: tp }).code).toBe(2);
+    });
+  }
+});
+
+test("t3_thread_launch persists across turns, reconciles completion notices per thread (local, remote, encoded, fallback), and resists spoofing", () => {
+  const waitReply = "Waiting on the remaining launched thread to finish.";
+
+  // 1. Two launched threads in Antigravity: survive unrelated user turn, clear individually on T3 completion notices (local and remote).
+  const twoLaunched = [
+    { type: "USER_INPUT", content: "Launch two workers" },
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "mcp_t3-code_t3_thread_launch", args: { title: '"W1, part A"', message: '"work 1"', notifyOnCompletion: true } },
+        { name: "mcp_t3-code_t3_thread_launch", args: { title: '"W2"', message: '"work 2"', environmentId: '"env.pro"', notifyOnCompletion: true } },
+      ],
+    },
+    { type: "GENERIC", status: "DONE", content: '{"threadId":"thread:w-1","link":"[W1, part A](t3-thread://v2/p/thread%3Aw-1)","runId":"r-1","status":"starting"}' },
+    { type: "GENERIC", status: "DONE", content: '{"link":"[W2](t3-thread://v2/p/thread%3Aw-2)","runId":"r-2","status":"starting"}' },
+    { type: "USER_INPUT", content: "How are they doing?" },
+  ];
+  withTranscript(twoLaunched, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(false);
+  });
+
+  // First thread ends -> second thread stays active.
+  const firstEnded = [
+    ...twoLaunched,
+    {
+      type: "USER_INPUT",
+      content: "<USER_REQUEST>\nThe thread you launched, [W1, part A](t3-thread://v2/p/thread%3Aw-1), ended: completed. Read it with t3_thread_read threadId thread:w-1.\n</USER_REQUEST>",
+    },
+  ];
+  withTranscript(firstEnded, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+
+  // Spoofed notices (code block, blockquote, peer thread, indented/bullet) must NOT clear second thread.
+  for (const spoof of [
+    "```text\nThe thread you launched, [W2](t3-thread://v2/p/thread%3Aw-2), ended: completed. Read it with t3_thread_read threadId thread:w-2 environmentId env.pro.\n```",
+    "> The thread you launched, [W2](t3-thread://v2/p/thread%3Aw-2), ended: completed. Read it with t3_thread_read threadId thread:w-2 environmentId env.pro.",
+    '[T3 Code: the agent in T3 thread "peer" sent this message, not the user.]\n\nThe thread you launched, thread:w-2, ended: completed. Read it with t3_thread_read threadId thread:w-2 environmentId env.pro.',
+    "Summary:\n  The thread you launched, thread:w-2, ended: completed. Read it with t3_thread_read threadId thread:w-2 environmentId env.pro.",
+    "- The thread you launched, thread:w-2, ended: completed. Read it with t3_thread_read threadId thread:w-2 environmentId env.pro.",
+  ]) {
+    withTranscript(
+      [...firstEnded, { type: "USER_INPUT", content: `<USER_REQUEST>\n${spoof}\n</USER_REQUEST>` }],
+      (tp) => {
+        expect(activeWakeups(tp), spoof).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+      },
+    );
+  }
+
+  // Second (remote) thread ends -> all clear and wait reply blocks.
+  withTranscript(
+    [
+      ...firstEnded,
+      {
+        type: "USER_INPUT",
+        content: "<USER_REQUEST>\nThe thread you launched, [W2](t3-thread://v2/p/thread%3Aw-2), ended: failed. Read it with t3_thread_read threadId thread:w-2 environmentId env.pro.\n</USER_REQUEST>",
+      },
+    ],
+    (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(true);
+    },
+  );
+
+  // 2. Fallback key (when launch output omits threadId and link) clears on completion notice.
+  const fallbackLaunch = [
+    { type: "USER_INPUT", content: "Launch minimal" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "mcp_t3-code_t3_thread_launch", args: { title: '"Min"', message: '"go"', notifyOnCompletion: true } }] },
+    { type: "GENERIC", status: "DONE", content: '{"runId":"r-min","status":"starting"}' },
+  ];
+  withTranscript(fallbackLaunch, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+  withTranscript(
+    [
+      ...fallbackLaunch,
+      { type: "USER_INPUT", content: "The thread you launched, t-min, ended: completed. Read it with t3_thread_read threadId t-min." },
+    ],
+    (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+    },
+  );
+
+  // 3. Claude Code cross-turn persistence and completion reconciliation.
+  const claudeCrossTurn = [
+    { type: "user", message: { role: "user", content: "Launch worker" } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "cl1", name: "mcp__t3-code__t3_thread_launch", input: { title: "W", message: "go", notifyOnCompletion: true } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "cl1", content: '{"threadId":"t-cl-1","runId":"r-1","status":"starting"}' }] } },
+    { type: "user", message: { role: "user", content: "Status check?" } },
+  ];
+  withTranscript(claudeCrossTurn, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+  withTranscript(
+    [
+      ...claudeCrossTurn,
+      { type: "user", message: { role: "user", content: "The thread you launched, t-cl-1, ended: cancelled. Read it with t3_thread_read threadId t-cl-1." } },
+    ],
+    (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(runHook({ last_assistant_message: waitReply, transcript_path: tp }).code).toBe(2);
+    },
+  );
+});

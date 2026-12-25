@@ -225,6 +225,7 @@ const T3_DIRECT_TOOL_BASE_NAMES = new Set([
   "task_status",
   "task_cancel",
   "t3_thread_send",
+  "t3_thread_launch",
 ]);
 
 function t3ToolBaseName(name) {
@@ -673,6 +674,24 @@ function isTerminalDelegateState(status, workState) {
   return false;
 }
 
+function hasNullRunId(payload, text) {
+  if (isPlainObject(payload)) {
+    return Object.hasOwn(payload, "runId") && !normalizeNonEmptyString(payload.runId);
+  }
+  if (typeof text !== "string" || !text) return false;
+  const objs = extractJsonObjects(text);
+  if (objs.length > 0) {
+    for (let i = objs.length - 1; i >= 0; i -= 1) {
+      const unwrapped = unwrapMcpResultObject(objs[i]);
+      if (!unwrapped.isError && unwrapped.payload && Object.hasOwn(unwrapped.payload, "runId")) {
+        return !normalizeNonEmptyString(unwrapped.payload.runId);
+      }
+    }
+    return false;
+  }
+  return /"runId"\s*:\s*(?:null|"")/.test(text);
+}
+
 function addActiveDelegate(state, taskId, childThreadId = "") {
   if (!taskId) return;
   state.activeDelegates.add(taskId);
@@ -803,6 +822,14 @@ function applyT3WakeupTool(name, args, body, state, parsedResult = null, { stdin
     if (taskId && !isTerminalDelegateState(status, workState)) {
       addActiveDelegate(state, taskId, extractChildThreadId(text, payload, args));
     }
+  } else if (baseName === "t3_thread_launch") {
+    if (isTruthyArg(args?.notifyOnCompletion) && !hasNullRunId(payload, text)) {
+      const status = extractJsonStringField(payload, text, "status").toLowerCase();
+      if (!isTerminalDelegateState(status, "")) {
+        const threadId = extractChildThreadId(text, payload) || `launched-${++state.launchedFallbackSeq}`;
+        state.activeLaunchedThreads.add(threadId);
+      }
+    }
   }
   return true;
 }
@@ -817,6 +844,11 @@ function selectSingleCallObject(callName, rawObjects, envelopes) {
   }
   if (baseName === "t3_thread_send") {
     return rawObjects.findLast((obj) => Object.hasOwn(obj, "taskId") || Object.hasOwn(obj, "threadId")) ?? null;
+  }
+  if (baseName === "t3_thread_launch") {
+    return rawObjects.findLast(
+      (obj) => Object.hasOwn(obj, "threadId") || Object.hasOwn(obj, "runId") || Object.hasOwn(obj, "status"),
+    ) ?? null;
   }
   if (baseName === "schedule_task") {
     return rawObjects.findLast((obj) => Object.hasOwn(obj, "enabled") || Object.hasOwn(obj, "schedule")) ?? null;
@@ -1548,6 +1580,48 @@ function reconcileDelegatePrompt(state, rawText) {
   }
 }
 
+const FALLBACK_LAUNCHED_KEY_RE = /^launched-\d+$/;
+const LAUNCHED_THREAD_ENDED_RE =
+  /^The thread you launched,\s+.+?,\s+ended:\s+[^\s.]+\.\s+Read it with t3_thread_read threadId\s+([^\s]+?)(?:\s+environmentId\s+[^\s]+?)?\.?\s*$/i;
+
+function removeLaunchedThread(activeLaunchedThreads, endedThreadId) {
+  if (activeLaunchedThreads.size === 0 || !endedThreadId) return;
+  for (const id of [...activeLaunchedThreads]) {
+    if (threadIdsMatch(id, endedThreadId)) {
+      activeLaunchedThreads.delete(id);
+      return;
+    }
+  }
+  if (activeLaunchedThreads.size === 1) {
+    const [only] = activeLaunchedThreads;
+    if (FALLBACK_LAUNCHED_KEY_RE.test(only)) {
+      activeLaunchedThreads.delete(only);
+    }
+  }
+}
+
+function reconcileLaunchedThreadPrompt(activeLaunchedThreads, rawText) {
+  if (activeLaunchedThreads.size === 0) return;
+  const body = extractUserPromptBody(rawText);
+  if (!body || T3_DELEGATED_PREFIX_RE.test(body)) return;
+
+  let fenced = false;
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    const trimmed = line.trimStart();
+    if (/^(```|~~~)/.test(trimmed)) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced || !trimmed || trimmed.startsWith(">")) continue;
+    const match = LAUNCHED_THREAD_ENDED_RE.exec(line);
+    if (match) {
+      const endedThreadId = match[1].trim();
+      if (endedThreadId) removeLaunchedThread(activeLaunchedThreads, endedThreadId);
+    }
+  }
+}
+
 /**
  * Scans a Claude Code or Antigravity JSONL transcript and summarizes currently active
  * wakeup mechanisms at the end of the transcript.
@@ -1574,6 +1648,7 @@ export function activeWakeups(transcriptPath) {
   const activePrWatches = new Set(); // Canonical PR watch keys across turns
   const activeDelegates = new Set(); // Active T3 delegate_task / follow-up taskIds across turns
   const delegateThreads = new Map(); // taskId -> childThreadId for thread-based completion matching
+  const activeLaunchedThreads = new Set(); // Active T3 t3_thread_launch(notifyOnCompletion: true) threadIds across turns
 
   // Per-turn flags are reserved strictly for mechanisms without persistent IDs/sets:
   // - currentTurnHasTimer: ScheduleWakeup, Monitor, schedule_task, Claude background Bash
@@ -1583,6 +1658,8 @@ export function activeWakeups(transcriptPath) {
     activeDelegates,
     delegateThreads,
     delegateFallbackSeq: 0,
+    activeLaunchedThreads,
+    launchedFallbackSeq: 0,
     currentTurnHasTimer: false,
     currentTurnHasAsync: false,
   };
@@ -1609,6 +1686,7 @@ export function activeWakeups(transcriptPath) {
       const userBody = typeof rec.content === "string" ? rec.content : "";
       reconcilePrWatchPrompt(activePrWatches, userBody);
       reconcileDelegatePrompt(wakeState, userBody);
+      reconcileLaunchedThreadPrompt(activeLaunchedThreads, userBody);
       continue;
     }
 
@@ -1805,6 +1883,7 @@ export function activeWakeups(transcriptPath) {
       pendingClaudeCalls.clear();
       reconcilePrWatchPrompt(activePrWatches, textBody);
       reconcileDelegatePrompt(wakeState, textBody);
+      reconcileLaunchedThreadPrompt(activeLaunchedThreads, textBody);
       continue;
     }
 
@@ -1828,6 +1907,7 @@ export function activeWakeups(transcriptPath) {
     || activePrWatches.size > 0
     || activeSubagents.size > 0
     || activeDelegates.size > 0
+    || activeLaunchedThreads.size > 0
     || wakeState.currentTurnHasAsync;
   return { hasTimer, hasAsync, readable: true };
 }
@@ -1860,7 +1940,7 @@ export function checkStopWakeup(input) {
       block: true,
       reason:
         `Your reply promises an automatic wakeup or continuation ("${claim.match}"), but no timer, PR watch, delegate, subagent, or background task is active to wake you up (guard-wakeup hook).\n`
-        + "Start the wake mechanism (`schedule` / `ScheduleWakeup`, `watch_pull_request`, `delegate_task`, `invoke_subagent`, or a background command) before ending your turn, "
+        + "Start the wake mechanism (`schedule` / `ScheduleWakeup`, `watch_pull_request`, `delegate_task`, `t3_thread_launch` with `notifyOnCompletion: true`, `invoke_subagent`, or a background command) before ending your turn, "
         + "or revise the reply if you are handing back to the user.",
     };
   }
