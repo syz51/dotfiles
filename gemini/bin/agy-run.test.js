@@ -37,6 +37,11 @@ const AGY_RUN = join(import.meta.dir, "agy-run.js");
 const POLICY_HOOK = join(import.meta.dir, "agy-run-policy.js");
 const REPO_HOOKS_JSON = join(import.meta.dir, "..", "hooks.json");
 
+// Generous budget for timeout tests that must let auth preflight + fake-agy startup emit
+// init/partial events before the timeout fires under parallel `bun test` CPU contention
+// (while staying well below fake-agy's hangMs: 10_000).
+const POST_INIT_TIMEOUT_MS = 2000;
+
 let scratch;
 
 beforeEach(() => {
@@ -1717,7 +1722,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       });
       const run = spawnSync(
         process.execPath,
-        [AGY_RUN, "--cwd", work, "--no-tools", "--no-session-persistence", "--timeout", "350", "--output-format", "stream-json"],
+        [AGY_RUN, "--cwd", work, "--no-tools", "--no-session-persistence", "--timeout", String(POST_INIT_TIMEOUT_MS), "--output-format", "stream-json"],
         { input: "hang", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
       );
       expect(run.status).toBe(AGY_TIMEOUT_EXIT_CODE);
@@ -1776,7 +1781,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       expect(existsSync(siblingDir), `siblingDir after ${badId}`).toBe(true);
       expect(existsSync(join(victimDir, "keep.txt")), `victimDir after ${badId}`).toBe(true);
     }
-  });
+  }, 15_000);
 
   test("signals timeouts with exit code 124 (with partial stream-json events when available) while keeping non-timeout and policy failures at exit 1", async () => {
     const home = createTestHome("timeout-home");
@@ -1795,7 +1800,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       });
       const run = spawnSync(
         process.execPath,
-        [AGY_RUN, "--cwd", work, "--full-access", "--timeout", "350", "--output-format", "stream-json"],
+        [AGY_RUN, "--cwd", work, "--full-access", "--timeout", String(POST_INIT_TIMEOUT_MS), "--output-format", "stream-json"],
         { input: "slow task", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
       );
       expect(run.status).toBe(AGY_TIMEOUT_EXIT_CODE);
@@ -1827,7 +1832,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       });
       const run = spawnSync(
         process.execPath,
-        [AGY_RUN, "--cwd", work, "--full-access", "--timeout", "350", "--output-format", "json"],
+        [AGY_RUN, "--cwd", work, "--full-access", "--timeout", String(POST_INIT_TIMEOUT_MS), "--output-format", "json"],
         { input: "hang json", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
       );
       expect(run.status).toBe(AGY_TIMEOUT_EXIT_CODE);
@@ -1874,7 +1879,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       });
       const run = spawnSync(
         process.execPath,
-        [AGY_RUN, "--cwd", work, "--no-tools", "--timeout", "350", "--output-format", "stream-json"],
+        [AGY_RUN, "--cwd", work, "--no-tools", "--timeout", String(POST_INIT_TIMEOUT_MS), "--output-format", "stream-json"],
         { input: "violate then hang", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
       );
       expect(run.status).toBe(1);
@@ -1901,7 +1906,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
         prompt: "slow",
         cwd: work,
         fullAccess: true,
-        timeoutMs: 300,
+        timeoutMs: POST_INIT_TIMEOUT_MS,
         env: { ...process.env, HOME: home, AGY_RUN_BIN: bin },
       }).catch((e) => e);
       expect(err).toBeInstanceOf(AgyTimeoutError);
@@ -1909,7 +1914,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       expect(err.exitCode).toBe(AGY_TIMEOUT_EXIT_CODE);
       expect(err.partial).toMatchObject({ session_id: "conv-prog-timeout" });
     }
-  });
+  }, 30_000);
 
   test("forwards usage on stream-json result events and contains no stale agent-skills references", () => {
     const home = createTestHome("usage-home");
@@ -2024,7 +2029,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       });
       const run = spawnSync(
         process.execPath,
-        [AGY_RUN, "--cwd", work, "--full-access", "--effort", "high", "--no-session-persistence", "--timeout", "350", "--output-format", "stream-json"],
+        [AGY_RUN, "--cwd", work, "--full-access", "--effort", "high", "--no-session-persistence", "--timeout", String(POST_INIT_TIMEOUT_MS), "--output-format", "stream-json"],
         { input: "slow", encoding: "utf8", env: { ...process.env, HOME: home, AGY_RUN_BIN: bin } },
       );
       expect(run.status).toBe(AGY_TIMEOUT_EXIT_CODE);
@@ -2047,7 +2052,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       model: "gemini-4-neon",
     });
     expect(readPersistedTranscriptTelemetry(home, "../escape")).toEqual({ efforts: null, model: null });
-  });
+  }, 15_000);
 });
 
 describe("extractJsonFromText", () => {
