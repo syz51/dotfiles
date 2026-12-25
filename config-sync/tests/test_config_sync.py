@@ -1602,5 +1602,267 @@ class GeminiMcpSyncTests(Sandbox):
         self.assertEqual(sorted(p.name for p in self.gemini_dir.iterdir()), ["mcp_config.json"])
 
 
+class TimeoutLockTests(Sandbox):
+    """Clear or report `.git/index.lock` left behind when a git command times out (dotfiles-453)."""
+
+    def make_timeout_runner(
+        self,
+        *,
+        timeout_subcommand="merge",
+        target_repo=None,
+        on_timeout=None,
+        ps_output="1 /sbin/launchd\n",
+        ps_rc=0,
+        lsof_output="",
+        lsof_rc=0,
+        lsof_stderr="",
+        on_ps=None,
+    ):
+        repo_str = str(target_repo or self.repo)
+
+        class TimeoutRunner(Runner):
+            def __call__(self, args):
+                base = os.path.basename(args[0])
+                if args[0] == "git" and repo_str in args and timeout_subcommand in args:
+                    self.calls.append(args)
+                    if on_timeout is not None:
+                        on_timeout()
+                    return subprocess.CompletedProcess(
+                        args,
+                        sync.COMMAND_TIMEOUT_EXIT,
+                        "",
+                        f"timed out after {sync.COMMAND_TIMEOUT_SECONDS}s",
+                    )
+                if base == "ps":
+                    self.calls.append(args)
+                    if on_ps is not None:
+                        on_ps()
+                    return subprocess.CompletedProcess(args, ps_rc, ps_output, "" if ps_rc == 0 else "ps failed\n")
+                if base == "lsof":
+                    self.calls.append(args)
+                    return subprocess.CompletedProcess(args, lsof_rc, lsof_output, lsof_stderr)
+                return super().__call__(args)
+
+        return TimeoutRunner()
+
+    def test_timed_out_merge_removes_stale_index_lock_when_no_git_process_runs(self):
+        target = self.advance()
+        lock = self.repo / ".git" / "index.lock"
+        runner = self.make_timeout_runner(on_timeout=lambda: lock.write_text(""))
+        self.assertEqual(self.check(runner), 0)
+        self.assertFalse(lock.exists())
+        self.assertIn("removed stale ~/.config/.git/index.lock after git merge timed out", self.stderr.getvalue())
+        reports = runner.reports()
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0][10], "config-sync:mac:pull-failed")
+        self.assertNotIn("stale-lock", reports[0][12])
+
+        # The next run fast-forwards cleanly without index.lock blocking git.
+        next_runner = Runner()
+        self.assertEqual(self.check(next_runner, NOW + timedelta(minutes=30)), 0)
+        self.assertEqual(self.head(), target)
+        self.assertEqual(next_runner.reports(), [])
+        self.assertEqual(self.state_json()["reported"], [])
+
+    def test_timed_out_merge_removes_preexisting_index_lock_when_only_unrelated_git_runs(self):
+        self.advance()
+        lock = self.repo / ".git" / "index.lock"
+        lock.write_text("")
+        old = sync.time.time() - 300
+        os.utime(lock, (old, old))
+        other_repo = str(Path(self.temp.name) / "other-repo")
+        # Another git process running in another repo (even with ~/.config/git/ignore open) does not block cleanup.
+        lsof_out = f"p2000\nfcwd\nn{other_repo}\nf3\nn{self.repo / 'git' / 'ignore'}\n"
+        runner = self.make_timeout_runner(
+            ps_output="1 /sbin/launchd\n2000 /usr/bin/git status\n",
+            lsof_output=lsof_out,
+        )
+        self.assertEqual(self.check(runner), 0)
+        self.assertFalse(lock.exists())
+        reports = runner.reports()
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0][10], "config-sync:mac:pull-failed")
+        self.assertNotIn("stale-lock", reports[0][12])
+
+    def test_timed_out_merge_keeps_index_lock_and_reports_stale_lock_when_git_runs_in_checkout(self):
+        self.advance()
+        lock = self.repo / ".git" / "index.lock"
+        cases = [
+            (
+                "ps_args",
+                f"1 /sbin/launchd\n2001 /usr/bin/git -C {self.repo} status\n",
+                "",
+            ),
+            (
+                "lsof_cwd",
+                "1 /sbin/launchd\n2002 /usr/bin/git status\n",
+                f"p2002\nfcwd\nn{self.repo / 'gemini'}\n",
+            ),
+            (
+                "lsof_open_lock",
+                "1 /sbin/launchd\n2003 git commit\n",
+                f"p2003\nfcwd\nn/tmp\nf3\nn{lock}\n",
+            ),
+        ]
+        for name, ps_out, lsof_out in cases:
+            with self.subTest(name):
+                lock.unlink(missing_ok=True)
+                (self.state / "state.json").unlink(missing_ok=True)
+                runner = self.make_timeout_runner(
+                    on_timeout=lambda: lock.write_text(""),
+                    ps_output=ps_out,
+                    lsof_output=lsof_out,
+                )
+                self.assertEqual(self.check(runner), 0)
+                self.assertTrue(lock.exists())
+                reports = runner.reports()
+                self.assertEqual(len(reports), 1)
+                self.assertEqual(reports[0][10], "config-sync:mac:pull-failed+stale-lock")
+                self.assertIn("- stale-lock: ~/.config/.git/index.lock", reports[0][12])
+                self.assertIn("a git process is running in the checkout", reports[0][12])
+
+    def test_timed_out_merge_keeps_newer_index_lock_and_reports_stale_lock(self):
+        self.advance()
+        lock = self.repo / ".git" / "index.lock"
+
+        def write_future_lock():
+            lock.write_text("")
+            future = sync.time.time() + 60
+            os.utime(lock, (future, future))
+
+        runner = self.make_timeout_runner(on_timeout=write_future_lock)
+        self.assertEqual(self.check(runner), 0)
+        self.assertTrue(lock.exists())
+        reports = runner.reports()
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0][10], "config-sync:mac:pull-failed+stale-lock")
+        self.assertIn("- stale-lock: ~/.config/.git/index.lock", reports[0][12])
+        self.assertIn("lock is newer than the timed-out command", reports[0][12])
+
+    def test_timed_out_merge_keeps_index_lock_when_replaced_during_process_check(self):
+        self.advance()
+        lock = self.repo / ".git" / "index.lock"
+
+        def replace_lock():
+            replacement = lock.with_name("index.lock.new")
+            replacement.write_text("fresh")
+            replacement.replace(lock)
+
+        runner = self.make_timeout_runner(
+            on_timeout=lambda: lock.write_text(""),
+            on_ps=replace_lock,
+        )
+        self.assertEqual(self.check(runner), 0)
+        self.assertTrue(lock.exists())
+        self.assertEqual(lock.read_text(), "fresh")
+        reports = runner.reports()
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0][10], "config-sync:mac:pull-failed+stale-lock")
+        self.assertIn("~/.config/.git/index.lock", reports[0][12])
+        self.assertIn("lock changed before removal", reports[0][12])
+
+    def test_timed_out_merge_keeps_index_lock_when_process_inspection_fails(self):
+        self.advance()
+        lock = self.repo / ".git" / "index.lock"
+        cases = [
+            ("ps_failed", dict(ps_output="", ps_rc=1)),
+            ("lsof_failed", dict(ps_output="1 /sbin/launchd\n2004 git status\n", lsof_rc=127, lsof_stderr="not found\n")),
+        ]
+        for name, kwargs in cases:
+            with self.subTest(name):
+                lock.unlink(missing_ok=True)
+                (self.state / "state.json").unlink(missing_ok=True)
+                runner = self.make_timeout_runner(on_timeout=lambda: lock.write_text(""), **kwargs)
+                self.assertEqual(self.check(runner), 0)
+                self.assertTrue(lock.exists())
+                reports = runner.reports()
+                self.assertEqual(len(reports), 1)
+                self.assertEqual(reports[0][10], "config-sync:mac:pull-failed+stale-lock")
+                self.assertIn("~/.config/.git/index.lock", reports[0][12])
+                self.assertIn("could not check running git processes", reports[0][12])
+
+    def test_timed_out_merge_keeps_non_regular_index_lock_and_reports_stale_lock(self):
+        self.advance()
+        target = self.home / "precious.txt"
+        target.write_text("keep me\n")
+        lock = self.repo / ".git" / "index.lock"
+        runner = self.make_timeout_runner(on_timeout=lambda: lock.symlink_to(target))
+        self.assertEqual(self.check(runner), 0)
+        self.assertTrue(os.path.lexists(lock))
+        self.assertEqual(target.read_text(), "keep me\n")
+        reports = runner.reports()
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0][10], "config-sync:mac:pull-failed+stale-lock")
+        self.assertIn("not a regular file", reports[0][12])
+
+    def test_timed_out_git_without_index_lock_runs_no_process_checks_or_stale_lock(self):
+        self.advance()
+        runner = self.make_timeout_runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertFalse(any(os.path.basename(call[0]) in ("ps", "lsof") for call in runner.calls))
+        reports = runner.reports()
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0][10], "config-sync:mac:pull-failed")
+        self.assertNotIn("stale-lock", reports[0][12])
+
+    def test_timed_out_merge_in_extra_repo_removes_or_reports_stale_lock(self):
+        root = Path(self.temp.name) / "extras" / "papers"
+        origin = root / "origin.git"
+        upstream = root / "upstream"
+        checkout = root / "papers"
+        root.mkdir(parents=True)
+        git(root, "init", "--bare", "-b", "main", str(origin))
+        git(root, "clone", str(origin), str(upstream))
+        (upstream / "README.md").write_text("papers\n")
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-m", "first")
+        git(upstream, "push", "origin", "HEAD:main")
+        git(root, "clone", str(origin), str(checkout))
+        (upstream / "next.txt").write_text("next")
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-m", "next")
+        git(upstream, "push", "origin", "HEAD:main")
+
+        repos_file = self.state / "repos.txt"
+        repos_file.parent.mkdir(parents=True, exist_ok=True)
+        repos_file.write_text(f"{checkout}\n")
+        lock = checkout / ".git" / "index.lock"
+
+        # Idle checkout: lock is removed.
+        runner_clean = self.make_timeout_runner(target_repo=checkout, on_timeout=lambda: lock.write_text(""))
+        self.assertEqual(self.check(runner_clean, repos_file=repos_file), 0)
+        self.assertFalse(lock.exists())
+        self.assertEqual(runner_clean.reports()[0][10], "config-sync:mac:papers:pull-failed")
+
+        # Active git process in extra checkout: lock is kept and stale-lock reported.
+        (self.state / "state.json").unlink()
+        runner_busy = self.make_timeout_runner(
+            target_repo=checkout,
+            on_timeout=lambda: lock.write_text(""),
+            ps_output=f"1 /sbin/launchd\n3001 /usr/bin/git -C {checkout} diff\n",
+        )
+        self.assertEqual(self.check(runner_busy, repos_file=repos_file), 0)
+        self.assertTrue(lock.exists())
+        self.assertEqual(runner_busy.reports()[0][10], "config-sync:mac:papers:pull-failed+stale-lock")
+        self.assertIn(f"- stale-lock: {sync.short(lock)}", runner_busy.reports()[0][12])
+
+    def test_timed_out_fetch_with_held_suite_lock_leaves_index_lock_alone(self):
+        lock = self.repo / ".git" / "index.lock"
+        suite_lock = self.state / "locks" / "live-suite-1.lock"
+
+        def on_fetch_timeout():
+            lock.write_text("")
+            suite_lock.parent.mkdir(parents=True, exist_ok=True)
+            suite_lock.write_text(f"{os.getpid()}\n")
+            stamp = (NOW - timedelta(minutes=1)).timestamp()
+            os.utime(suite_lock, (stamp, stamp))
+
+        runner = self.make_timeout_runner(timeout_subcommand="fetch", on_timeout=on_fetch_timeout)
+        self.assertEqual(self.check(runner), 0)
+        self.assertTrue(lock.exists())
+        self.assertEqual(runner.reports(), [])
+        self.assertIn("skipped: a live suite run holds", self.stdout.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

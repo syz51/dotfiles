@@ -6,7 +6,10 @@ A LaunchAgent runs `check` every 30 minutes. It fetches origin/main and fast-for
 It never stashes, resets or merges: a checkout that is off its default branch, has tracked
 changes, has diverged or fails to fast-forward is left as it is and reported. Untracked files
 are left alone; one that a fast-forward would overwrite makes the pull fail, which is
-reported too.
+reported too. If a git command times out (exit 124), `config-sync` removes `<git_dir>/index.lock`
+only when it is a regular file no newer than the timed-out command and no git process is
+running in the checkout; otherwise it keeps the lock and reports a `stale-lock` problem
+naming the file.
 
 After every check of ~/.config it also verifies the links that install the instructions,
 skills, and CLI launchers from this checkout (`~/.gemini/config` when present, Codex's
@@ -57,9 +60,11 @@ import plistlib
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -70,6 +75,7 @@ LABEL = "com.syz51.config-sync"
 INTERVAL_SECONDS = 1800
 FETCH_GRACE = timedelta(hours=24)
 COMMAND_TIMEOUT_SECONDS = 120
+COMMAND_TIMEOUT_EXIT = 124
 DEFAULT_REPO = HOME / ".config"
 DEFAULT_STATE_DIR = HOME / ".local" / "state" / "config-sync"
 REPOS_FILE = "repos.txt"
@@ -108,9 +114,233 @@ def run_command(args: list) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(args, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SECONDS, check=False, env=env)
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(args, 124, "", f"timed out after {COMMAND_TIMEOUT_SECONDS}s")
+        return subprocess.CompletedProcess(args, COMMAND_TIMEOUT_EXIT, "", f"timed out after {COMMAND_TIMEOUT_SECONDS}s")
     except OSError as error:
         return subprocess.CompletedProcess(args, 127, "", str(error))
+
+
+def _git_dir(repo: Path) -> Path:
+    """Resolve `repo`'s git directory without spawning git (handles linked worktrees too)."""
+    dot_git = repo / ".git"
+    if dot_git.is_file() and not dot_git.is_symlink():
+        try:
+            text = dot_git.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return dot_git
+        if text.startswith("gitdir:"):
+            raw = text[len("gitdir:") :].strip()
+            if raw:
+                target = Path(raw)
+                return target if target.is_absolute() else (repo / target)
+    return dot_git
+
+
+def _git_subcommand(args: list) -> str:
+    idx = 1
+    while idx < len(args):
+        token = str(args[idx])
+        if token in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+            idx += 2
+            continue
+        if token.startswith("-"):
+            idx += 1
+            continue
+        return token
+    return "command"
+
+
+def _lsof_binary() -> str:
+    return shutil.which("lsof", path=f"{SEARCH_PATH}:/usr/sbin:/sbin") or "/usr/sbin/lsof"
+
+
+def _normalize_path(raw: str) -> str:
+    try:
+        resolved = os.path.realpath(raw)
+    except OSError:
+        resolved = os.path.abspath(raw)
+    normalized = resolved.rstrip("/") or "/"
+    return normalized.lower() if sys.platform == "darwin" else normalized
+
+
+def _path_within(candidate: str, roots: set[str]) -> bool:
+    if not candidate.startswith("/"):
+        return False
+    norm = _normalize_path(candidate)
+    for root in roots:
+        if norm == root or norm.startswith(root + "/"):
+            return True
+    return False
+
+
+def _is_git_command(args_str: str) -> bool:
+    tokens = args_str.split()
+    if not tokens:
+        return False
+    exe = os.path.basename(tokens[0])
+    if exe == "git" or exe.startswith("git-"):
+        return True
+    if exe == "xcrun" and len(tokens) > 1:
+        sub = os.path.basename(tokens[1])
+        return sub == "git" or sub.startswith("git-")
+    return False
+
+
+def _args_mention_path(args_str: str, targets: set[str]) -> bool:
+    flags = re.IGNORECASE if sys.platform == "darwin" else 0
+    for target in targets:
+        if not target or target == "/":
+            continue
+        if re.search(rf"(?:^|[\s='\"]){re.escape(target)}(?:$|[\s/'\"])", args_str, flags):
+            return True
+    return False
+
+
+def git_process_running(repo: Path, git_dir: Path, run: Runner) -> Optional[bool]:
+    """Return True if a git process is running in `repo`/`git_dir`, False if confirmed none,
+    or None if process inspection failed (callers must fail closed and keep any lock)."""
+    ps_res = run(["ps", "-axww", "-o", "pid=,args="])
+    if ps_res.returncode != 0 or not ps_res.stdout.strip():
+        return None
+    raw_targets = {
+        str(repo).rstrip("/"),
+        os.path.realpath(str(repo)).rstrip("/"),
+        str(git_dir).rstrip("/"),
+        os.path.realpath(str(git_dir)).rstrip("/"),
+    } - {"", "/"}
+    self_pid = os.getpid()
+    git_pids: list[int] = []
+    for line in ps_res.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid <= 0 or pid == self_pid:
+            continue
+        args_str = parts[1]
+        if not _is_git_command(args_str):
+            continue
+        if _args_mention_path(args_str, raw_targets):
+            return True
+        git_pids.append(pid)
+    if not git_pids:
+        return False
+
+    lsof_res = run([_lsof_binary(), "-nP", "-a", "-p", ",".join(str(pid) for pid in git_pids), "-Fpfn"])
+    if lsof_res.returncode not in (0, 1) or (lsof_res.returncode == 1 and (lsof_res.stderr or "").strip()):
+        return None
+    repo_roots = {_normalize_path(str(repo)), _normalize_path(str(git_dir))} - {"/"}
+    git_dir_roots = {_normalize_path(str(git_dir))} - {"/"}
+    seen_pids: set[int] = set()
+    current_fd: Optional[str] = None
+    for line in lsof_res.stdout.splitlines():
+        if not line:
+            continue
+        tag, value = line[0], line[1:]
+        if tag == "p":
+            try:
+                seen_pids.add(int(value))
+            except ValueError:
+                pass
+            current_fd = None
+        elif tag == "f":
+            current_fd = value
+        elif tag == "n":
+            if current_fd in ("cwd", None):
+                if _path_within(value, repo_roots):
+                    return True
+            elif current_fd not in ("txt", "mem", "rtd"):
+                if _path_within(value, git_dir_roots):
+                    return True
+    missing_pids = set(git_pids) - seen_pids
+    if any(alive(pid) for pid in missing_pids):
+        return None
+    return False
+
+
+def cleanup_timed_out_index_lock(
+    repo: Path,
+    run: Runner,
+    ended_at: float,
+    *,
+    subcommand: str = "command",
+) -> Optional[tuple[str, str]]:
+    """After a git command times out, remove <git_dir>/index.lock only when it is a regular
+    file no newer than the timed-out command and no git process runs in the checkout.
+    Otherwise keep it and return a `stale-lock` problem tuple naming the file."""
+    git_dir = _git_dir(repo)
+    lock_path = git_dir / "index.lock"
+    lock_label = short(lock_path)
+    try:
+        stat_before = os.lstat(lock_path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        detail = error.strerror or str(error)
+        return ("stale-lock", f"{lock_label} could not be inspected after git {subcommand} timed out: {detail}")
+
+    if not stat.S_ISREG(stat_before.st_mode):
+        return ("stale-lock", f"{lock_label} remains after git {subcommand} timed out (lock path is not a regular file)")
+    if stat_before.st_mtime > ended_at:
+        return ("stale-lock", f"{lock_label} remains after git {subcommand} timed out (lock is newer than the timed-out command)")
+
+    running = git_process_running(repo, git_dir, run)
+    if running is True:
+        return ("stale-lock", f"{lock_label} remains after git {subcommand} timed out (a git process is running in the checkout)")
+    if running is None:
+        return ("stale-lock", f"{lock_label} remains after git {subcommand} timed out (could not check running git processes)")
+
+    # Re-verify before unlinking so a lock replaced after the process check is never removed.
+    try:
+        stat_after = os.lstat(lock_path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        detail = error.strerror or str(error)
+        return ("stale-lock", f"{lock_label} could not be inspected after git {subcommand} timed out: {detail}")
+
+    if (
+        not stat.S_ISREG(stat_after.st_mode)
+        or stat_after.st_dev != stat_before.st_dev
+        or stat_after.st_ino != stat_before.st_ino
+        or stat_after.st_mtime_ns != stat_before.st_mtime_ns
+        or stat_after.st_mtime > ended_at
+    ):
+        return ("stale-lock", f"{lock_label} remains after git {subcommand} timed out (lock changed before removal)")
+
+    try:
+        lock_path.unlink()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        detail = error.strerror or str(error)
+        return ("stale-lock", f"{lock_label} could not be removed after git {subcommand} timed out: {detail}")
+
+    print(f"removed stale {lock_label} after git {subcommand} timed out", file=sys.stderr)
+    return None
+
+
+def _git_runner(
+    repo: Path,
+    run: Runner,
+    problems: list,
+    *,
+    held: Callable[[], list] = list,
+    clock: Callable[[], float] = time.time,
+) -> Runner:
+    def wrapped(args: list) -> subprocess.CompletedProcess:
+        res = run(args)
+        if args and args[0] == "git" and res.returncode == COMMAND_TIMEOUT_EXIT:
+            ended_at = clock()
+            if not held():
+                problem = cleanup_timed_out_index_lock(repo, run, ended_at, subcommand=_git_subcommand(args))
+                if problem is not None and problem not in problems:
+                    problems.append(problem)
+        return res
+
+    return wrapped
 
 
 def links(repo: Path) -> list:
@@ -548,12 +778,14 @@ def sync(
     sync_headless_browser: bool = True,
     sync_gemini_mcp: bool = True,
     gemini_mcp_servers: Optional[list] = None,
+    clock: Callable[[], float] = time.time,
 ) -> Outcome:
     """Fetch and fast-forward when safe; return the problems found. A fetch can take
     minutes, so a live run may take a lock meanwhile: held() is asked again after it."""
-    git = lambda *args: run(["git", "-C", str(repo), *args])  # noqa: E731
-    target_branch = default_branch(repo, run) if branch is None else branch
     problems = []
+    repo_run = _git_runner(repo, run, problems, held=held, clock=clock)
+    git = lambda *args: repo_run(["git", "-C", str(repo), *args])  # noqa: E731
+    target_branch = default_branch(repo, repo_run) if branch is None else branch
     fetched = git("fetch", "--quiet", REMOTE, target_branch)
     fetch_failed = fetched.returncode != 0
     late = held()
@@ -612,7 +844,7 @@ def sync(
                 )
     mcp_result = GeminiMcpResult()
     if sync_gemini_mcp:
-        mcp_result = reconcile_gemini_mcp(repo, run, gemini_mcp_servers, allow_write=repo_clean)
+        mcp_result = reconcile_gemini_mcp(repo, repo_run, gemini_mcp_servers, allow_write=repo_clean)
         problems.extend(mcp_result.problems)
     if check_links:
         for link, target_path in links(repo):
@@ -642,7 +874,7 @@ def sync(
     )
 
 
-def sync_extra(repo: Path, run: Runner) -> Outcome:
+def sync_extra(repo: Path, run: Runner, *, clock: Callable[[], float] = time.time) -> Outcome:
     """Validate and sync one listed extra checkout on its default branch."""
     if not repo.exists():
         return Outcome([("missing", f"{short(repo)} does not exist")])
@@ -650,7 +882,12 @@ def sync_extra(repo: Path, run: Runner) -> Outcome:
         return Outcome([("not-a-repo", f"{short(repo)} is not a directory")])
     inside = run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"])
     if inside.returncode != 0 or inside.stdout.strip() != "true":
-        return Outcome([("not-a-repo", f"{short(repo)} is not a git repository")])
+        extra_problems = [("not-a-repo", f"{short(repo)} is not a git repository")]
+        if inside.returncode == COMMAND_TIMEOUT_EXIT:
+            problem = cleanup_timed_out_index_lock(repo, run, clock(), subcommand="rev-parse")
+            if problem is not None:
+                extra_problems.append(problem)
+        return Outcome(extra_problems)
     return sync(
         repo,
         run,
@@ -658,6 +895,7 @@ def sync_extra(repo: Path, run: Runner) -> Outcome:
         check_links=False,
         sync_headless_browser=False,
         sync_gemini_mcp=False,
+        clock=clock,
     )
 
 
