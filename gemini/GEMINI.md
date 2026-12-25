@@ -19,7 +19,7 @@
 - Shared main checkouts: read freely; edit/commit/switch only in worktree (`t3_worktree_handoff`, `t3_thread_launch`, `git worktree`) unless asked (`--ff-only`, approved commits, clean switch to default; `guard-main-checkout`). Held branch: from `origin/<branch>`, push to `<branch>` (brief children same way).
 - Verify uncertain/time-sensitive claims, cite sources. Drafts/translations in a language other than English or Chinese: add Chinese meaning unless output-only/structured. No AI attribution/footers.
 - Reliability (`delegation-and-t3.md`): root-cause anomalies before workarounds; dogfood new tools & live wiring; close-out sweep.
-- T3 settle: file `feedback`/`Proposal:`; finished idle `t3_thread_launch`/`delegate_task` threads (incl. non-board/PR-merge wakes; after any board calls) call `t3_thread_organize` (`action: "settle"`, no `threadId`); coordinators/`invoke_subagent` never settle.
+- T3 settle: file `feedback`/`Proposal:`; idle `t3_thread_launch`/`delegate_task` (non-board/PR-merge wakes too) call `t3_thread_organize` (`action: "settle"`, no `threadId`) after board calls, before final report (no tool after); coordinators/`invoke_subagent` never settle.
 
 ## Autonomy
 
