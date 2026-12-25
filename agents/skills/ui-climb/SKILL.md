@@ -78,7 +78,7 @@ Write two files in the project (commit them before Round 1):
 ```
 
 - Run on deterministic fixtures (never live/flaky data). Mark reading panes with `data-ui-role="prose"` so Layer 1 enforces `45–80ch` prose measure, and scrollable panes with `data-ui-scroll-anchor` so Layer 1 tracks cross-step scroll stability.
-- Keep `"baseline": "origin/main"` in tracked `ui-climb.json` (never pin a raw 40-char commit SHA, which becomes dangling after squash-merge). When comparing against a branch fixture commit, pass `--baseline <ref>` to `ui capture` or `ui round` (stored in `run.json` only); during fixture-refresh PRs adding new routes, pass `--skip-baseline` on `ui capture`.
+- Keep `"baseline": "origin/main"` in tracked `ui-climb.json` (never pin a raw 40-char commit SHA, which becomes dangling after squash-merge). When a PR adds a new fixture route (e.g. `/landing`) that does not exist on `origin/main`, commit the pure fixture harness first and pass `--baseline <fixture-sha>` on the CLI to `ui capture` or `ui round` (stored in `run.json` only); during fixture-refresh PRs where no baseline comparison is needed, pass `--skip-baseline` on `ui capture`.
 - Run `$UI capture` and inspect the captured PNGs and journey filmstrips before Round 1 to verify every screen and step renders the intended state and theme.
 - Run `$UI verify-judge` only if you want an optional quick sanity check on the judge's JSON output and swap symmetry; rounds do not require prior calibration.
 
@@ -96,7 +96,7 @@ Before spending any LLM judge call, drive Layer 1 defects to **0**:
    - Prose measure within `45–80ch` on `[data-ui-role="prose"]` (desktop) and `<= 80ch` on narrow viewports.
    - `CLS == 0` via `PerformanceObserver` and zero unexpected scroll-anchor jumps across journey steps.
    - Visible keyboard focus ring on `Tab` and clean overlay dismiss + focus restore on `Escape`.
-   - Mobile tap targets `>= 40px` on viewports narrower than `600px`.
+   - Mobile tap targets `>= 40px` on viewports narrower than `600px` (WCAG 2.5.8 exempts inline `<a>` links and inline `<button>` controls inside `[data-ui-role="prose"]`, while continuing to check regular buttons).
 3. For rapid inner-loop fixes on one or a few targets, run `$UI capture --only <id[,id...]>` (matches `targetId` or `<id>.<view>`) to verify Layer 1 in seconds without touching full-run baseline or Champion state. Then re-run full `$UI capture --checks` until `physics_defects = 0`, and commit.
 
 ## Phase 2 — Binary Job Checks + Swapped Pairwise Polish

@@ -1969,6 +1969,77 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(badCap.stdout).not.toContain("a#wrap-b");
   }, 60_000);
 
+  test("WCAG 2.5.8 exempts inline <button> controls inside [data-ui-role=prose] from mobile tap-target checks while flagging regular and non-prose buttons", async () => {
+    const chipCss = `
+      .cite-chip { display: inline; min-width: 0; min-height: 0; padding: 0 4px; font-size: 12px; line-height: 1.2; background: #1e293b; color: #ffffff; border: 0; border-radius: 3px; }
+      .cite-flex { display: inline-flex; align-items: center; justify-content: center; min-width: 0; min-height: 0; padding: 0 4px; height: 18px; font-size: 12px; line-height: 1; background: #1e293b; color: #ffffff; border: 0; border-radius: 3px; }
+      .small-regular { min-width: 0; min-height: 0; width: 24px; height: 24px; padding: 0; font-size: 12px; line-height: 1; }
+      .small-block { display: block; min-width: 0; min-height: 0; width: 24px; height: 24px; padding: 0; font-size: 12px; line-height: 1; }
+      .prose-actions { display: flex; gap: 8px; margin-top: 8px; }
+    `;
+
+    // 1. Inline <button> citation chips (display: inline, inline-flex, or nested in <sup>)
+    //    inside running text under [data-ui-role="prose"] pass mobile tap-target checks
+    write(
+      "index.html",
+      cleanPage("Inline Prose Buttons Pass", {
+        extraCss: chipCss,
+        extraBody: `
+          <section data-ui-role="prose">
+            <p>
+              Running prose with an <a id="prose-inline-link" href="#src">inline link</a>,
+              an inline citation <button id="prose-inline-btn" type="button" class="cite-chip">[1]</button>,
+              a flex citation <button id="prose-inline-flex-chip" type="button" class="cite-flex">[2]</button>,
+              and a nested citation <sup><button id="prose-nested-inline-btn" type="button" class="cite-chip">[3]</button></sup>.
+            </p>
+          </section>
+        `,
+      }),
+    );
+    const okCap = await runUi(["capture", "--only", "home.phone-light"]);
+    expect(okCap.code, `${okCap.stderr}\n${okCap.stdout}`).toBe(0);
+    expect(okCap.stdout).toContain("UX physics floor: 0 defects");
+
+    // 2. Regular buttons inside prose (standalone, flex-toolbar, block-display),
+    //    inline buttons outside prose, and a button carrying data-ui-role="prose" on itself
+    //    must still fail mobile tap-target checks
+    write(
+      "index.html",
+      cleanPage("Regular And Non-Prose Buttons Flagged", {
+        extraCss: chipCss,
+        extraBody: `
+          <section data-ui-role="prose">
+            <p>
+              Citation <button id="prose-inline-btn" type="button" class="cite-chip">[1]</button> stays exempt,
+              while a block button inside prose fails:
+              <button id="prose-block-btn" type="button" class="small-block">Go</button>
+            </p>
+            <p><button id="prose-solo-btn" type="button" class="small-regular">Ok</button></p>
+            <button id="prose-sibling-btn" type="button" class="small-regular">Up</button>
+            <div class="prose-actions">
+              <button id="prose-toolbar-btn" type="button" class="small-regular">Cp</button>
+            </div>
+          </section>
+          <p>
+            Outside prose:
+            <button id="outside-inline-btn" type="button" class="cite-chip">[4]</button>
+            <button id="self-prose-inline-btn" type="button" data-ui-role="prose" class="cite-chip">[5]</button>
+          </p>
+        `,
+      }),
+    );
+    const badCap = await runUi(["capture", "--only", "home.phone-light"]);
+    expect(badCap.code, `${badCap.stderr}\n${badCap.stdout}`).toBe(1);
+    expect(badCap.stdout).toContain("targets=6");
+    expect(badCap.stdout).toContain("button#prose-block-btn.small-block");
+    expect(badCap.stdout).toContain("button#prose-solo-btn.small-regular");
+    expect(badCap.stdout).toContain("button#prose-sibling-btn.small-regular");
+    expect(badCap.stdout).toContain("button#prose-toolbar-btn.small-regular");
+    expect(badCap.stdout).toContain("button#outside-inline-btn.cite-chip");
+    expect(badCap.stdout).toContain("button#self-prose-inline-btn.cite-chip");
+    expect(badCap.stdout).not.toContain("button#prose-inline-btn");
+  }, 60_000);
+
   test("--baseline stores override in run.json without mutating ui-climb.json, --skip-baseline skips baseline capture, and 40-char SHA warns", async () => {
     write("index.html", cleanPage("Clean Fixture", { accent: "#047857" }));
     const headSha = await commit("Fixture update commit");

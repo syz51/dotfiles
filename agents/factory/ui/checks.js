@@ -3,7 +3,7 @@
 // - Controls without accessible names
 // - Images without alt text
 // - Horizontal overflow (scrollWidth > innerWidth + 1)
-// - Mobile tap targets >= 40px on narrow viewports (< 600px)
+// - Mobile tap targets >= 40px on narrow viewports (< 600px; WCAG 2.5.8 exempts inline <a> and inline <button> inside [data-ui-role="prose"])
 // - Unintended text clipping (scrollWidth > clientWidth without tooltip/title)
 // - Viewport-clipped modals / popovers
 // - Overlapping interactive siblings
@@ -162,11 +162,45 @@ async function pageChecks(narrowWidth, minTapPx, proseMinCh, proseMaxCh, samples
     return "";
   };
 
+  const INTERACTIVE_SELECTOR = "button, a[href], input:not([type=hidden]), select, textarea, [role=button], [role=link], [role=checkbox], [role=switch], [role=tab], [role=menuitem]";
+  const INLINE_BUTTON_DISPLAYS = new Set(["inline", "inline-block", "inline-flex"]);
+  // Blink computes <button style="display: inline"> as "inline-block", so identify inline
+  // prose buttons (WCAG 2.5.8) by inline-level display inside an ancestor [data-ui-role="prose"]
+  // whose enclosing inline formatting context contains visible non-control text.
+  const isInlineProseButton = (el, style) => {
+    if (el.tagName !== "BUTTON" || !INLINE_BUTTON_DISPLAYS.has(style.display)) return false;
+    const prose = el.parentElement?.closest('[data-ui-role="prose"]');
+    if (!prose) return false;
+    let block = el.parentElement;
+    while (block && block !== prose) {
+      const bDisplay = getComputedStyle(block).display;
+      if (bDisplay !== "inline" && bDisplay !== "contents") break;
+      block = block.parentElement;
+    }
+    if (!block) return false;
+    const hasInlineProseText = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 3) {
+          if (child.textContent.trim()) return true;
+        } else if (child.nodeType === 1) {
+          const tag = child.tagName.toUpperCase();
+          if (SKIP_TAGS.has(tag) || child.matches(INTERACTIVE_SELECTOR)) continue;
+          const cStyle = getComputedStyle(child);
+          if (cStyle.display === "none" || cStyle.visibility !== "visible" || Number(cStyle.opacity) === 0) continue;
+          if (cStyle.display !== "inline" && cStyle.display !== "contents") continue;
+          if (hasInlineProseText(child)) return true;
+        }
+      }
+      return false;
+    };
+    return hasInlineProseText(block);
+  };
+
   const unlabeled = { count: 0, samples: [] };
   const targets = { count: 0, minPx: minTapPx, samples: [] };
   const overlappingSiblings = { count: 0, samples: [] };
   const narrow = window.innerWidth < narrowWidth;
-  const controls = [...document.querySelectorAll("button, a[href], input:not([type=hidden]), select, textarea, [role=button], [role=link], [role=checkbox], [role=switch], [role=tab], [role=menuitem]")];
+  const controls = [...document.querySelectorAll(INTERACTIVE_SELECTOR)];
   const byParent = new Map();
 
   for (const el of controls) {
@@ -183,8 +217,9 @@ async function pageChecks(narrowWidth, minTapPx, proseMinCh, proseMaxCh, samples
       list.push({ el, rects });
       byParent.set(el.parentElement, list);
     }
-    // Inline links inside running prose are exempt from mobile tap target size (WCAG 2.5.8).
-    if (!narrow || (el.tagName === "A" && style.display === "inline")) continue;
+    // Inline links and inline buttons inside running prose are exempt from mobile tap target size (WCAG 2.5.8).
+    const isInlineProseLink = el.tagName === "A" && style.display === "inline";
+    if (!narrow || isInlineProseLink || isInlineProseButton(el, style)) continue;
     const boxes = [el, ...(el.labels ?? [])].map((node) => node.getBoundingClientRect());
     const width = Math.max(...boxes.map((box) => box.width));
     const height = Math.max(...boxes.map((box) => box.height));
