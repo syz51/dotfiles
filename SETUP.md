@@ -475,9 +475,11 @@ tree) or an active T3 Code thread, run, turn, pending runtime request, or subage
 to `<path>` (checked read-only against `~/.t3/userdata/statev2.sqlite` / `$T3CODE_HOME` if
 present, excluding `T3CODE_THREAD_ID`); it names the blocking PIDs/commands or thread IDs,
 and fails open with a stderr warning if the process or T3 state check fails or the target
-cannot be statically resolved (dotfiles-423). It fails
-open when it cannot tell the repository, such as with `--git-dir` or a directory held
-in a variable, and for scripts nested too deeply to parse.
+cannot be statically resolved (dotfiles-423). It tracks `pushd`/`popd` and `cd -` transitions
+and fails closed when a local command's target directory is unknown (such as after an untracked
+`cd -`, `popd`, variable or glob `cd`, or dynamic `git -C`), while preserving remote `ssh`
+commands and read-only, file-restore, `--ff-only`, and explicit `-R`/`-C` flows; it fails open
+when `--git-dir`/`--work-tree` names another repository and for scripts nested too deeply to parse.
 guard-file-writes (Antigravity
 `write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|sed_file`
 via `gemini/hooks.json` and `gemini/hooks/run-hook.js`) enforces three offline PreToolUse

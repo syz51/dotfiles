@@ -21,8 +21,11 @@
 // boundary: it follows an alias that `-c` sets on the command, and blocks one it cannot read
 // in a main checkout, but it cannot see aliases in config files, scripts or direct edits of
 // .git/config. Exit 2 blocks
-// the command and shows stderr to Claude. The guard fails open: on a crash, on a script
-// nested too deeply, and when it cannot tell the repository. In a main checkout it also
+// the command and shows stderr to Claude. The guard fails closed when a local command's
+// target directory is unknown (e.g., after an untracked `cd -`, `popd`, variable/glob `cd`,
+// or dynamic `git -C`), while preserving remote `ssh` commands, read-only flows, and
+// tracked `pushd`/`popd` and `cd -` transitions; it fails open on a crash, on a script
+// nested too deeply, and when `--git-dir`/`--work-tree` names another repository. In a main checkout it also
 // blocks a command xargs supplies, and words xargs adds to a git or gh command that could
 // make it change the branch. Everywhere (main checkout or linked worktree), it also refuses
 // `git worktree remove <path>` (including `-f`/`--force`) while another local process has its
@@ -218,6 +221,26 @@ function blockReason(top, hint, route) {
     + `${route} Do not run it from a script to get past this guard.`;
 }
 
+const UNKNOWN_DIR_ROUTE = "Run it from a literal directory path (for example `cd /path/to/worktree && ...` or `git -C /path/to/worktree ...`) "
+  + "so the guard can verify it is not a shared main checkout.";
+
+function unknownDirBlockReason(hint) {
+  return "its target directory is unknown (for example after `cd -`, `popd`, a variable or glob `cd`, or `git -C` with an unknown path), "
+    + `so it may change the branch of a main checkout other threads share. ${UNKNOWN_DIR_ROUTE}${hint} `
+    + "Do not run it from a script to get past this guard.";
+}
+
+const UNKNOWN_DIR_GH_CHECKOUT = "its target directory is unknown (for example after `cd -`, `popd`, or a variable or glob `cd`), "
+  + "so it may change the branch of a main checkout other threads share. "
+  + "Run it from a literal worktree path (for example `cd /path/to/worktree && gh pr checkout ...`) "
+  + "so the guard can verify it is not a shared main checkout. Do not run it from a script to get past this guard.";
+
+const UNKNOWN_DIR_GH_MERGE = "its target directory is unknown (for example after `cd -`, `popd`, or a variable or glob `cd`), "
+  + "so `gh pr merge` may switch or pull the branch of a main checkout other threads share. "
+  + "Run it from a literal worktree path, or pass an explicit literal `-R OWNER/REPO` (`--repo`) flag before any shell-expanded arguments so gh leaves the local checkout untouched "
+  + "(a full PR URL or `GH_REPO` alone does not disable gh's local branch cleanup). "
+  + "Do not run it from a script to get past this guard.";
+
 /** Whether no tracked file in `dir` has changes. A failed status counts as changes. */
 function noTrackedChanges(dir, git) {
   // Porcelain v2 with --branch always prints `# branch.*` headers, so empty output is a failure.
@@ -334,7 +357,12 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
   let [subcommand, ...args] = words.slice(index);
   const alias = gitAlias(settings, subcommand);
   if (alias?.unknown !== undefined) {
-    const top = unknownRepo || dir === undefined ? undefined : sharedMainCheckout(dir, git, tempRoots);
+    if (unknownRepo) return undefined;
+    if (dir === undefined) {
+      return { reason: `\`${alias.unknown}\` makes the git subcommand an alias the guard cannot read, and its target directory is unknown, so it may change the branch of a main checkout other threads share. `
+        + "Run the command it stands for from a literal directory path instead." };
+    }
+    const top = sharedMainCheckout(dir, git, tempRoots);
     return top ? { reason: `\`${alias.unknown}\` makes the git subcommand an alias the guard cannot read, and it may change the branch of ${top}, `
       + "a main checkout other threads share. Run the command it stands for instead." } : undefined;
   }
@@ -373,14 +401,20 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
     return { reason: "xargs adds words the guard cannot see to `git config`, and they may set claude.mainCheckout, which only the user sets. Write the command out literally." };
   }
   // The words xargs adds can make a safe form change the branch, as `git checkout` plus a branch name does.
-  if (appended && !keepsForm(subcommand, args) && !unknownRepo && dir !== undefined) {
+  if (appended && !keepsForm(subcommand, args) && !unknownRepo) {
+    if (dir === undefined) {
+      return { reason: `xargs adds words the guard cannot see, and its target directory is unknown, so they may change the branch of a main checkout other threads share. ${XARGS_ROUTE}` };
+    }
     const top = sharedMainCheckout(dir, git, tempRoots);
     if (top !== undefined) return { reason: `xargs adds words the guard cannot see, and they may change the branch of ${top}, a main checkout other threads share. ${XARGS_ROUTE}` };
   }
   const stashMutator = mayMutateStash(subcommand, args);
   const configuredFastForward = configured && ["merge", "pull"].includes(subcommand) && fastForwardOnly(args);
-  if (!(changesBranch(subcommand, args) || configuredFastForward) || unknownRepo || dir === undefined) {
+  if (!(changesBranch(subcommand, args) || configuredFastForward) || unknownRepo) {
     return stashMutator ? { stashMutator: true } : undefined;
+  }
+  if (dir === undefined) {
+    return { reason: unknownDirBlockReason(HINTS[subcommand] ?? "") };
   }
   const top = sharedMainCheckout(dir, git, tempRoots);
   if (top === undefined) return stashMutator ? { stashMutator: true } : undefined;
@@ -459,12 +493,19 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
     // macOS volumes ignore case, so GIT and Git run git too.
     const name = basename(words[0]).toLowerCase();
     // When a cd inside eval, source or a non-last piped compound command left the directory
-    // uncertain, judge every known candidate directory and refuse if any is a main checkout.
+    // uncertain, judge every candidate directory (checking known paths before `undefined` so a
+    // known main checkout gets the specific message) and fail closed on unknown local dirs.
     const candidates = dirs !== undefined ? (dirs.length > 0 ? dirs : [undefined]) : [dir];
+    const ordered = candidates.some((candidate) => candidate === undefined)
+      ? [...candidates.filter((candidate) => candidate !== undefined), undefined]
+      : candidates;
     if (opaque) {
-      for (const candidate of candidates) {
+      for (const candidate of ordered) {
+        if (candidate === undefined) {
+          return `\`${words.join(" ")}\`: xargs runs the words it reads as a command the guard cannot see, and its target directory is unknown, so it may change the branch of a main checkout other threads share. ${XARGS_OPAQUE_ROUTE}`;
+        }
         // xargs runs a command the guard cannot see; in a main checkout it may change the branch.
-        const top = candidate === undefined ? undefined : sharedMainCheckout(candidate, git, tempRoots);
+        const top = sharedMainCheckout(candidate, git, tempRoots);
         if (top !== undefined) return `\`${words.join(" ")}\`: xargs runs the words it reads as a command the guard cannot see, in ${top}, a main checkout other threads share. ${XARGS_OPAQUE_ROUTE}`;
       }
       return undefined;
@@ -473,7 +514,7 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
       const seen = new Set();
       let droppedHere = false;
       let mutatedHere = false;
-      for (const candidate of candidates) {
+      for (const candidate of ordered) {
         const resolved = gitGlobalOptions(words, candidate).dir;
         if (seen.has(resolved)) continue;
         seen.add(resolved);
@@ -499,8 +540,11 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
       const checksOut = (group === "pr" && ["checkout", "co"].includes(subcommand))
         || (other !== undefined && words.includes("pr") && (words.includes("checkout") || words.includes("co")));
       if (!merges && !checksOut) return undefined;
-      for (const candidate of candidates) {
-        const top = candidate === undefined ? undefined : sharedMainCheckout(candidate, git, tempRoots);
+      for (const candidate of ordered) {
+        if (candidate === undefined) {
+          return `\`${words.join(" ")}\`: ${merges ? UNKNOWN_DIR_GH_MERGE : UNKNOWN_DIR_GH_CHECKOUT}`;
+        }
+        const top = sharedMainCheckout(candidate, git, tempRoots);
         if (top !== undefined) return `\`${words.join(" ")}\`: ${merges ? mergeReason(top) : blockReason(top, "", GH_ROUTE)}`;
       }
     }

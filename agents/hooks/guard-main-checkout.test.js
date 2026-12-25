@@ -398,10 +398,9 @@ describe("it allows", () => {
     ["git config --get-all claude.mainCheckout"],
     ["git config claude.mainCheckout"],
     ["git config --show-origin claude.mainCheckout"],
-    // the guard does not know the repository
+    // the guard does not know the repository (`--git-dir`/`--work-tree`) or cwd is not a git repo
     ["git --git-dir=/main/.git switch feature"],
     ["git --work-tree /main switch feature"],
-    ["cd \"$DIR\" && git switch feature"],
     ["git switch feature", "/not-a-repo"],
     // text, not a git command
     ["echo git switch feature"],
@@ -762,6 +761,27 @@ describe("hook process", () => {
     expect(run(`eval cd ${linked}; git reset --hard HEAD~1`, root)).toEqual({ code: 0, stderr: "" });
   });
 
+  test("tracks pushd/popd and cd -, fails closed on unknown local dirs, and exempts remote ssh (dotfiles-292)", () => {
+    const popdMain = run(`cd ${main}; pushd /tmp; popd; git reset --hard HEAD~1`, linked);
+    expect(popdMain.code).toBe(2);
+    expect(popdMain.stderr).toContain(main);
+    expect(run(`cd ${linked}; pushd /tmp; popd; git reset --hard HEAD~1`, main)).toEqual({ code: 0, stderr: "" });
+
+    const cdDashMain = run(`cd ${main}; cd /tmp; cd -; git reset --hard HEAD~1`, linked);
+    expect(cdDashMain.code).toBe(2);
+    expect(cdDashMain.stderr).toContain(main);
+    expect(run("cd /tmp; cd -; git reset --hard HEAD~1", linked)).toEqual({ code: 0, stderr: "" });
+
+    const dynDir = run('cd "$D" && git reset --hard HEAD~1', linked);
+    expect(dynDir.code).toBe(2);
+    expect(dynDir.stderr).toContain("target directory is unknown");
+    expect(run("popd; git reset --hard HEAD~1", linked).code).toBe(2);
+    expect(run("cd -; gh pr checkout 12", linked).code).toBe(2);
+    expect(run('cd "$D" && git status', main)).toEqual({ code: 0, stderr: "" });
+    expect(run("ssh sai 'cd repo && git reset --hard'", linked)).toEqual({ code: 0, stderr: "" });
+    expect(run(`ssh sai 'cd ${main} && git reset --hard HEAD~1'`, linked)).toEqual({ code: 0, stderr: "" });
+  });
+
   test("refuses git worktree remove while another process or active T3 thread uses the worktree, allows caller tree and unused, fails open with warning on error (dotfiles-423)", () => {
     const isolatedT3Home = join(root, "t3-empty-home");
     mkdirSync(isolatedT3Home, { recursive: true });
@@ -878,12 +898,16 @@ describe("cd in eval, source, or a non-last piped compound command (dotfiles-306
     ["eval \"eval 'cd /main'\"; git reset --hard HEAD~1", "/linked"],
     ["eval cd /linked; git reset --hard HEAD~1", "/main"],
     ["eval 'cd $X'; git reset --hard HEAD~1", "/main"],
+    ["eval 'cd $X'; git reset --hard HEAD~1", "/linked"],
     ["eval cd /main; gh pr merge 12", "/linked"],
     ["eval cd /main; sh -c 'git reset --hard HEAD~1'", "/linked"],
     ["eval cd /main; cd sub; git reset --hard HEAD~1", "/linked"],
     ["eval cd /main; git -C sub reset --hard HEAD~1", "/linked"],
     ["eval cd /main; echo 'git switch x' | xargs sudo", "/linked"],
     ["cd $X; eval cd $Y; git -C /main switch feature", "/linked"],
+    ["cd $X; eval cd $Y; git switch feature", "/linked"],
+    ["cd $X; git reset --hard HEAD~1", "/main"],
+    ["cd \"$DIR\" && git switch feature", "/main"],
     // source / . with inline script
     ["source /dev/stdin <<< 'cd /main'; git reset --hard HEAD~1", "/linked"],
     [". /dev/stdin <<< 'cd /main'; git reset --hard HEAD~1", "/linked"],
@@ -917,21 +941,16 @@ describe("cd in eval, source, or a non-last piped compound command (dotfiles-306
   });
 
   test.each([
-    // uncertain dir when neither candidate is a main checkout
+    // uncertain dir when neither candidate is a main checkout and all candidates are known
     ["eval cd /other; git reset --hard HEAD~1", "/linked"],
     ["eval cd /linked; git switch feature", "/not-a-repo"],
-    ["eval 'cd $X'; git reset --hard HEAD~1", "/linked"],
     ["eval cd /other; echo 'git switch x' | xargs sudo", "/linked"],
-    ["cd $X; eval cd $Y; git switch feature", "/linked"],
     ["source /dev/stdin <<< 'cd /other'; git reset --hard HEAD~1", "/linked"],
     ["source <(echo 'cd /other'); git reset --hard HEAD~1", "/linked"],
     ["while read l; do cd /other; done < f | cat; git reset --hard HEAD~1", "/linked"],
     ["for x in a b; do cd /other; done | cat; git reset --hard HEAD~1", "/linked"],
     ["if true; then cd /other; fi | cat; git reset --hard HEAD~1", "/linked"],
     ["case a in a) cd /other;; esac | cat; git reset --hard HEAD~1", "/linked"],
-    // plain unknown dir keeps today's verdict
-    ["cd $X; git reset --hard HEAD~1", "/main"],
-    ["cd \"$DIR\" && git switch feature", "/main"],
     // compound command as whole command or last part of a pipeline tracks cd out of main as today
     ["while read l; do cd /linked; done; git reset --hard HEAD~1", "/main"],
     ["echo a | while read l; do cd /linked; done; git reset --hard HEAD~1", "/main"],
@@ -1157,5 +1176,144 @@ describe("git worktree remove while worktree is in use (dotfiles-423)", () => {
     ).toBeUndefined();
     expect(xargsWarnings).toHaveLength(1);
     expect(xargsWarnings[0]).toContain("xargs");
+  });
+});
+
+describe("tracked pushd/popd, cd -, and fail-closed unknown local directories (dotfiles-292)", () => {
+  test.each([
+    ["cd /main; pushd /tmp; popd; git reset --hard HEAD~1", "/linked"],
+    ["cd /main; pushd /tmp; pushd /var; popd; popd; git switch feature", "/linked"],
+    ["cd /main; pushd /tmp; pushd; git reset --hard HEAD~1", "/linked"],
+    ["cd /main; cd /tmp; cd -; git reset --hard HEAD~1", "/linked"],
+    ["cd /main; cd /tmp; cd ~-; git reset --hard HEAD~1", "/linked"],
+    ["cd /main; cd /tmp; pushd -; git switch feature", "/linked"],
+    ["cd /tmp; cd -; git reset --hard HEAD~1", "/main"],
+    ["cd /main; pushd /tmp; popd; gh pr checkout 12", "/linked"],
+    ["cd /main; cd /tmp; cd -; gh pr merge 12 --squash", "/linked"],
+    ["cd /main; pushd /tmp; true | popd; git reset --hard HEAD~1", "/linked"],
+    ["cd /main; cd /linked; cd $X; cd -; git reset --hard HEAD~1", "/linked"],
+    ["cd /main; pushd $X; popd; git reset --hard HEAD~1", "/linked"],
+    ["cd /main; pushd /linked; pushd /other; pushd $X; popd; git reset --hard HEAD~1", "/linked"],
+    ["cd /main; pushd /linked; pushd /other; pushd $X; pushd; git reset --hard HEAD~1", "/linked"],
+    ["cd /main; eval 'cd /tmp; cd -'; git reset --hard HEAD~1", "/linked"],
+  ])("blocks tracked return to /main: %s (from %s)", (command, cwd) => {
+    const reason = verdict(command, cwd);
+    expect(reason).toContain("/main");
+    expect(reason).toContain("a main checkout other threads share");
+  });
+
+  test.each([
+    ["popd; git reset --hard HEAD~1", "/linked"],
+    ["popd; git reset --hard HEAD~1", "/main"],
+    ["pushd /tmp; popd; popd; git reset --hard HEAD~1", "/linked"],
+    ["cd /main; pushd /linked; pushd /other; pushd $X; popd; popd; git reset --hard HEAD~1", "/linked"],
+    ["pushd /linked; pushd /other; pushd $X; popd; pushd; git reset --hard HEAD~1", "/main"],
+    ["cd /main; pushd /linked; pushd /other; pushd $X; popd; popd; gh pr checkout 12", "/linked"],
+    ["cd /main; pushd /linked; pushd /other; pushd $X; popd; popd; gh pr merge 12 --squash", "/linked"],
+    ["cd /main; pushd /linked; pushd /other; pushd -- -; popd; popd; git reset --hard HEAD~1", "/linked"],
+    ["cd $X; pushd /linked; pushd -; popd; popd; git reset --hard HEAD~1", "/main"],
+    ["cd $X; pushd /linked; pushd ~-; popd; popd; git reset --hard HEAD~1", "/main"],
+    ["cd /main; pushd /linked; pushd -- +1; git reset --hard HEAD~1", "/linked"],
+    ["cd /main; pushd /linked; cd -- +1; git reset --hard HEAD~1", "/linked"],
+    ["cd -; git reset --hard HEAD~1", "/linked"],
+    ["cd ~-; git switch feature", "/linked"],
+    ["cd $D && git reset --hard HEAD~1", "/linked"],
+    ['cd "$DIR" && git switch feature', "/linked"],
+    ['cd "$DIR" && git switch feature', "/main"],
+    ["cd sub* && git reset --hard HEAD~1", "/linked"],
+    ['cd "$(git rev-parse --show-toplevel)" && git reset --hard HEAD~1', "/linked"],
+    ["cd {/linked,/tmp} && git switch feature", "/linked"],
+    ["cd ~other/repo && git reset --hard HEAD~1", "/linked"],
+    ["cd +1 && git reset --hard HEAD~1", "/linked"],
+    ["cd a b && git reset --hard HEAD~1", "/linked"],
+    ["pushd; git reset --hard HEAD~1", "/linked"],
+    ["pushd -n /tmp; popd; git reset --hard HEAD~1", "/linked"],
+    ["popd +1; git reset --hard HEAD~1", "/linked"],
+    ["pushd /main; cd /tmp; popd; git reset --hard HEAD~1", "/linked"],
+    ['git -C "$DIR" reset --hard HEAD~1', "/linked"],
+    ['env -C "$DIR" git reset --hard HEAD~1', "/linked"],
+    ['sudo -D "$DIR" git switch feature', "/linked"],
+    ["find /tmp -execdir git reset --hard HEAD~1 \\;", "/linked"],
+    ["cd $D && git switch main", "/linked"],
+    ["cd $D && git -c claude.mainCheckout=allow reset --hard", "/linked"],
+    ["cd $D && git -c merge.autostash=true merge --ff-only origin/main", "/linked"],
+    ["cd $D && git -c 'alias.sw=!git switch x' sw", "/linked"],
+    ["cd $D && echo feature | xargs git checkout", "/linked"],
+    ["cd $D && echo 'git switch x' | xargs sudo", "/linked"],
+    ["cd $D && gh pr checkout 12", "/linked"],
+    ["popd; gh pr checkout 12", "/linked"],
+    ["cd -; gh pr co 12", "/linked"],
+    ["cd $D && gh pr merge 12 --squash", "/linked"],
+    ["popd; gh pr merge 12 --squash", "/linked"],
+    ["cd -; gh pr merge 12 --squash", "/linked"],
+    ["eval 'cd $X'; git reset --hard HEAD~1", "/linked"],
+    ["cd $X; cd -; git reset --hard HEAD~1", "/linked"],
+    ["pushd $X; popd; git reset --hard HEAD~1", "/linked"],
+    ["true | popd; git reset --hard HEAD~1", "/linked"],
+  ])("fails closed on unknown local dir: %s (from %s)", (command, cwd) => {
+    const reason = verdict(command, cwd);
+    expect(reason).toContain("target directory is unknown");
+    expect(reason).toContain("a main checkout other threads share");
+  });
+
+  test("gh pr merge refusal in unknown dir mentions -R/--repo route, and git refusal mentions literal path", () => {
+    const gitReason = verdict('cd "$D" && git switch feature', "/linked");
+    expect(gitReason).toContain("git -C /path/to/worktree");
+    expect(gitReason).toContain("A switch to the default branch may run here when no tracked file has changes.");
+
+    const ghMergeReason = verdict("popd; gh pr merge 12 --squash", "/linked");
+    expect(ghMergeReason).toContain("-R OWNER/REPO");
+    expect(ghMergeReason).toContain("full PR URL");
+
+    const ghCheckoutReason = verdict("cd -; gh pr checkout 12", "/linked");
+    expect(ghCheckoutReason).toContain("cd /path/to/worktree && gh pr checkout");
+  });
+
+  test.each([
+    // tracked pushd/popd and cd - into a linked worktree stay allowed
+    ["cd /linked; pushd /tmp; popd; git reset --hard HEAD~1", "/main"],
+    ["pushd /tmp; popd; git reset --hard HEAD~1", "/linked"],
+    ["pushd /tmp; pushd /var; popd; popd; git switch feature", "/linked"],
+    ["pushd /tmp; pushd; git reset --hard HEAD~1", "/linked"],
+    ["cd /tmp; cd -; git reset --hard HEAD~1", "/linked"],
+    ["cd /linked; cd /tmp; cd -; git reset --hard HEAD~1", "/main"],
+    ["cd /linked; cd /tmp; cd ~-; git reset --hard HEAD~1", "/main"],
+    ["cd /linked; pushd /tmp; (cd /other); popd; git reset --hard HEAD~1", "/main"],
+    ["cd /linked; pushd /tmp; popd; gh pr checkout 12", "/main"],
+    ["cd /linked; cd /tmp; cd -; gh pr merge 12 --squash", "/main"],
+    // subshell, background, or earlier pipeline popd/cd - do not taint outer linked dir
+    ["popd | cat; git reset --hard HEAD~1", "/linked"],
+    ["popd & git reset --hard HEAD~1", "/linked"],
+    ["cd - | cat; git reset --hard HEAD~1", "/linked"],
+    ["(cd $D); git reset --hard HEAD~1", "/linked"],
+    // read-only, file-restore, fast-forward-only, and explicit -R/-C flows stay allowed in unknown dir
+    ["cd $D && git status", "/main"],
+    ["cd $D && git log --oneline -5", "/main"],
+    ["cd $D && git diff", "/main"],
+    ["cd $D && git fetch origin", "/main"],
+    ["cd $D && git add . && git commit -m x", "/main"],
+    ["cd $D && git checkout -- file.txt", "/main"],
+    ["cd $D && git reset -- file.txt", "/main"],
+    ["cd $D && git merge --ff-only origin/main", "/main"],
+    ["cd $D && git pull --ff-only", "/main"],
+    ["cd $D && git stash list", "/main"],
+    ["cd $D && git merge --abort", "/main"],
+    ["cd $D && gh pr view 12", "/main"],
+    ["cd $D && gh pr merge 12 -R owner/repo --squash --delete-branch", "/main"],
+    ["popd; gh pr merge 12 -R owner/repo --squash", "/main"],
+    ["cd $D && git -C /linked reset --hard HEAD~1", "/main"],
+    ["cd $D && cd /linked && git reset --hard HEAD~1", "/main"],
+    ["popd; git -C /linked switch feature", "/main"],
+    ["eval 'cd $X'; git -C /linked reset --hard HEAD~1", "/main"],
+    // remote ssh commands stay exempt, including unknown or absolute remote paths
+    ["ssh sai 'cd repo && git reset --hard'", "/linked"],
+    ["ssh sai 'cd repo && git reset --hard'", "/main"],
+    ["ssh sai 'cd /main && git reset --hard HEAD~1'", "/linked"],
+    ["ssh sai 'cd $D && git reset --hard HEAD~1'", "/main"],
+    ["ssh sai 'popd; git reset --hard HEAD~1'", "/main"],
+    ["ssh sai 'cd -; gh pr checkout 12'", "/main"],
+    ["ssh sai 'cd /main && gh pr merge 12 --squash'", "/main"],
+  ])("allows %s (from %s)", (command, cwd) => {
+    expect(verdict(command, cwd)).toBeUndefined();
   });
 });
