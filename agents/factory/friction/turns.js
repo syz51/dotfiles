@@ -7,6 +7,7 @@ import { basename } from "node:path";
 import { contentText, FAILED_OUTPUT, promptText as codexPrompt, readThread } from "../lib/codex.js";
 import { promptText, readRecords, textOf } from "../lib/transcripts.js";
 import { simpleCommands } from "../scoring/detectors.js";
+import { expectedRefusalReason } from "./filters.js";
 
 const OUTPUT = 800;
 const clip = (text, max) => {
@@ -241,24 +242,31 @@ export const PHRASES = [
   /变通|绕过|绕开|不得不|只好|太吵|噪音|不相关|无关|没用|又失败|卡住/,
 ];
 
+// Expected working-as-intended refusals (board parallel_tasks capacity limits and
+// documented guard-runtimes / guard-pr-merge policy blocks) do not count as friction
+// signals, so turns containing only expected refusals do not wake the judge.
+const expectedRefusalCall = (call) => call.ok === false && expectedRefusalReason(call.output, { isBoard: isBoard(call) }) !== null;
+const expectedRefusalHook = (hook) => expectedRefusalReason(hook.message) !== null;
+
 // The friction signals of a turn, and a score to rank turns by. A retry is a failed call
 // followed by another call of the same tool running the same program. Phrases count in the
 // agent's own text, not in the prompt it was given. A turn whose only friction is board
 // errors the server counts (serverErrors) scores 0; with any other friction it scores as
 // usual, those errors included.
 export function signals(turn) {
-  const failedAt = (call) => call.ok === false && !quietMiss(call);
+  const failedAt = (call) => call.ok === false && !quietMiss(call) && !expectedRefusalCall(call);
   const failed = turn.calls.filter(failedAt);
   let retries = 0;
   turn.calls.forEach((call, index) => {
     const next = turn.calls[index + 1];
     if (failedAt(call) && next && effectiveName(next) === effectiveName(call) && program(next) === program(call)) retries++;
   });
-  const hookBlocks = turn.hooks.length + failed.filter((call) => /\bhook\b/i.test(call.output)).length;
+  const hooks = turn.hooks.filter((hook) => !expectedRefusalHook(hook));
+  const hookBlocks = hooks.length + failed.filter((call) => /\bhook\b/i.test(call.output)).length;
   const boardErrors = failed.filter(isBoard).length;
   const serverErrors = failed.filter(serverCounted).length;
   const phrases = turn.texts.reduce((count, text) => count + PHRASES.filter((pattern) => pattern.test(text)).length, 0);
-  const otherFriction = failed.length > serverErrors || turn.hooks.length > 0 || phrases > 0;
+  const otherFriction = failed.length > serverErrors || hooks.length > 0 || phrases > 0;
   const score = otherFriction ? 3 * boardErrors + 2 * hookBlocks + Math.min(failed.length, 5) + 2 * Math.min(retries, 3) + Math.min(phrases, 3) : 0;
   return { toolErrors: failed.length, boardErrors, serverErrors, hookBlocks, retries, phrases, score };
 }
@@ -271,9 +279,9 @@ export function digest(turn, { maxChars = 12_000 } = {}) {
   let tools = 0;
   const events = turn.events.map(({ text, call, hook }) => {
     if (text !== undefined) return { line: `[Agent] ${clip(text, 800)}`, key: PHRASES.some((pattern) => pattern.test(text)) };
-    if (hook) return { line: `[Hook ${hook.event}${hook.blocking ? ", blocked" : ""}] ${hook.message}`, key: true };
+    if (hook) return { line: `[Hook ${hook.event}${hook.blocking ? ", blocked" : ""}] ${hook.message}`, key: !expectedRefusalHook(hook) };
     const status = call.ok === false ? "FAILED" : call.ok === null ? "no result" : "ok";
-    return { line: `[Tool ${++tools} ${call.name} ${status}] ${clip(JSON.stringify(call.input), 300)}${call.ok === false ? `\n  output: ${call.output}` : ""}`, key: call.ok === false };
+    return { line: `[Tool ${++tools} ${call.name} ${status}] ${clip(JSON.stringify(call.input), 300)}${call.ok === false ? `\n  output: ${call.output}` : ""}`, key: call.ok === false && !expectedRefusalCall(call) };
   });
   const head = `[Prompt] ${clip(turn.prompt, 1500)}`;
   const render = (keep) => {
