@@ -117,10 +117,20 @@ describe("Antigravity hook adapter", () => {
 
     const badPy = runAdaptedHook("pre-tool-use", combined, {
       cwd: "/tmp",
-      toolCall: { id: "c2", name: "run_command", args: { CommandLine: "python3 -c 'print(1)'" } },
+      toolCall: { id: "c2", name: "run_command", args: { CommandLine: "python3 foo.py" } },
     });
     expect(badPy.decision).toBe("deny");
     expect(badPy.reason).toContain("guard-runtimes");
+    expect(badPy.overwrite).toBeUndefined();
+
+    const rewrittenPy = runAdaptedHook("pre-tool-use", combined, {
+      cwd: "/tmp",
+      toolCall: { id: "c2b", name: "run_command", args: { CommandLine: "python3 -c 'print(1)'" } },
+    });
+    expect(rewrittenPy).toEqual({
+      decision: "allow",
+      overwrite: { CommandLine: "uv run --no-project python -c 'print(1)'" },
+    });
 
     const badPush = runAdaptedHook("pre-tool-use", combined, {
       cwd: "/tmp",
@@ -3468,5 +3478,150 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
         },
       }),
     ).toEqual({ decision: "allow" });
+  });
+
+  test("PreToolUse rewrites local bare python/python3 -c and - via top-level overwrite with full multi-guard re-validation (dotfiles-1031)", () => {
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-pr-merge,guard-asks";
+
+    // Standalone, safe flags, stdin/heredoc with positional args, pipelines, compound scripts, and $(...)
+    for (const [inputCmd, expectedCmd] of [
+      ["python3 -c 'print(1)'", "uv run --no-project python -c 'print(1)'"],
+      ["python -I -u -q -s -B -E -c 'print(1)'", "uv run --no-project python -I -u -q -s -B -E -c 'print(1)'"],
+      ["python3 - <<'EOF'\nprint(1)\nEOF", "uv run --no-project python - <<'EOF'\nprint(1)\nEOF"],
+      ["python3 - $schema $work <<'EOF'\nimport sys; print(sys.argv[1:])\nEOF", "uv run --no-project python - $schema $work <<'EOF'\nimport sys; print(sys.argv[1:])\nEOF"],
+      ["FOO=bar python3 -c 'import os; print(os.environ[\"FOO\"])'", "FOO=bar uv run --no-project python -c 'import os; print(os.environ[\"FOO\"])'"],
+      ["cat data.json | python3 -c 'import json, sys; print(json.load(sys.stdin))'", "cat data.json | uv run --no-project python -c 'import json, sys; print(json.load(sys.stdin))'"],
+      ["ssh host cat x.json | python3 -c 'import json, sys; print(json.load(sys.stdin))'", "ssh host cat x.json | uv run --no-project python -c 'import json, sys; print(json.load(sys.stdin))'"],
+      ["cd /tmp && python3 -c 'print(1)' && python - <<'EOF'\nprint(2)\nEOF", "cd /tmp && uv run --no-project python -c 'print(1)' && uv run --no-project python - <<'EOF'\nprint(2)\nEOF"],
+      ["out=$(python3 -c 'print(1)') && echo \"$out\"", "out=$(uv run --no-project python -c 'print(1)') && echo \"$out\""],
+    ]) {
+      expect(
+        runAdaptedHook("pre-tool-use", combined, {
+          cwd: "/tmp",
+          toolCall: { id: `rw-${inputCmd}`, name: "run_command", args: { CommandLine: inputCmd, Cwd: "/tmp" } },
+        }),
+        inputCmd,
+      ).toEqual({ decision: "allow", overwrite: { CommandLine: expectedCmd } });
+    }
+
+    // Keys overwrite to the exact command arg present (`command` when `CommandLine` is absent)
+    expect(
+      runAdaptedHook("pre-tool-use", combined, {
+        cwd: "/tmp",
+        toolCall: { id: "rw-cmd-key", name: "Bash", args: { command: "python3 -c 'print(1)'" } },
+      }),
+    ).toEqual({ decision: "allow", overwrite: { command: "uv run --no-project python -c 'print(1)'" } });
+
+    // Already-allowed forms emit plain allow with no overwrite
+    for (const CommandLine of [
+      "uv run --no-project python -c 'print(1)'",
+      "python3 --version",
+      "ssh host python3 -c 'print(1)'",
+    ]) {
+      expect(
+        runAdaptedHook("pre-tool-use", combined, {
+          cwd: "/tmp",
+          toolCall: { id: `no-rw-${CommandLine}`, name: "run_command", args: { CommandLine } },
+        }),
+        CommandLine,
+      ).toEqual({ decision: "allow" });
+    }
+
+    // Boundary refusals: non-target / unsafe forms stay denied with no overwrite
+    for (const CommandLine of [
+      "pip install requests",
+      "pytest -q",
+      "ipython -c 'print(1)'",
+      "pypy3 -c 'print(1)'",
+      "python3.12 -c 'print(1)'",
+      "/usr/bin/python3 -c 'print(1)'",
+      ".venv/bin/python -c 'print(1)'",
+      "python3 foo.py",
+      "python3 -m pip list",
+      '"python3" -c \'print(1)\'',
+      "py\\\nthon3 -c 'print(1)'",
+      "sh -c \"python3 -c 'print(1)'\"",
+      'eval "python3 -c \'print(1)\'"',
+      "vpx -c \"python3 -c 'print(1)'\"",
+      "ssh -o ProxyCommand=\"python3 -c 'print(1)'\" host ls",
+      "sudo python3 -c 'print(1)'",
+      "echo hi | xargs python3 -c 'print(1)'",
+    ]) {
+      const res = runAdaptedHook("pre-tool-use", combined, {
+        cwd: "/tmp",
+        toolCall: { id: `refuse-${CommandLine}`, name: "run_command", args: { CommandLine } },
+      });
+      expect(res.decision, CommandLine).toBe("deny");
+      expect(res.reason, CommandLine).toContain("guard-runtimes");
+      expect(res.overwrite, CommandLine).toBeUndefined();
+    }
+
+    // Multi-guard re-validation: never emits overwrite when any guard denies the rewritten command
+    const multiGuardDenials = [
+      ["python3 -c 'print(1)' && python3 foo.py", "guard-runtimes", {}],
+      ["ANTHROPIC_MODEL=claude-sonnet-5-5 python3 -c 'print(1)'", "guard-runtimes", {}],
+      ["python3 -c 'print(1)' && sh -c 'python3 -c \"print(2)\"'", "guard-runtimes", {}],
+      ["python3 -c 'print(1)' && git push --force origin main", "guard-git-push", {}],
+      ["python3 -c 'print(1)' && docker volume prune", "guard-docker", {}],
+      ["python3 -c 'print(1)' && gh pr merge 1 --admin", "guard-pr-merge", {}],
+      ["python3 -c 'print(1)' && board ask \"missing reason\"", "guard-asks", {}],
+      [
+        "python3 -c 'print(1)' && git switch -c feat",
+        "guard-main-checkout",
+        {
+          cwd: "/fake/repo",
+          runners: {
+            tempRoots: [],
+            gitLenient: (_dir, args) =>
+              args[0] === "rev-parse" && args.includes("--git-common-dir")
+                ? "/fake/repo/.git\n/fake/repo/.git\n/fake/repo"
+                : undefined,
+          },
+        },
+      ],
+      [
+        "python3 -c 'print(1)' && gh pr merge 1 --squash",
+        "guard-pr-merge",
+        {
+          runners: {
+            gh: () => {
+              throw new Error("simulated gh outage");
+            },
+          },
+        },
+      ],
+    ];
+    for (const [CommandLine, expectedGuard, opts] of multiGuardDenials) {
+      const res = runAdaptedHook(
+        "pre-tool-use",
+        combined,
+        {
+          cwd: opts.cwd ?? "/tmp",
+          toolCall: { id: `reval-${CommandLine}`, name: "run_command", args: { CommandLine } },
+        },
+        opts.runners ? { runners: opts.runners } : {},
+      );
+      expect(res.decision, CommandLine).toBe("deny");
+      expect(res.reason, CommandLine).toContain(expectedGuard);
+      expect(res.overwrite, CommandLine).toBeUndefined();
+    }
+
+    // End-to-end CLI JSON output through run-hook.js
+    const runHookScript = join(import.meta.dir, "run-hook.js");
+    const cli = spawnSync(process.execPath, [runHookScript, "pre-tool-use", combined], {
+      input: JSON.stringify({
+        cwd: "/tmp",
+        toolCall: { id: "cli-rw", name: "run_command", args: { CommandLine: "echo hi | python3 -I -c 'import sys; print(sys.stdin.read())'" } },
+      }),
+      encoding: "utf8",
+      env: childEnv(process.env),
+    });
+    expect(cli.status).toBe(0);
+    expect(JSON.parse(cli.stdout.trim())).toEqual({
+      decision: "allow",
+      overwrite: {
+        CommandLine: "echo hi | uv run --no-project python -I -c 'import sys; print(sys.stdin.read())'",
+      },
+    });
   });
 });

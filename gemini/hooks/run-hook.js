@@ -632,11 +632,15 @@ function readStopTranscriptState(transcriptPath, { needStopBlock, needLastMessag
   return scanned ?? { stopHookBlock: false, lastAssistantMessage: "" };
 }
 
-function extractCommand(agyInput) {
+function extractCommandArg(agyInput) {
   const args = agyInput?.toolCall?.args ?? {};
-  if (typeof args.CommandLine === "string") return args.CommandLine;
-  if (typeof args.command === "string") return args.command;
-  return "";
+  if (typeof args.CommandLine === "string") return { key: "CommandLine", command: args.CommandLine };
+  if (typeof args.command === "string") return { key: "command", command: args.command };
+  return { key: null, command: "" };
+}
+
+function extractCommand(agyInput) {
+  return extractCommandArg(agyInput).command;
 }
 
 function normalizeForPrefilter(command) {
@@ -1224,6 +1228,52 @@ function runSubprocessHook(event, hookName, agyInput, hooksDir, bunBin, runners 
   return translateOutput(event, run.status ?? 0, run.stdout ?? "", run.stderr ?? "");
 }
 
+function evaluatePreToolUseHooks(hookNames, effectiveInput, command, cwd, { useInProcess, hooksDir, bunBin, runners }) {
+  for (const hookName of hookNames) {
+    // Isolate each guard so a crash in an earlier fail-open guard never skips later guards
+    // (especially fail-closed guard-pr-merge).
+    try {
+      if (hookName === "board-launch") {
+        const res = runBoardLaunchHook(effectiveInput, hooksDir, runners);
+        if (res && res.decision === "deny") return res;
+        continue;
+      }
+      if (useInProcess && IN_PROCESS_PRE.has(hookName)) {
+        if (hookName === "guard-asks") {
+          const res = runInProcessGuardAsks(effectiveInput, command, cwd, runners);
+          if (res && res.decision === "deny") return res;
+          continue;
+        }
+        if (hookName === "guard-pr-merge") {
+          const res = runInProcessGuardPrMerge(effectiveInput, command, cwd, runners);
+          if (res && res.decision === "deny") return res;
+          continue;
+        }
+        if (hookName === "guard-file-writes") {
+          const res = runInProcessGuardFileWrites(effectiveInput, cwd, runners);
+          if (res && res.decision === "deny") return res;
+          continue;
+        }
+        if (!command) continue;
+        const res = runInProcessPreToolUse(hookName, command, cwd, runners, effectiveInput);
+        if (res && res.decision === "deny") return res;
+        continue;
+      }
+      const res = runSubprocessHook("pre-tool-use", hookName, effectiveInput, hooksDir, bunBin);
+      if (res.decision === "deny") return res;
+    } catch (err) {
+      if (hookName === "guard-pr-merge") {
+        return {
+          decision: "deny",
+          reason: `Blocked by the guard-pr-merge hook: the guard failed (${err.message}), so it cannot check this command.`,
+        };
+      }
+      process.stderr.write(`run-hook guard error (${hookName}): ${err.message}\n`);
+    }
+  }
+  return { decision: "allow" };
+}
+
 export function runAdaptedHook(
   event,
   hookSpec,
@@ -1253,50 +1303,35 @@ export function runAdaptedHook(
   const cwd = typeof agyInput?.cwd === "string" && agyInput.cwd ? agyInput.cwd : process.cwd();
 
   if (event === "pre-tool-use") {
-    const command = extractCommand(agyInput);
-    for (const hookName of hookNames) {
-      // Isolate each guard so a crash in an earlier fail-open guard never skips later guards
-      // (especially fail-closed guard-pr-merge).
+    const { key: commandKey, command } = extractCommandArg(agyInput);
+    const ctx = { useInProcess, hooksDir, bunBin, runners };
+    if (useInProcess && hookNames.includes("guard-runtimes") && command && commandKey && isShellTool(agyInput)) {
+      let rewritten = null;
       try {
-        if (hookName === "board-launch") {
-          const res = runBoardLaunchHook(agyInput, hooksDir, runners);
-          if (res && res.decision === "deny") return res;
-          continue;
+        const { findRuntimeViolation, rewriteLocalBarePython } = loadHookModule("guard-runtimes");
+        if (findRuntimeViolation(command, cwd)) {
+          rewritten = rewriteLocalBarePython(command, cwd);
         }
-        if (useInProcess && IN_PROCESS_PRE.has(hookName)) {
-          if (hookName === "guard-asks") {
-            const res = runInProcessGuardAsks(agyInput, command, cwd, runners);
-            if (res && res.decision === "deny") return res;
-            continue;
-          }
-          if (hookName === "guard-pr-merge") {
-            const res = runInProcessGuardPrMerge(agyInput, command, cwd, runners);
-            if (res && res.decision === "deny") return res;
-            continue;
-          }
-          if (hookName === "guard-file-writes") {
-            const res = runInProcessGuardFileWrites(agyInput, cwd, runners);
-            if (res && res.decision === "deny") return res;
-            continue;
-          }
-          if (!command) continue;
-          const res = runInProcessPreToolUse(hookName, command, cwd, runners, agyInput);
-          if (res && res.decision === "deny") return res;
-          continue;
-        }
-        const res = runSubprocessHook(event, hookName, agyInput, hooksDir, bunBin);
-        if (res.decision === "deny") return res;
       } catch (err) {
-        if (hookName === "guard-pr-merge") {
-          return {
-            decision: "deny",
-            reason: `Blocked by the guard-pr-merge hook: the guard failed (${err.message}), so it cannot check this command.`,
-          };
-        }
-        process.stderr.write(`run-hook guard error (${hookName}): ${err.message}\n`);
+        process.stderr.write(`run-hook guard error (guard-runtimes): ${err.message}\n`);
+      }
+      if (rewritten && rewritten !== command) {
+        const rewrittenInput = {
+          ...agyInput,
+          toolCall: {
+            ...agyInput.toolCall,
+            args: {
+              ...(agyInput.toolCall?.args ?? {}),
+              [commandKey]: rewritten,
+            },
+          },
+        };
+        const res = evaluatePreToolUseHooks(hookNames, rewrittenInput, rewritten, cwd, ctx);
+        if (res.decision === "deny") return res;
+        return { decision: "allow", overwrite: { [commandKey]: rewritten } };
       }
     }
-    return { decision: "allow" };
+    return evaluatePreToolUseHooks(hookNames, agyInput, command, cwd, ctx);
   }
 
   if (event === "post-tool-use") {

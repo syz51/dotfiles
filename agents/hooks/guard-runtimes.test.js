@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findRuntimeViolation } from "./guard-runtimes.js";
+import { findRuntimeViolation, rewriteLocalBarePython } from "./guard-runtimes.js";
 
 const HOOK = join(import.meta.dir, "guard-runtimes.js");
 const verdict = (command) => findRuntimeViolation(command, "/repo");
@@ -774,6 +774,22 @@ describe("hook process", () => {
     expect(run(JSON.stringify({ tool_name: "Read", tool_input: { file_path: "/x" } }))).toEqual({ code: 0, stderr: "" });
   });
 
+  test("standalone CLI stays refuse-only on local bare python3 -c and stdin heredoc (dotfiles-1031)", () => {
+    for (const command of [
+      "python3 -c 'print(1)'",
+      "python -I -c 'print(1)'",
+      "python3 - <<'EOF'\nprint(1)\nEOF",
+    ]) {
+      const result = Bun.spawnSync({
+        cmd: [process.execPath, HOOK],
+        stdin: Buffer.from(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, cwd: "/tmp" })),
+      });
+      expect(result.exitCode, command).toBe(2);
+      expect(result.stdout.toString(), command).toBe("");
+      expect(result.stderr.toString(), command).toStartWith("Blocked by the guard-runtimes hook:");
+    }
+  });
+
   test("fails open on malformed input", () => {
     const result = run("not json");
     expect(result.code).not.toBe(0);
@@ -834,5 +850,129 @@ describe("heredocs inside $(...) substitutions (dotfiles-958)", () => {
     ["unquoted <<EOF inside $(...) still expands backticks", `echo "$(cat <<EOF\n\`python3 x.py\`\nEOF\n)"`],
   ])("blocks %s", (_label, command) => {
     expect(verdict(command)).toBeDefined();
+  });
+});
+
+describe("rewriteLocalBarePython (dotfiles-1031)", () => {
+  test.each([
+    // standalone -c and - stdin/heredoc with safe flags
+    ["python3 -c 'print(1)'", "uv run --no-project python -c 'print(1)'"],
+    ["python -c 'print(1)'", "uv run --no-project python -c 'print(1)'"],
+    ["python3 -I -u -q -s -B -E -c 'print(1)'", "uv run --no-project python -I -u -q -s -B -E -c 'print(1)'"],
+    ["python3 -IuB -c 'print(1)'", "uv run --no-project python -IuB -c 'print(1)'"],
+    ["python3 -Ic 'print(1)'", "uv run --no-project python -Ic 'print(1)'"],
+    ["python3 -c'print(1)'", "uv run --no-project python -c'print(1)'"],
+    ["python3 -W ignore -X utf8 -c 'print(1)'", "uv run --no-project python -W ignore -X utf8 -c 'print(1)'"],
+    ["python3 - <<'EOF'\nprint(1)\nEOF", "uv run --no-project python - <<'EOF'\nprint(1)\nEOF"],
+    ["python -I - $schema $work <<'EOF'\nimport sys; print(sys.argv[1:])\nEOF", "uv run --no-project python -I - $schema $work <<'EOF'\nimport sys; print(sys.argv[1:])\nEOF"],
+    ["python3 - <<< 'print(1)'", "uv run --no-project python - <<< 'print(1)'"],
+    // leading env assignments and safe wrappers
+    ["FOO=bar PYTHONPATH=. python3 -c 'import os; print(os.environ[\"FOO\"])'", "FOO=bar PYTHONPATH=. uv run --no-project python -c 'import os; print(os.environ[\"FOO\"])'"],
+    ["env FOO=bar python3 -c 'print(1)'", "env FOO=bar uv run --no-project python -c 'print(1)'"],
+    ["env -C /tmp python3 -c 'print(1)'", "env -C /tmp uv run --no-project python -c 'print(1)'"],
+    ["env -u FOO python3 -c 'print(1)'", "env -u FOO uv run --no-project python -c 'print(1)'"],
+    ["time python3 -c 'print(1)'", "time uv run --no-project python -c 'print(1)'"],
+    ["timeout 10 python3 -c 'print(1)'", "timeout 10 uv run --no-project python -c 'print(1)'"],
+    ["no-session-env FOO=1 python3 -c 'print(1)'", "no-session-env FOO=1 uv run --no-project python -c 'print(1)'"],
+    ["command python3 -c 'print(1)'", "command uv run --no-project python -c 'print(1)'"],
+    // pipelines (including local stage after ssh)
+    ["cat data.json | python3 -c 'import json, sys; print(json.load(sys.stdin))'", "cat data.json | uv run --no-project python -c 'import json, sys; print(json.load(sys.stdin))'"],
+    ["echo '{\"a\":1}' | python3 -I -c 'import json, sys; print(json.load(sys.stdin))' | head -5", "echo '{\"a\":1}' | uv run --no-project python -I -c 'import json, sys; print(json.load(sys.stdin))' | head -5"],
+    ["ssh host cat x.json | python3 -c 'import json, sys; print(json.load(sys.stdin))'", "ssh host cat x.json | uv run --no-project python -c 'import json, sys; print(json.load(sys.stdin))'"],
+    ["cat script.py | python -u -", "cat script.py | uv run --no-project python -u -"],
+    ["python3 -c 'print(1)' | python3 -c 'import sys; print(sys.stdin.read())'", "uv run --no-project python -c 'print(1)' | uv run --no-project python -c 'import sys; print(sys.stdin.read())'"],
+    // multi-statement, compound, subshells, functions, and direct-syntax $(...) / <(...) substitutions
+    ["cd /tmp && python3 -c 'print(1)'", "cd /tmp && uv run --no-project python -c 'print(1)'"],
+    ["echo hi;python3 -c 'print(1)'", "echo hi;uv run --no-project python -c 'print(1)'"],
+    ["echo ok && \\\npython3 -c 'print(1)'", "echo ok && \\\nuv run --no-project python -c 'print(1)'"],
+    ["if true; then python3 -c 'print(1)'; fi", "if true; then uv run --no-project python -c 'print(1)'; fi"],
+    ["for f in a b; do python3 -c \"print('$f')\"; done", "for f in a b; do uv run --no-project python -c \"print('$f')\"; done"],
+    ["(cd /tmp && python3 -c 'print(1)') && { python - <<'EOF'\nprint(2)\nEOF\n}", "(cd /tmp && uv run --no-project python -c 'print(1)') && { uv run --no-project python - <<'EOF'\nprint(2)\nEOF\n}"],
+    ["f() { python3 -c 'print(1)'; }; f", "f() { uv run --no-project python -c 'print(1)'; }; f"],
+    ["out=$(python3 -c 'print(1)') && echo \"$out\"", "out=$(uv run --no-project python -c 'print(1)') && echo \"$out\""],
+    ['echo "a \\"b\\" $(python3 -c \'print(1)\')"', 'echo "a \\"b\\" $(uv run --no-project python -c \'print(1)\')"'],
+    ["cat <(python3 -c 'print(1)')", "cat <(uv run --no-project python -c 'print(1)')"],
+    ["python3 -c 'print(\"python3 -c 1\")'", "uv run --no-project python -c 'print(\"python3 -c 1\")'"],
+    // remote ssh command untouched while local sibling is rewritten
+    ["ssh host \"python3 -c 'print(1)'\" && python3 -c 'print(2)'", "ssh host \"python3 -c 'print(1)'\" && uv run --no-project python -c 'print(2)'"],
+  ])("rewrites %s", (command, expected) => {
+    const rewritten = rewriteLocalBarePython(command, "/repo");
+    expect(rewritten).toBe(expected);
+    expect(verdict(rewritten)).toBeUndefined();
+  });
+
+  test.each([
+    // non-target python tools, versioned names, path-qualified, script files, -m modules
+    ["pip install requests"],
+    ["pip3 list"],
+    ["pytest -q"],
+    ["py.test -q"],
+    ["ipython -c 'print(1)'"],
+    ["pypy3 -c 'print(1)'"],
+    ["python3.12 -c 'print(1)'"],
+    ["python3.11 - <<'EOF'\nprint(1)\nEOF"],
+    ["python2 -c 'print(1)'"],
+    ["/usr/bin/python3 -c 'print(1)'"],
+    [".venv/bin/python -c 'print(1)'"],
+    ["./python3 -c 'print(1)'"],
+    ["python3 foo.py"],
+    ["python -u script.py"],
+    ["python3 foo.py -c 'print(1)'"],
+    ["python3 -m pip list"],
+    ["python3 -m pytest -q"],
+    ["python3 -m json.tool"],
+    // unsafe/unknown/missing interpreter flags
+    ["python3"],
+    ["python3 -i -c 'print(1)'"],
+    ["python3 -V -c pass"],
+    ["python3 -- -c 'print(1)'"],
+    ["python3 -c"],
+    ["python3 -W -c 'print(1)'"],
+    ["python3 $FLAGS -c 'print(1)'"],
+    // quoted, escaped, case-shifted, line-continued, or expanded command words
+    ['"python3" -c \'print(1)\''],
+    ["'python3' -c 'print(1)'"],
+    ['py"thon"3 -c \'print(1)\''],
+    ["\\python3 -c 'print(1)'"],
+    ["p\\ython3 -c 'print(1)'"],
+    ["$'python3' -c 'print(1)'"],
+    ["PYTHON3 -c 'print(1)'"],
+    ["py\\\nthon3 -c 'print(1)'"],
+    ["python3\\\n -c 'print(1)'"],
+    // string-wrapped and piped-to-shell commands
+    ["sh -c \"python3 -c 'print(1)'\""],
+    ["bash -lc 'python3 -c \"print(1)\"'"],
+    ['eval "python3 -c \'print(1)\'"'],
+    ["vpx -c \"python3 -c 'print(1)'\""],
+    ["echo \"python3 -c 'print(1)'\" | sh"],
+    ["ssh -o ProxyCommand=\"python3 -c 'print(1)'\" host ls"],
+    ["env -S \"python3 -c 'print(1)'\""],
+    // unsafe wrappers, env overrides, launchers, backticks, unclosed substitution
+    ["sudo python3 -c 'print(1)'"],
+    ["echo hi | xargs python3 -c 'print(1)'"],
+    ["env -i python3 -c 'print(1)'"],
+    ["env - python3 -c 'print(1)'"],
+    ["env -u PATH python3 -c 'print(1)'"],
+    ["command -p python3 -c 'print(1)'"],
+    ["PATH=/usr/bin python3 -c 'print(1)'"],
+    ["HOME=/tmp python3 -c 'print(1)'"],
+    ["bunx python3 -c 'print(1)'"],
+    ["vp exec -- python3 -c 'print(1)'"],
+    ["echo `python3 -c 'print(1)'`"],
+    ["echo $(python3 -c 'print(1)'"],
+  ])("does not rewrite and keeps refusal for %s", (command) => {
+    expect(rewriteLocalBarePython(command, "/repo")).toBeNull();
+    expect(verdict(command)).toBeDefined();
+  });
+
+  test.each([
+    ["ssh host python3 -c 'print(1)'"],
+    ["python3 --version"],
+    ["python3 -V"],
+    ["uv run --no-project python -c 'print(1)'"],
+    ["echo \"python3 -c 'print(1)'\""],
+    ["${PY:-python3} -c 'print(1)'"],
+  ])("does not rewrite already-allowed or non-literal %s", (command) => {
+    expect(rewriteLocalBarePython(command, "/repo")).toBeNull();
   });
 });
