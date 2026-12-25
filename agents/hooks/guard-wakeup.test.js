@@ -3355,6 +3355,22 @@ test("enforces identical phantom-wait guards without ~/.t3/ or T3CODE_* env on s
       );
       expect(allowed.code).toBe(0);
     });
+
+    // Headless agy-run session (via detectSession) bypasses Stop guard; Orca session enforces it.
+    withTranscript(bareTranscript, (tp) => {
+      expect(
+        checkStopWakeup(
+          { last_assistant_message: "Checking back in 3 minutes.", transcript_path: tp },
+          { AGY_RUN_ACTIVE: "1" },
+        ).block,
+      ).toBe(false);
+      expect(
+        checkStopWakeup(
+          { last_assistant_message: "Checking back in 3 minutes.", transcript_path: tp },
+          { ORCA_AGENT_SESSION_ID: "orca-1" },
+        ).block,
+      ).toBe(true);
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

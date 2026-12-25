@@ -21,6 +21,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { detectSession } from "../bin/session-env.js";
+import { enabledCockpits, loadCockpitPaths } from "../lib/cockpit-paths.js";
 import { expands } from "./shell.js";
 
 const CASE_INSENSITIVE = process.platform === "darwin";
@@ -620,7 +622,7 @@ function formatThreadList(threads) {
   return shown.join(", ");
 }
 
-const AGENT_SESSION_PREFIX_RE = /^(?:t3|acp|antigravity|claude|codex|opencode):(.+)$/;
+const AGENT_SESSION_PREFIX_RE = /^(?:t3|orca|herdr|acp|antigravity|claude|codex|opencode):(.+)$/;
 
 function addSessionKeys(set, raw) {
   if (typeof raw !== "string") return;
@@ -659,28 +661,38 @@ function isCallerBoardWorktree(entry, callerRunId, callerRuns, caseInsensitive) 
   );
 }
 
+function isT3CockpitEnabled({ home = homedir(), env = process.env } = {}) {
+  if (typeof env?.T3CODE_HOME === "string" && env.T3CODE_HOME.trim()) return true;
+  try {
+    const reg = loadCockpitPaths({ home, env, fallback: true });
+    return enabledCockpits(reg).some((c) => c.id === "t3");
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Creates a per-invocation worktree-in-use checker that caches `lsof`, `ps`, board daemon
- * SQLite (`daemon.db`), and optional T3 SQLite (`statev2.sqlite`) results across multiple
+ * SQLite (`daemon.db`), and optional T3 SQLite (`statev2.sqlite`, only when `t3` is enabled
+ * in `cockpit-paths.toml` or explicitly configured) results across multiple
  * `git worktree remove` commands in one shell invocation.
  */
 export function createWorktreeInUseChecker(options = {}) {
   const home = options.home ?? homedir();
   const env = options.env ?? process.env;
+  const session = detectSession(env);
   const callerPid = options.callerPid ?? process.pid;
   const callerPpid = options.callerPpid !== undefined
     ? options.callerPpid
     : (callerPid === process.pid ? process.ppid : undefined);
   const callerRunId = options.callerRunId !== undefined
     ? options.callerRunId
-    : (env?.BOARD_RUN_ID || undefined);
+    : (session.runId || undefined);
   const callerSessionKeys = new Set();
   if (options.callerThreadId !== undefined) {
     addSessionKeys(callerSessionKeys, options.callerThreadId);
   } else {
-    addSessionKeys(callerSessionKeys, env?.T3CODE_THREAD_ID);
-    addSessionKeys(callerSessionKeys, env?.ANTIGRAVITY_CONVERSATION_ID);
-    addSessionKeys(callerSessionKeys, env?.BOARD_SESSION_ID);
+    for (const id of session.sessionIds) addSessionKeys(callerSessionKeys, id);
   }
   if (Array.isArray(options.callerSessionIds)) {
     for (const id of options.callerSessionIds) addSessionKeys(callerSessionKeys, id);
@@ -694,7 +706,13 @@ export function createWorktreeInUseChecker(options = {}) {
   const listBoardActiveWorktrees = options.listBoardActiveWorktrees
     ?? (() => defaultListBoardActiveWorktrees({ dbPath: options.boardDaemonDbPath, home, env }));
   const listT3ActiveWorktrees = options.listT3ActiveWorktrees
-    ?? (() => defaultListT3ActiveWorktrees({ dbPath: options.t3StateDbPath, home, env }));
+    ?? (() => {
+      if (options.t3StateDbPath !== undefined) {
+        return defaultListT3ActiveWorktrees({ dbPath: options.t3StateDbPath, home, env });
+      }
+      if (!isT3CockpitEnabled({ home, env })) return [];
+      return defaultListT3ActiveWorktrees({ home, env });
+    });
   const onWarning = typeof options.onWarning === "function" ? options.onWarning : () => {};
   const caseInsensitive = options.caseInsensitive ?? CASE_INSENSITIVE;
 

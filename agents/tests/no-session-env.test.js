@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { SESSION_VARIABLE, sessionVariables } from "../bin/session-env.js";
+import { detectSession, SESSION_VARIABLE, sessionVariables } from "../bin/session-env.js";
 import { childEnv } from "./lib/process.js";
 
 const COMMAND = join(import.meta.dir, "..", "bin", "no-session-env");
@@ -158,4 +158,93 @@ test("strips T3_ACP_MCP_* and T3CODE_* variables while keeping T3_ACP_MCP", () =
   ]);
   expect(seenEnv(env)).toEqual(KEPT);
   expect(childEnv(env)).toEqual({ ...KEPT, AGENT_BOARD_HOOKS: "off" });
+});
+
+test("strips Orca and Herdr cockpit session variables while leaving unrelated vars untouched", () => {
+  const env = {
+    ...KEPT,
+    ORCA_AGENT_SESSION_ID: "orca-sess-1",
+    ORCA_STRUCTURED_SESSION: "1",
+    ORCA_ENVIRONMENT: "mac-air",
+    ORCA_PAIRING_CODE: "123456",
+    ORCA_UNRELATED: "kept",
+    HERDR_SESSION_ID: "herdr-sess-1",
+    HERDR_THREAD_ID: "herdr-thread-1",
+    HERDR: "kept",
+  };
+  for (const name of [
+    "ORCA_AGENT_SESSION_ID",
+    "ORCA_STRUCTURED_SESSION",
+    "ORCA_ENVIRONMENT",
+    "ORCA_PAIRING_CODE",
+    "HERDR_SESSION_ID",
+    "HERDR_THREAD_ID",
+  ]) {
+    expect(SESSION_VARIABLE.test(name)).toBe(true);
+  }
+  expect(SESSION_VARIABLE.test("ORCA_UNRELATED")).toBe(false);
+  expect(SESSION_VARIABLE.test("HERDR")).toBe(false);
+  expect(seenEnv(env)).toEqual({ ...KEPT, ORCA_UNRELATED: "kept", HERDR: "kept" });
+});
+
+test("detectSession normalizes T3, Orca, Herdr, Claude, agy-run, and board sessions", () => {
+  expect(detectSession({})).toEqual({
+    cockpit: null,
+    sessionId: null,
+    sessionIds: [],
+    runId: null,
+    environment: null,
+    headless: false,
+    structured: false,
+    hasSession: false,
+  });
+
+  expect(
+    detectSession({
+      ORCA_AGENT_SESSION_ID: "orca-123",
+      ORCA_STRUCTURED_SESSION: "true",
+      ORCA_ENVIRONMENT: "pro",
+      BOARD_RUN_ID: "run-abc",
+    }),
+  ).toEqual({
+    cockpit: "orca",
+    sessionId: "orca-123",
+    sessionIds: ["orca-123"],
+    runId: "run-abc",
+    environment: "pro",
+    headless: false,
+    structured: true,
+    hasSession: true,
+  });
+
+  expect(detectSession({ HERDR_SESSION_ID: "herdr-1", HERDR_ENVIRONMENT: "vps" })).toMatchObject({
+    cockpit: "herdr",
+    sessionId: "herdr-1",
+    sessionIds: ["herdr-1"],
+    environment: "vps",
+    hasSession: true,
+  });
+
+  expect(
+    detectSession(
+      { T3CODE_THREAD_ID: "t3-1", ANTIGRAVITY_CONVERSATION_ID: "conv-1" },
+      { threadId: "t3-1", conversationId: "conv-2" },
+    ),
+  ).toMatchObject({
+    cockpit: "t3",
+    sessionId: "t3-1",
+    sessionIds: ["t3-1", "conv-2", "conv-1"],
+    hasSession: true,
+  });
+
+  expect(detectSession({ AGY_RUN_ACTIVE: "1", T3CODE_THREAD_ID: "t3-1" })).toMatchObject({
+    cockpit: "agy-run",
+    headless: true,
+  });
+
+  expect(detectSession({ BOARD_RUN_ID: "run-only" })).toMatchObject({
+    cockpit: "board",
+    runId: "run-only",
+    hasSession: true,
+  });
 });

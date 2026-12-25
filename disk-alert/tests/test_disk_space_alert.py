@@ -27,6 +27,9 @@ alert.DEFAULT_CLAUDE_TMP = Path(SANDBOX.name) / "claude-tmp"
 alert.DEFAULT_CLAUDE_PROJECTS = Path(SANDBOX.name) / "projects"
 alert.DEFAULT_CLAUDE_SESSIONS = Path(SANDBOX.name) / "sessions"
 alert.DEFAULT_WORKTREES = Path(SANDBOX.name) / "worktrees"
+alert.DEFAULT_COCKPIT_PATHS = Path(SANDBOX.name) / "cockpit-paths.toml"
+alert.DEFAULT_COCKPIT_PATHS_LOCAL = Path(SANDBOX.name) / "cockpit-paths.local.toml"
+alert.DEFAULT_SECRETS_DIR = Path(SANDBOX.name) / "agent-board-secrets"
 alert.DEFAULT_T3_DB = Path(SANDBOX.name) / "statev2.sqlite"
 alert.DEFAULT_BOARD_HOME = Path(SANDBOX.name) / "agent-board"
 alert.DEFAULT_BOARD_WORKTREES = alert.DEFAULT_BOARD_HOME / "worktrees"
@@ -37,6 +40,9 @@ alert.BOARD_SEARCH_PATH = str(Path(SANDBOX.name) / "empty-bin")
 alert.DEFAULT_BUN_CACHE = Path(SANDBOX.name) / "bun-cache"
 alert.DEFAULT_PLAYWRIGHT_CACHE = Path(SANDBOX.name) / "ms-playwright"
 os.environ.pop("BOARD_HOME", None)
+os.environ.pop("T3CODE_HOME", None)
+os.environ.pop("COCKPIT_PATHS_CONFIG", None)
+os.environ.pop("COCKPIT_PATHS_LOCAL", None)
 
 NOW = datetime(2026, 11, 7, 12, 0, tzinfo=timezone.utc)
 THREAD = "mcp:11111111-2222-3333-4444-555555555555"
@@ -3539,6 +3545,220 @@ class BoardWorktreeSweepTest(unittest.TestCase):
             self.assertEqual([c[0] for c in board_calls], ["osascript", "board"])
             self.assertIn("worktrees", board_calls[1][-1])
             self.assertTrue(t3_wt.exists())
+
+    def test_daily_with_cockpit_paths_without_worktrees_flag_consults_t3_db_and_fails_closed(self):
+        active_wt = self.add_wt(self.t3_worktrees, "repo", "t3-active")
+        stale_wt = self.add_wt(self.t3_worktrees, "repo", "t3-stale")
+        t3_db = self.root / ".t3" / "userdata" / "statev2.sqlite"
+        t3_db.parent.mkdir(parents=True, exist_ok=True)
+        init_t3_db(
+            t3_db,
+            threads=[("t-active", str(active_wt), "2026-01-01T00:00:00Z")],
+            runs=[("run-1", "t-active", "running")],
+        )
+
+        reg_file = self.root / "cockpit-paths.toml"
+        reg_file.write_text(
+            textwrap.dedent(
+                f"""
+                schema_version = 1
+                [core]
+                worktree_roots = ["{self.board_worktrees}"]
+                [[cockpits]]
+                id = "t3"
+                enabled = true
+                worktree_roots = ["{self.t3_worktrees}"]
+                [cockpits.retention]
+                lsof_guard = true
+                roots = [{{ path = "{self.t3_worktrees}", kind = "worktrees", idle_hours = 48 }}]
+                [cockpits.profiler]
+                sqlite_db = "{t3_db}"
+                """
+            ).strip()
+            + "\n",
+            encoding="utf-8",
+        )
+
+        with mock.patch.dict(os.environ, {"BOARD_HOME": str(self.board_home)}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["daily", "--state-dir", str(self.root / "state"),
+                     "--cockpit-paths", str(reg_file),
+                     "--claude-tmp", str(self.root / "no-tmp"),
+                     "--bun-cache", str(self.root / "no-bun"),
+                     "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-branch-prune", "--no-board", "--no-notify"],
+                    run=self.make_runner(),
+                    now=self.now,
+                )
+        self.assertEqual(code, 0)
+        summary = json.loads(out.getvalue())
+        self.assertEqual(summary["failures"], [])
+        self.assertEqual([item["path"] for item in summary["worktrees"]], [str(stale_wt)])
+        self.assertTrue(active_wt.exists())
+        self.assertFalse(stale_wt.exists())
+
+        # Corrupt statev2.sqlite must fail closed even when worktrees come only from cockpit-paths.toml.
+        stale_wt2 = self.add_wt(self.t3_worktrees, "repo", "t3-stale-2")
+        t3_db.write_text("not a sqlite database")
+        with mock.patch.dict(os.environ, {"BOARD_HOME": str(self.board_home)}):
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                code2 = alert.main(
+                    ["daily", "--state-dir", str(self.root / "state"),
+                     "--cockpit-paths", str(reg_file),
+                     "--claude-tmp", str(self.root / "no-tmp"),
+                     "--bun-cache", str(self.root / "no-bun"),
+                     "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-branch-prune", "--no-board", "--no-notify"],
+                    run=self.make_runner(),
+                    now=self.now,
+                )
+        self.assertEqual(code2, 1)
+        summary2 = json.loads(out2.getvalue())
+        self.assertEqual(summary2["failures"][0]["step"], "worktrees")
+        self.assertTrue(stale_wt2.exists())
+        self.assertTrue(active_wt.exists())
+
+    def test_daily_explicit_worktrees_overrides_cockpit_paths_retention_worktree_roots(self):
+        repo_registry = Path(__file__).resolve().parents[2] / "agents" / "cockpit-paths.toml"
+        fake_t3_home = self.root / "fake-t3-home"
+        cockpit_t3_wt = self.add_wt(fake_t3_home / "worktrees", "repo", "cockpit-should-not-sweep")
+        override_wt_root = self.root / "explicit-worktrees"
+        override_wt = self.add_wt(override_wt_root, "repo", "explicit-clean")
+        board_wt = self.add_wt(self.board_worktrees, "github.com-syz51-repo", "board-clean")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "COCKPIT_PATHS_CONFIG": str(repo_registry),
+                "T3CODE_HOME": str(fake_t3_home),
+                "BOARD_HOME": str(self.board_home),
+            },
+        ):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = alert.main(
+                    ["daily", "--state-dir", str(self.root / "state"),
+                     "--worktrees", str(override_wt_root),
+                     "--no-t3",
+                     "--claude-tmp", str(self.root / "no-tmp"),
+                     "--bun-cache", str(self.root / "no-bun"),
+                     "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-branch-prune", "--no-board", "--no-notify"],
+                    run=self.make_runner(),
+                    now=self.now,
+                )
+        self.assertEqual(code, 0)
+        summary = json.loads(out.getvalue())
+        self.assertEqual(summary["failures"], [])
+        self.assertEqual(
+            sorted(item["path"] for item in summary["worktrees"]),
+            sorted([str(board_wt), str(override_wt)]),
+        )
+        self.assertTrue(cockpit_t3_wt.exists())
+        self.assertFalse(override_wt.exists())
+        self.assertFalse(board_wt.exists())
+
+
+class CockpitPathsRetentionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.now = datetime.now(timezone.utc) + timedelta(hours=72)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_loads_worktree_and_retention_roots_from_cockpit_paths_and_enforces_lsof_guard(self):
+        orca_wt = self.root / ".orca" / "worktrees"
+        orca_cache = self.root / ".orca" / "cache"
+        secrets_dir = self.root / ".local" / "state" / "agent-board" / "secrets"
+        orca_wt.mkdir(parents=True)
+        orca_cache.mkdir(parents=True)
+        secrets_dir.mkdir(parents=True)
+
+        old_entry = orca_cache / "stale.log"
+        open_entry = orca_cache / "active.log"
+        old_entry.write_text("old data\n")
+        open_entry.write_text("active data\n")
+        old_ts = (self.now - timedelta(hours=72)).timestamp()
+        os.utime(old_entry, (old_ts, old_ts))
+        os.utime(open_entry, (old_ts, old_ts))
+
+        reg_file = self.root / "cockpit-paths.toml"
+        reg_file.write_text(
+            textwrap.dedent(
+                f"""
+                schema_version = 1
+                [core]
+                worktree_roots = ["{self.root / 'board-wt'}"]
+                [[cockpits]]
+                id = "t3"
+                enabled = false
+                worktree_roots = ["{self.root / '.t3' / 'worktrees'}"]
+                [[cockpits]]
+                id = "orca"
+                enabled = true
+                worktree_roots = ["{orca_wt}"]
+                [cockpits.retention]
+                lsof_guard = true
+                roots = [
+                  {{ path = "{orca_wt}", kind = "worktrees", idle_hours = 48 }},
+                  {{ path = "{orca_cache}", kind = "dir", idle_hours = 24 }},
+                ]
+                """
+            ).strip()
+            + "\n",
+            encoding="utf-8",
+        )
+
+        loaded = alert.load_disk_alert_cockpit_paths(reg_file)
+        assert loaded is not None
+        self.assertFalse(loaded["t3_enabled"])
+        self.assertIn(orca_wt, loaded["worktree_roots"])
+
+        config = alert.Config(
+            state_dir=self.root / "state",
+            extra_worktree_roots=loaded["worktree_roots"],
+            retention_roots=loaded["retention_roots"],
+            secret_excludes=(secrets_dir,),
+        )
+        self.assertIn(orca_wt, alert.worktree_roots(config))
+
+        # 1. Fail closed when lsof fails (empty stdout): nothing removed
+        failing_lsof = FakeRunner(lsof="")
+        swept_fail = alert.sweep_retention_roots(config, failing_lsof, self.now, dry_run=False)
+        self.assertEqual(swept_fail, [])
+        self.assertTrue(old_entry.exists())
+
+        # 2. Succeeds when lsof works, skipping open_entry while removing old_entry
+        open_lsof = FakeRunner(lsof=f"p10\nn{open_entry.resolve()}\n")
+        swept_ok = alert.sweep_retention_roots(config, open_lsof, self.now, dry_run=False)
+        self.assertEqual([item.path for item in swept_ok], [str(old_entry)])
+        self.assertFalse(old_entry.exists())
+        self.assertTrue(open_entry.exists())
+
+        # 3. Direct call with lsof_guard = False refuses (fail-closed)
+        bad_cfg = alert.Config(
+            state_dir=self.root / "state",
+            retention_roots=({"cockpit_id": "orca", "path": orca_cache, "kind": "dir", "lsof_guard": False},),
+        )
+        with self.assertRaises(OSError):
+            alert.sweep_retention_roots(bad_cfg, open_lsof, self.now, dry_run=False)
+
+        # 4. Secret directory is unconditionally excluded even if passed in retention_roots
+        secret_file = secrets_dir / "sudo-pw"
+        secret_file.write_text("top-secret\n")
+        os.utime(secret_file, (old_ts, old_ts))
+        sec_cfg = alert.Config(
+            state_dir=self.root / "state",
+            retention_roots=({"cockpit_id": "orca", "path": secrets_dir, "kind": "dir", "lsof_guard": True, "idle_hours": 1},),
+            secret_excludes=(secrets_dir,),
+        )
+        self.assertEqual(alert.sweep_retention_roots(sec_cfg, open_lsof, self.now, dry_run=False), [])
+        self.assertTrue(secret_file.exists())
 
 
 if __name__ == "__main__":

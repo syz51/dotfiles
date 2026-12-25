@@ -573,4 +573,33 @@ describe("createWorktreeInUseChecker", () => {
     expect(noT3Checker.check("/wt/acp-live")).toContain("`run-acp-only` (running, task dotfiles-1088)");
     expect(noT3Warnings).toEqual([]);
   });
+
+  test("skips T3 SQLite scraping when t3 is disabled in cockpit-paths.toml and normalizes Orca/Herdr caller sessions", () => {
+    const orcaHome = join(root, "orca-only-home");
+    mkdirSync(join(orcaHome, ".local", "state", "agents"), { recursive: true });
+    mkdirSync(join(orcaHome, ".t3", "userdata"), { recursive: true });
+    writeFileSync(
+      join(orcaHome, ".local", "state", "agents", "cockpit-paths.local.toml"),
+      'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = false\n[[cockpits]]\nid = "orca"\nenabled = true\n',
+    );
+    // Corrupt statev2.sqlite on disk must NOT be opened when t3 is disabled in cockpit-paths.toml!
+    writeFileSync(join(orcaHome, ".t3", "userdata", "statev2.sqlite"), "corrupt-unused-t3-db");
+
+    const warnings = [];
+    const checker = createWorktreeInUseChecker({
+      home: orcaHome,
+      env: { HOME: orcaHome, ORCA_AGENT_SESSION_ID: "orca-self-1" },
+      callerPid: 300,
+      listProcessCwds: () => [],
+      listBoardActiveWorktrees: () => [
+        { kind: "run", runId: "run-self", sessionId: "orca:orca-self-1", sessionAliases: [], taskId: "dotfiles-1", status: "running", worktreePath: "/wt/orca-self" },
+        { kind: "run", runId: "run-peer", sessionId: "herdr:herdr-peer-2", sessionAliases: [], taskId: "dotfiles-2", status: "running", worktreePath: "/wt/herdr-peer" },
+      ],
+      onWarning: (msg) => warnings.push(msg),
+    });
+
+    expect(checker.check("/wt/orca-self")).toBeUndefined();
+    expect(checker.check("/wt/herdr-peer")).toContain("`run-peer` (running, task dotfiles-2)");
+    expect(warnings).toEqual([]);
+  });
 });

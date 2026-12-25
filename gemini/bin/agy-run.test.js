@@ -939,18 +939,27 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     const work = join(scratch, "work");
     const customGeminiConfig = join(scratch, "custom-gemini-config");
     const tildeGeminiConfig = join(home, "tilde-gemini-config");
+    const defaultBoardSecrets = join(home, ".local", "state", "agent-board", "secrets");
+    const customXdgState = join(scratch, "custom-xdg-state");
+    const customBoardSecrets = join(customXdgState, "agent-board", "secrets");
     mkdirSync(work, { recursive: true });
     mkdirSync(customGeminiConfig, { recursive: true });
     mkdirSync(tildeGeminiConfig, { recursive: true });
+    mkdirSync(defaultBoardSecrets, { recursive: true });
+    mkdirSync(customBoardSecrets, { recursive: true });
 
     const defaultMcp = join(home, ".gemini", "config", "mcp_config.json");
     const customMcp = join(customGeminiConfig, "mcp_config.json");
     const tildeMcp = join(tildeGeminiConfig, "mcp_config.json");
+    const defaultBoardSecret = join(defaultBoardSecrets, "sudo-pw");
+    const customBoardSecret = join(customBoardSecrets, "api-tok");
     const siblingNote = join(scratch, "custom-gemini-config-note.txt");
     const workNote = join(work, "note.txt");
     writeFileSync(defaultMcp, '{"mcpServers":{"x":{"env":{"TOKEN":"secret"}}}}\n');
     writeFileSync(customMcp, '{"mcpServers":{"x":{"env":{"TOKEN":"secret"}}}}\n');
     writeFileSync(tildeMcp, '{"mcpServers":{"x":{"env":{"TOKEN":"secret"}}}}\n');
+    writeFileSync(defaultBoardSecret, "top-secret\n", { mode: 0o600 });
+    writeFileSync(customBoardSecret, "top-secret\n", { mode: 0o600 });
     writeFileSync(siblingNote, "ok\n");
     writeFileSync(workNote, "ok\n");
 
@@ -962,6 +971,8 @@ describe("agy-run CLI with fake official agy headless binary", () => {
         { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: defaultMcp } } },
         { cwd: work, toolCall: { name: "read_file", args: { Path: customMcp } } },
         { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: customMcp } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: defaultBoardSecret } } },
+        { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: customBoardSecret } } },
       ],
       reply: "done",
     });
@@ -979,7 +990,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       {
         input: "Inspect gemini config",
         encoding: "utf8",
-        env: { ...process.env, HOME: home, GEMINI_CONFIG_DIR: customGeminiConfig, AGY_RUN_BIN: bin },
+        env: { ...process.env, HOME: home, GEMINI_CONFIG_DIR: customGeminiConfig, XDG_STATE_HOME: customXdgState, AGY_RUN_BIN: bin },
       },
     );
     expect(runAbs.status, runAbs.stderr).toBe(0);
@@ -992,6 +1003,8 @@ describe("agy-run CLI with fake official agy headless binary", () => {
       { tool: "view_file", path: defaultMcp, decision: "deny" },
       { tool: "read_file", path: customMcp, decision: "deny" },
       { tool: "view_file", path: customMcp, decision: "deny" },
+      { tool: "read_file", path: defaultBoardSecret, decision: "deny" },
+      { tool: "view_file", path: customBoardSecret, decision: "deny" },
     ]);
 
     const { bin: binTilde, logFile: logFileTilde } = createFakeAgyCli({

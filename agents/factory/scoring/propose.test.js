@@ -166,7 +166,7 @@ describe("proposal rules", () => {
 
   test("the proposer may not read private sources: a folder gets its absolute rule, and its ~/ rule under home", () => {
     const denies = readDenies(["/home/me/.local/share/claude-factory", "/srv/state", "/home/me/.claude/projects", "~/custom-gemini"], "/home/me");
-    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.config/agent-desktop/**)", "Read(~/.config/colab-cli/accounts/**)", "Read(~/.config/kb-rag-agent/**)", "Read(~/.config/rclone/colab-drive.conf)", "Read(~/.config/zenodo/**)", "Read(~/.local/share/vps-infra/recovery/**)", "Read(~/.local/share/vps-infra/secrets/**)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.gemini/antigravity-cli/**)", "Read(~/.gemini/config/mcp_config.json)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
+    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.config/agent-desktop/**)", "Read(~/.config/colab-cli/accounts/**)", "Read(~/.config/kb-rag-agent/**)", "Read(~/.config/rclone/colab-drive.conf)", "Read(~/.config/zenodo/**)", "Read(~/.local/share/vps-infra/recovery/**)", "Read(~/.local/share/vps-infra/secrets/**)", "Read(~/.local/state/agent-board/secrets/**)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.gemini/antigravity-cli/**)", "Read(~/.gemini/config/mcp_config.json)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
       "Read(//home/me/.local/share/claude-factory/**)", "Read(~/.local/share/claude-factory/**)", "Read(//srv/state/**)", "Read(//home/me/.claude/projects/**)", "Read(//home/me/custom-gemini/**)", "Read(~/custom-gemini/**)"]));
     expect(denies.filter((rule) => rule === "Read(~/.claude/projects/**)")).toHaveLength(1);
     expect(denies.some((rule) => rule.startsWith("Read(~/") && rule.includes("srv"))).toBe(false);
@@ -253,6 +253,7 @@ describe("proposal rules", () => {
       "~/.local/share/vps-infra/recovery/primary-cold/cipher.key",
       "~/.local/share/vps-infra/secrets/client/client.key",
       "~/.local/share/vps-infra/secrets/storage/token.json",
+      "~/.local/state/agent-board/secrets/sudo-pw",
       customGeminiMcp,
       join(t3Brain, "conv-1", ".system_generated", "logs", "transcript.jsonl"),
       join(t3Providers, "abc123", "antigravity-acp", "acp_token.json"),
