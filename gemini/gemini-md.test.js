@@ -57,6 +57,8 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
   test("contains no unportable paths, private hostnames, or Claude-only leftovers across core and docs", () => {
     const forbidden = [
       "~/.claude/",
+      "claude/CLAUDE.md",
+      "claude/reference/",
       "/Users/",
       "EnterWorktree",
       "ToolSearch",
@@ -390,5 +392,32 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
       expect(text, name).toContain("`CLEAN`/`HAS_HOOKS`/`UNSTABLE`");
     }
     expect(delegationDoc).not.toContain("An `--auto` merge where the base branch requires checks needs no pin.");
+  });
+
+  test("documents the four workflow reliability standards in gemini/docs/* with terse GEMINI.md pointers (dotfiles-920)", () => {
+    const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
+    const boardDoc = docs["gemini/docs/work-board-reference.md"];
+
+    // Terse pointers in GEMINI.md core
+    expect(geminiMd).toContain("root-cause anomalies before workarounds");
+    expect(geminiMd).toContain("dogfood new tools & live wiring");
+    expect(geminiMd).toContain("close-out sweep");
+    expect(geminiMd).toContain("persist walkthrough/review decisions");
+
+    // Detailed checklists in gemini/docs/delegation-and-t3.md
+    expect(delegationDoc).toContain("## Workflow Reliability Standards");
+    expect(delegationDoc).toContain("**Anomaly Root-Cause Standard:**");
+    expect(delegationDoc).toContain("without investigating first");
+    expect(delegationDoc).toContain("**New-Tool Dogfooding & Wiring Gate:**");
+    expect(delegationDoc).toContain("Dogfood end-to-end");
+    expect(delegationDoc).toContain("Verify live wiring");
+    expect(delegationDoc).toContain("**Mandatory Close-Out Sweep:**");
+    expect(delegationDoc).toContain("trailing footnotes outside `Open items:`");
+
+    // Detailed checklist in gemini/docs/work-board-reference.md
+    expect(boardDoc).toContain("## Persisting Walkthrough & Review Decisions");
+    expect(boardDoc).toContain("stranded only in chat history");
+    expect(boardDoc).toContain("Board record");
+    expect(boardDoc).toContain("Durable docs");
   });
 });

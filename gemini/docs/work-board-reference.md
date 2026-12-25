@@ -1,6 +1,6 @@
 # Work Board Reference
 
-These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, Work board section) and have the same force. Read this file when filing `Proposal:` tasks, writing `ask_user` decision briefs, making large `board.*` `call_mcp_tool` calls, filing on another repository's board, or coordinating with Gemini-first offloading.
+These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, Work board section) and have the same force. Read this file when filing `Proposal:` tasks, writing `ask_user` decision briefs, persisting walkthrough/review decisions, making large `board.*` `call_mcp_tool` calls, filing on another repository's board, or coordinating with Gemini-first offloading.
 
 ## Board Tools
 
@@ -25,6 +25,13 @@ These rules are part of the global instructions (`~/.gemini/config/GEMINI.md`, W
 - Keep your task open until every acceptance check passes.
 - End each tool-using reply with an `Open items:` label (every turn, also after `task_done`, no-task threads and delegated children): each entry names its task or ask id, or says `none` or `no action: <reason>` (an agent's cut or verdict is no reason and not the user's decision). If filing fails, report the item instead. Never ask before filing. A handoff's `next` holds only your claimed task's first action. The `open-items` stop hook enforces this.
 - Read-only work (reviews, investigations) files on the board too unless asked not to touch the board. `invoke_subagent` subagents share your board identity and never file — they report findings to you, and you file each real item you do not fix. Separate T3 threads (`delegate_task`, `t3_thread_launch`) file for themselves.
+
+## Persisting Walkthrough & Review Decisions
+
+- Never leave decisions settled during an interactive walkthrough, design discussion, or code/PR review stranded only in chat history:
+  1. **Board record:** immediately record each settled decision, scope boundary, or acceptance adjustment on the board — as a `decision` note (stating how to reverse it) on the active task, an updated task body/acceptance check when scope changed, or a new sub-task / `Proposal:` for follow-up work.
+  2. **Durable docs:** when a walkthrough or review establishes an ongoing convention, invariant, constraint, or operational rule, update the relevant tracked doc (such as `SETUP.md`, `AGENTS.md`, `ui-brief.md`, `gemini/docs/*`, or the repo's design doc) in the same change, or file a follow-up task if out of scope.
+  3. **Reply handoff:** cite the recorded task/note IDs or doc paths in the reply (and inside `Open items:`) so future threads and devices inherit the decision without digging through chat transcripts.
 
 ## Gemini-first Offloading
 

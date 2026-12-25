@@ -320,6 +320,8 @@ describe("shared hooks and timeouts", () => {
   test("codex/AGENTS.md contains no retired ~/.claude/ paths, private hostnames, or broken ~/.config/ refs", () => {
     const codexMd = read("codex/AGENTS.md");
     expect(codexMd).not.toContain("~/.claude/");
+    expect(codexMd).not.toContain("claude/CLAUDE.md");
+    expect(codexMd).not.toContain("claude/reference/");
     expect(codexMd).not.toContain("/Users/");
     expect(codexMd).not.toMatch(/\.ts\.net\b/);
     for (const [, rel] of codexMd.matchAll(/~\/\.config\/([A-Za-z0-9._/-]+)/g)) {
@@ -557,6 +559,10 @@ describe("work board", () => {
     expect(codex).toContain("- End each tool-using reply with an `Open items:` label");
     expect(codex).toContain("- Shape non-trivial work in the stages of the `work-stages` skill (explore, research, design, plan, build, verify), skipping those it does not need.");
     expect(codex).toContain("- To continue a branch that another worktree has checked out, which git refuses to check out twice, work on a local branch started from `origin/<branch>` and push to `<branch>`; brief a child that continues one the same way.");
+    expect(codex).toContain("**Anomaly root-cause:**");
+    expect(codex).toContain("**New-tool dogfooding & wiring:**");
+    expect(codex).toContain("**Close-out sweep:**");
+    expect(codex).toContain("Persist decisions settled during an interactive walkthrough, design discussion, or review immediately on the board");
     expect(codex).toMatch(/\n## Storage\n(?:(?!\n## )[\s\S])*\n\n## Feedback\n/);
     expect(codex).not.toMatch(/\bugrep\b|\bbfs\b|\bnobareglobqual\b|worktree-isolated/);
   });
