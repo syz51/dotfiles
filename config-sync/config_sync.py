@@ -1092,8 +1092,8 @@ def _unknown_register_flag(result: subprocess.CompletedProcess) -> bool:
     return bool(UNKNOWN_REGISTER_RE.search(output))
 
 
-def report(run: Runner, board: Optional[str], text: str, signature: str, agent: str) -> str:
-    """File feedback, falling back to the plain command, then to a notification. Returns the channel."""
+def report(run: Runner, board: Optional[str], text: str, signature: str, agent: str) -> Optional[str]:
+    """File feedback, falling back to the plain command, then to a notification. Returns the channel, or None if all failed."""
     if board:
         agent_args = ["--agent", agent, "--register"]
         full = [board, *agent_args, "feedback", "--about", "config-sync", "--activity", "operate", "--signature", signature, "--", text]
@@ -1114,8 +1114,9 @@ def report(run: Runner, board: Optional[str], text: str, signature: str, agent: 
                 return "feedback-plain"
     title = text.splitlines()[0]
     script = f"display notification {json.dumps(text)} with title {json.dumps(title)}"
-    run(["/usr/bin/osascript", "-e", script])
-    return "notification"
+    if run(["/usr/bin/osascript", "-e", script]).returncode == 0:
+        return "notification"
+    return None
 
 
 def record_outcome(
@@ -1150,7 +1151,10 @@ def record_outcome(
     if outcome.gemini_mcp_synced:
         event["gemini_mcp_synced"] = outcome.gemini_mcp_synced
     signature = sorted({f"{kind}: {detail}" for kind, detail in problems})
-    if signature and signature != entry.get("reported", []):
+    delivery_failed = False
+    if not signature:
+        entry["reported"] = []
+    elif signature != entry.get("reported", []):
         feedback_sig = feedback_signature(
             host,
             repo,
@@ -1158,7 +1162,7 @@ def record_outcome(
             primary=primary,
             dirty_paths=outcome.dirty_paths,
         )
-        event["reported"] = report(
+        channel = report(
             run,
             board,
             report_text(
@@ -1172,14 +1176,20 @@ def record_outcome(
             feedback_sig,
             agent_id(host),
         )
+        event["reported"] = channel
         event["problems"] = signature
-    entry["reported"] = signature
+        if channel is not None:
+            entry["reported"] = signature
+        else:
+            delivery_failed = True
     entry["head"] = outcome.head
     if outcome.pulled or outcome.headless_browser_synced or outcome.gemini_mcp_synced or "reported" in event:
         append_event(state_dir, event)
     prefix = "" if primary else f"{short(repo)}: "
     for kind, detail in problems:
         print(f"{prefix}{kind}: {detail}", file=sys.stderr)
+    if delivery_failed:
+        print(f"{prefix}could not deliver report; will retry on next check", file=sys.stderr)
     if outcome.headless_browser_synced:
         print(f"{prefix}synced headless-browser ({outcome.headless_browser_synced})")
     if outcome.gemini_mcp_synced:

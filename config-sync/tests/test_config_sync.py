@@ -332,11 +332,82 @@ class ReportTests(Sandbox):
         self.assertTrue(all("--register" in call for call in reports[:2]))
         self.assertEqual(json.loads((self.state / "events.jsonl").read_text())["reported"], "notification")
 
+    def test_failing_board_and_osascript_stays_unreported_and_retries_next_run(self):
+        self.make_dirty()
+        failing = Runner(fail={"full", "plain", "/usr/bin/osascript"})
+        self.check(failing)
+        self.assertEqual([call[0] for call in failing.reports()], ["board", "board", "/usr/bin/osascript"])
+        self.assertEqual(self.state_json()["reported"], [])
+        self.assertIn("could not deliver report", self.stderr.getvalue())
+        events = [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(len(events), 1)
+        self.assertIsNone(events[0]["reported"])
+        self.assertEqual(events[0]["problems"], ["dirty: 1 tracked file(s) changed: gemini/GEMINI.md"])
+
+        # Run 2 still failing retries all channels and still keeps state.reported unchanged.
+        self.check(failing, NOW + timedelta(hours=1))
+        self.assertEqual(
+            [call[0] for call in failing.reports()],
+            ["board", "board", "/usr/bin/osascript", "board", "board", "/usr/bin/osascript"],
+        )
+        self.assertEqual(self.state_json()["reported"], [])
+        events = [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(len(events), 2)
+        self.assertIsNone(events[1]["reported"])
+
+        # Once a channel succeeds, state.reported records the problem and later runs deduplicate.
+        recovering = Runner(fail={"full", "plain"})
+        self.check(recovering, NOW + timedelta(hours=2))
+        self.assertEqual([call[0] for call in recovering.reports()], ["board", "board", "/usr/bin/osascript"])
+        self.assertEqual(self.state_json()["reported"], ["dirty: 1 tracked file(s) changed: gemini/GEMINI.md"])
+        events = [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(events[-1]["reported"], "notification")
+
+        self.check(recovering, NOW + timedelta(hours=3))
+        self.assertEqual(len(recovering.reports()), 3)
+
+    def test_failed_delivery_on_changed_problem_keeps_prior_reported_state(self):
+        self.make_dirty()
+        self.check(Runner())
+        prior_reported = self.state_json()["reported"]
+        self.assertEqual(prior_reported, ["dirty: 1 tracked file(s) changed: gemini/GEMINI.md"])
+
+        (self.repo / "codex" / "AGENTS.md").write_text("edit\n")
+        failing = Runner(fail={"full", "plain", "/usr/bin/osascript"})
+        self.check(failing, NOW + timedelta(hours=1))
+        self.assertEqual([call[0] for call in failing.reports()], ["board", "board", "/usr/bin/osascript"])
+        self.assertEqual(self.state_json()["reported"], prior_reported)
+        events = [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines()]
+        self.assertIsNone(events[-1]["reported"])
+        self.assertEqual(events[-1]["problems"], ["dirty: 2 tracked file(s) changed: codex/AGENTS.md, gemini/GEMINI.md"])
+
+        # Next run retries and records the updated signature once delivered.
+        succeeding = Runner()
+        self.check(succeeding, NOW + timedelta(hours=2))
+        self.assertEqual(len(succeeding.reports()), 1)
+        self.assertEqual(
+            self.state_json()["reported"],
+            ["dirty: 2 tracked file(s) changed: codex/AGENTS.md, gemini/GEMINI.md"],
+        )
+
     def test_no_board_cli_notifies(self):
         self.make_dirty()
         runner = Runner()
         self.check(runner, board=None)
         self.assertEqual([call[0] for call in runner.reports()], ["/usr/bin/osascript"])
+
+    def test_no_board_cli_and_failing_osascript_retries_next_run(self):
+        self.make_dirty()
+        failing = Runner(fail={"/usr/bin/osascript"})
+        self.check(failing, board=None)
+        self.assertEqual([call[0] for call in failing.reports()], ["/usr/bin/osascript"])
+        self.assertEqual(self.state_json()["reported"], [])
+        events = [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines()]
+        self.assertIsNone(events[-1]["reported"])
+
+        self.check(failing, NOW + timedelta(hours=1), board=None)
+        self.assertEqual([call[0] for call in failing.reports()], ["/usr/bin/osascript", "/usr/bin/osascript"])
+        self.assertEqual(self.state_json()["reported"], [])
 
     def test_distinct_dirty_files_and_hosts_produce_distinct_signatures_and_titles(self):
         (self.upstream / "gemini" / "hooks.json").write_text('{"hooks": {}}\n')
