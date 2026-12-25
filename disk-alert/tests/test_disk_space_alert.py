@@ -2994,7 +2994,7 @@ class BoardAlertTest(unittest.TestCase):
     """Native macOS + board/Telegram alerts by default, with --t3-notify opt-in."""
 
     def make_board_runner(self, ask_codes=None, withdraw_code=0, withdraw_stderr="", notify_code=0,
-                          reject_register=False):
+                          reject_register=False, pretty_ask_json=False):
         calls = []
         ask_iter = iter(ask_codes if ask_codes is not None else [0] * 10)
         next_id = [100]
@@ -3010,9 +3010,24 @@ class BoardAlertTest(unittest.TestCase):
                     code = next(ask_iter, 0)
                     if code == 0:
                         next_id[0] += 1
-                        return subprocess.CompletedProcess(
-                            args, 0, json.dumps({"id": next_id[0], "status": "open"}) + "\n", ""
+                        payload = {
+                            "agent": "script:disk-alert-pro-host",
+                            "answer": None,
+                            "answered_at": None,
+                            "answered_via": None,
+                            "board": "dotfiles",
+                            "created_at": "2026-12-25T18:49:06.805Z",
+                            "id": next_id[0],
+                            "kind": "action",
+                            "options": ["Acknowledge"],
+                            "question": args[-1],
+                            "status": "open",
+                            "task": None,
+                        }
+                        body = json.dumps(payload, indent=2) if pretty_ask_json else json.dumps(
+                            {"id": next_id[0], "status": "open"}
                         )
+                        return subprocess.CompletedProcess(args, 0, body + "\n", "")
                     if code == alert.TIMEOUT_EXIT:
                         return subprocess.CompletedProcess(args, alert.TIMEOUT_EXIT, "", "timed out after 90 seconds")
                     return subprocess.CompletedProcess(args, code, "", "server unreachable")
@@ -3037,6 +3052,97 @@ class BoardAlertTest(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, "", "")
 
         return runner, calls
+
+    def test_created_ask_id_parses_multiline_and_single_line_json(self):
+        # Real multi-line pretty-printed output from `board ask --json`.
+        multiline = textwrap.dedent("""\
+            {
+              "agent": "script:disk-alert-sunmacbook-air",
+              "answer": null,
+              "answered_at": null,
+              "answered_via": null,
+              "board": "dotfiles",
+              "created_at": "2026-12-25T18:49:06.805Z",
+              "id": 269,
+              "kind": "action",
+              "options": [
+                "Acknowledge"
+              ],
+              "question": "Critical disk space on sunmacbook-air: 19.4 GB free",
+              "status": "open",
+              "task": null
+            }
+        """)
+        self.assertEqual(alert.created_ask_id(multiline), 269)
+
+        # Single-line JSON output.
+        self.assertEqual(alert.created_ask_id('{"id": 101, "status": "open"}\n'), 101)
+
+        # Leading/trailing non-JSON lines (including stray `{`) and nested `id` do not confuse parsing.
+        wrapped = (
+            "registered agent {ok}\n"
+            '{\n  "id": 270,\n  "meta": {\n    "id": 999\n  },\n  "status": "open"\n}\n'
+            "done\n"
+        )
+        self.assertEqual(alert.created_ask_id(wrapped), 270)
+
+        # Multiple JSON objects return the last valid positive integer `id`.
+        multiple = '{"id": 12, "event": "registered"}\n{\n  "id": 271,\n  "status": "open"\n}\n'
+        self.assertEqual(alert.created_ask_id(multiple), 271)
+
+        # Trailing object without an `id` does not clobber the earlier ask id.
+        trailing_no_id = '{\n  "id": 272,\n  "status": "open"\n}\n{"notice": "sent"}\n'
+        self.assertEqual(alert.created_ask_id(trailing_no_id), 272)
+
+        # Invalid, nested-only, non-positive, boolean, or missing ids return None.
+        for bad in (
+            "",
+            "   \n",
+            "plain text without json",
+            '{"id": 0}',
+            '{"id": -3}',
+            '{"id": true}',
+            '{"id": "269"}',
+            '{"nested": {"id": 999}}',
+            'prefix\n{"nested": {"id": 999}}\n',
+            '[{"id": 269}]',
+        ):
+            self.assertIsNone(alert.created_ask_id(bad), f"expected None for {bad!r}")
+
+    def test_board_multiline_ask_json_tracks_id_and_withdraws_on_recovery(self):
+        runner, calls = self.make_board_runner(pretty_ask_json=True)
+        config = alert.Config(
+            t3=None,
+            board="board",
+            board_slug="dotfiles",
+            board_host="sunmacbook-air",
+            osascript="osascript",
+        )
+        # First alert (ok -> low) stores ask_id from pretty-printed multi-line JSON.
+        state, rec = alert.check(25.0, alert.State(), NOW, config, runner)
+        self.assertEqual(state.level, "low")
+        self.assertEqual(state.ask_id, 101)
+        self.assertFalse(state.board_pending)
+        self.assertIsNone(rec["board_error"])
+
+        # Escalation (low -> critical) withdraws ask 101 and records ask 102 from multi-line JSON.
+        calls.clear()
+        state, rec = alert.check(15.0, state, NOW + timedelta(minutes=10), config, runner)
+        self.assertEqual(state.level, "critical")
+        self.assertEqual(state.ask_id, 102)
+        self.assertIsNone(rec["board_error"])
+        self.assertIn("withdraw", calls[0][0])
+        self.assertIn("101", calls[0][0])
+
+        # Recovery withdraws ask 102 and clears state.
+        calls.clear()
+        state, rec = alert.check(40.0, state, NOW + timedelta(minutes=20), config, runner)
+        self.assertEqual(state, alert.State())
+        self.assertEqual(rec["event"], "recovered")
+        self.assertIsNone(rec["board_error"])
+        self.assertEqual([c[0][0] for c in calls], ["osascript", "board"])
+        self.assertIn("withdraw", calls[1][0])
+        self.assertIn("102", calls[1][0])
 
     def test_board_agent_id_host_qualification_and_config_device(self):
         self.assertEqual(alert.board_agent_id("yizhemacbook-pro"), "script:disk-alert-yizhemacbook-pro")
