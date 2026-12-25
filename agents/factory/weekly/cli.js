@@ -198,10 +198,10 @@ function errorSummary(run, path) {
 }
 
 
-// The steps' environment: no variables of a parent Claude Code session, but the factory's
-// own settings and CLAUDE_CONFIG_DIR, so the steps read the same setup as this run.
+// The steps' environment: no variables of a parent agent session, but the factory's own
+// settings, CLAUDE_CONFIG_DIR and T3CODE_HOME, so the steps read the same setup as this run.
 export function stepEnv(base = process.env) {
-  const kept = Object.entries(base).filter(([name]) => /^(?:CLAUDE_FACTORY_\w+|CLAUDE_CONFIG_DIR)$/.test(name));
+  const kept = Object.entries(base).filter(([name]) => /^(?:CLAUDE_FACTORY_\w+|CLAUDE_CONFIG_DIR|T3CODE_HOME)$/.test(name));
   return { ...childEnv(base), ...Object.fromEntries(kept) };
 }
 

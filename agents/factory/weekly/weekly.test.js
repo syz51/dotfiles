@@ -296,9 +296,27 @@ describe("runWeekly", () => {
     expect(last.steps.find((step) => step.name === "board").highlights).toContain("Open feedback tasks: 1");
   }, WEEKLY_TIMEOUT);
 
-  test("steps keep the factory's settings and CLAUDE_CONFIG_DIR, not a parent session's variables, and stay off the work board", () => {
-    const env = stepEnv({ PATH: "/bin", CLAUDE_CONFIG_DIR: "/cfg", CLAUDE_FACTORY_GH: "/gh", CLAUDE_FACTORY_BIN: "/claude", CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli" });
-    expect(env).toEqual({ PATH: "/bin", AGENT_BOARD_HOOKS: "off", CLAUDE_CONFIG_DIR: "/cfg", CLAUDE_FACTORY_GH: "/gh", CLAUDE_FACTORY_BIN: "/claude" });
+  test("steps keep the factory's settings, CLAUDE_CONFIG_DIR, and T3CODE_HOME, not a parent session's variables, and stay off the work board", () => {
+    const env = stepEnv({
+      PATH: "/bin",
+      CLAUDE_CONFIG_DIR: "/cfg",
+      CLAUDE_FACTORY_GH: "/gh",
+      CLAUDE_FACTORY_BIN: "/claude",
+      T3CODE_HOME: "/t3",
+      T3CODE_THREAD_ID: "thread-1",
+      T3CODE_API_URL: "http://127.0.0.1:9999",
+      CLAUDECODE: "1",
+      CLAUDE_CODE_ENTRYPOINT: "cli",
+      AGY_RUN_ACTIVE: "1",
+    });
+    expect(env).toEqual({
+      PATH: "/bin",
+      AGENT_BOARD_HOOKS: "off",
+      CLAUDE_CONFIG_DIR: "/cfg",
+      CLAUDE_FACTORY_GH: "/gh",
+      CLAUDE_FACTORY_BIN: "/claude",
+      T3CODE_HOME: "/t3",
+    });
   });
 
   test("the lock is taken atomically: a second taker fails while the first holds it", () => {
