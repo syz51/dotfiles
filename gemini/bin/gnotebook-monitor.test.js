@@ -4,6 +4,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  BOARD_AGENT,
+  boardAgent,
   buildLaunchAgentPlist,
   diffSnapshots,
   FETCH_RETRY_DELAYS_MS,
@@ -319,11 +321,17 @@ describe("gnotebook-monitor end-to-end check lifecycle", () => {
       expect(r3.status).toBe("release-detected");
       expect(r3.channel).toBe("board");
       expect(r3.taskId).toBe("dotfiles-999");
+      const lsCall = calls.find((c) => c.includes("ls"));
+      expect(lsCall).toBeDefined();
+      expect(lsCall).toContain("--agent");
+      expect(lsCall).toContain(BOARD_AGENT);
+      expect(lsCall).toContain("--register");
       const addCall = calls.find((c) => c.includes("add"));
       expect(addCall).toBeDefined();
       expect(addCall).toContain("--agent");
-      expect(addCall).toContain("claude:gnotebook-monitor");
+      expect(addCall).toContain(BOARD_AGENT);
       expect(addCall).toContain("--register");
+      expect(BOARD_AGENT).toMatch(/^script:gnotebook-monitor-[a-z0-9-]+$/);
 
       // Run 4: same updated API -> unchanged, no second task
       const prevCalls = calls.length;
@@ -702,6 +710,51 @@ describe("gnotebook-monitor end-to-end check lifecycle", () => {
       expect(codeInstall).toBe(0);
       expect(installOut.text()).toContain("<key>StartCalendarInterval</key>");
       expect(installOut.text()).toMatch(/<key>RunAtLoad<\/key>\s*<false\/>/);
+    });
+  });
+
+  test("boardAgent builds host-qualified non-LLM script:* identities so Macs do not collide", async () => {
+    await withTempDir(async (boardHome) => {
+      writeFileSync(join(boardHome, "config.toml"), 'device = "Workstation-Air.local"\n', "utf8");
+      expect(boardAgent({ BOARD_HOME: boardHome })).toBe("script:gnotebook-monitor-workstation-air");
+      expect(boardAgent({ FACTORY_HOST: "Workstation_Pro.local", BOARD_HOME: boardHome })).toBe(
+        "script:gnotebook-monitor-workstation-pro",
+      );
+
+      const calls = [];
+      const runner = (args) => {
+        calls.push(args);
+        if (args.includes("ls")) return { status: 0, stdout: "[]", stderr: "" };
+        if (args.includes("add")) return { status: 0, stdout: '{"id":"dotfiles-902"}', stderr: "" };
+        return { status: 0, stdout: "", stderr: "" };
+      };
+
+      const stateDir = join(boardHome, "state");
+      await runCheck({
+        stateDir,
+        fetchImpl: makeMockFetch(),
+        runCommand: runner,
+        boardPath: "/bin/board",
+      });
+
+      const withDelete = structuredClone(SAMPLE_DISCOVERY_V1);
+      withDelete.resources.notebooks.methods.delete = {
+        httpMethod: "DELETE",
+        flatPath: "v1/notebooks/{notebooksId}",
+      };
+      const hostAgent = boardAgent({ BOARD_HOME: boardHome });
+      const res = await runCheck({
+        stateDir,
+        fetchImpl: makeMockFetch({ discovery: withDelete }),
+        runCommand: runner,
+        boardPath: "/bin/board",
+        agent: hostAgent,
+      });
+      expect(res.ok).toBe(true);
+      const lsCall = calls.find((c) => c.includes("ls"));
+      const addCall = calls.find((c) => c.includes("add"));
+      expect(lsCall.slice(0, 4)).toEqual(["/bin/board", "--agent", hostAgent, "--register"]);
+      expect(addCall.slice(0, 4)).toEqual(["/bin/board", "--agent", hostAgent, "--register"]);
     });
   });
 });
