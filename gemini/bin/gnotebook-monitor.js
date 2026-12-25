@@ -26,6 +26,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { hostId } from "../../agents/factory/lib/host.js";
 
 export const LABEL = "com.syz51.gnotebook-monitor";
 export const DEFAULT_CALENDAR_SCHEDULE = Object.freeze({ weekday: 1, hour: 10, minute: 0 }); // Monday 10:00 local time
@@ -33,7 +34,10 @@ export const FETCH_TIMEOUT_MS = 20_000;
 export const FETCH_RETRY_DELAYS_MS = Object.freeze([2_000, 5_000, 10_000, 20_000, 30_000]);
 export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
 export const BOARD_SLUG = "dotfiles";
-export const BOARD_AGENT = "claude:gnotebook-monitor";
+// Host-qualified non-LLM script identity: `script:*` skips interactive LLM run tracking,
+// and qualifying by host lets both Macs run the monitor without cross-device 403s.
+export const boardAgent = (env = process.env) => `script:gnotebook-monitor-${hostId(env)}`;
+export const BOARD_AGENT = boardAgent();
 export const DISCOVERY_BASE = "https://notebook.googleapis.com/$discovery/rest";
 export const PROBE_VERSIONS = ["v1alpha", "v1beta", "v1beta1", "v2"];
 export const MCP_DOC_URL = "https://developers.google.com/notebook/docs/mcp";
@@ -709,6 +713,7 @@ export function reportRelease({
   next,
   runCommand = defaultRunCommand,
   boardPath = findExecutable("board"),
+  agent = boardAgent(),
   dryRun = false,
 }) {
   const task = formatReleaseTask(diff, prev, next);
@@ -722,7 +727,7 @@ export function reportRelease({
     const ls = runCommand([
       boardPath,
       "--agent",
-      BOARD_AGENT,
+      agent,
       "--register",
       "ls",
       "--board",
@@ -749,7 +754,7 @@ export function reportRelease({
     const add = runCommand([
       boardPath,
       "--agent",
-      BOARD_AGENT,
+      agent,
       "--register",
       "add",
       "--board",
@@ -803,6 +808,7 @@ export async function runCheck({
   fetchImpl = fetch,
   runCommand = defaultRunCommand,
   boardPath = findExecutable("board"),
+  agent = boardAgent(),
   now = new Date(),
   dryRun = false,
   retryDelaysMs = FETCH_RETRY_DELAYS_MS,
@@ -923,6 +929,7 @@ export async function runCheck({
     next: mergedNext,
     runCommand,
     boardPath,
+    agent,
     dryRun,
   });
 
@@ -1089,6 +1096,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
       ...(deps.runCommand ? { runCommand: deps.runCommand } : {}),
       ...(deps.boardPath !== undefined ? { boardPath: deps.boardPath } : {}),
+      ...(deps.agent !== undefined ? { agent: deps.agent } : {}),
       ...(deps.now ? { now: deps.now } : {}),
       ...(deps.retryDelaysMs !== undefined ? { retryDelaysMs: deps.retryDelaysMs } : {}),
       ...(deps.sleep ? { sleep: deps.sleep } : {}),
