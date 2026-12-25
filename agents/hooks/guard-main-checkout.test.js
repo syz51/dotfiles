@@ -1021,6 +1021,40 @@ describe("hook process", () => {
     }
   });
 
+  test("blocks xargs and env -S commands through the prefilter in the main checkout and allows benign xargs (dotfiles-1075)", () => {
+    for (const [cmd, expected] of [
+      ["xargs sudo < cmds", "xargs runs the words it reads"],
+      ["env -Sxargs sudo < cmds", "xargs runs the words it reads"],
+      ["env -S 'xargs\\_sudo' < cmds", "xargs runs the words it reads"],
+      ["x\\\nargs sudo < cmds", "xargs runs the words it reads"],
+      ['x"a"rgs sudo < cmds', "xargs runs the words it reads"],
+      ["x\\args sudo < cmds", "xargs runs the words it reads"],
+      ["cat args.txt | xargs git", "xargs adds the git subcommand"],
+      ["env -Sgit switch feature", `it changes the branch of ${main}, a main checkout`],
+      ["env -S 'git\\_switch\\_feature'", `it changes the branch of ${main}, a main checkout`],
+      ["env -Sgh pr checkout 12", `it changes the branch of ${main}, a main checkout`],
+      ["env -S 'gh\\_pr\\_checkout\\_12'", `it changes the branch of ${main}, a main checkout`],
+    ]) {
+      const blocked = run(cmd, main);
+      expect(blocked.code, cmd).toBe(2);
+      expect(blocked.stderr, cmd).toStartWith("Blocked by the guard-main-checkout hook:");
+      expect(blocked.stderr, cmd).toContain(expected);
+    }
+
+    for (const [cmd, dir] of [
+      ["find . | xargs grep foo", main],
+      ["ls | xargs rm -f", main],
+      ["git ls-files | xargs wc -l", main],
+      ["git ls-files | xargs git status", main],
+      ["xargs < cmds", main],
+      ["xargs sudo < cmds", linked],
+      ["env -Sxargs sudo < cmds", linked],
+      ["env -Sgit switch feature", linked],
+    ]) {
+      expect(run(cmd, dir), cmd).toEqual({ code: 0, stderr: "" });
+    }
+  });
+
   test("blocks git reset --hard after cd into main checkout via eval, source, or piped loop (dotfiles-306)", () => {
     expect(run(`eval cd ${main}; git reset --hard HEAD~1`, linked).code).toBe(2);
     expect(run(`eval cd ${main}; git reset --hard HEAD~1`, root).code).toBe(2);

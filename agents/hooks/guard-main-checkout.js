@@ -754,8 +754,9 @@ if (import.meta.main) {
   const input = JSON.parse(readFileSync(0, "utf8"));
   const command = input?.tool_input?.command;
   // A cheap prefilter on the text with line continuations, quotes and backslashes removed, so g"i"t is seen;
+  // omit word boundaries so env -Sgit / env -Sxargs / env -S 'xargs\_sudo' are not skipped,
   // * ? [ pass glob command names such as [g]it or [g]h through, and xargs may supply git or gh.
-  if (typeof command === "string" && /\b(?:git|gh)\b|xargs|[*?[]/i.test(command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, ""))) {
+  if (typeof command === "string" && /git|gh|xargs|[*?[]/i.test(command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, ""))) {
     const violation = findMainCheckoutViolation(
       command,
       typeof input.cwd === "string" ? input.cwd : process.cwd(),

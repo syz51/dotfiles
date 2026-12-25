@@ -144,6 +144,109 @@ describe("Antigravity hook adapter", () => {
     }
   });
 
+  test("PreToolUse guard-main-checkout prefilter passes xargs and env -S commands through (dotfiles-1075)", () => {
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-pr-merge";
+    const mainGitLenient = (_dir, args) => {
+      if (args[0] === "rev-parse" && args.includes("--git-common-dir")) {
+        return "/fake/repo/.git\n/fake/repo/.git\n/fake/repo";
+      }
+      return undefined;
+    };
+    const linkedGitLenient = (_dir, args) => {
+      if (args[0] === "rev-parse" && args.includes("--git-common-dir")) {
+        return "/fake/repo/.git\n/fake/repo/.git/worktrees/wt\n/fake/wt";
+      }
+      return undefined;
+    };
+
+    for (const [CommandLine, expected] of [
+      ["xargs sudo < cmds", "xargs runs the words it reads"],
+      ["env -Sxargs sudo < cmds", "xargs runs the words it reads"],
+      ["env -S 'xargs\\_sudo' < cmds", "xargs runs the words it reads"],
+      ["x\\\nargs sudo < cmds", "xargs runs the words it reads"],
+      ['x"a"rgs sudo < cmds', "xargs runs the words it reads"],
+      ["x\\args sudo < cmds", "xargs runs the words it reads"],
+      ["cat args.txt | xargs git", "xargs adds the git subcommand"],
+    ]) {
+      const res = runAdaptedHook(
+        "pre-tool-use",
+        "guard-main-checkout",
+        {
+          cwd: "/fake/repo",
+          toolCall: { id: "xargs-main-deny", name: "run_command", args: { CommandLine } },
+        },
+        { runners: { tempRoots: [], gitLenient: mainGitLenient } },
+      );
+      expect(res.decision, CommandLine).toBe("deny");
+      expect(res.reason, CommandLine).toContain("guard-main-checkout");
+      expect(res.reason, CommandLine).toContain(expected);
+    }
+
+    for (const [CommandLine, expected] of [
+      ["env -Sgit switch feature", "a main checkout other threads share"],
+      ["env -S 'git\\_switch\\_feature'", "a main checkout other threads share"],
+      ["env -Sgh pr checkout 12", "a main checkout other threads share"],
+      ["env -S 'gh\\_pr\\_checkout\\_12'", "a main checkout other threads share"],
+    ]) {
+      for (const hook of ["guard-main-checkout", combined]) {
+        const res = runAdaptedHook(
+          "pre-tool-use",
+          hook,
+          {
+            cwd: "/fake/repo",
+            toolCall: { id: `env-s-main-deny-${hook}`, name: "run_command", args: { CommandLine } },
+          },
+          { runners: { tempRoots: [], gitLenient: mainGitLenient } },
+        );
+        expect(res.decision, `${hook}: ${CommandLine}`).toBe("deny");
+        expect(res.reason, `${hook}: ${CommandLine}`).toContain("guard-main-checkout");
+        expect(res.reason, `${hook}: ${CommandLine}`).toContain(expected);
+      }
+    }
+
+    for (const CommandLine of [
+      "find . | xargs grep foo",
+      "ls | xargs rm -f",
+      "git ls-files | xargs wc -l",
+      "git ls-files | xargs git status",
+      "xargs < cmds",
+    ]) {
+      for (const hook of ["guard-main-checkout", combined]) {
+        expect(
+          runAdaptedHook(
+            "pre-tool-use",
+            hook,
+            {
+              cwd: "/fake/repo",
+              toolCall: { id: `xargs-main-allow-${hook}`, name: "run_command", args: { CommandLine } },
+            },
+            { runners: { tempRoots: [], gitLenient: mainGitLenient } },
+          ),
+          `${hook}: ${CommandLine}`,
+        ).toEqual({ decision: "allow" });
+      }
+    }
+
+    for (const CommandLine of [
+      "xargs sudo < cmds",
+      "env -Sxargs sudo < cmds",
+      "env -Sgit switch feature",
+    ]) {
+      expect(
+        runAdaptedHook(
+          "pre-tool-use",
+          "guard-main-checkout",
+          {
+            cwd: "/fake/wt",
+            toolCall: { id: "xargs-linked-allow", name: "run_command", args: { CommandLine } },
+          },
+          { runners: { tempRoots: [], gitLenient: linkedGitLenient } },
+        ),
+        CommandLine,
+      ).toEqual({ decision: "allow" });
+    }
+  });
+
   test("PreToolUse guard-git-push and guard-main-checkout prefilters refuse globbed git and gh command names (dotfiles-305)", () => {
     const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-pr-merge";
     const mainGitLenient = (_dir, args) => {

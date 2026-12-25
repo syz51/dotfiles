@@ -1013,7 +1013,7 @@ function runInProcessPreToolUse(hookName, command, cwd, runners = {}, agyInput =
     return { decision: "allow" };
   }
   if (hookName === "guard-main-checkout") {
-    if (/\b(?:git|gh)\b|xargs|[*?[]/i.test(unquoted)) {
+    if (/git|gh|xargs|[*?[]/i.test(unquoted)) {
       const { defaultTempRoots, findMainCheckoutViolation } = loadHookModule("guard-main-checkout");
       const effectiveEnv = runners.env ?? process.env;
       const worktreeOptions = {
