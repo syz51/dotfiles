@@ -3,10 +3,11 @@
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { appendJsonl, readJsonl, statePath, writeJsonAtomic } from "../../lib/state.js";
-import { cliVersion, runMatrix } from "../runner.js";
+import { FULL_MODEL_ID, cliVersion, runMatrix } from "../runner.js";
 import { CASES_FILE, DEFAULT_CONFIGS, JUDGE_BUDGET, REPO_ROOT, REVIEW_BUDGETS, aggregate, loadCases, markdown, parseConfigs, runOne } from "./review.js";
 
 export const resultsPath = () => statePath("bench", "review", "results.jsonl");
+const DEFAULT_JUDGE_MODEL = "gemini-4-neon";
 
 const USAGE = `Usage: bun ~/.config/agents/factory/cli.js bench review <subcommand> [options]
 
@@ -15,7 +16,7 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js bench review <subcomma
       --case <id>            A case to run (repeatable; default all)
       --configs m:l,...      Model and review level pairs (default ${DEFAULT_CONFIGS})
       --trials N             Trials per case and configuration (default 3)
-      --judge-model M        Judge model (default claude-opus-5-5)
+      --judge-model M        Judge model (default ${DEFAULT_JUDGE_MODEL})
       --parallel N           Runs at the same time (default 2)
       --max-total-usd X      Stop starting runs that could take spending past X (default 40)
       --repo <path>          The repository the cases come from (default this checkout)
@@ -33,7 +34,7 @@ const OPTIONS = {
   case: { type: "string", multiple: true, default: [] },
   configs: { type: "string", default: DEFAULT_CONFIGS },
   trials: { type: "string", default: "3" },
-  "judge-model": { type: "string", default: "claude-opus-5-5" },
+  "judge-model": { type: "string", default: DEFAULT_JUDGE_MODEL },
   parallel: { type: "string", default: "2" },
   "max-total-usd": { type: "string", default: "40" },
   repo: { type: "string", default: REPO_ROOT },
@@ -68,7 +69,7 @@ async function runCommand(values) {
     throw new UsageError(error.message);
   }
   if (!configs.length) throw new UsageError("--configs names no configuration");
-  if (!/^claude-[a-z0-9-]+$/.test(values["judge-model"])) throw new UsageError("--judge-model needs a full model ID such as claude-opus-5-5");
+  if (!FULL_MODEL_ID.test(values["judge-model"])) throw new UsageError("--judge-model needs a full model ID such as gemini-4-neon or claude-opus-5-5");
   const trials = number(values.trials, "--trials");
   const parallel = number(values.parallel, "--parallel");
   const maxTotalUsd = Number(values["max-total-usd"]);

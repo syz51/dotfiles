@@ -9,7 +9,7 @@ import { addFromCommit, defaultPrompt } from "./add.js";
 import { agentOverride, loadCase, loadCases, materialize, writeAgentOverride } from "./cases.js";
 import { matrix } from "./cli.js";
 import { aggregate, markdown, median, paretoFront, recommend } from "./report.js";
-import { AGENTS_DIR, observedModels, runMatrix, runOne, runOracle } from "./runner.js";
+import { AGENTS_DIR, cliVersion, observedModels, runMatrix, runOne, runOracle } from "./runner.js";
 
 const FAKE = join(import.meta.dir, "..", "lib", "testing", "fake-claude.js");
 const SESSION = join(import.meta.dir, "testing", "fake-session.js");
@@ -367,6 +367,29 @@ describe("runs", () => {
     ])).toEqual(["a"]);
   });
 
+  test("cliVersion queries agyBin under Antigravity and claudeBin under Claude override", async () => {
+    // Default beforeEach sets CLAUDE_FACTORY_BIN=FAKE -> Claude override.
+    expect(await cliVersion()).toBe("9.9.9 (Claude Code)");
+
+    const fakeAgy = join(scratch, "fake-agy-version.sh");
+    writeFileSync(fakeAgy, '#!/bin/sh\necho "agy-run 2.0.0 (test)"\n');
+    chmodSync(fakeAgy, 0o755);
+    const fakeClaude = join(scratch, "fake-claude-version.sh");
+    writeFileSync(fakeClaude, '#!/bin/sh\necho "2.1.0 (Claude Override)"\n');
+    chmodSync(fakeClaude, 0o755);
+
+    setEnv({ CLAUDE_FACTORY_BIN: undefined, CLAUDE_FACTORY_PROVIDER: undefined, CLAUDE_FACTORY_AGY_BIN: fakeAgy });
+    expect(await cliVersion()).toBe("agy-run 2.0.0 (test)");
+
+    // Real tracked agy-run --version when no override env vars are set.
+    setEnv({ CLAUDE_FACTORY_AGY_BIN: undefined });
+    expect(await cliVersion()).toContain("agy-run ");
+
+    // Explicit provider override falls back to claudeBin even when agyBin is configured.
+    setEnv({ CLAUDE_FACTORY_AGY_BIN: fakeAgy, CLAUDE_FACTORY_PROVIDER: "claude", CLAUDE_FACTORY_BIN: fakeClaude });
+    expect(await cliVersion()).toBe("2.1.0 (Claude Override)");
+  }, BENCH_TIMEOUT);
+
   test("under default Antigravity provider, runOne accepts matching observed effort and flags mismatched or missing effort", async () => {
     const fakeAgy = join(scratch, "fake-agy-bench");
     writeFileSync(
@@ -549,14 +572,62 @@ describe("bench run command", () => {
 
   test("dry run prints the matrix and worst case without running", async () => {
     writeCase(caseValue({ budgetUsd: 0.75 }));
-    const { code, out } = await capture(() => main(["bench", "run", "--cases", casesDir, "--dry-run", "--max-total-usd", "2"]));
+    const { code, out } = await capture(() => main(["bench", "run", "--cases", casesDir, "--dry-run", "--max-total-usd", "1"]));
     expect(code).toBe(0);
-    // The default models are Haiku and Opus only.
-    expect(out).toContain("| sample | main | claude-opus-5-5 | high | 1 | $0.75 |");
-    expect([...new Set(out.match(/claude-[a-z0-9-]+/g))].sort()).toEqual(["claude-haiku-5-5", "claude-opus-5-5"]);
-    expect(out).toContain("4 runs, worst case $3.00 (limit $2.00; at least the first 2 runs fit)");
+    // The default model is gemini-4-neon.
+    expect(out).toContain("| sample | main | gemini-4-neon | high | 1 | $0.75 |");
+    expect([...new Set(out.match(/(?:claude|gemini)-[a-z0-9.-]+/g))].sort()).toEqual(["gemini-4-neon"]);
+    expect(out).toContain("2 runs, worst case $1.50 (limit $1.00; at least the first 1 runs fit)");
     expect(existsSync(join(scratch, "sessions.jsonl"))).toBe(false);
+
+    // Explicit gemini-* (including dotted versions) and claude-* model IDs are both accepted.
+    const explicit = await capture(() => main([
+      "bench", "run", "--cases", casesDir, "--dry-run",
+      "--models", "gemini-4-neon,gemini-2.5-pro,claude-opus-5-5", "--efforts", "high",
+    ]));
+    expect(explicit.code).toBe(0);
+    expect([...new Set(explicit.out.match(/(?:claude|gemini)-[a-z0-9.-]+/g))].sort())
+      .toEqual(["claude-opus-5-5", "gemini-2.5-pro", "gemini-4-neon"]);
+
+    const help = await capture(() => main(["bench", "--help"]));
+    expect(help.code).toBe(0);
+    expect(help.out).toContain("Models (default gemini-4-neon)");
   });
+
+  test("under default Antigravity provider, bench run records agyBin cliVersion and runs gemini-4-neon", async () => {
+    const fakeAgy = join(scratch, "fake-agy-run.sh");
+    writeFileSync(
+      fakeAgy,
+      `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "agy-run 2.0.0 (fake)"
+  exit 0
+fi
+cat >/dev/null
+printf '%s\\n' '{"type":"system","subtype":"init","session_id":"s1","model":"gemini-4-neon","tools":[],"mcp_servers":[]}'
+printf '%s\\n' '{"type":"assistant","message":{"role":"assistant","model":"gemini-4-neon-high","content":[{"type":"text","text":"done"}]}}'
+printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"num_turns":1,"result":"done","efforts":{"high":1},"total_cost_usd":0,"session_id":"s1"}'
+`,
+    );
+    chmodSync(fakeAgy, 0o755);
+    setEnv({ CLAUDE_FACTORY_BIN: undefined, CLAUDE_FACTORY_PROVIDER: undefined, CLAUDE_FACTORY_AGY_BIN: fakeAgy });
+    writeCase(caseValue({ id: "agy-one", role: "main" }));
+    const { code, out } = await capture(() => main(["bench", "run", "--cases", casesDir, "--efforts", "high"]));
+    expect(code).toBe(0);
+    expect(out).toContain("agy-run 2.0.0 (fake)");
+    const records = results();
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      caseId: "agy-one",
+      model: "gemini-4-neon",
+      modelObserved: "gemini-4-neon-high",
+      effort: "high",
+      effortObserved: "high",
+      cliVersion: "agy-run 2.0.0 (fake)",
+      pass: true,
+      infra: false,
+    });
+  }, BENCH_TIMEOUT);
 
   test("an infrastructure failure exits 1; bad options exit 2", async () => {
     setEnv({ FAKE_BENCH_RAN: "claude-haiku-5-5" });
@@ -564,7 +635,7 @@ describe("bench run command", () => {
     const failed = await capture(() => main(["bench", "run", "--cases", casesDir, "--models", "claude-opus-5-5", "--efforts", "high"]));
     expect(failed.code).toBe(1);
     expect(failed.out).toContain("INFRA");
-    for (const args of [["--efforts", "ultra"], ["--models", "haiku"], ["--trials", "0"], ["--case", "missing"], ["--bogus"]])
+    for (const args of [["--efforts", "ultra"], ["--models", "haiku"], ["--models", "gpt-4"], ["--trials", "0"], ["--case", "missing"], ["--bogus"]])
       expect((await capture(() => main(["bench", "run", "--cases", casesDir, ...args]))).code).toBe(2);
   }, BENCH_TIMEOUT);
 

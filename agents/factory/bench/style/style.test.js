@@ -219,7 +219,7 @@ describe("cli", () => {
     expect(ran.out).toContain("Decision: adopt the rule.");
     const results = readJsonl(join(scratch, "state", "bench", "style", "results.jsonl"));
     expect(results).toHaveLength(4);
-    expect(results.every((r) => r.cliVersion === "9.9.9 (Claude Code)")).toBe(true);
+    expect(results.every((r) => r.cliVersion === "9.9.9 (Claude Code)" && r.model === "gemini-4-neon" && r.judgeModel === "gemini-4-neon")).toBe(true);
     const reported = await capture(() => main(["bench", "style", "report", "--batch", results[0].batch]));
     expect(reported.code).toBe(0);
     expect(reported.out).toContain("| control | 2 | 2 | 6/6 |");
@@ -232,9 +232,22 @@ describe("cli", () => {
     expect((await capture(() => main(["bench", "style", "run", "--variants", "other"]))).code).toBe(2);
     expect((await capture(() => main(["bench", "style", "run", "--case", "missing"]))).code).toBe(2);
     expect((await capture(() => main(["bench", "style", "run", "--model", "opus"]))).code).toBe(2);
+    expect((await capture(() => main(["bench", "style", "run", "--judge-model", "gpt-4"]))).code).toBe(2);
     const dry = await capture(() => main(["bench", "style", "run", "--dry-run", "--trials", "3"]));
     expect(dry.code).toBe(0);
     expect(dry.out).toContain(`${loadCases(CASES_FILE).length * 2 * 3} runs, worst case`);
     expect(readJsonl(process.env.FAKE_STYLE_LOG)).toHaveLength(0);
+
+    const explicit = await capture(() => main([
+      "bench", "style", "run", "--dry-run", "--trials", "1",
+      "--model", "gemini-4-neon", "--judge-model", "gemini-2.5-pro",
+    ]));
+    expect(explicit.code).toBe(0);
+    expect(explicit.out).toContain(`${loadCases(CASES_FILE).length * 2} runs, worst case`);
+
+    const help = await capture(() => main(["bench", "style", "--help"]));
+    expect(help.code).toBe(0);
+    expect(help.out).toContain("Report model (default gemini-4-neon)");
+    expect(help.out).toContain("Judge model (default gemini-4-neon)");
   }, STYLE_TIMEOUT);
 });

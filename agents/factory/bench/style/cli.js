@@ -3,10 +3,11 @@
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { appendJsonl, readJsonl, statePath, writeJsonAtomic } from "../../lib/state.js";
-import { cliVersion, runMatrix } from "../runner.js";
+import { FULL_MODEL_ID, cliVersion, runMatrix } from "../runner.js";
 import { CASES_FILE, VARIANTS, aggregate, loadCases, markdown, runOne } from "./style.js";
 
 export const resultsPath = () => statePath("bench", "style", "results.jsonl");
+const DEFAULT_MODEL = "gemini-4-neon";
 
 const USAGE = `Usage: bun ~/.config/agents/factory/cli.js bench style <subcommand> [options]
 
@@ -15,9 +16,9 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js bench style <subcomman
       --case <id>            A case to run (repeatable; default all)
       --variants a,b         From ${VARIANTS.join(", ")} (default both)
       --trials N             Trials per case and variant (default 3)
-      --model M              Report model (default claude-opus-5-5)
+      --model M              Report model (default ${DEFAULT_MODEL})
       --effort E             Report effort (default high, the configured effort)
-      --judge-model M        Judge model (default claude-opus-5-5)
+      --judge-model M        Judge model (default ${DEFAULT_MODEL})
       --parallel N           Runs at the same time (default 4)
       --max-total-usd X      Stop starting runs that could take spending past X (default 20)
       --dry-run              Print the matrix and its worst-case cost
@@ -34,9 +35,9 @@ const OPTIONS = {
   case: { type: "string", multiple: true, default: [] },
   variants: { type: "string", default: VARIANTS.join(",") },
   trials: { type: "string", default: "3" },
-  model: { type: "string", default: "claude-opus-5-5" },
+  model: { type: "string", default: DEFAULT_MODEL },
   effort: { type: "string", default: "high" },
-  "judge-model": { type: "string", default: "claude-opus-5-5" },
+  "judge-model": { type: "string", default: DEFAULT_MODEL },
   parallel: { type: "string", default: "4" },
   "max-total-usd": { type: "string", default: "20" },
   "dry-run": { type: "boolean", default: false },
@@ -71,7 +72,7 @@ async function runCommand(values) {
   const variants = list(values.variants);
   if (!variants.length || variants.some((variant) => !VARIANTS.includes(variant))) throw new UsageError(`--variants must be from ${VARIANTS.join(", ")}`);
   for (const flag of ["model", "judge-model"])
-    if (!/^claude-[a-z0-9-]+$/.test(values[flag])) throw new UsageError(`--${flag} needs a full model ID such as claude-opus-5-5`);
+    if (!FULL_MODEL_ID.test(values[flag])) throw new UsageError(`--${flag} needs a full model ID such as gemini-4-neon or claude-opus-5-5`);
   const trials = number(values.trials, "--trials");
   const parallel = number(values.parallel, "--parallel");
   const maxTotalUsd = Number(values["max-total-usd"]);

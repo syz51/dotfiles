@@ -6,10 +6,10 @@ import { writeFileSync } from "node:fs";
 import { addFromCommit } from "./add.js";
 import { CASES_DIR, loadCases } from "./cases.js";
 import { aggregate, markdown } from "./report.js";
-import { cliVersion, runMatrix, runOne } from "./runner.js";
+import { FULL_MODEL_ID, cliVersion, runMatrix, runOne } from "./runner.js";
 import { appendJsonl, readJsonl, statePath, writeJsonAtomic } from "../lib/state.js";
 
-const DEFAULT_MODELS = "claude-haiku-5-5,claude-opus-5-5";
+export const DEFAULT_MODELS = "gemini-4-neon";
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 export const resultsPath = () => statePath("bench", "results.jsonl");
 
@@ -95,8 +95,8 @@ async function runCommand(values) {
   const models = list(values.models);
   const efforts = list(values.efforts);
   // Full IDs, so the model each session reports can be checked against the request.
-  if (!models.length || models.some((model) => !/^claude-[a-z0-9-]+$/.test(model)))
-    throw new UsageError("--models needs full model IDs such as claude-opus-5-5");
+  if (!models.length || models.some((model) => !FULL_MODEL_ID.test(model)))
+    throw new UsageError("--models needs full model IDs such as gemini-4-neon or claude-opus-5-5");
   const badEffort = efforts.find((effort) => !EFFORTS.includes(effort));
   if (!efforts.length || badEffort) throw new UsageError(`--efforts must be from ${EFFORTS.join(", ")}`);
   const trials = number(values.trials, "--trials", { integer: true });
