@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import { hostId, sanitizeHost } from "./host.js";
 import { fromLitellm, litellmFetchedAt, LITELLM_FILE, LITELLM_URL, MAX_AGE_MS, refreshLitellm } from "./litellm.js";
 import { normalizeUsage, priceSource, requestCost } from "./pricing.js";
 import { appendJsonl, readJsonl, readJson, stateDir, statePath, writeJsonAtomic } from "./state.js";
-import { antigravityBrainRoots, antigravityTranscriptFiles, loadAntigravitySessions } from "./antigravity.js";
+import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns, extractAntigravityBranch, extractAntigravityCwd, isAntigravityToolError, loadAntigravitySessions } from "./antigravity.js";
 import { Transcript, usage, writeProjects } from "./testing/transcripts.js";
 import * as transcripts from "./transcripts.js";
 import { isAgentBrief, isAutomation, isHostPrompt, loadSessions, loadSessionsParallel, parseSession, readRecords, sessionFiles } from "./transcripts.js";
@@ -1018,6 +1019,147 @@ describe("antigravity brain roots and deduplication", () => {
     const sessions = loadAntigravitySessions({ roots: [root1, root2, root1Link] });
     expect(sessions.map((s) => s.id).sort()).toEqual(["conv-a", "conv-b", "conv-shared"]);
     expect(sessions.find((s) => s.id === "conv-shared").prompts[0].text).toBe("new copy");
+  });
+
+  test("extracts Antigravity cwd from conversation_summaries.db and falls back to transcript signals", () => {
+    const appDir = join(scratch, "antigravity-acp");
+    const brain = join(appDir, "brain");
+    mkdirSync(appDir, { recursive: true });
+    const writeTx = (id, records, fullRecords = null) => {
+      const logs = join(brain, id, ".system_generated", "logs");
+      mkdirSync(logs, { recursive: true });
+      const file = join(logs, "transcript.jsonl");
+      writeFileSync(file, records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      if (fullRecords) writeFileSync(join(logs, "transcript_full.jsonl"), fullRecords.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      return file;
+    };
+
+    const db = new Database(join(appDir, "conversation_summaries.db"));
+    db.run("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL)");
+    db.run("INSERT INTO conversation_summaries VALUES (?, ?)", ["conv-db", JSON.stringify(["file:///Users/test/My%20Repo", "file:///tmp/attachments"])]);
+    db.run("INSERT INTO conversation_summaries VALUES (?, ?)", ["conv-auto", JSON.stringify(["file:///private/var/folders/x/T/agy-run-1/empty-work"])]);
+    db.close();
+
+    const realRepo = join(scratch, "real-git-repo");
+    mkdirSync(join(realRepo, ".git"), { recursive: true });
+    mkdirSync(join(realRepo, "src"), { recursive: true });
+
+    const dbFile = writeTx("conv-db", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:00:00Z", content: "<user_request>Hello</user_request>" },
+      { type: "SYSTEM_MESSAGE", created_at: "2026-11-24T10:00:01Z", content: '<board agent="t3:ab12" board="dotfiles">\nyou: t3:ab12 antigravity · github.com/syz51/dotfiles · task/dotfiles-826 · doing none (limit 1)\n</board>' },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-24T10:00:02Z", model: "gemini-4-neon-high", content: "Done." },
+    ]);
+    writeTx("conv-auto", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:01:00Z", content: "<user_request>Judge</user_request>" },
+    ]);
+    const wtFile = writeTx("conv-worktree", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:02:00Z", content: "<user_request>Check</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:02:01Z",
+        model: "gemini-4-neon-high",
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify("/Users/test/.gemini/config/skills/diff-review/SKILL.md") } },
+          { name: "read_file", args: { Path: JSON.stringify("/Users/test/.t3/worktrees/.config/task-dotfiles-826-abc/agents/factory/lib/antigravity.js") } },
+          { name: "edit_file", args: { Path: JSON.stringify("/Users/test/.t3/worktrees/.config/task-dotfiles-826-abc/SETUP.md"), Target: JSON.stringify("a"), Replacement: JSON.stringify("b") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T10:02:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T10:02:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T10:02:02Z", content: "ok" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-24T10:02:03Z", model: "gemini-4-neon-high", content: "Done." },
+    ]);
+    writeTx("conv-git", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:03:00Z", content: "<user_request>Read</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:03:01Z",
+        model: "gemini-4-neon-high",
+        tool_calls: [{ name: "read_file", args: { Path: JSON.stringify(join(realRepo, "src", "index.js")) } }],
+      },
+    ]);
+    writeTx("conv-rule", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:04:00Z", content: "<RULE[/Users/test/projects/app/AGENTS.md]>\n<user_request>Hi</user_request>" },
+    ]);
+    writeTx("conv-none", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:05:00Z", content: "<user_request>Just chat</user_request>" },
+    ]);
+
+    const byId = Object.fromEntries(loadAntigravitySessions({ roots: [brain] }).map((s) => [s.id, s]));
+    expect(byId["conv-db"].cwd).toBe("/Users/test/My Repo");
+    expect(byId["conv-db"].project).toBe("-Users-test-My-Repo");
+    expect(byId["conv-db"].branch).toBe("task/dotfiles-826");
+    expect(byId["conv-db"].automation).toBe(false);
+    expect(byId["conv-auto"].cwd).toBe("/private/var/folders/x/T/agy-run-1/empty-work");
+    expect(byId["conv-auto"].automation).toBe(true);
+    expect(byId["conv-worktree"].cwd).toBe("/Users/test/.t3/worktrees/.config/task-dotfiles-826-abc");
+    expect(byId["conv-git"].cwd).toBe(realRepo);
+    expect(byId["conv-rule"].cwd).toBe("/Users/test/projects/app");
+    expect(byId["conv-none"].cwd).toBeNull();
+    expect(byId["conv-none"].project).toBe("antigravity");
+
+    // antigravityTurns also extracts cwd from conversation_summaries.db and transcript fallback.
+    expect(antigravityTurns(dbFile).cwd).toBe("/Users/test/My Repo");
+    expect(antigravityTurns(wtFile).cwd).toBe("/Users/test/.t3/worktrees/.config/task-dotfiles-826-abc");
+
+    // Direct helper edge cases: Command Working Directory, explicit Cwd arg, board worktree, exit_code error.
+    expect(extractAntigravityCwd([{ type: "USER_INPUT", content: "Command Working Directory:\n/Users/test/cli-repo\n" }])).toBe("/Users/test/cli-repo");
+    expect(extractAntigravityCwd([{ type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"ls"', Cwd: '"/Users/test/explicit"' } }] }])).toBe("/Users/test/explicit");
+    expect(extractAntigravityCwd([{ type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: { Path: '"/Users/test/.local/share/agent-board/worktrees/github.com-syz51-vps/run-123/infra/a.yml"' } }] }])).toBe("/Users/test/.local/share/agent-board/worktrees/github.com-syz51-vps/run-123");
+    expect(extractAntigravityBranch([{ type: "SYSTEM_MESSAGE", content: '<board>\nyou: t3:1 antigravity · github.com/o/r · main · doing none\n</board>' }])).toBe("main");
+    expect(isAntigravityToolError({ type: "GENERIC", status: "DONE", exit_code: 1, content: "" })).toBe(true);
+    expect(isAntigravityToolError({ type: "GENERIC", status: "DONE", exit_code: 0, content: "ok" })).toBe(false);
+  });
+
+  test("hydrates truncated USER_INPUT and PLANNER_RESPONSE.tool_calls from sibling transcript_full.jsonl without double-parsing JSON strings", () => {
+    const brain = join(scratch, "brain-full");
+    const logs = join(brain, "conv-trunc", ".system_generated", "logs");
+    mkdirSync(logs, { recursive: true });
+    const compact = [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        created_at: "2026-11-24T10:00:00Z",
+        content: "<USER_REQUEST>\n<t3_code_instructions>\n<truncated 500 bytes>\n</USER_SETTINGS_CHANGE>",
+        truncated_fields: ["content"],
+      },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:00:05Z",
+        model: "gemini-4-neon-high",
+        tool_calls: [{ name: "write_file", args: { Path: '"/repo/settings.json"', Content: '"{\\"fastMode\\": true\n<truncated 50 bytes>' } }],
+        truncated_fields: ["tool_calls"],
+      },
+      { step_index: 2, type: "GENERIC", created_at: "2026-11-24T10:00:06Z", content: "ok" },
+    ];
+    const full = [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        created_at: "2026-11-24T10:00:00Z",
+        content: "<USER_REQUEST>\n<t3_code_instructions>...</t3_code_instructions>\n<user_request>Full untruncated prompt</user_request>\n</USER_REQUEST>",
+      },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:00:05Z",
+        model: "gemini-4-neon-high",
+        tool_calls: [{ name: "write_file", args: { Path: "/repo/settings.json", Content: '{"fastMode": true}' } }],
+      },
+      { step_index: 2, type: "GENERIC", created_at: "2026-11-24T10:00:06Z", content: "ok" },
+    ];
+    writeFileSync(join(logs, "transcript.jsonl"), compact.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    writeFileSync(join(logs, "transcript_full.jsonl"), full.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    const [session] = loadAntigravitySessions({ roots: [brain] });
+    expect(session.prompts[0].text).toBe("Full untruncated prompt");
+    expect(session.cwd).toBe("/repo");
+    // Native string content in transcript_full.jsonl stays a string, not JSON.parse'd into an object.
+    expect(session.toolCalls[0].input).toEqual({ Path: "/repo/settings.json", Content: '{"fastMode": true}' });
+    expect(antigravityTurns(join(logs, "transcript.jsonl")).turns[0].prompt).toBe("Full untruncated prompt");
   });
 });
 

@@ -1722,6 +1722,98 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(badCap.stdout).toContain("grid disables ellipsis");
   }, 60_000);
 
+  test("Layer 1 overlappingSiblings compares getClientRects fragments so wrapped inline links pass while overlapping siblings fail once per pair", async () => {
+    const wrappedFixtureCss = `
+      a { color: #1d4ed8; }
+      a:focus-visible { outline: 3px solid #2563eb; outline-offset: 2px; }
+      .wrapped-links { width: 220px; line-height: 1.6; }
+    `;
+    const wrappedFixtureBody = `
+      <p class="wrapped-links">
+        Read <a id="wrap-a" href="#first">this deliberately long inline documentation link that wraps onto line two</a> and <a id="wrap-b" href="#second">the following sibling link</a>.
+      </p>
+      <script>
+        const a = document.getElementById("wrap-a");
+        const b = document.getElementById("wrap-b");
+        const ar = a.getBoundingClientRect();
+        const br = b.getBoundingClientRect();
+        const ox = Math.min(ar.right, br.right) - Math.max(ar.left, br.left);
+        const oy = Math.min(ar.bottom, br.bottom) - Math.max(ar.top, br.top);
+        if (a.getClientRects().length < 2 || !(ox > 2 && oy > 2)) {
+          throw new Error(\`wrapped fixture union rects must overlap: rects=\${a.getClientRects().length} ox=\${ox} oy=\${oy}\`);
+        }
+      </script>
+    `;
+
+    // 1. Wrapped inline sibling <a> links whose union bounding rects overlap must NOT trigger overlappingSiblings
+    write(
+      "index.html",
+      cleanPage("Wrapped Inline Links", {
+        extraCss: wrappedFixtureCss,
+        extraBody: wrappedFixtureBody,
+      }),
+    );
+    const okCap = await runUi(["capture", "--only", "home.desktop-light"]);
+    expect(okCap.code, `${okCap.stderr}\n${okCap.stdout}`).toBe(0);
+    expect(okCap.stdout).toContain("UX physics floor: 0 defects");
+
+    // 2. Genuinely overlapping sibling controls still fail (at most once per overlapping sibling pair,
+    //    even when two multi-line inline links overlap across multiple fragment pairs, and falling back
+    //    to getBoundingClientRect() when getClientRects() yields no non-empty rects)
+    write(
+      "index.html",
+      cleanPage("Overlapping Siblings", {
+        extraCss: `
+          ${wrappedFixtureCss}
+          .ov-buttons, .ov-fallback { position: relative; height: 50px; margin-top: 12px; }
+          .ov-buttons button, .ov-fallback button { position: absolute; left: 0; top: 0; }
+          .ov-inline { width: 220px; line-height: 1.6; }
+          #ov-link-b { position: relative; top: -52px; }
+        `,
+        extraBody: `
+          ${wrappedFixtureBody}
+          <div class="ov-buttons">
+            <button id="ov-btn-a" type="button">Alpha</button>
+            <button id="ov-btn-b" type="button">Beta</button>
+          </div>
+          <div class="ov-fallback">
+            <button id="ov-fb-a" type="button">Fallback A</button>
+            <button id="ov-fb-b" type="button">Fallback B</button>
+          </div>
+          <p class="ov-inline">
+            <a id="ov-link-a" href="#la">First wrapped inline sibling link spanning across three lines of narrow prose text here</a><br>
+            <a id="ov-link-b" href="#lb">Second wrapped inline sibling link shifted upward across two lines of the first</a>
+          </p>
+          <script>
+            document.getElementById("ov-fb-a").getClientRects = () => [new DOMRect(0, 0, 0, 0)];
+            const la = document.getElementById("ov-link-a");
+            const lb = document.getElementById("ov-link-b");
+            let pairs = 0;
+            for (const ra of la.getClientRects()) {
+              for (const rb of lb.getClientRects()) {
+                const ix = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+                const iy = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+                if (ix > 2 && iy > 2) pairs++;
+              }
+            }
+            if (pairs < 2) {
+              throw new Error(\`overlapping inline fixture must intersect on >=2 fragment pairs, got \${pairs}\`);
+            }
+          </script>
+        `,
+      }),
+    );
+    const badCap = await runUi(["capture", "--only", "home.desktop-light"]);
+    expect(badCap.code, `${badCap.stderr}\n${badCap.stdout}`).toBe(1);
+    expect(badCap.stdout).not.toContain("page error");
+    expect(badCap.stdout).toContain("overlappingSiblings=3");
+    expect(badCap.stdout).toContain("button#ov-btn-a overlaps button#ov-btn-b");
+    expect(badCap.stdout).toContain("button#ov-fb-a overlaps button#ov-fb-b");
+    expect(badCap.stdout).toContain("a#ov-link-a overlaps a#ov-link-b");
+    expect(badCap.stdout).not.toContain("a#wrap-a");
+    expect(badCap.stdout).not.toContain("a#wrap-b");
+  }, 60_000);
+
   test("--baseline stores override in run.json without mutating ui-climb.json, --skip-baseline skips baseline capture, and 40-char SHA warns", async () => {
     write("index.html", cleanPage("Clean Fixture", { accent: "#047857" }));
     const headSha = await commit("Fixture update commit");

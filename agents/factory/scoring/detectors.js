@@ -10,6 +10,7 @@ import { basename, join } from "node:path";
 import { blockedRuntime, nodeCheckout } from "../../hooks/guard-runtimes.js";
 import { visitCommands } from "../../hooks/shell.js";
 import { mayInvoke } from "../../tests/lib/command.js";
+import { boardBranchFromMessage, FULL_TOOL_ARGS, isAntigravityToolError, parseAntigravityArg, parseAntigravityArgs, readAntigravityRecords, unwrapUserRequest } from "../lib/antigravity.js";
 import { isCodeReview, isReviewerRun, readRecords, TEMP_DIRS } from "../lib/transcripts.js";
 import { boardCheckouts, gitCheckout, gitIgnored, loadReviewScope, locate, realFile, reviewMatcher, t3Checkout, t3Projects } from "./review-scope.js";
 
@@ -22,8 +23,9 @@ const clip = (text, max = EVIDENCE) => {
 // Records of a session's main transcript and of each subagent.
 export function sessionRecords(session) {
   const dir = join(session.file.slice(0, -".jsonl".length), "subagents");
+  const readMain = session.harness === "antigravity" ? readAntigravityRecords : readRecords;
   return {
-    main: readRecords(session.file).records,
+    main: readMain(session.file).records,
     subagents: session.subagents.map((agent) => {
       const file = join(dir, `${agent.id}.jsonl`);
       return { id: agent.id, records: existsSync(file) ? readRecords(file).records : [] };
@@ -33,6 +35,134 @@ export function sessionRecords(session) {
 
 const COMMAND = /<command-name>\s*(\/?[^<\s]+)\s*<\/command-name>/;
 const ARGS = /<command-args>([\s\S]*?)<\/command-args>/;
+const SLASH_LINE = /^\/([A-Za-z0-9_.:-]+)(?:[ \t]+([^\n]*))?(?:\n|$)/;
+const AGY_REVIEW_ROLE = /\b(?:diff[- ]?|code[- ]?)?reviewer\b|\bdiff[- ]?review\b/i;
+const AGY_REVIEW_SKILL_PATH = /skills\/diff-review\/SKILL\.md/i;
+
+function isAntigravityReviewSubagent(args) {
+  if (String(args.TypeName ?? "").toLowerCase() === "reviewer") return true;
+  if (AGY_REVIEW_ROLE.test(String(args.Role ?? ""))) return true;
+  return AGY_REVIEW_SKILL_PATH.test(String(args.Prompt ?? ""));
+}
+
+function asObject(value) {
+  const parsed = typeof value === "string" ? parseAntigravityArg(value) : value;
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+}
+
+// Normalize one Antigravity PLANNER_RESPONSE tool call into the Claude-compatible
+// { name, input, cwd } shape that every deterministic detector expects.
+export function normalizeAntigravityCall(rawName, rawArgs, { decoded = false } = {}) {
+  const args = parseAntigravityArgs(rawArgs, { decoded });
+  const explicitCwd = typeof args.Cwd === "string" && args.Cwd.startsWith("/")
+    ? args.Cwd
+    : typeof args.cwd === "string" && args.cwd.startsWith("/")
+      ? args.cwd
+      : null;
+
+  if (rawName === "run_command") {
+    return { name: "Bash", input: { command: args.CommandLine }, cwd: explicitCwd };
+  }
+  if (rawName === "edit_file") {
+    if (Array.isArray(args.Edits)) {
+      return {
+        name: "MultiEdit",
+        input: {
+          file_path: args.Path,
+          edits: args.Edits.map((edit) => ({ old_string: edit?.Target, new_string: edit?.Replacement })),
+        },
+        cwd: explicitCwd,
+      };
+    }
+    return {
+      name: "Edit",
+      input: { file_path: args.Path, old_string: args.Target, new_string: args.Replacement },
+      cwd: explicitCwd,
+    };
+  }
+  if (rawName === "replace_file_content") {
+    return {
+      name: "Edit",
+      input: { file_path: args.TargetFile, old_string: args.TargetContent, new_string: args.ReplacementContent },
+      cwd: explicitCwd,
+    };
+  }
+  if (rawName === "multi_replace_file_content") {
+    const chunks = Array.isArray(args.ReplacementChunks) ? args.ReplacementChunks : [];
+    return {
+      name: "MultiEdit",
+      input: {
+        file_path: args.TargetFile,
+        edits: chunks.map((chunk) => ({ old_string: chunk?.TargetContent, new_string: chunk?.ReplacementContent })),
+      },
+      cwd: explicitCwd,
+    };
+  }
+  if (rawName === "write_file") {
+    return { name: "Write", input: { file_path: args.Path, content: args.Content }, cwd: explicitCwd };
+  }
+  if (rawName === "write_to_file") {
+    return { name: "Write", input: { file_path: args.TargetFile, content: args.CodeContent }, cwd: explicitCwd };
+  }
+  if (rawName === "read_file" || rawName === "view_file") {
+    return { name: "Read", input: { file_path: args.Path ?? args.AbsolutePath }, cwd: explicitCwd };
+  }
+  if (rawName === "invoke_subagent") {
+    return {
+      name: "Agent",
+      input: {
+        subagent_type: isAntigravityReviewSubagent(args) ? "reviewer" : (args.TypeName ?? "self"),
+        description: args.Role ?? "",
+        prompt: args.Prompt ?? "",
+      },
+      cwd: explicitCwd,
+    };
+  }
+  if (rawName === "mcp_t3-code_delegate_task") {
+    if (String(args.role ?? "").toLowerCase() === "review") {
+      return {
+        name: "Agent",
+        input: { subagent_type: "reviewer", description: args.title ?? "", prompt: args.task ?? "" },
+        cwd: explicitCwd,
+      };
+    }
+    return { name: "mcp__t3-code__delegate_task", input: args, cwd: explicitCwd };
+  }
+  if (rawName === "mcp_t3-code_tool_call") {
+    const toolName = typeof args.name === "string" ? args.name : "";
+    const toolArgs = asObject(args.arguments);
+    if (toolName === "delegate_task" && String(toolArgs.role ?? "").toLowerCase() === "review") {
+      return {
+        name: "Agent",
+        input: { subagent_type: "reviewer", description: toolArgs.title ?? "", prompt: toolArgs.task ?? "" },
+        cwd: explicitCwd,
+      };
+    }
+    if (toolName) return { name: `mcp__t3-code__${toolName}`, input: toolArgs, cwd: explicitCwd };
+  }
+  if (rawName === "call_mcp_tool") {
+    const server = typeof args.ServerName === "string" ? args.ServerName : "";
+    const toolName = typeof args.ToolName === "string" ? args.ToolName : "";
+    const toolArgs = asObject(args.Arguments);
+    if (server === "t3-code" && toolName === "delegate_task" && String(toolArgs.role ?? "").toLowerCase() === "review") {
+      return {
+        name: "Agent",
+        input: { subagent_type: "reviewer", description: toolArgs.title ?? "", prompt: toolArgs.task ?? "" },
+        cwd: explicitCwd,
+      };
+    }
+    if (server && toolName) return { name: `mcp__${server}__${toolName}`, input: toolArgs, cwd: explicitCwd };
+  }
+  if (rawName.startsWith("mcp_") && !rawName.startsWith("mcp__")) {
+    return { name: `mcp__${rawName.slice("mcp_".length)}`, input: args, cwd: explicitCwd };
+  }
+  return { name: rawName, input: args, cwd: explicitCwd };
+}
+
+function isAntigravityRuntimeBlocked(record) {
+  return (typeof record.content === "string" && record.content.includes(RUNTIME_BLOCK))
+    || (typeof record.error === "string" && record.error.includes(RUNTIME_BLOCK));
+}
 
 // Everything the detectors look at: tool calls in order (agent is null for the main
 // session), slash commands the prompts ran, and the human prompts. A fork's copies of
@@ -57,6 +187,9 @@ export function sessionActions(session, records = sessionRecords(session)) {
           if (text.includes(RUNTIME_BLOCK)) runtimeBlocked.add(block.tool_use_id);
         }
     }
+    let pendingAgy = [];
+    let agyBranch = session.branch ?? null;
+    let agySeq = 0;
     for (const record of list) {
       const content = record.message?.content;
       if (record.type === "assistant" && Array.isArray(content)) {
@@ -69,12 +202,53 @@ export function sessionActions(session, records = sessionRecords(session)) {
       } else if (agent === null && record.type === "user" && !record.isSidechain && typeof content === "string") {
         const name = COMMAND.exec(content)?.[1];
         if (name) commands.push({ name: name.startsWith("/") ? name : `/${name}`, args: ARGS.exec(content)?.[1].trim() ?? "", at: record.timestamp ?? null });
+      } else if (record.type === "USER_INPUT") {
+        pendingAgy = [];
+        if (agent === null && record.source === "USER_EXPLICIT" && typeof record.content === "string") {
+          const text = unwrapUserRequest(record.content);
+          const xmlName = COMMAND.exec(text)?.[1];
+          if (xmlName) {
+            commands.push({ name: xmlName.startsWith("/") ? xmlName : `/${xmlName}`, args: ARGS.exec(text)?.[1].trim() ?? "", at: record.created_at ?? null });
+          } else {
+            const slash = SLASH_LINE.exec(text);
+            if (slash) commands.push({ name: `/${slash[1]}`, args: (slash[2] ?? "").trim(), at: record.created_at ?? null });
+          }
+        }
+      } else if (record.type === "SYSTEM_MESSAGE") {
+        const branch = boardBranchFromMessage(record.content);
+        if (branch) agyBranch = branch;
+      } else if (record.type === "PLANNER_RESPONSE") {
+        pendingAgy = [];
+        if (Array.isArray(record.tool_calls)) {
+          const decoded = Boolean(record[FULL_TOOL_ARGS]);
+          for (const tc of record.tool_calls) {
+            if (!tc || typeof tc.name !== "string") continue;
+            const norm = normalizeAntigravityCall(tc.name, tc.args, { decoded });
+            const call = {
+              id: tc.id ?? `agy-${++agySeq}`,
+              name: norm.name,
+              input: norm.input,
+              at: record.created_at ?? null,
+              gitBranch: record.gitBranch ?? agyBranch,
+              cwd: norm.cwd ?? record.cwd ?? session.cwd ?? null,
+              agent,
+              ok: null,
+              runtimeBlocked: false,
+            };
+            calls.push(call);
+            pendingAgy.push(call);
+          }
+        }
+      } else if (record.type === "GENERIC" && pendingAgy.length) {
+        const call = pendingAgy.shift();
+        call.ok = !isAntigravityToolError(record);
+        call.runtimeBlocked = isAntigravityRuntimeBlocked(record);
       }
     }
   };
   collect(records.main, null);
   for (const agent of records.subagents) collect(agent.records, agent.id);
-  return { calls, commands, prompts: [...session.inheritedPrompts, ...session.prompts], cwd: session.cwd };
+  return { calls, commands, prompts: [...(session.inheritedPrompts ?? []), ...(session.prompts ?? [])], cwd: session.cwd ?? null };
 }
 
 const bashCommands = (actions) => actions.calls.filter((call) => call.name === "Bash" && typeof call.input.command === "string");

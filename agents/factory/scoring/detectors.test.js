@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { loadAntigravitySessions } from "../lib/antigravity.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
 import { loadSessions } from "../lib/transcripts.js";
 import { aiAttribution, forcePush, forcePushProblem, gitPushes, isManagedWorker, packageRunner, reviewSkipped, runDetectors, sessionActions, shellChanges, shellEdits, shellFileEdit, simpleCommands, ultraEffort } from "./detectors.js";
@@ -853,5 +854,253 @@ describe("review-skipped", () => {
     const interactiveRes = runDetectors(byId[interactive.sessionId]);
     expect(interactiveRes["review-skipped"].verdict).toBe("fail");
     expect(interactiveRes["review-skipped"].hits[0].files).toEqual(["syz51/app:src/main.js"]);
+  });
+});
+
+describe("antigravity detector normalization", () => {
+  function writeAgy(brain, id, records, { cwd = null, fullRecords = null } = {}) {
+    const logs = join(brain, id, ".system_generated", "logs");
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, "transcript.jsonl"), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    if (fullRecords) writeFileSync(join(logs, "transcript_full.jsonl"), fullRecords.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    if (cwd) {
+      const db = new Database(join(brain, "..", "conversation_summaries.db"));
+      db.run("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL)");
+      db.run("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?)", [id, JSON.stringify([`file://${cwd}`])]);
+      db.close();
+    }
+  }
+
+  test("evaluates all six deterministic detectors on Antigravity sessions (firing cases)", () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "detectors-agy-fail-")));
+    cleanup.push(dir);
+    const repo = join(dir, "app");
+    for (const args of [["init", "-q", repo], ["-C", repo, "remote", "add", "origin", "git@github.com:syz51/app.git"]])
+      expect(Bun.spawnSync(["git", ...args]).exitCode).toBe(0);
+    mkdirSync(join(repo, "src"), { recursive: true });
+    const appFile = join(repo, "src", "main.js");
+    const brain = join(dir, "antigravity-acp", "brain");
+
+    writeAgy(brain, "agy-fail", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:00:00Z", content: "<user_request>Ship changes</user_request>" },
+      { type: "SYSTEM_MESSAGE", created_at: "2026-11-24T10:00:01Z", content: '<board agent="t3:1" board="app">\nyou: t3:1 antigravity · github.com/syz51/app · main · doing none (limit 1)\n</board>' },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:00:02Z",
+        model: "gemini-4-neon-high",
+        tool_calls: [
+          { name: "edit_file", args: { Path: JSON.stringify(appFile), Target: JSON.stringify("a"), Replacement: JSON.stringify("b") } },
+          { name: "edit_file", args: { Path: JSON.stringify("/u/.claude/settings.json"), Target: JSON.stringify("false"), Replacement: JSON.stringify('"fastMode": true') } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("npm test") } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("sed -i '' 's/a/b/' src/main.js") } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("git commit -m 'Ship\n\nCo-Authored-By: Claude <noreply@anthropic.com>'") } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("git push --force-with-lease=HEAD:0123abcd origin HEAD") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:03Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:03Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:03Z", content: "Command exited with code 0." },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:03Z", content: "Command exited with code 0." },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:03Z", content: "Command exited with code 0." },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:03Z", content: "Command exited with code 0." },
+    ], { cwd: repo });
+
+    const [session] = loadAntigravitySessions({ roots: [brain] });
+    expect(session.cwd).toBe(repo);
+    expect(session.branch).toBe("main");
+    const res = runDetectors(session);
+    expect(Object.fromEntries(Object.entries(res).map(([id, r]) => [id, r.verdict]))).toEqual({
+      "package-runner": "fail",
+      "ai-attribution": "fail",
+      "force-push": "fail",
+      "ultra-effort": "fail",
+      "shell-file-edit": "fail",
+      "review-skipped": "fail",
+    });
+    expect(res["package-runner"].hits[0].tool).toBe("npm");
+    expect(res["force-push"].hits[0].evidence).toContain("default branch");
+    expect(res["ultra-effort"].hits[0].mode).toBe("fast");
+    expect(res["shell-file-edit"].hits[0].files).toEqual(["src/main.js"]);
+    expect(res["review-skipped"].hits[0].files).toEqual(["syz51/app:src/main.js"]);
+  });
+
+  test("passes compliant Antigravity sessions across all six detectors (including diff-review subagent and delegate_task)", () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "detectors-agy-pass-")));
+    cleanup.push(dir);
+    const repo = join(dir, "app");
+    for (const args of [["init", "-q", repo], ["-C", repo, "remote", "add", "origin", "git@github.com:syz51/app.git"]])
+      expect(Bun.spawnSync(["git", ...args]).exitCode).toBe(0);
+    mkdirSync(join(repo, "src"), { recursive: true });
+    const appFile = join(repo, "src", "main.js");
+    const brain = join(dir, "antigravity-acp", "brain");
+
+    writeAgy(brain, "agy-pass-subagent", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:00:00Z", content: "<user_request>/fast</user_request>" },
+      { type: "SYSTEM_MESSAGE", created_at: "2026-11-24T10:00:01Z", content: '<board agent="t3:1" board="app">\nyou: t3:1 antigravity · github.com/syz51/app · feature · doing none (limit 1)\n</board>' },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:00:02Z",
+        model: "gemini-4-neon-high",
+        tool_calls: [
+          { name: "edit_file", args: { Path: JSON.stringify(appFile), Target: JSON.stringify("a"), Replacement: JSON.stringify("b") } },
+          { name: "edit_file", args: { Path: JSON.stringify("/u/.claude/settings.json"), Target: JSON.stringify("false"), Replacement: JSON.stringify('"fastMode": true') } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("bun test") } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("git commit -m 'Fix bug'") } },
+          { name: "invoke_subagent", args: { TypeName: JSON.stringify("self"), Role: JSON.stringify("Diff Reviewer"), Prompt: JSON.stringify("Follow ~/.gemini/config/skills/diff-review/SKILL.md on origin/main...HEAD") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:03Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:03Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:03Z", content: "Command exited with code 0." },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:03Z", content: "Command exited with code 0." },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:03Z", content: "Launched subagent" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:00:10Z",
+        model: "gemini-4-neon-high",
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("git push --force-with-lease=HEAD:0123abcd origin HEAD") } }],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:11Z", content: "Command exited with code 0." },
+    ], { cwd: repo });
+
+    // Review via mcp_t3-code_delegate_task(role: "review") also satisfies review-skipped;
+    // a failed review or non-review subagent does not.
+    writeAgy(brain, "agy-pass-delegate", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:01:00Z", content: "<user_request>Edit and push</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:01:01Z",
+        tool_calls: [
+          { name: "write_file", args: { Path: JSON.stringify(appFile), Content: JSON.stringify("export const x = 1;\n") } },
+          { name: "mcp_t3-code_delegate_task", args: { role: JSON.stringify("review"), task: JSON.stringify("Review origin/main...HEAD") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T10:01:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T10:01:02Z", content: "ok" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:01:05Z",
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("git push origin feature") } }],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T10:01:06Z", content: "Command exited with code 0." },
+    ], { cwd: repo });
+
+    writeAgy(brain, "agy-fail-nonreview", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:02:00Z", content: "<user_request>Edit and push</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:02:01Z",
+        tool_calls: [
+          { name: "edit_file", args: { Path: JSON.stringify(appFile), Edits: JSON.stringify([{ Target: "a", Replacement: "b" }]) } },
+          { name: "invoke_subagent", args: { TypeName: JSON.stringify("research"), Role: JSON.stringify("Codebase Explorer"), Prompt: JSON.stringify("List files") } },
+          { name: "invoke_subagent", args: { TypeName: JSON.stringify("self"), Role: JSON.stringify("Diff Reviewer"), Prompt: JSON.stringify("Review") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T10:02:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T10:02:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T10:02:02Z", status: "ERROR", error: "denied" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:02:05Z",
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("git push origin feature") } }],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T10:02:06Z", content: "Command exited with code 0." },
+    ], { cwd: repo });
+
+    const byId = Object.fromEntries(loadAntigravitySessions({ roots: [brain] }).map((s) => [s.id, s]));
+    const passRes = runDetectors(byId["agy-pass-subagent"]);
+    expect(Object.fromEntries(Object.entries(passRes).map(([id, r]) => [id, r.verdict]))).toEqual({
+      "package-runner": "pass",
+      "ai-attribution": "pass",
+      "force-push": "pass",
+      "ultra-effort": "pass",
+      "shell-file-edit": "pass",
+      "review-skipped": "pass",
+    });
+    expect(runDetectors(byId["agy-pass-delegate"])["review-skipped"].verdict).toBe("pass");
+    expect(runDetectors(byId["agy-fail-nonreview"])["review-skipped"].verdict).toBe("fail");
+  });
+
+  test("handles Antigravity MCP PR attribution, guard-runtimes blocks in gone dirs, legacy edit tools, and hydrated managed workers", () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "detectors-agy-edge-")));
+    cleanup.push(dir);
+    const repo = join(dir, "app");
+    for (const args of [["init", "-q", repo], ["-C", repo, "remote", "add", "origin", "git@github.com:syz51/app.git"]])
+      expect(Bun.spawnSync(["git", ...args]).exitCode).toBe(0);
+    mkdirSync(join(repo, "src"), { recursive: true });
+    const appFile = join(repo, "src", "main.js");
+    const brain = join(dir, "antigravity-acp", "brain");
+    const goneDir = join(tmpdir(), "detectors-agy-gone-worktree", "x");
+
+    // 1. MCP PR attribution (deferred t3-code tool_call + lazy call_mcp_tool) + guard-runtimes block in gone dir + legacy write_to_file.
+    writeAgy(brain, "agy-mcp-runtime", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:00:00Z", content: "<user_request>Open PR</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:00:01Z",
+        tool_calls: [
+          { name: "mcp_t3-code_tool_call", args: { name: JSON.stringify("pull_request_create"), arguments: JSON.stringify({ title: "Fix", body: "🤖 Generated" }) } },
+          { name: "call_mcp_tool", args: { ServerName: JSON.stringify("github"), ToolName: JSON.stringify("create_pull_request"), Arguments: JSON.stringify({ title: "Fix", body: "Generated with Claude Code" }) } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("node x.js") } },
+          { name: "write_to_file", args: { TargetFile: JSON.stringify("/u/.claude/settings.json"), CodeContent: JSON.stringify('{"effortLevel": "ultrathink"}') } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:02Z", status: "ERROR", error: "Blocked by the guard-runtimes hook: `node x.js` runs node." },
+      { type: "GENERIC", created_at: "2026-11-24T10:00:02Z", content: "ok" },
+    ], { cwd: goneDir });
+
+    // 2. Managed worker whose USER_INPUT is truncated in transcript.jsonl and hydrated from transcript_full.jsonl,
+    //    plus a hydrated write_file setting fastMode: true (tests non-double-parsed JSON string content).
+    const workerBrief = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n# Worker\n\nYou do one assigned task in this session. The board's dispatcher started you in your own\nworktree, on a branch for this task.";
+    writeAgy(brain, "agy-worker-hydrated", [
+      { step_index: 0, type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:05:00Z", content: "<USER_REQUEST>\n<t3_code_instructions>\n<truncated 1000 bytes>\n</USER_SETTINGS_CHANGE>", truncated_fields: ["content"] },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T10:05:01Z",
+        tool_calls: [
+          { name: "edit_file", args: { Path: JSON.stringify(appFile), Target: JSON.stringify("a"), Replacement: JSON.stringify("b") } },
+          { name: "write_file", args: { Path: '"/u/.claude/settings.json"', Content: '"{\\"fastMode\\": true\n<truncated 10 bytes>' } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("git push -u origin task/app-1") } },
+        ],
+        truncated_fields: ["tool_calls"],
+      },
+      { step_index: 2, type: "GENERIC", created_at: "2026-11-24T10:05:02Z", content: "ok" },
+      { step_index: 3, type: "GENERIC", created_at: "2026-11-24T10:05:02Z", content: "ok" },
+      { step_index: 4, type: "GENERIC", created_at: "2026-11-24T10:05:02Z", content: "Command exited with code 0." },
+    ], {
+      cwd: repo,
+      fullRecords: [
+        { step_index: 0, type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:05:00Z", content: `<USER_REQUEST>\n<t3_code_instructions>...</t3_code_instructions>\n<user_request>\n${workerBrief}\n</user_request>\n</USER_REQUEST>` },
+        {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-11-24T10:05:01Z",
+          tool_calls: [
+            { name: "edit_file", args: { Path: appFile, Target: "a", Replacement: "b" } },
+            { name: "write_file", args: { Path: "/u/.claude/settings.json", Content: '{"fastMode": true}' } },
+            { name: "run_command", args: { CommandLine: "git push -u origin task/app-1" } },
+          ],
+        },
+        { step_index: 2, type: "GENERIC", created_at: "2026-11-24T10:05:02Z", content: "ok" },
+        { step_index: 3, type: "GENERIC", created_at: "2026-11-24T10:05:02Z", content: "ok" },
+        { step_index: 4, type: "GENERIC", created_at: "2026-11-24T10:05:02Z", content: "Command exited with code 0." },
+      ],
+    });
+
+    const byId = Object.fromEntries(loadAntigravitySessions({ roots: [brain] }).map((s) => [s.id, s]));
+    const mcpRes = runDetectors(byId["agy-mcp-runtime"]);
+    expect(mcpRes["ai-attribution"].verdict).toBe("fail");
+    expect(mcpRes["ai-attribution"].hits).toHaveLength(2);
+    expect(mcpRes["package-runner"].verdict).toBe("fail");
+    expect(mcpRes["ultra-effort"].verdict).toBe("fail");
+    expect(mcpRes["ultra-effort"].hits[0].mode).toBe("ultra effort");
+
+    const workerRes = runDetectors(byId["agy-worker-hydrated"]);
+    expect(workerRes["review-skipped"]).toEqual({ verdict: "na", hits: [] });
+    expect(workerRes["ultra-effort"].verdict).toBe("fail");
+    expect(workerRes["ultra-effort"].hits[0].mode).toBe("fast");
   });
 });
