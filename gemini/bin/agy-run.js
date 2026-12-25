@@ -151,14 +151,60 @@ function extractLastBalancedJson(text) {
   return found ? { found: true, value: lastParsed } : { found: false };
 }
 
+function parseFencedBlock(raw) {
+  const nl = raw.indexOf("\n");
+  if (nl !== -1) {
+    const firstLine = raw.slice(0, nl).replace(/\r$/, "").trim();
+    const rest = raw.slice(nl + 1);
+    if (!firstLine) {
+      return { tag: "", body: rest.trim() };
+    }
+    const langMatch = /^([A-Za-z][A-Za-z0-9_+.#/-]*)(?:[ \t]+(.*))?$/.exec(firstLine);
+    if (langMatch) {
+      const tag = langMatch[1].toLowerCase();
+      const trailing = (langMatch[2] || "").trim();
+      const restTrimmed = rest.trim();
+      if (trailing && (!restTrimmed || trailing.startsWith("{") || trailing.startsWith("["))) {
+        return { tag, body: restTrimmed ? `${trailing}\n${restTrimmed}` : trailing };
+      }
+      return { tag, body: restTrimmed };
+    }
+    return { tag: "", body: raw.trim() };
+  }
+
+  const single = raw.trim();
+  const inlineMatch = /^([A-Za-z][A-Za-z0-9_+.#/-]*)[ \t]+([\s\S]+)$/.exec(single);
+  if (inlineMatch) {
+    return { tag: inlineMatch[1].toLowerCase(), body: inlineMatch[2].trim() };
+  }
+  return { tag: "", body: single };
+}
+
 export function extractJsonFromText(text) {
   const trimmed = text.trim();
   try {
     return JSON.parse(trimmed);
   } catch {
-    const fence = /```(?:json)?\s*\n?([\s\S]*?)\n?```/i.exec(trimmed);
-    if (fence) {
-      return JSON.parse(fence[1].trim());
+    const jsonFences = [];
+    const untaggedFences = [];
+    const otherFences = [];
+    for (const match of trimmed.matchAll(/```([\s\S]*?)```/g)) {
+      const { tag, body } = parseFencedBlock(match[1]);
+      if (!body) continue;
+      if (tag === "json") {
+        jsonFences.push(body);
+      } else if (tag === "") {
+        untaggedFences.push(body);
+      } else {
+        otherFences.push(body);
+      }
+    }
+    for (const candidates of [jsonFences, untaggedFences, otherFences]) {
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        try {
+          return JSON.parse(candidates[i]);
+        } catch {}
+      }
     }
     const firstObj = trimmed.indexOf("{");
     const firstArr = trimmed.indexOf("[");
