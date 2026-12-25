@@ -800,3 +800,9 @@ coordination). This file keeps the goal, evidence, decisions and log.
   `ui capture`, `ui round`, and `ui verify-judge`; `ui/cli.js` passes `{ only: values.only }`
   only for `ui capture --only`. Added unit and end-to-end regression tests in
   `claude/factory/ui/ui.test.js`.
+- 2026-12-25: Print and persist failing `jobChecks` in `ui verify-judge` (`dotfiles-1010`).
+  `agents/factory/ui/cli.js` `verifyJudgeCommand` now prints binary job check results
+  (`id`, `screen`, `[candidatePasses/2]`, `region`, `reason`, `fix`) using the same format as
+  `roundCommand`, supports `--json` output, and atomically persists the full verify-judge
+  result to `runs/<id>/verify-judge.json` via `writeJsonAtomic` (printing the saved path).
+  Added unit and end-to-end regression tests in `agents/factory/ui/ui.test.js`.
