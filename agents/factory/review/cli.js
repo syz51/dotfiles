@@ -19,8 +19,8 @@ import { call, listTasks } from "../board/cli.js";
 
 export const CONFIG_FILE = join(import.meta.dir, "config.json");
 export const DIFF_REVIEW_SKILL = join(import.meta.dir, "..", "..", "skills", "diff-review", "SKILL.md");
-// The board identity the filed proposals carry.
-export const AGENT = "claude:factory-weekly-review";
+// The non-LLM script identity the filed proposals carry (avoids interactive LLM runs).
+export const AGENT = "script:factory-weekly-review";
 const REVIEW_TIMEOUT_MS = 40 * 60_000;
 const VERIFY_TIMEOUT_MS = 20 * 60_000;
 const REVIEW_TOOLS = ["Read", "Grep", "Glob", "Bash"];

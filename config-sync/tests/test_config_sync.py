@@ -166,7 +166,7 @@ class BlockedTests(Sandbox):
         reports = runner.reports()
         self.assertEqual(len(reports), 1)
         call = reports[0]
-        self.assertEqual(call[:10], ["board", "--agent", "claude:config-sync", "--register", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
+        self.assertEqual(call[:10], ["board", "--agent", "script:config-sync", "--register", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
         sig = expected_sig or f"config-sync:mac:{kind}"
         self.assertEqual(call[10:12], [sig, "--"])
         self.assertLessEqual(len(call[10]), sync.MAX_SIGNATURE_LEN)
@@ -296,7 +296,7 @@ class ReportTests(Sandbox):
         runner = Runner(fail={"full"})
         self.check(runner)
         plain = runner.reports()[1]
-        self.assertEqual(plain[:6], ["board", "--agent", "claude:config-sync", "--register", "feedback", "--"])
+        self.assertEqual(plain[:6], ["board", "--agent", "script:config-sync", "--register", "feedback", "--"])
         self.assertTrue(plain[6].startswith("[config-sync] config-sync on mac: "))
         self.assertEqual(json.loads((self.state / "events.jsonl").read_text())["reported"], "feedback-plain")
 
@@ -306,8 +306,8 @@ class ReportTests(Sandbox):
         self.check(runner)
         reports = runner.reports()
         self.assertEqual(len(reports), 2)
-        self.assertEqual(reports[0][:5], ["board", "--agent", "claude:config-sync", "--register", "feedback"])
-        self.assertEqual(reports[1][:9], ["board", "--agent", "claude:config-sync", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
+        self.assertEqual(reports[0][:5], ["board", "--agent", "script:config-sync", "--register", "feedback"])
+        self.assertEqual(reports[1][:9], ["board", "--agent", "script:config-sync", "feedback", "--about", "config-sync", "--activity", "operate", "--signature"])
         self.assertNotIn("--register", reports[1])
         self.assertEqual(json.loads((self.state / "events.jsonl").read_text())["reported"], "feedback")
 
@@ -317,9 +317,9 @@ class ReportTests(Sandbox):
         self.check(runner)
         reports = runner.reports()
         self.assertEqual(len(reports), 3)
-        self.assertEqual(reports[0][:5], ["board", "--agent", "claude:config-sync", "--register", "feedback"])
-        self.assertEqual(reports[1][:5], ["board", "--agent", "claude:config-sync", "feedback", "--about"])
-        self.assertEqual(reports[2][:5], ["board", "--agent", "claude:config-sync", "feedback", "--"])
+        self.assertEqual(reports[0][:5], ["board", "--agent", "script:config-sync", "--register", "feedback"])
+        self.assertEqual(reports[1][:5], ["board", "--agent", "script:config-sync", "feedback", "--about"])
+        self.assertEqual(reports[2][:5], ["board", "--agent", "script:config-sync", "feedback", "--"])
         self.assertNotIn("--register", reports[2])
         self.assertEqual(json.loads((self.state / "events.jsonl").read_text())["reported"], "feedback-plain")
 

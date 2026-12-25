@@ -229,6 +229,7 @@ describe("reviewRepo", () => {
     const [, title, ...rest] = adds[0];
     expect(title).toBe("Fix lock race REAL");
     const option = (name) => rest[rest.indexOf(name) + 1];
+    expect(AGENT).toBe("script:factory-weekly-review");
     expect([option("--board"), option("--auto"), option("--agent"), option("--priority")]).toEqual(["dotfiles", "false", AGENT, "p2"]);
     expect(rest.slice(rest.indexOf("--agent"), rest.indexOf("--agent") + 3)).toEqual(["--agent", AGENT, "--register"]);
     expect(option("--body")).toMatch(/^Proposal: lock race REAL\n\nEvidence: the weekly review \(diff-review high\) of github.com\/o\/dotfiles main [0-9a-f]{8}\.\.[0-9a-f]{8} reported it at a\.js:1\. A verify pass on [0-9a-f]{8} confirmed it: reason 1\n\nChange: Change it\.\n\nSize: S\n\nFound by the factory's weekly review of main on \d{4}-\d{2}-\d{2}\.$/);

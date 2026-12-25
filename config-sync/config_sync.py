@@ -94,9 +94,9 @@ _LINK_PATH_RE = re.compile(r"^(.+?) is (?:a wrong link|a broken link|a copy|miss
 # A live suite rewrites its lock before each session (at most minutes long), so a lock
 # older than this belongs to a killed run whose PID another process now has.
 MAX_HOLD = timedelta(hours=3)
-# The board agent reports file as: launchd's environment names no session, and the board
-# takes only t3, claude or codex agent ids (as the factory's friction capture does).
-AGENT = "claude:config-sync"
+# The non-LLM script identity reports file as: launchd's environment names no session,
+# and `script:*` registers without creating interactive LLM runs on the board server.
+AGENT = "script:config-sync"
 SEARCH_PATH = f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:{HOME / '.bun' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 Runner = Callable[[list], subprocess.CompletedProcess]

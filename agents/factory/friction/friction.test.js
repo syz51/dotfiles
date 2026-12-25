@@ -1678,11 +1678,11 @@ describe("LaunchAgent", () => {
     expect(found.turns.map((t) => t.sessionId).sort()).toEqual(["acp-only", "shared-conv"]);
 
     setEnv({ CLAUDE_FACTORY_HOST: "workstation-pro" });
-    expect(frictionAgent()).toBe("antigravity:factory-friction-workstation-pro");
+    expect(frictionAgent()).toBe("script:factory-friction-workstation-pro");
     expect(await run(["run"], { now: NOW, claudeRoot: join(scratch, "none-c"), codexRoot: join(scratch, "none-x"), antigravityRoots: roots })).toBe(0);
     const filed = feedbackCalls();
     expect(filed).toHaveLength(1);
-    expect(filed[0].slice(0, 3)).toEqual(["--agent", "antigravity:factory-friction-workstation-pro", "--register"]);
+    expect(filed[0].slice(0, 3)).toEqual(["--agent", "script:factory-friction-workstation-pro", "--register"]);
     expect(filed[0].at(-1)).toContain("on workstation-pro.");
     expect(readJson(join(scratch, "state", "friction-state.json")).host).toBe("workstation-pro");
 
