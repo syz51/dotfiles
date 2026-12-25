@@ -2,7 +2,18 @@ import { expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ask, checkOpenItems, isAgySubagentTranscript, openItems, openItemsSection, turnUsedTools, unfiledItems } from "./open-items.js";
+import {
+  ask,
+  checkOpenItems,
+  extractTaskRefs,
+  isAgySubagentTranscript,
+  isAwaitingUserItem,
+  openItems,
+  openItemsSection,
+  turnUsedTools,
+  unfiledItems,
+  unparkedAwaitingItems,
+} from "./open-items.js";
 
 const config = JSON.parse(readFileSync(join(import.meta.dir, "open-items.json"), "utf8"));
 const HOOK = join(import.meta.dir, "open-items.js");
@@ -668,6 +679,303 @@ test("checkOpenItems runs in-process with identical block and pass decisions", (
       { boardBin: board, env: { ...process.env, AGENT_BOARD_HOOKS: "" } },
     );
     expect(okRes).toEqual({ block: false });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("isAwaitingUserItem detects user sign-off/input phrases without matching routine non-user waits", () => {
+  for (const item of [
+    "hilbert-polya-34 (awaiting your sign-off on the design)",
+    "hilbert-polya-34 (awaiting sign-off)",
+    "dotfiles-1 (awaiting **your sign-off**)",
+    "dotfiles-1 — waiting on your input",
+    "dotfiles-1 — waiting for user confirmation",
+    "dotfiles-1 (pending your approval)",
+    "dotfiles-1 (pending your final review)",
+    "dotfiles-1 (blocked on your decision)",
+    "dotfiles-1 (paused for your go-ahead)",
+    "dotfiles-1 (needs your feedback)",
+    "dotfiles-1 (needs sign-off)",
+    "dotfiles-1 (waiting on you to confirm)",
+    "dotfiles-1 (needs you to approve)",
+    "dotfiles-1 (awaiting user's reply)",
+    "dotfiles-1 (waiting for confirmation)",
+    "dotfiles-1 (on hold pending your ok)",
+  ]) {
+    expect(isAwaitingUserItem(item), item).toBe(true);
+  }
+
+  for (const item of [
+    "dotfiles-1",
+    "dotfiles-1 (pending review)",
+    "dotfiles-1 (awaiting review judge)",
+    "dotfiles-1 (waiting on CI)",
+    "dotfiles-1 (waiting for PR merge)",
+    "dotfiles-1 (waiting on subagent reply)",
+    "dotfiles-1 (blocked on dotfiles-2)",
+    "dotfiles-1 (needs tests)",
+    "dotfiles-1 (needs user-facing docs)",
+    "dotfiles-1 (not awaiting your sign-off)",
+    "dotfiles-1 (does not need your input)",
+  ]) {
+    expect(isAwaitingUserItem(item), item).toBe(false);
+  }
+});
+
+test("extractTaskRefs matches canonical longest-first board slugs with identifier boundaries", () => {
+  expect(extractTaskRefs("agent-board-477 (awaiting your sign-off)", ["board", "agent-board"])).toEqual([
+    { id: "agent-board-477", slug: "agent-board" },
+  ]);
+  expect(extractTaskRefs("hilbert-polya-34 (awaiting your sign-off)", ["hilbert-polya"])).toEqual([
+    { id: "hilbert-polya-34", slug: "hilbert-polya" },
+  ]);
+  expect(extractTaskRefs("DOTFILES-10 and dotfiles-10 (awaiting your sign-off)", ["dotfiles"])).toEqual([
+    { id: "dotfiles-10", slug: "dotfiles" },
+  ]);
+  expect(extractTaskRefs("my-dotfiles-10 (awaiting your sign-off)", ["dotfiles"])).toEqual([]);
+});
+
+test("unparkedAwaitingItems checks doing tasks with no open ask, caches asks per board, and makes zero queries on normal items", () => {
+  const calls = [];
+  const query = (responses) => (args) => {
+    calls.push(args.join(" "));
+    return responses[args.join(" ")];
+  };
+
+  // Normal items trigger zero board calls.
+  expect(unparkedAwaitingItems(["dotfiles-1", "dotfiles-2 (pending review)"], ["dotfiles"], query({}))).toEqual([]);
+  expect(calls).toEqual([]);
+
+  // Doing task with no open ask is reported.
+  calls.length = 0;
+  const doingNoAsk = unparkedAwaitingItems(
+    ["hilbert-polya-34 (awaiting your sign-off)"],
+    ["hilbert-polya"],
+    query({
+      "show hilbert-polya-34": { task: { id: "hilbert-polya-34", status: "doing" } },
+      "asks --board hilbert-polya": [],
+    }),
+  );
+  expect(doingNoAsk).toEqual([{ id: "hilbert-polya-34", item: "hilbert-polya-34 (awaiting your sign-off)" }]);
+  expect(calls).toEqual(["show hilbert-polya-34", "asks --board hilbert-polya"]);
+
+  // Blocked, review, open, or done tasks pass without calling `board asks`.
+  for (const status of ["blocked", "review", "open", "done"]) {
+    calls.length = 0;
+    expect(
+      unparkedAwaitingItems(
+        ["dotfiles-10 (awaiting your sign-off)"],
+        ["dotfiles"],
+        query({ "show dotfiles-10": { task: { id: "dotfiles-10", status } } }),
+      ),
+      status,
+    ).toEqual([]);
+    expect(calls, status).toEqual(["show dotfiles-10"]);
+  }
+
+  // Doing task whose `show` already includes an open ask passes without calling `board asks`.
+  calls.length = 0;
+  expect(
+    unparkedAwaitingItems(
+      ["dotfiles-11 (awaiting your sign-off)"],
+      ["dotfiles"],
+      query({
+        "show dotfiles-11": {
+          task: { id: "dotfiles-11", status: "doing" },
+          asks: [{ id: 7, status: "open", task: "dotfiles-11" }],
+        },
+      }),
+    ),
+  ).toEqual([]);
+  expect(calls).toEqual(["show dotfiles-11"]);
+
+  // Doing task with an open ask in `board asks --board <slug>` passes; answered/other-task asks do not.
+  calls.length = 0;
+  expect(
+    unparkedAwaitingItems(
+      ["dotfiles-12 (awaiting your input)"],
+      ["dotfiles"],
+      query({
+        "show dotfiles-12": { task: { id: "dotfiles-12", status: "doing" } },
+        "asks --board dotfiles": [{ id: 8, status: "open", task: "dotfiles-12" }],
+      }),
+    ),
+  ).toEqual([]);
+  expect(calls).toEqual(["show dotfiles-12", "asks --board dotfiles"]);
+
+  calls.length = 0;
+  expect(
+    unparkedAwaitingItems(
+      ["dotfiles-13 (awaiting your input)", "dotfiles-14 (waiting on user approval)"],
+      ["dotfiles"],
+      query({
+        "show dotfiles-13": { task: { id: "dotfiles-13", status: "doing" }, asks: [{ id: 9, status: "answered", task: "dotfiles-13" }] },
+        "show dotfiles-14": { task: { id: "dotfiles-14", status: "doing" } },
+        "asks --board dotfiles": [{ id: 10, status: "open", task: "dotfiles-999" }],
+      }),
+    ),
+  ).toEqual([
+    { id: "dotfiles-13", item: "dotfiles-13 (awaiting your input)" },
+    { id: "dotfiles-14", item: "dotfiles-14 (waiting on user approval)" },
+  ]);
+  // `board asks --board dotfiles` is cached and called only once for both tasks.
+  expect(calls).toEqual(["show dotfiles-13", "asks --board dotfiles", "show dotfiles-14"]);
+
+  // Cited board-level open ask (`ask #31` with `task: null`) satisfies the check.
+  calls.length = 0;
+  expect(
+    unparkedAwaitingItems(
+      ["dotfiles-15 (awaiting your answer to ask #31)"],
+      ["dotfiles"],
+      query({
+        "show dotfiles-15": { task: { id: "dotfiles-15", status: "doing" } },
+        "asks --board dotfiles": [{ id: 31, status: "open", task: null }],
+      }),
+    ),
+  ).toEqual([]);
+
+  // Fail open when `board show` or `board asks` returns undefined or malformed data.
+  expect(
+    unparkedAwaitingItems(
+      ["dotfiles-16 (awaiting your sign-off)"],
+      ["dotfiles"],
+      query({ "show dotfiles-16": undefined }),
+    ),
+  ).toEqual([]);
+  expect(
+    unparkedAwaitingItems(
+      ["dotfiles-16 (awaiting your sign-off)"],
+      ["dotfiles"],
+      query({
+        "show dotfiles-16": { task: { id: "dotfiles-16", status: "doing" } },
+        "asks --board dotfiles": undefined,
+      }),
+    ),
+  ).toEqual([]);
+});
+
+test("the hook warns once when an Open items entry awaits user sign-off on an unparked doing task (dotfiles-965)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "open-items-awaiting-"));
+  try {
+    const logPath = join(dir, "board-calls.log");
+    const board = join(dir, "board");
+    writeFileSync(
+      board,
+      `#!/bin/sh
+echo "$*" >> "${logPath}"
+case "$1" in
+  status)
+    printf '{"board":{"slug":"hilbert-polya"}}\\n'
+    ;;
+  boards)
+    printf '[{"slug":"hilbert-polya"},{"slug":"dotfiles"}]\\n'
+    ;;
+  show)
+    case "$2" in
+      hilbert-polya-34) printf '{"task":{"id":"hilbert-polya-34","status":"doing"}}\\n' ;;
+      hilbert-polya-35) printf '{"task":{"id":"hilbert-polya-35","status":"blocked"}}\\n' ;;
+      hilbert-polya-36) printf '{"task":{"id":"hilbert-polya-36","status":"doing"}}\\n' ;;
+      hilbert-polya-37) exit 1 ;;
+      *) printf 'not json\\n' ;;
+    esac
+    ;;
+  asks)
+    if [ "\${FAKE_ASKS_FAIL:-}" = 1 ]; then exit 1; fi
+    printf '[{"id":42,"status":"open","task":"hilbert-polya-36"}]\\n'
+    ;;
+esac
+`,
+    );
+    chmodSync(board, 0o755);
+    const transcript_path = join(dir, "t.jsonl");
+    writeFileSync(transcript_path, AGY_TOOL_TURN);
+
+    const invoke = (payload, extraEnv = {}) => {
+      writeFileSync(logPath, "");
+      const res = checkOpenItems(
+        { cwd: dir, transcript_path, ...payload },
+        { boardBin: board, env: { ...process.env, AGENT_BOARD_HOOKS: "", ...extraEnv } },
+      );
+      const calls = readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean);
+      return { res, calls };
+    };
+
+    // Unparked doing task with no open ask blocks once.
+    const blocked = invoke({
+      last_assistant_message: "Ready for your decision.\n\nOpen items: hilbert-polya-34 (awaiting your sign-off on approach A vs B)",
+    });
+    expect(blocked.res.block).toBe(true);
+    expect(blocked.res.reason).toContain("hilbert-polya-34");
+    expect(blocked.res.reason).toContain("blocked");
+    expect(blocked.res.reason).toContain("idle_doing");
+    expect(blocked.res.reason).toContain("(open-items hook)");
+    expect(blocked.calls).toEqual([
+      "status --json",
+      "boards --json",
+      "show hilbert-polya-34 --json",
+      "asks --board hilbert-polya --json",
+    ]);
+
+    // Once-only reminder: stop_hook_active passes with zero board calls.
+    const secondStop = invoke({
+      last_assistant_message: "Open items: hilbert-polya-34 (awaiting your sign-off on approach A vs B)",
+      stop_hook_active: true,
+    });
+    expect(secondStop.res).toEqual({ block: false });
+    expect(secondStop.calls).toEqual([]);
+
+    // Parked blocked task passes (no asks call needed).
+    const parked = invoke({
+      last_assistant_message: "Open items: hilbert-polya-35 (awaiting your sign-off)",
+    });
+    expect(parked.res).toEqual({ block: false });
+    expect(parked.calls).toEqual(["status --json", "boards --json", "show hilbert-polya-35 --json"]);
+
+    // Doing task with an open ask passes.
+    const withAsk = invoke({
+      last_assistant_message: "Open items: hilbert-polya-36 (awaiting your sign-off)",
+    });
+    expect(withAsk.res).toEqual({ block: false });
+
+    // Reply prose outside `Open items:` is NEVER scanned and causes zero extra board spawns.
+    const proseOnly = invoke({
+      last_assistant_message: "Awaiting your sign-off on hilbert-polya-34 before continuing.\n\nOpen items: hilbert-polya-34",
+    });
+    expect(proseOnly.res).toEqual({ block: false });
+    expect(proseOnly.calls).toEqual(["status --json", "boards --json"]);
+
+    // Normal `Open items: none.` causes zero board spawns at all.
+    const noneReply = invoke({
+      last_assistant_message: "Awaiting your sign-off on hilbert-polya-34.\n\nOpen items: none.",
+    });
+    expect(noneReply.res).toEqual({ block: false });
+    expect(noneReply.calls).toEqual([]);
+
+    // Fail open when `board show` or `board asks` fails.
+    expect(
+      invoke({ last_assistant_message: "Open items: hilbert-polya-37 (awaiting your sign-off)" }).res,
+    ).toEqual({ block: false });
+    expect(
+      invoke(
+        { last_assistant_message: "Open items: hilbert-polya-34 (awaiting your sign-off)" },
+        { FAKE_ASKS_FAIL: "1" },
+      ).res,
+    ).toEqual({ block: false });
+
+    // Standalone CLI path exits 2 with stderr warning.
+    const cliRes = Bun.spawnSync([process.execPath, HOOK], {
+      stdin: Buffer.from(
+        JSON.stringify({
+          cwd: dir,
+          transcript_path,
+          last_assistant_message: "Open items: hilbert-polya-34 (awaiting your sign-off)",
+        }),
+      ),
+      env: { ...process.env, AGENT_BOARD_HOOKS: "", BOARD_BIN: board },
+    });
+    expect(cliRes.exitCode).toBe(2);
+    expect(cliRes.stderr.toString()).toContain("hilbert-polya-34");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

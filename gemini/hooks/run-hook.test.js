@@ -2746,6 +2746,78 @@ printf '{"decision":"deny","reason":"device limit reached"}\\n'
     }
   });
 
+  test("Stop open-items warns once via run-hook.js when Open items awaits user sign-off on an unparked doing task (dotfiles-965)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-open-items-awaiting-"));
+    const script = join(import.meta.dir, "run-hook.js");
+    try {
+      const fakeBoard = join(dir, "board");
+      writeFileSync(
+        fakeBoard,
+        `#!/bin/sh
+case "$1" in
+  status) printf '{"board":{"slug":"dotfiles"}}\\n' ;;
+  boards) printf '[{"slug":"dotfiles"}]\\n' ;;
+  show)
+    case "$2" in
+      dotfiles-965) printf '{"task":{"id":"dotfiles-965","status":"doing"}}\\n' ;;
+      dotfiles-966) printf '{"task":{"id":"dotfiles-966","status":"blocked"}}\\n' ;;
+    esac
+    ;;
+  asks) printf '[]\\n' ;;
+esac
+`,
+      );
+      chmodSync(fakeBoard, 0o755);
+
+      const runStop = (lines, extra = {}) => {
+        const transcriptPath = join(dir, "transcript.jsonl");
+        writeFileSync(transcriptPath, `${lines.map((r) => JSON.stringify(r)).join("\n")}\n`);
+        const res = spawnSync(process.execPath, [script, "stop", "open-items"], {
+          input: JSON.stringify({ cwd: dir, transcriptPath, ...extra }),
+          encoding: "utf8",
+          env: childEnv(process.env, { AGENT_BOARD_HOOKS: "", BOARD_BIN: fakeBoard }),
+        });
+        expect(res.status).toBe(0);
+        return JSON.parse(res.stdout);
+      };
+
+      const unparked = runStop([
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Check options" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git status" } }] },
+        { type: "GENERIC", content: "clean" },
+        { type: "PLANNER_RESPONSE", content: "Which option?\n\nOpen items: dotfiles-965 (awaiting your sign-off)" },
+      ]);
+      expect(unparked.decision).toBe("continue");
+      expect(unparked.reason).toContain("dotfiles-965");
+      expect(unparked.reason).toContain("blocked");
+
+      // Once-only continuation passes.
+      expect(
+        runStop(
+          [
+            { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Check options" },
+            { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git status" } }] },
+            { type: "GENERIC", content: "clean" },
+            { type: "PLANNER_RESPONSE", content: "Which option?\n\nOpen items: dotfiles-965 (awaiting your sign-off)" },
+          ],
+          { continuationActive: true },
+        ),
+      ).toEqual({ decision: "allow" });
+
+      // Parked blocked task passes.
+      expect(
+        runStop([
+          { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Check options" },
+          { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git status" } }] },
+          { type: "GENERIC", content: "clean" },
+          { type: "PLANNER_RESPONSE", content: "Which option?\n\nOpen items: dotfiles-966 (awaiting your sign-off)" },
+        ]),
+      ).toEqual({ decision: "allow" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("run-hook.js CLI fails closed on malformed, empty, or non-object stdin JSON when guard-pr-merge is active", () => {
     const script = join(import.meta.dir, "run-hook.js");
     for (const badInput of ["{ not valid json", "", "null", "[]"]) {
