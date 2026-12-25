@@ -204,6 +204,7 @@ describe("audit command", () => {
     expect(help.stdout).toContain("~/.gemini/config/hooks.json");
     expect(help.stdout).toContain("~/.codex/hooks.json");
     expect(help.stdout).toContain("~/.claude");
+    expect(help.stdout).toContain("agents/hooks and gemini/hooks");
   }, AUDIT_TIMEOUT);
 
   test("a malformed baseline fails loudly", async () => {
@@ -422,6 +423,10 @@ describe("audit internals", () => {
       geminiMcpConfig: "/u/.gemini/config/mcp_config.json",
       codexHome: "/u/.codex",
       codexHooks: "/u/.codex/hooks.json",
+      hooksTests: [
+        join(import.meta.dir, "..", "..", "hooks"),
+        join(import.meta.dir, "..", "..", "..", "gemini", "hooks"),
+      ],
     });
     expect(auditPaths({ HOME: "/u", CLAUDE_CONFIG_DIR: "/c", GEMINI_CONFIG_DIR: "/g", CODEX_HOME: "/x" })).toMatchObject({
       configDir: "/c",
@@ -439,12 +444,76 @@ describe("audit internals", () => {
     expect(frontMatter("no front matter")).toBeNull();
   });
 
-  test("--with-tests reports passing and failing hook suites", async () => {
-    const passing = write(join(scratch, "pass", "ok.test.js"), "import { test, expect } from 'bun:test';\ntest('ok', () => expect(1).toBe(1));\n");
+  test("--with-tests reports passing and failing hook suites (single path and agents/hooks + gemini/hooks arrays)", async () => {
+    const passing = write(join(scratch, "agents-hooks", "ok.test.js"), "import { test, expect } from 'bun:test';\ntest('ok', () => expect(1).toBe(1));\n");
     const failing = write(join(scratch, "fail", "bad.test.js"), "import { test, expect } from 'bun:test';\ntest('bad', () => expect(1).toBe(2));\n");
-    expect(await hookTestFinding(dirname(passing))).toMatchObject({ id: "hooks.tests", severity: "info", title: "Hook tests pass (1 pass, 0 fail)" });
-    expect(await hookTestFinding(dirname(failing))).toMatchObject({ id: "hooks.tests-failed", severity: "high" });
-    expect(await hookTestFinding(join(scratch, "absent"))).toMatchObject({ id: "hooks.tests-missing", severity: "medium" });
+    const geminiPass = write(
+      join(scratch, "gemini-hooks-pass", "run-hook.test.js"),
+      "import { test, expect } from 'bun:test';\ntest('agy 1', () => expect(true).toBe(true));\ntest('agy 2', () => expect(2 + 2).toBe(4));\n",
+    );
+    const geminiFail = write(
+      join(scratch, "gemini-hooks-fail", "run-hook.test.js"),
+      "import { test, expect } from 'bun:test';\ntest('agy ok', () => expect(true).toBe(true));\ntest('agy bad', () => expect(true).toBe(false));\n",
+    );
+    const agentsDir = dirname(passing);
+    const failDir = dirname(failing);
+    const geminiPassDir = dirname(geminiPass);
+    const geminiFailDir = dirname(geminiFail);
+    const absentDir = join(scratch, "absent");
+    const absentGeminiDir = join(scratch, "absent-gemini");
+
+    // Backwards-compatible single string path.
+    expect(await hookTestFinding(agentsDir)).toMatchObject({ id: "hooks.tests", severity: "info", title: "Hook tests pass (1 pass, 0 fail)" });
+    expect(await hookTestFinding(failDir)).toMatchObject({ id: "hooks.tests-failed", severity: "high" });
+    expect(await hookTestFinding(absentDir)).toMatchObject({ id: "hooks.tests-missing", severity: "medium" });
+
+    // Combined agents/hooks + gemini/hooks array: passing, failing gemini/hooks, and missing directories.
+    expect(await hookTestFinding([agentsDir, geminiPassDir])).toMatchObject({
+      id: "hooks.tests",
+      severity: "info",
+      title: "Hook tests pass (3 pass, 0 fail)",
+    });
+    expect(await hookTestFinding([agentsDir, geminiFailDir])).toMatchObject({
+      id: "hooks.tests-failed",
+      severity: "high",
+      title: expect.stringContaining("2 pass, 1 fail"),
+      fix: expect.stringContaining(geminiFailDir),
+    });
+    expect(await hookTestFinding([agentsDir, absentGeminiDir])).toMatchObject({
+      id: "hooks.tests-missing",
+      severity: "medium",
+      title: expect.stringContaining(absentGeminiDir),
+    });
+    expect(await hookTestFinding([failDir, absentGeminiDir])).toMatchObject({
+      id: "hooks.tests-failed",
+      severity: "high",
+      title: expect.stringContaining(absentGeminiDir),
+    });
+    expect(await hookTestFinding([absentDir, absentGeminiDir])).toMatchObject({
+      id: "hooks.tests-missing",
+      severity: "medium",
+      title: expect.stringContaining(absentGeminiDir),
+    });
+
+    // End-to-end audit({ withTests: true }) picks up both passing and failing gemini/hooks suites.
+    const passFindings = await audit({
+      paths: { home, configDir: config, claudeJson: join(scratch, "none.json"), hooksTests: [agentsDir, geminiPassDir] },
+      env: env(),
+      withTests: true,
+    });
+    expect(passFindings.find((item) => item.id === "hooks.tests")).toMatchObject({
+      severity: "info",
+      title: "Hook tests pass (3 pass, 0 fail)",
+    });
+    const failFindings = await audit({
+      paths: { home, configDir: config, claudeJson: join(scratch, "none.json"), hooksTests: [agentsDir, geminiFailDir] },
+      env: env(),
+      withTests: true,
+    });
+    expect(failFindings.find((item) => item.id === "hooks.tests-failed")).toMatchObject({
+      severity: "high",
+      title: expect.stringContaining("2 pass, 1 fail"),
+    });
   }, 60_000);
 
   test("settings equal to the unattended profile pass the audit's sandbox checks", async () => {

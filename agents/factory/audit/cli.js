@@ -15,7 +15,7 @@ reports findings by severity (MCP configs emit names and transport types only).
 
 Options:
   --json                 Print findings as JSON
-  --with-tests           Also run bun test over agents/hooks
+  --with-tests           Also run bun test over agents/hooks and gemini/hooks
   --baseline <path>      Accepted findings (default: <state>/audit-baseline.json)
   --update-baseline      Accept every current finding into the baseline, then exit 0;
                          a finding that later grows more severe is no longer accepted

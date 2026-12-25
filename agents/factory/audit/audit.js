@@ -18,6 +18,11 @@ export const rank = (severity) => SEVERITIES.indexOf(severity);
 
 const finding = (id, severity, title, fix, detail) => ({ id, severity, title, fix, ...(detail ? { detail } : {}) });
 
+const DEFAULT_HOOKS_TESTS = [
+  join(import.meta.dir, "..", "..", "hooks"),
+  join(import.meta.dir, "..", "..", "..", "gemini", "hooks"),
+];
+
 // Paths the audit reads, from the environment it runs in. CLAUDE_CONFIG_DIR moves both
 // ~/.claude and ~/.claude.json (code.claude.com/docs/en/claude-directory); GEMINI_CONFIG_DIR
 // overrides ~/.gemini/config; CODEX_HOME overrides ~/.codex.
@@ -35,7 +40,7 @@ export function auditPaths(env = process.env) {
     geminiMcpConfig: join(geminiConfigDir, "mcp_config.json"),
     codexHome,
     codexHooks: join(codexHome, "hooks.json"),
-    hooksTests: join(import.meta.dir, "..", "..", "hooks"),
+    hooksTests: [...DEFAULT_HOOKS_TESTS],
   };
 }
 
@@ -457,18 +462,53 @@ function hookFindings({ claudeSources, geminiHooks, geminiHooksPath, codexHooks,
   return findings;
 }
 
-// Hook tests: bun test over the hooks folder that ships with this audit.
-export async function hookTestFinding(dir) {
-  if (!existsSync(dir)) return finding("hooks.tests-missing", "medium", `Hook tests folder ${dir} does not exist`, "Restore agents/hooks");
-  const result = await runProcess([process.execPath, "test", dir], { cwd: dir, env: childEnv(process.env), timeout: 300_000 });
-  const output = `${result.stdout}\n${result.stderr}`;
-  const count = (label) => Number(output.match(new RegExp(`(\\d+) ${label}\\b`))?.[1] ?? 0);
-  const pass = count("pass");
-  const fail = count("fail");
-  if (result.code === 0 && pass > 0)
-    return finding("hooks.tests", "info", `Hook tests pass (${pass} pass, ${fail} fail)`, "None needed");
-  return finding("hooks.tests-failed", "high", `Hook tests fail (exit ${result.code}, ${pass} pass, ${fail} fail): guards may not block what they should`,
-    `Run bun test ${dir} and fix the failures`);
+// Hook tests: bun test over the hook test folders that ship with this audit.
+// Accepts a single directory path or an array of directory paths.
+export async function hookTestFinding(dirs) {
+  const folders = (Array.isArray(dirs) ? dirs : dirs ? [dirs] : []).filter(Boolean);
+  if (!folders.length)
+    return finding("hooks.tests-missing", "medium", "No hook test folders configured", "Restore agents/hooks and gemini/hooks");
+
+  const missing = folders.filter((dir) => !existsSync(dir));
+  const present = folders.filter((dir) => existsSync(dir));
+  const missingLabel = () => (missing.length === 1
+    ? `Hook tests folder ${missing[0]} does not exist`
+    : `Hook tests folders do not exist: ${missing.join(", ")}`);
+  if (!present.length)
+    return finding("hooks.tests-missing", "medium", missingLabel(), "Restore agents/hooks and gemini/hooks");
+
+  const count = (output, label) => {
+    const matches = [...output.matchAll(new RegExp(`(?:^|\\n)\\s*(\\d+) ${label}\\b`, "g"))];
+    return Number(matches.at(-1)?.[1] ?? 0);
+  };
+  let totalPass = 0;
+  let totalFail = 0;
+  const failures = [];
+  for (const dir of present) {
+    const result = await runProcess([process.execPath, "test", dir], { cwd: dir, env: childEnv(process.env), timeout: 300_000 });
+    const output = `${result.stdout}\n${result.stderr}`;
+    const pass = count(output, "pass");
+    const fail = count(output, "fail");
+    totalPass += pass;
+    totalFail += fail;
+    if (result.code !== 0 || pass === 0) failures.push({ dir, code: result.code });
+  }
+
+  if (failures.length) {
+    const exitNote = failures.length === 1 ? `exit ${failures[0].code}` : `exits ${failures.map(({ code }) => code).join(", ")}`;
+    const missingNote = missing.length ? `; missing: ${missing.join(", ")}` : "";
+    const fixCmd = failures.map(({ dir }) => `bun test ${dir}`).join(" && ");
+    const fix = missing.length
+      ? `Run ${fixCmd} and fix the failures; restore missing hook test folders`
+      : `Run ${fixCmd} and fix the failures`;
+    return finding("hooks.tests-failed", "high",
+      `Hook tests fail (${exitNote}, ${totalPass} pass, ${totalFail} fail${missingNote}): guards may not block what they should`,
+      fix);
+  }
+  if (missing.length)
+    return finding("hooks.tests-missing", "medium", `${missingLabel()} (${totalPass} pass, ${totalFail} fail in remaining suites)`,
+      "Restore agents/hooks and gemini/hooks");
+  return finding("hooks.tests", "info", `Hook tests pass (${totalPass} pass, ${totalFail} fail)`, "None needed");
 }
 
 const SERVER_NAME = /^[\w.@-]{1,64}$/;
@@ -649,7 +689,7 @@ export async function audit({ paths, env = process.env, withTests = false }) {
     env,
     vars: { HOME: paths.home, CLAUDE_CONFIG_DIR: paths.configDir, GEMINI_CONFIG_DIR: geminiConfigDir, CODEX_HOME: codexHome },
   }));
-  if (withTests) findings.push(await hookTestFinding(paths.hooksTests));
+  if (withTests) findings.push(await hookTestFinding(paths.hooksTests ?? DEFAULT_HOOKS_TESTS));
   findings.push(...mcpFindings({ claudeJson: paths.claudeJson, geminiMcpConfig: geminiMcpPath }));
   if (claudeSources.length || existsSync(join(paths.configDir, "agents")))
     findings.push(...agentFindings(paths.configDir));
