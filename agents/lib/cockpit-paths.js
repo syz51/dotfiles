@@ -9,6 +9,7 @@ export const SCHEMA_VERSION = 1;
 export const MANDATORY_SECRET_EXCLUDES = Object.freeze(["~/.local/state/agent-board/secrets"]);
 
 const CASE_INSENSITIVE = process.platform === "darwin";
+const SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export class CockpitPathsError extends Error {
   constructor(message) {
@@ -50,6 +51,20 @@ export function defaultFallbackRegistry() {
         legacy: true,
         exclude: [...MANDATORY_SECRET_EXCLUDES],
       },
+      {
+        id: "investment-state",
+        root: "~/.local/state/investment",
+        allowlist: ["portfolio", "reports"],
+        legacy: false,
+        exclude: [...MANDATORY_SECRET_EXCLUDES],
+      },
+      {
+        id: "chess",
+        root: "~/.t3/projects",
+        allowlist: ["chess"],
+        legacy: false,
+        exclude: [...MANDATORY_SECRET_EXCLUDES],
+      },
     ],
     cockpits: [
       {
@@ -82,11 +97,31 @@ export function defaultFallbackRegistry() {
         backup: {
           settings_allowlist: [
             "~/.t3/userdata/settings.json",
+            "~/.t3/userdata/client-settings.json",
+            "~/.t3/userdata/desktop-settings.json",
             "~/.t3/userdata/keybindings.json",
+            "~/.t3/userdata/environment-id",
+            "~/.t3/userdata/anonymous-id",
+            "~/.t3/userdata/themes",
+          ],
+          attachments_allowlist: [
+            "~/.t3/userdata/attachments",
           ],
           sqlite_db: "~/.t3/userdata/statev2.sqlite",
-          scrub_tables: ["auth_sessions"],
+          scrub_tables: [
+            "auth_pairing_links",
+            "auth_sessions",
+            "auth_connect_devices",
+            "workflow_waits",
+            "workflow_hooks",
+            "scheduled_task_webhook_deliveries",
+            "scheduled_task_webhook_pending",
+            "scheduled_task_webhook_relay_deliveries",
+            "scheduled_task_webhook_replay_keys",
+          ],
           scrub_columns: [
+            "scheduled_tasks.webhook_token",
+            "scheduled_tasks.webhook_secret",
             "auth_sessions.token",
             "auth_sessions.secret",
             "auth_sessions.refresh_token",
@@ -388,6 +423,18 @@ function validateBackup(backup, cockpitId, coreExcludes, source, pathOpts) {
       );
     }
   }
+  const attachments_allowlist = assertStringArray(
+    backup.attachments_allowlist,
+    `cockpits[${cockpitId}].backup.attachments_allowlist`,
+    source,
+  );
+  for (const item of attachments_allowlist) {
+    if (overlapsSecrets(item, pathOpts)) {
+      throw new CockpitPathsError(
+        `${source}: cockpits[${cockpitId}].backup.attachments_allowlist (${item}) must not target or enclose agent-board secrets`,
+      );
+    }
+  }
   let sqlite_db = null;
   if (backup.sqlite_db !== undefined) {
     if (typeof backup.sqlite_db !== "string" || !backup.sqlite_db.trim()) {
@@ -401,7 +448,22 @@ function validateBackup(backup, cockpitId, coreExcludes, source, pathOpts) {
     }
   }
   const scrub_tables = assertStringArray(backup.scrub_tables, `cockpits[${cockpitId}].backup.scrub_tables`, source);
+  for (const table of scrub_tables) {
+    if (!SQL_IDENT_RE.test(table)) {
+      throw new CockpitPathsError(
+        `${source}: cockpits[${cockpitId}].backup.scrub_tables contains invalid SQL identifier "${table}"`,
+      );
+    }
+  }
   const scrub_columns = assertStringArray(backup.scrub_columns, `cockpits[${cockpitId}].backup.scrub_columns`, source);
+  for (const spec of scrub_columns) {
+    const parts = spec.split(".");
+    if (parts.length !== 2 || !SQL_IDENT_RE.test(parts[0]) || !SQL_IDENT_RE.test(parts[1])) {
+      throw new CockpitPathsError(
+        `${source}: cockpits[${cockpitId}].backup.scrub_columns entry "${spec}" must be valid table.column`,
+      );
+    }
+  }
   const exclude = unionStrings(
     assertStringArray(backup.exclude, `cockpits[${cockpitId}].backup.exclude`, source),
     coreExcludes,
@@ -409,6 +471,7 @@ function validateBackup(backup, cockpitId, coreExcludes, source, pathOpts) {
   );
   return {
     settings_allowlist,
+    attachments_allowlist,
     ...(sqlite_db ? { sqlite_db } : {}),
     scrub_tables,
     scrub_columns,

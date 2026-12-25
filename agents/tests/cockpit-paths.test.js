@@ -49,14 +49,52 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
       allowlist: ["sources", ".research"],
       legacy: true,
     });
+    expect(backupById["investment-state"]).toMatchObject({
+      root: "~/.local/state/investment",
+      allowlist: ["portfolio", "reports"],
+      legacy: false,
+    });
+    expect(backupById.chess).toMatchObject({
+      root: "~/.t3/projects",
+      allowlist: ["chess"],
+      legacy: false,
+    });
 
     const cockpitById = Object.fromEntries(reg.cockpits.map((c) => [c.id, c]));
     expect(cockpitById.t3.enabled).toBe(true);
     expect(cockpitById.t3.retention.lsof_guard).toBe(true);
     expect(cockpitById.t3.retention.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.t3.backup.exclude).toContain("~/.local/state/agent-board/secrets");
-    expect(cockpitById.t3.backup.settings_allowlist.length).toBeGreaterThan(0);
-    expect(cockpitById.t3.backup.scrub_tables).toContain("auth_sessions");
+    expect(cockpitById.t3.backup.settings_allowlist).toEqual([
+      "~/.t3/userdata/settings.json",
+      "~/.t3/userdata/client-settings.json",
+      "~/.t3/userdata/desktop-settings.json",
+      "~/.t3/userdata/keybindings.json",
+      "~/.t3/userdata/environment-id",
+      "~/.t3/userdata/anonymous-id",
+      "~/.t3/userdata/themes",
+    ]);
+    expect(cockpitById.t3.backup.attachments_allowlist).toEqual([
+      "~/.t3/userdata/attachments",
+    ]);
+    expect(cockpitById.t3.backup.scrub_tables).toEqual([
+      "auth_pairing_links",
+      "auth_sessions",
+      "auth_connect_devices",
+      "workflow_waits",
+      "workflow_hooks",
+      "scheduled_task_webhook_deliveries",
+      "scheduled_task_webhook_pending",
+      "scheduled_task_webhook_relay_deliveries",
+      "scheduled_task_webhook_replay_keys",
+    ]);
+    expect(cockpitById.t3.backup.scrub_columns).toEqual([
+      "scheduled_tasks.webhook_token",
+      "scheduled_tasks.webhook_secret",
+      "auth_sessions.token",
+      "auth_sessions.secret",
+      "auth_sessions.refresh_token",
+    ]);
     expect(cockpitById.t3.profiler.sqlite_db).toBe("~/.t3/userdata/statev2.sqlite");
 
     expect(cockpitById.orca.enabled).toBe(false);
@@ -75,6 +113,14 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
       join(emptyHome, ".local", "state", "agent-board", "secrets"),
     );
+    const backupIds = reg.project_backups.map((b) => b.id);
+    expect(backupIds).toEqual(["investment", "investment-legacy-t3", "investment-state", "chess"]);
+    const t3 = reg.cockpits.find((c) => c.id === "t3");
+    expect(t3.backup.settings_allowlist).toHaveLength(7);
+    expect(t3.backup.attachments_allowlist).toEqual(["~/.t3/userdata/attachments"]);
+    expect(t3.backup.scrub_tables).toHaveLength(9);
+    expect(t3.backup.scrub_columns).toContain("scheduled_tasks.webhook_token");
+    expect(t3.backup.scrub_columns).toContain("scheduled_tasks.webhook_secret");
   });
 
   test("merges host overlay cockpit-paths.local.toml by id to toggle T3 off and Orca/Herdr on", () => {
@@ -241,6 +287,57 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     );
     expect(() => loadCockpitPaths({ configPath: secretTraversalAbs, localPath: null, home: fakeHome })).toThrow(
       /agent-board secrets/,
+    );
+
+    const secretAttachments = join(root, "secret-attachments.toml");
+    writeFileSync(
+      secretAttachments,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[cockpits]]",
+        'id = "t3"',
+        "enabled = true",
+        "[cockpits.backup]",
+        'attachments_allowlist = ["~/.local/state/agent-board/foo/../secrets"]',
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: secretAttachments, localPath: null, home: fakeHome })).toThrow(
+      /agent-board secrets/,
+    );
+
+    const badScrubTable = join(root, "bad-scrub-table.toml");
+    writeFileSync(
+      badScrubTable,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[cockpits]]",
+        'id = "t3"',
+        "enabled = true",
+        "[cockpits.backup]",
+        'scrub_tables = ["auth_sessions; DROP TABLE x"]',
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: badScrubTable, localPath: null, home: fakeHome })).toThrow(
+      /invalid SQL identifier/,
+    );
+
+    const badScrubColumn = join(root, "bad-scrub-column.toml");
+    writeFileSync(
+      badScrubColumn,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[cockpits]]",
+        'id = "t3"',
+        "enabled = true",
+        "[cockpits.backup]",
+        'scrub_columns = ["webhook_token"]',
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: badScrubColumn, localPath: null, home: fakeHome })).toThrow(
+      /must be valid table\.column/,
     );
   });
 });
