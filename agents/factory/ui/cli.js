@@ -72,7 +72,7 @@ Options
   --status STATUS     publish-tsv: override live status (running|ready|plateaued)
   --metric COL        publish-tsv: primary numeric metric column to plot first
   --no-sync           capture, round, publish-tsv: skip incremental rsync to configured hub target
-  --json              status, round, publish-tsv: print JSON
+  --json              status, round, verify-judge, publish-tsv: print JSON
 
 Exit codes: 0 pass/ok, 1 fail/regression/tie, 2 usage/setup/judge error, 3 budget spent.`;
 
@@ -390,6 +390,37 @@ async function captureCommand(config, values) {
   }
 }
 
+function printJobChecks(jobChecks, write = console.log) {
+  if (!jobChecks?.length) return;
+  const passed = jobChecks.filter((c) => c.pass).length;
+  write(`\nBinary job checks: ${passed}/${jobChecks.length} passed`);
+  for (const c of jobChecks) {
+    const marks = `${c.since ? `[unfixed since round ${c.since}] ` : ""}${c.returns ? `[returns after round ${c.returns.round}] ` : ""}`;
+    if (c.pass) {
+      write(`  PASS  ${c.id} (${c.screen})`);
+    } else {
+      write(`  FAIL  ${marks}${c.id} (${c.screen}) [${c.candidatePasses}/2]: ${c.region} — ${c.reason}`);
+      write(`        fix: ${c.fix}`);
+    }
+  }
+}
+
+export function printVerifyJudge(payload, { json = false, write = console.log } = {}) {
+  if (json) {
+    write(JSON.stringify(payload, null, 2));
+    return;
+  }
+  write(
+    `Judge verify (${payload.judge}): pairwise=${payload.orderFlip ? "tie(flip)" : payload.pairwiseVerdict}` +
+      ` (pass1=${payload.pass1Winner}, pass2=${payload.pass2Winner}) · jobChecks=${payload.candidatePassed}/${payload.totalChecks} · ${money(payload.costUSD)}`,
+  );
+  printJobChecks(payload.jobChecks, write);
+  if (payload.resultFile) write(`\nResult: ${payload.resultFile}`);
+  if (!payload.ok) {
+    write(`Warning: ${payload.warning || "judge did not call identical baseline copies a tie across swapped passes."}`);
+  }
+}
+
 async function verifyJudgeCommand(config, values) {
   const baselineArg = normalizeBaselineArg(values.baseline);
   const run = await openRun(config, { id: values.run, fresh: values["new-run"], baseline: baselineArg });
@@ -397,7 +428,23 @@ async function verifyJudgeCommand(config, values) {
   try {
     const need = 2 * config.budgetUsd.call;
     if (spent(run) + need > config.budgetUsd.run) {
-      console.log(`Budget check: verify-judge needs up to ${money(need)}; ${money(config.budgetUsd.run - spent(run))} left.`);
+      if (values.json) {
+        console.log(
+          JSON.stringify(
+            {
+              run: run.id,
+              stage: "budget",
+              ok: false,
+              neededUSD: need,
+              remainingUSD: config.budgetUsd.run - spent(run),
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        console.log(`Budget check: verify-judge needs up to ${money(need)}; ${money(config.budgetUsd.run - spent(run))} left.`);
+      }
       return 3;
     }
     const { baseline } = await baselineVersions(config, run, { log });
@@ -417,15 +464,22 @@ async function verifyJudgeCommand(config, values) {
         record(run, `verify-judge ${judgeKey(config.judge)}`, usd);
       },
     });
-    console.log(
-      `Judge verify (${judgeKey(config.judge)}): pairwise=${result.orderFlip ? "tie(flip)" : result.pairwiseVerdict}` +
-        ` (pass1=${result.pass1Winner}, pass2=${result.pass2Winner}) · jobChecks=${result.candidatePassed}/${result.totalChecks} · ${money(cost)}`,
-    );
-    if (result.pairwiseVerdict !== "tie") {
-      console.log("Warning: judge did not call identical baseline copies a tie across swapped passes.");
-      return 1;
-    }
-    return 0;
+    const ok = result.pairwiseVerdict === "tie";
+    const resultFile = join(run.dir, "verify-judge.json");
+    const payload = {
+      run: run.id,
+      at: new Date().toISOString(),
+      baseline: run.baseline,
+      ...result,
+      ok,
+      ...(ok ? {} : { warning: "judge did not call identical baseline copies a tie across swapped passes." }),
+      costUSD: cost,
+      spentUSD: spent(run),
+      resultFile,
+    };
+    writeJsonAtomic(resultFile, payload);
+    printVerifyJudge(payload, { json: Boolean(values.json) });
+    return ok ? 0 : 1;
   } finally {
     unlock();
   }
@@ -681,19 +735,7 @@ function printRound(result, config, run, json, pub = null) {
       if (p.passes?.[1]?.rationale) console.log(`  Pass 2 rationale: ${p.passes[1].rationale}`);
     }
   }
-  if (result.jobChecks?.length) {
-    const passed = result.jobChecks.filter((c) => c.pass).length;
-    console.log(`\nBinary job checks: ${passed}/${result.jobChecks.length} passed`);
-    for (const c of result.jobChecks) {
-      const marks = `${c.since ? `[unfixed since round ${c.since}] ` : ""}${c.returns ? `[returns after round ${c.returns.round}] ` : ""}`;
-      if (c.pass) {
-        console.log(`  PASS  ${c.id} (${c.screen})`);
-      } else {
-        console.log(`  FAIL  ${marks}${c.id} (${c.screen}) [${c.candidatePasses}/2]: ${c.region} — ${c.reason}`);
-        console.log(`        fix: ${c.fix}`);
-      }
-    }
-  }
+  printJobChecks(result.jobChecks);
   if (result.champion?.promoted) {
     console.log(`\nChampion updated: ${result.id} (${short(result.sha)}) replaces ${championName(result.champion)}.`);
   } else if (result.verdict === "revert") {

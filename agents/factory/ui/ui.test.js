@@ -13,7 +13,7 @@ import {
   MIN_MOBILE_TAP_PX,
   sumPhysicsDefects,
 } from "./checks.js";
-import { applyAutoRevert, championJobChecksOf, championOf, plateau, restoreCommand, run as runCli, scoreLine, structuralTried } from "./cli.js";
+import { applyAutoRevert, championJobChecksOf, championOf, plateau, printVerifyJudge, restoreCommand, run as runCli, scoreLine, structuralTried } from "./cli.js";
 import { canonicalJson, captureTargets, ConfigError, isRawCommitSha, loadConfig, MAX_IMAGES, selectCaptureTargets, validateConfig } from "./config.js";
 import {
   buildPairwiseContent,
@@ -1224,6 +1224,59 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
     expect(champOnly.length).toBeLessThan(fullAuto.length);
   });
 
+  test("printVerifyJudge formats failing jobChecks, result path, non-tie warning, and --json output", () => {
+    const sample = {
+      run: "20261225-010000",
+      at: "2026-12-25T01:00:00.000Z",
+      baseline: { rev: "origin/main", sha: "aaaa111122223333" },
+      judge: "gemini-4-neon@high",
+      ok: true,
+      pairwiseVerdict: "tie",
+      orderFlip: true,
+      pass1Winner: "champion",
+      pass2Winner: "candidate",
+      candidatePassed: 1,
+      championPassed: 1,
+      totalChecks: 3,
+      costUSD: 0.04,
+      spentUSD: 0.12,
+      resultFile: "/tmp/runs/20261225-010000/verify-judge.json",
+      jobChecks: [
+        { id: "cta-clear", screen: "home", assertion: "CTA clear", pass: true, championPass: true, candidatePasses: 2, championPasses: 2, region: "", reason: "", fix: "" },
+        { id: "flow-smooth", screen: "search-flow", assertion: "Smooth flow", pass: false, championPass: false, candidatePasses: 1, championPasses: 1, region: "step 2 drawer", reason: "Header overlaps subtitle", fix: "Add 12px top padding to drawer body" },
+        { id: "nav-focus", screen: "all", assertion: "Nav focus clear", pass: false, championPass: false, candidatePasses: 0, championPasses: 0, region: "top nav", reason: "Active link indistinct", fix: "Add bottom underline to active nav item" },
+      ],
+      passes: [],
+    };
+
+    const lines = [];
+    printVerifyJudge(sample, { write: (line) => lines.push(line) });
+    const text = lines.join("\n");
+    expect(text).toContain("Judge verify (gemini-4-neon@high): pairwise=tie(flip) (pass1=champion, pass2=candidate) · jobChecks=1/3 · $0.04");
+    expect(text).toContain("Binary job checks: 1/3 passed");
+    expect(text).toContain("  PASS  cta-clear (home)");
+    expect(text).toContain("  FAIL  flow-smooth (search-flow) [1/2]: step 2 drawer — Header overlaps subtitle");
+    expect(text).toContain("        fix: Add 12px top padding to drawer body");
+    expect(text).toContain("  FAIL  nav-focus (all) [0/2]: top nav — Active link indistinct");
+    expect(text).toContain("        fix: Add bottom underline to active nav item");
+    expect(text).toContain("Result: /tmp/runs/20261225-010000/verify-judge.json");
+    expect(text).not.toContain("Warning:");
+
+    const nonTieLines = [];
+    printVerifyJudge(
+      { ...sample, ok: false, pairwiseVerdict: "champion", orderFlip: false, pass2Winner: "champion", warning: "judge did not call identical baseline copies a tie across swapped passes.", jobChecks: [] },
+      { write: (line) => nonTieLines.push(line) },
+    );
+    const nonTieText = nonTieLines.join("\n");
+    expect(nonTieText).toContain("pairwise=champion");
+    expect(nonTieText).not.toContain("Binary job checks:");
+    expect(nonTieText).toContain("Warning: judge did not call identical baseline copies a tie across swapped passes.");
+
+    const jsonLines = [];
+    printVerifyJudge(sample, { json: true, write: (line) => jsonLines.push(line) });
+    expect(JSON.parse(jsonLines.join("\n"))).toEqual(sample);
+  });
+
   test("CLI rejects unknown subcommands and stray arguments with exit 2", async () => {
     expect(await runCli(["bogus"])).toBe(2);
     expect(await runCli(["status", "extra"])).toBe(2);
@@ -1648,12 +1701,81 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     const statusAfterOnly = JSON.parse((await runUi(["status", "--json"])).stdout);
     expect(statusAfterOnly.champion.round).toBe(5);
 
-    // Verify optional verify-judge command
+    // Verify optional verify-judge command prints failing jobCheck details, persists verify-judge.json, and supports --json
     const vj = await runUi(["verify-judge"], {
-      FAKE_UI_PLAN: JSON.stringify({ alwaysPick: "A" }),
+      FAKE_UI_PLAN: JSON.stringify({
+        alwaysPick: "A",
+        championChecks: { "clear-cta": true, "clean-expand": false },
+        failRegion: "toolbar details drawer",
+        failReason: "Expanded panel lacks spacing below toolbar",
+        failFix: "Add 16px margin-top on #details",
+      }),
     });
-    expect(vj.code).toBe(0);
+    expect(vj.code, vj.stderr).toBe(0);
     expect(vj.stdout).toContain("pairwise=tie(flip)");
+    expect(vj.stdout).toContain("jobChecks=1/2");
+    expect(vj.stdout).toContain("Binary job checks: 1/2 passed");
+    expect(vj.stdout).toContain("  PASS  clear-cta (home)");
+    expect(vj.stdout).toContain("  FAIL  clean-expand (expand-flow) [0/2]: toolbar details drawer — Expanded panel lacks spacing below toolbar");
+    expect(vj.stdout).toContain("        fix: Add 16px margin-top on #details");
+    const vjFile = join(state, "claude-factory", "ui", "demo-e2e", "runs", st.run, "verify-judge.json");
+    expect(vj.stdout).toContain(`Result: ${vjFile}`);
+    expect(existsSync(vjFile)).toBe(true);
+    const persistedVj = JSON.parse(readFileSync(vjFile, "utf8"));
+    expect(persistedVj).toMatchObject({
+      run: st.run,
+      ok: true,
+      pairwiseVerdict: "tie",
+      orderFlip: true,
+      candidatePassed: 1,
+      totalChecks: 2,
+      resultFile: vjFile,
+    });
+    expect(persistedVj.passes).toHaveLength(2);
+    expect(persistedVj.jobChecks).toEqual([
+      expect.objectContaining({ id: "clear-cta", screen: "home", pass: true, candidatePasses: 2 }),
+      expect.objectContaining({
+        id: "clean-expand",
+        screen: "expand-flow",
+        pass: false,
+        candidatePasses: 0,
+        region: "toolbar details drawer",
+        reason: "Expanded panel lacks spacing below toolbar",
+        fix: "Add 16px margin-top on #details",
+      }),
+    ]);
+
+    const vjJson = await runUi(["verify-judge", "--json"], {
+      FAKE_UI_PLAN: JSON.stringify({
+        alwaysPick: "A",
+        championChecks: { "clear-cta": false, "clean-expand": true },
+        failRegion: "top toolbar",
+        failReason: "Primary button blends into header",
+        failFix: "Increase contrast on #open-btn",
+      }),
+    });
+    expect(vjJson.code, vjJson.stderr).toBe(0);
+    const emittedVj = JSON.parse(vjJson.stdout);
+    const persistedVjJson = JSON.parse(readFileSync(vjFile, "utf8"));
+    expect(emittedVj).toEqual(persistedVjJson);
+    expect(emittedVj).toMatchObject({
+      run: st.run,
+      ok: true,
+      pairwiseVerdict: "tie",
+      orderFlip: true,
+      candidatePassed: 1,
+      totalChecks: 2,
+      resultFile: vjFile,
+    });
+    expect(emittedVj.jobChecks[0]).toMatchObject({
+      id: "clear-cta",
+      screen: "home",
+      pass: false,
+      candidatePasses: 0,
+      region: "top toolbar",
+      reason: "Primary button blends into header",
+      fix: "Increase contrast on #open-btn",
+    });
 
     // Verify per-round budget cap refuses before spending when 2 * call > round
     write(
