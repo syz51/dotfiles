@@ -509,8 +509,8 @@ const PROTECTED = new Set(["main", "master"]);
 // refspec name.
 export function forcePushProblem(args, currentBranch = null) {
   const branchOf = (ref) => {
-    const branch = ref.replace(/^\+/, "").split(":").at(-1).replace(/^refs\/heads\//, "");
-    return branch === "HEAD" ? currentBranch : branch;
+    const target = ref.replace(/^\+/, "").split(":").at(-1);
+    return target === "HEAD" ? currentBranch : target.replace(/^(?:refs\/)?heads\//, "");
   };
   const positional = [];
   let plainForce = false;

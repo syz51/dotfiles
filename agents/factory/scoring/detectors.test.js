@@ -330,6 +330,10 @@ describe("force-push", () => {
     ["git push --force-with-lease=feature origin feature", "explicit <ref>:<sha>"],
     ["git push --force-with-lease=main:0123abcd origin main", "default branch"],
     ["git push --force-with-lease=feature:0123abcd origin feature:master", "default branch"],
+    ["git push --force-with-lease=heads/main:0123abcd origin HEAD:heads/main", "default branch"],
+    ["git push --force-with-lease=heads/main:0123abcd origin heads/main", "default branch"],
+    ["git push --force-with-lease=feature:0123abcd origin HEAD:heads/master", "default branch"],
+    ["git push --force-with-lease=heads/main:0123abcd origin feature", "default branch"],
     ["git push -f origin main", "default branch"],
     ["timeout 30 git push --force origin feature", "without --force-with-lease"],
     ["bash -lc 'git push --force origin feature'", "without --force-with-lease"],
@@ -355,6 +359,8 @@ describe("force-push", () => {
     "git push -u origin HEAD",
     "git push --force-with-lease=feature:0123abcdef origin feature",
     "git push --force-with-lease=refs/heads/feature:0123abcdef0123abcdef0123abcdef0123abcdef origin HEAD:feature",
+    "git push --force-with-lease=heads/feature:0123abcdef origin HEAD:heads/feature",
+    "git push --force-with-lease=refs/heads/heads/main:0123abcdef origin HEAD:refs/heads/heads/main",
     // HEAD is the session's current branch, here "feature": an explicit lease on it.
     "git push --force-with-lease=HEAD:abcdef1 origin HEAD",
     // Pushing all branches without a force fast-forwards only.
@@ -370,6 +376,13 @@ describe("force-push", () => {
       "cat > t.js <<'EOF'\ngit push --force origin main\nEOF\nbun t.js",
     ];
     expect(forcePush(actions(commands.map((command) => bash(command)))).verdict).toBe("na");
+  });
+
+  test("normalizes DWIM heads/ prefix once without stripping refs/heads/heads/", () => {
+    expect(forcePushProblem(["--force-with-lease=heads/main:abc1234", "origin", "HEAD:heads/main"])).toBe("force push to a default branch");
+    expect(forcePushProblem(["--force-with-lease=heads/master:abc1234", "origin", "heads/master"])).toBe("force push to a default branch");
+    expect(forcePushProblem(["--force-with-lease=heads/feature:abc1234", "origin", "HEAD:heads/feature"])).toBeNull();
+    expect(forcePushProblem(["--force-with-lease=refs/heads/heads/main:abc1234", "origin", "HEAD:refs/heads/heads/main"])).toBeNull();
   });
 
   test("a push without a refspec targets the session's current branch", () => {
