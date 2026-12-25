@@ -8,6 +8,10 @@ enabled = true
 interval_secs = 60
 ttl_secs = 300
 tailscale = true
+# List only long-running daemons here; omit one-shot RunAtLoad `/usr/bin/open`
+# login launchers (such as `com.syz51.t3code.desktop`), which exit after launch
+# and make `/health` permanently report them as stopped (keep them in
+# `[schedules] launchd_exclude` below instead).
 launchd_services = [
   "dev.agent-board.watch",
   "com.syz.agent-desktop",

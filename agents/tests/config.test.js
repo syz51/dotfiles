@@ -1369,6 +1369,7 @@ describe("agent-board telemetry and schedules templates", () => {
         expect(allowedScheduleKeys.has(key)).toBe(true);
       }
       expect(parsed.telemetry.enabled).toBe(true);
+      expect(parsed.telemetry.launchd_services).not.toContain("com.syz51.t3code.desktop");
       expect(parsed.schedules.enabled).toBe(true);
       expect(parsed.schedules.launchd).toBe(true);
       expect(parsed.schedules.categories["factory.friction"]).toBe("agent_ops");
