@@ -817,6 +817,8 @@ def check_memory(
         }
         if not dry_run:
             record["notify_error"] = notify(run, config, title, body)
+            if record["notify_error"]:
+                return state, record
         return MemoryState(), record
 
     top_procs, proc_warnings = top_memory_processes(run, mem_config.top_processes)
@@ -837,6 +839,8 @@ def check_memory(
     }
     if not dry_run:
         record["notify_error"] = notify(run, config, title, body)
+        if record["notify_error"]:
+            return state, record
     new_state = MemoryState(level=level, last_alert_at=now.isoformat(timespec="seconds"))
     return new_state, record
 
