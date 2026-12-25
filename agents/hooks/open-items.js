@@ -7,7 +7,9 @@
 // The hook reads the reply (`last_assistant_message`) and checks only its `Open items:` label
 // section (no heading scan or lead-label scan). It blocks the stop once (exit 2) when:
 //   - a tool-using turn (read from `transcript_path`) has no `Open items:` label, or an empty one;
-//   - an entry under `Open items:` names no task of a known board, no ask and no exempt phrase.
+//   - an entry under `Open items:` names no task of a known board, no ask and no exempt phrase;
+//   - an entry under `Open items:` claims to await user input/sign-off on a task that is still
+//     `doing` with no open ask.
 //
 // It applies only where the repository has a work board, and never when the stop already
 // continues from a Stop hook, when the turn produced no assistant reply (empty/whitespace), or in
@@ -25,6 +27,23 @@ const INITIAL_READ_BYTES = 65_536;
 
 // An ask as "ask #31", or "ask 31" when no word follows (so "ask 3 reviewers" is not one).
 const ASK = /\bask\s*#\d+\b|\bask \d+\b(?!\s+\p{L})/iu;
+const ASK_ID = /\bask\s*#(\d+)\b|\bask (\d+)\b(?!\s+\p{L})/giu;
+const NEGATED_WAIT = "(?<!\\b(?:not|never|no\\s+longer|doesn['’]t|does\\s+not|don['’]t|do\\s+not|without)\\s+)";
+const WAIT_VERB = "(?:await(?:ing|s)?|wait(?:ing|s)?(?:\\s+(?:on|for))?|pending|paused(?:\\s+(?:for|on|awaiting|waiting(?:\\s+(?:on|for))?|pending))?|blocked(?:\\s+(?:on|by))?|hold(?:ing)?(?:\\s+(?:for|on))?|on\\s+hold(?:\\s+(?:for|pending|awaiting))?|need(?:s|ing)?)";
+const USER_POSSESSIVE = "(?:your|(?:the\\s+)?(?:user|human)(?:['’]s)?)";
+const USER_NOUNS = "(?:input|sign[\\s-]?off|approval|confirmation|decision|reply|response|answer|feedback|review|go[\\s-]?ahead|ok|okay|ack(?:nowledg(?:e?ment)?)?|guidance|choice|preference|selection|direction|word|permission|authorization|consent|verification)";
+const BARE_USER_NOUNS = "(?:input|sign[\\s-]?off|approval|confirmation|decision|reply|response|answer|feedback|go[\\s-]?ahead)";
+const AWAITING_USER = new RegExp(
+  [
+    `${NEGATED_WAIT}\\b${WAIT_VERB}\\s+${USER_POSSESSIVE}\\s+(?:[a-z-]+\\s+)?${USER_NOUNS}\\b`,
+    `${NEGATED_WAIT}\\b(?:await(?:ing|s)?|wait(?:ing|s)?\\s+(?:on|for)|pending|paused\\s+(?:for|on)|blocked\\s+on|on\\s+hold\\s+(?:for|pending))\\s+(?:a\\s+|an\\s+)?${BARE_USER_NOUNS}\\b`,
+    `${NEGATED_WAIT}\\bneed(?:s|ing)?\\s+(?:a\\s+)?(?:sign[\\s-]?off|go[\\s-]?ahead)\\b`,
+    `${NEGATED_WAIT}\\b(?:await(?:ing|s)?|wait(?:ing|s)?\\s+(?:on|for)|blocked\\s+on|paused\\s+(?:for|on)|hold(?:ing)?\\s+(?:for|on)|pending)\\s+(?:you|(?:the\\s+)?user)\\b`,
+    `${NEGATED_WAIT}\\bneed(?:s|ing)?\\s+(?:you|(?:the\\s+)?user)\\s+to\\b`,
+  ].join("|"),
+  "i",
+);
+const MAX_DOING_CHECKS = 5;
 const BULLET = /^(\s*)(?:[-*+]|\d+[.)])\s+/;
 const HEADING = /^\s*#{1,6}\s+(.*)$/;
 const HRULE = /^\s*(?:[-*_]\s*){3,}$/;
@@ -388,11 +407,109 @@ export function unfiledItems(items, slugs) {
   return items.filter((item) => !(task && task.test(item)) && !ASK.test(item));
 }
 
+/** Whether an `Open items:` entry claims to await user input or sign-off. */
+export function isAwaitingUserItem(item) {
+  return AWAITING_USER.test(plain(item));
+}
+
+/**
+ * Extracts canonical `{ id, slug }` task references from `item` for known board `slugs`.
+ * Sorts slugs longest-first and checks identifier boundaries so `agent-board-1` never
+ * matches a shorter `board` slug.
+ */
+export function extractTaskRefs(item, slugs) {
+  const canonical = new Map();
+  for (const slug of slugs) {
+    if (typeof slug === "string" && slug.length > 0) canonical.set(slug.toLowerCase(), slug);
+  }
+  if (canonical.size === 0) return [];
+  const ordered = [...canonical.values()].sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(`(?<![A-Za-z0-9_-])(${ordered.map(escape).join("|")})-(\\d+)\\b`, "gi");
+  const seen = new Set();
+  const refs = [];
+  for (const match of item.matchAll(pattern)) {
+    const slug = canonical.get(match[1].toLowerCase()) ?? match[1].toLowerCase();
+    const id = `${slug}-${match[2]}`;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    refs.push({ id, slug });
+  }
+  return refs;
+}
+
+function extractCitedAskIds(item) {
+  const ids = new Set();
+  for (const match of item.matchAll(ASK_ID)) {
+    const num = Number(match[1] ?? match[2]);
+    if (Number.isInteger(num) && num > 0) ids.add(num);
+  }
+  return ids;
+}
+
+function isOpenAsk(entry) {
+  return Boolean(entry && typeof entry === "object" && (entry.status === undefined || entry.status === "open"));
+}
+
+/**
+ * Finds tasks referenced by awaiting-user `Open items:` entries that are still `doing`
+ * with no open ask on the board. Fails open on any missing or invalid board answer and
+ * makes zero extra board calls when no entry claims to await user input/sign-off.
+ */
+export function unparkedAwaitingItems(items, slugs, queryBoard) {
+  if (slugs.length === 0) return [];
+  const candidateMap = new Map();
+  for (const item of items) {
+    if (!isAwaitingUserItem(item)) continue;
+    const refs = extractTaskRefs(item, slugs);
+    if (refs.length === 0) continue;
+    const citedAskIds = extractCitedAskIds(item);
+    for (const ref of refs) {
+      const key = ref.id.toLowerCase();
+      const existing = candidateMap.get(key);
+      if (existing) {
+        for (const askId of citedAskIds) existing.citedAskIds.add(askId);
+        continue;
+      }
+      if (candidateMap.size >= MAX_DOING_CHECKS) continue;
+      candidateMap.set(key, { ...ref, item, citedAskIds: new Set(citedAskIds) });
+    }
+  }
+  if (candidateMap.size === 0) return [];
+
+  const boardAsksCache = new Map();
+  const unparked = [];
+  for (const { id, slug, item, citedAskIds } of candidateMap.values()) {
+    const shown = queryBoard(["show", id]);
+    if (!shown || typeof shown !== "object" || shown.task?.status !== "doing") continue;
+
+    if (Array.isArray(shown.asks) && shown.asks.some(isOpenAsk)) continue;
+
+    if (!boardAsksCache.has(slug)) {
+      boardAsksCache.set(slug, queryBoard(["asks", "--board", slug]));
+    }
+    const openAsks = boardAsksCache.get(slug);
+    if (!Array.isArray(openAsks)) continue;
+
+    const idLower = id.toLowerCase();
+    const hasOpenAsk = openAsks.some(
+      (entry) =>
+        isOpenAsk(entry)
+        && ((typeof entry.task === "string" && entry.task.toLowerCase() === idLower)
+          || citedAskIds.has(Number(entry.id))),
+    );
+    if (!hasOpenAsk) {
+      unparked.push({ id, item });
+    }
+  }
+  return unparked;
+}
+
 /** The board's JSON answer to `args` in `cwd`, or undefined when it fails or is not JSON. */
-export function ask(board, args, cwd) {
+export function ask(board, args, cwd, env = process.env) {
   let run;
   try {
-    run = Bun.spawnSync([board, ...args, "--json"], { cwd, timeout: 3000, stderr: "ignore" });
+    run = Bun.spawnSync([board, ...args, "--json"], { cwd, env, timeout: 3000, stderr: "ignore" });
   } catch {
     return undefined; // Missing cwd or unusable board binary: fail open.
   }
@@ -425,7 +542,7 @@ export function checkOpenItems(input, { configPath, boardBin, env = process.env 
   const missingLabel = section.empty || (!section.present && turnUsedTools(input.transcript_path));
   if (!missingLabel && section.items.length === 0) return { block: false };
 
-  if (!ask(board, ["status"], input.cwd)?.board) return { block: false };
+  if (!ask(board, ["status"], input.cwd, env)?.board) return { block: false };
 
   if (missingLabel) {
     const why = section.empty
@@ -442,8 +559,11 @@ export function checkOpenItems(input, { configPath, boardBin, env = process.env 
     };
   }
 
-  const boards = ask(board, ["boards"], input.cwd);
-  const unfiled = Array.isArray(boards) ? unfiledItems(section.items, boards.map((entry) => entry.slug)) : [];
+  const boards = ask(board, ["boards"], input.cwd, env);
+  const slugs = Array.isArray(boards)
+    ? boards.map((entry) => entry?.slug).filter((slug) => typeof slug === "string" && slug.length > 0)
+    : [];
+  const unfiled = Array.isArray(boards) ? unfiledItems(section.items, slugs) : [];
   if (unfiled.length > 0) {
     const shown = unfiled.slice(0, 5).map((item) => `- ${item.length > 90 ? `${item.slice(0, 90)}…` : item}`).join("\n");
     const more = unfiled.length > 5 ? `\n(and ${unfiled.length - 5} more)` : "";
@@ -457,6 +577,26 @@ export function checkOpenItems(input, { configPath, boardBin, env = process.env 
         + "Then send a short follow-up (do not repeat your previous reply) with only `Open items:` "
         + "listing the filed task ids or `ask #<n>`, or `no action: <reason>` where no work is needed, "
         + "on one short line when possible.",
+    };
+  }
+
+  const unparked = Array.isArray(boards)
+    ? unparkedAwaitingItems(section.items, slugs, (args) => ask(board, args, input.cwd, env))
+    : [];
+  if (unparked.length > 0) {
+    const shown = unparked
+      .slice(0, 5)
+      .map(({ id, item }) => `- ${id}: ${item.length > 90 ? `${item.slice(0, 90)}…` : item}`)
+      .join("\n");
+    const more = unparked.length > 5 ? `\n(and ${unparked.length - 5} more)` : "";
+    return {
+      block: true,
+      reason:
+        `Your reply's \`Open items:\` states it is awaiting user input/sign-off on a \`doing\` task with no open ask (open-items hook):\n${shown}${more}\n`
+        + "Do not leave a `doing` task unparked while waiting on the user — `agent-board`'s `idle_doing` wake may fire and proceed past your question. "
+        + "Park the task as `blocked` first (file `ask_user` and set `status=blocked`, or for a policy-backed interactive chat question set `status=blocked` with `blocked_reason`), "
+        + "or if no `ask-policy.json` reason applies, take the sensible default, record a `decision` note, and continue. "
+        + "If you are pausing after parking it, send a short follow-up (do not repeat your previous reply) with only `Open items:` naming the parked task or `ask #<n>`.",
     };
   }
 

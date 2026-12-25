@@ -546,9 +546,10 @@ authorized.
 open-items (Antigravity via `gemini/hooks/run-hook.js`) runs at `Stop` and
 reads the reply. In a repository with a work board, it checks the reply's `Open items:` label
 section (no heading scan or lead-label scan): it blocks the stop once when a tool-using turn
-(read from the transcript) has no `Open items:` label or an empty one, or when an entry under
+(read from the transcript) has no `Open items:` label or an empty one, when an entry under
 `Open items:` names no task or ask and no reason why it needs no work (`none` or
-`no action: <reason>`). This enforces the Work board rule of `gemini/GEMINI.md`
+`no action: <reason>`), or when an entry under `Open items:` claims to await user input or
+sign-off on a task still in `doing` with no open ask. This enforces the Work board rule of `gemini/GEMINI.md`
 across every turn, including after `task_done`, no-task threads and
 delegated children (`delegate_task` and `t3_thread_launch`). It passes through when a turn
 produced no assistant reply (empty/whitespace message or abnormal Antigravity `Stop`
