@@ -394,26 +394,36 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
   return { reason: blockReason(top, HINTS[subcommand] ?? "", USER_ASKED_ROUTE) };
 }
 
-const isValidRepoValue = (repo) => typeof repo === "string" && repo.length > 0 && !repo.startsWith("-") && repo !== "=";
+const MERGE_GLOB = /[*?[]/;
+const isDynamic = (word) => expands(word) || MERGE_GLOB.test(word);
+const isValidRepoValue = (repo) => typeof repo === "string" && repo.length > 0 && !repo.startsWith("-") && repo !== "=" && !isDynamic(repo);
 
 /**
  * Whether `gh pr merge` has an explicit literal, non-empty `-R`/`--repo` flag (either before
- * `merge` as `repoBefore`, or among `args` before `--`) with no unknown options or shell
- * expansions/globs that could shift arguments or turn `-R` into another flag's value.
+ * `merge` as `repoBefore`, or among `args` before `--`) with no unknown options and no shell
+ * expansions/globs before or inside `-R`/`--repo` that could shift arguments or turn `-R` into
+ * another flag's value.
  *
  * Proof from `cli/cli` v2.106.0 (also verified at v2.103.3) `pkg/cmd/pr/merge/merge.go`:
  * line 124 sets `opts.CanDeleteLocalBranch = !cmd.Flags().Changed("repo")`. Every local
- * checkout write (`CheckoutBranch` :471, `Pull` :480, `WorktreeRemove` :496,
- * `DeleteLocalBranch` :504) sits inside `deleteLocalBranch()`, which returns early at :398
- * when `CanDeleteLocalBranch` is false. Thus an explicit `-R`/`--repo` leaves the local
- * checkout untouched, with or without `--delete-branch` or `--auto`. `GH_REPO` alone is read
- * in `OverrideBaseRepoFunc` (`pkg/cmdutil/repo_override.go`) without setting the `--repo`
- * flag, so `Changed("repo")` stays false and the checkout can still be modified.
+ * checkout write (`CheckoutBranch` :471, `CheckoutNewBranch` :475, `Pull` :480,
+ * `WorktreeRemove` :496, `DeleteLocalBranch` :504) sits inside `deleteLocalBranch()`, which
+ * returns early at :398 when `CanDeleteLocalBranch` is false. Thus an explicit `-R`/`--repo`
+ * leaves the local checkout untouched, with or without `--delete-branch` or `--auto`.
+ * Neither `GH_REPO` (`pkg/cmdutil/repo_override.go`) nor a full PR URL selector
+ * (`pkg/cmd/pr/shared/finder.go:117-120` `ParseURL`) sets Cobra's `--repo` flag, so
+ * `Changed("repo")` stays false and `deleteLocalBranch()` can still switch/pull the main
+ * checkout or remove a linked worktree when a branch matching `pr.HeadRefName` exists in cwd.
+ * Once pflag parses a literal `-R`/`--repo`, `Changed("repo")` stays true regardless of later
+ * arguments, so shell expansions strictly after `-R`/`--repo` (e.g. `--match-head-commit "$SHA"`)
+ * cannot re-enable local branch cleanup here and are left to `guard-pr-merge` (dotfiles-1046).
  */
-function ghMergeHasRepo(args, repoBefore) {
-  if (repoBefore !== undefined && (expands(repoBefore) || /[*?[]/.test(repoBefore))) return false;
-  const { repo, unknown, unresolved } = parseMerge(args, repoBefore);
-  return unknown === undefined && unresolved === undefined && isValidRepoValue(repo);
+function ghMergeHasRepo(args, repoBefore, prefix = []) {
+  if (prefix.some(isDynamic)) return false;
+  if (repoBefore !== undefined && !isValidRepoValue(repoBefore)) return false;
+  const { repo, repoEndIndex, unknown } = parseMerge(args, repoBefore);
+  if (unknown !== undefined || repoEndIndex === undefined || !isValidRepoValue(repo)) return false;
+  return !args.slice(0, repoEndIndex + 1).some(isDynamic);
 }
 
 // `gh pr checkout` takes no git options, so the user-asked route goes through git.
@@ -426,7 +436,8 @@ const GH_ROUTE = "If the user's own message asked for this pull request here, ch
 // may switch, pull or delete branches in the local checkout (see `ghMergeHasRepo`).
 const mergeReason = (top) => `it merges a pull request from ${top}, a main checkout other threads share, and gh may switch or pull its branch. `
   + "Run it from your own worktree (EnterWorktree in Claude Code, a worktree thread in T3), "
-  + "or pass an explicit `-R OWNER/REPO` (`--repo`) flag so gh leaves this checkout untouched. "
+  + "or pass an explicit literal `-R OWNER/REPO` (`--repo`) flag before any shell-expanded arguments so gh leaves this checkout untouched "
+  + "(a full PR URL or `GH_REPO` alone does not disable gh's local branch cleanup). "
   + "Do not run it from a script to get past this guard.";
 
 /**
@@ -483,7 +494,7 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
       const hidden = appended && (group === undefined || (group === "pr" && subcommand === undefined) || other !== undefined);
       const directMerge = !appended && other === undefined && group === "pr" && subcommand === "merge";
       const merges = hidden
-        || (group === "pr" && subcommand === "merge" && (!directMerge || !ghMergeHasRepo(words.slice(next), repo)))
+        || (group === "pr" && subcommand === "merge" && (!directMerge || !ghMergeHasRepo(words.slice(next), repo, words.slice(1, next))))
         || (other !== undefined && words.includes("pr") && words.includes("merge"));
       const checksOut = (group === "pr" && ["checkout", "co"].includes(subcommand))
         || (other !== undefined && words.includes("pr") && (words.includes("checkout") || words.includes("co")));

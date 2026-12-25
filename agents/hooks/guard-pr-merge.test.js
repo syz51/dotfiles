@@ -1399,14 +1399,16 @@ describe("CI that runs on every pull request", () => {
 });
 
 test("parseMerge reads short option groups and values", () => {
-  expect(parseMerge(["-sdR", "o/r", "12"])).toMatchObject({ repo: "o/r", selector: "12", admin: false });
-  expect(parseMerge(["-b", "--admin", "12"])).toMatchObject({ admin: false, selector: "12" });
+  expect(parseMerge(["-sdR", "o/r", "12"])).toMatchObject({ repo: "o/r", repoEndIndex: 1, selector: "12", admin: false });
+  expect(parseMerge(["-b", "--admin", "12"])).toMatchObject({ admin: false, selector: "12", repoEndIndex: undefined });
   expect(parseMerge(["12", "-t=", "--admin"])).toMatchObject({ selector: "12", admin: true, unknown: undefined });
   expect(parseMerge(["12", "-b=", "--unknown-flag"])).toMatchObject({ selector: "12", unknown: "--unknown-flag" });
-  expect(parseMerge(["12", "-R=", "--admin"])).toMatchObject({ selector: "12", repo: "=", admin: true });
-  expect(parseMerge(["-sdR=", "--admin", "12"])).toMatchObject({ selector: "12", repo: "=", admin: true });
-  expect(parseMerge(["12", "-R=o/r"])).toMatchObject({ selector: "12", repo: "o/r" });
-  expect(parseMerge(["12", "-R==o/r"])).toMatchObject({ selector: "12", repo: "=o/r" });
+  expect(parseMerge(["12", "-R=", "--admin"])).toMatchObject({ selector: "12", repo: "=", repoEndIndex: 1, admin: true });
+  expect(parseMerge(["-sdR=", "--admin", "12"])).toMatchObject({ selector: "12", repo: "=", repoEndIndex: 0, admin: true });
+  expect(parseMerge(["12", "-R=o/r"])).toMatchObject({ selector: "12", repo: "o/r", repoEndIndex: 1 });
+  expect(parseMerge(["12", "-R==o/r"])).toMatchObject({ selector: "12", repo: "=o/r", repoEndIndex: 1 });
+  expect(parseMerge(["12", "--merge"], "o/r")).toMatchObject({ selector: "12", repo: "o/r", repoEndIndex: -1 });
+  expect(parseMerge(["12", "-R", "o/r", "--match-head-commit", "$SHA"])).toMatchObject({ selector: "12", repo: "o/r", repoEndIndex: 2, unresolved: "$SHA" });
   expect(parseMerge(["12", "-t=", "--match-head-commit", "abc"])).toMatchObject({ selector: "12", matchHead: "abc" });
   expect(parseMerge(["-t=", "12"])).toMatchObject({ selector: "12", selectorIndex: 1 });
   expect(parseMerge(["--auto=false", "12"])).toMatchObject({ auto: false });

@@ -122,10 +122,12 @@ class Refusal extends Error {}
 
 /** The options and selector of `gh pr merge args`; `repo` is the -R value given before `merge`, if any. */
 export function parseMerge(args, repo) {
-  const merge = { admin: false, auto: false, disableAuto: false, help: false, repo, matchHead: undefined, selector: undefined, selectorIndex: undefined, unresolved: undefined, unknown: undefined };
-  const set = (name, value) => {
-    if (name === "--repo") merge.repo = value;
-    else if (name === "--match-head-commit") merge.matchHead = value;
+  const merge = { admin: false, auto: false, disableAuto: false, help: false, repo, repoEndIndex: repo !== undefined ? -1 : undefined, matchHead: undefined, selector: undefined, selectorIndex: undefined, unresolved: undefined, unknown: undefined };
+  const set = (name, value, endIndex) => {
+    if (name === "--repo") {
+      merge.repo = value;
+      merge.repoEndIndex = endIndex;
+    } else if (name === "--match-head-commit") merge.matchHead = value;
     else if (name === "--admin") merge.admin = value;
     else if (name === "--auto") merge.auto = value;
     else if (name === "--disable-auto") merge.disableAuto = value;
@@ -143,9 +145,9 @@ export function parseMerge(args, repo) {
       const equals = arg.indexOf("=");
       const name = equals === -1 ? arg : arg.slice(0, equals);
       if (MERGE_VALUE_FLAGS.has(name)) {
-        set(name, equals === -1 ? args[++i] : arg.slice(equals + 1));
+        set(name, equals === -1 ? args[++i] : arg.slice(equals + 1), i);
       } else if (MERGE_FLAGS.has(name)) {
-        set(name, equals === -1 || !FALSE.has(arg.slice(equals + 1)));
+        set(name, equals === -1 || !FALSE.has(arg.slice(equals + 1)), i);
       } else merge.unknown ??= arg;
     } else if (arg.startsWith("-") && arg.length > 1) {
       for (let k = 1; k < arg.length; k += 1) {
@@ -158,10 +160,10 @@ export function parseMerge(args, repo) {
           // pflag consumes the next word only when the short flag ends the word; attached
           // characters are its value, stripping a leading `=` only when characters follow it.
           const rest = arg.slice(k + 1);
-          set(name, k + 1 === arg.length ? args[++i] : rest.length > 1 && rest.startsWith("=") ? rest.slice(1) : rest);
+          set(name, k + 1 === arg.length ? args[++i] : rest.length > 1 && rest.startsWith("=") ? rest.slice(1) : rest, i);
           break;
         }
-        set(name, true);
+        set(name, true, i);
       }
     } else positionals.push(i);
   }
