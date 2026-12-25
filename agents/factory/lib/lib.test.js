@@ -927,27 +927,29 @@ console.log(JSON.stringify({
     mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
     mkdirSync(join(fakeHome, ".bun", "bin"), { recursive: true });
     symlinkSync(process.execPath, join(fakeHome, ".bun", "bin", "bun"));
+    // Shell stand-in avoids two nested Bun cold starts (login --status + stream run) racing timeoutMs under CPU load.
     const hangingAgy = join(scratch, "fake-agy-cli");
     writeFileSync(
       hangingAgy,
-      `#!/usr/bin/env bun
-const args = process.argv.slice(2);
-if (args[0] === "login" && args[1] === "--status") {
-  process.stdout.write("Signed in\\n");
-  process.exit(0);
-}
-await Bun.stdin.text();
-process.stdout.write(JSON.stringify({ event: "init", conversation_id: "conv-e2e-timeout", init: { model: "gemini-4-neon" } }) + "\\n");
-process.stdout.write(JSON.stringify({ event: "step_update", step_update: { conversation_id: "conv-e2e-timeout", step_type: "agent_response", text_delta: "in progress" } }) + "\\n");
-await new Promise((res) => setTimeout(res, 15_000));
-`,
+      [
+        "#!/bin/sh",
+        'if [ "${1:-}" = "login" ] && [ "${2:-}" = "--status" ]; then',
+        "  printf 'Signed in\\n'",
+        "  exit 0",
+        "fi",
+        "while IFS= read -r _; do :; done",
+        `printf '%s\\n' '{"event":"init","conversation_id":"conv-e2e-timeout","init":{"model":"gemini-4-neon"}}'`,
+        `printf '%s\\n' '{"event":"step_update","step_update":{"conversation_id":"conv-e2e-timeout","step_type":"agent_response","text_delta":"in progress"}}'`,
+        "exec sleep 15",
+        "",
+      ].join("\n"),
     );
     chmodSync(hangingAgy, 0o755);
     setEnv({ CLAUDE_FACTORY_AGY_BIN: AGY_RUN });
     const e2e = await runTask({
       prompt: "hang",
       cwd,
-      timeoutMs: 400,
+      timeoutMs: 1000,
       env: { HOME: fakeHome, AGY_RUN_BIN: hangingAgy },
     });
     expect(e2e).toMatchObject({
@@ -974,35 +976,35 @@ await new Promise((res) => setTimeout(res, 15_000));
     mkdirSync(join(fakeHome, ".bun", "bin"), { recursive: true });
     symlinkSync(process.execPath, join(fakeHome, ".bun", "bin", "bun"));
 
+    // Shell stand-in avoids nested Bun cold starts racing timeoutMs under CPU load.
+    const txJsonl = (records) => records.map((r) => JSON.stringify(r)).join("\n");
     const fakeAgyCli = join(scratch, "fake-agy-effort-cli");
     writeFileSync(
       fakeAgyCli,
-      `#!/usr/bin/env bun
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-const args = process.argv.slice(2);
-if (args[0] === "login" && args[1] === "--status") {
-  process.stdout.write("Signed in\\n");
-  process.exit(0);
-}
-await Bun.stdin.text();
-const convId = process.env.FAKE_CONV_ID || "conv-effort-1";
-const txRecords = process.env.FAKE_TX_RECORDS ? JSON.parse(process.env.FAKE_TX_RECORDS) : null;
-if (txRecords) {
-  const logs = join(process.env.HOME, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs");
-  mkdirSync(logs, { recursive: true });
-  writeFileSync(join(logs, "transcript.jsonl"), txRecords.map((r) => JSON.stringify(r)).join("\\n") + "\\n");
-}
-process.stdout.write(JSON.stringify({ event: "init", conversation_id: convId, init: { model: "gemini-4-neon" } }) + "\\n");
-if (process.env.FAKE_HANG_MS) {
-  if (process.env.FAKE_PARTIAL_TEXT) {
-    process.stdout.write(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_type: "agent_response", text_delta: process.env.FAKE_PARTIAL_TEXT } }) + "\\n");
-  }
-  await new Promise((res) => setTimeout(res, Number(process.env.FAKE_HANG_MS)));
-}
-process.stdout.write(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_type: "agent_response", text_delta: "done" } }) + "\\n");
-process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id: convId, status: "SUCCESS", response: "done", num_turns: 2 } }) + "\\n");
-`,
+      [
+        "#!/bin/sh",
+        'if [ "${1:-}" = "login" ] && [ "${2:-}" = "--status" ]; then',
+        "  printf 'Signed in\\n'",
+        "  exit 0",
+        "fi",
+        "while IFS= read -r _; do :; done",
+        'conv_id="${FAKE_CONV_ID:-conv-effort-1}"',
+        'if [ -n "${FAKE_TX_JSONL:-}" ]; then',
+        '  logs="$HOME/.gemini/antigravity-cli/brain/$conv_id/.system_generated/logs"',
+        '  mkdir -p "$logs"',
+        `  printf '%s\\n' "$FAKE_TX_JSONL" > "$logs/transcript.jsonl"`,
+        "fi",
+        `printf '{"event":"init","conversation_id":"%s","init":{"model":"gemini-4-neon"}}\\n' "$conv_id"`,
+        'if [ -n "${FAKE_HANG_SECS:-}" ]; then',
+        '  if [ -n "${FAKE_PARTIAL_TEXT:-}" ]; then',
+        `    printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_type":"agent_response","text_delta":"%s"}}\\n' "$conv_id" "$FAKE_PARTIAL_TEXT"`,
+        "  fi",
+        '  exec sleep "$FAKE_HANG_SECS"',
+        "fi",
+        `printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_type":"agent_response","text_delta":"done"}}\\n' "$conv_id"`,
+        `printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"done","num_turns":2}}\\n' "$conv_id"`,
+        "",
+      ].join("\n"),
     );
     chmodSync(fakeAgyCli, 0o755);
     setEnv({ CLAUDE_FACTORY_BIN: undefined, CLAUDE_FACTORY_PROVIDER: undefined, CLAUDE_FACTORY_AGY_BIN: AGY_RUN });
@@ -1018,7 +1020,7 @@ process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id
         HOME: fakeHome,
         AGY_RUN_BIN: fakeAgyCli,
         FAKE_CONV_ID: "conv-match",
-        FAKE_TX_RECORDS: JSON.stringify([
+        FAKE_TX_JSONL: txJsonl([
           { step_index: 0, type: "USER_INPUT", content: "work" },
           { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-high" },
           { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-high" },
@@ -1038,7 +1040,7 @@ process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id
         HOME: fakeHome,
         AGY_RUN_BIN: fakeAgyCli,
         FAKE_CONV_ID: "conv-plain",
-        FAKE_TX_RECORDS: JSON.stringify([{ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-high" }]),
+        FAKE_TX_JSONL: txJsonl([{ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-high" }]),
       },
     });
     expect(plain.efforts).toBeUndefined();
@@ -1054,7 +1056,7 @@ process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id
         HOME: fakeHome,
         AGY_RUN_BIN: fakeAgyCli,
         FAKE_CONV_ID: "conv-mismatch",
-        FAKE_TX_RECORDS: JSON.stringify([{ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-low" }]),
+        FAKE_TX_JSONL: txJsonl([{ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-low" }]),
       },
     });
     expect(mismatched).toMatchObject({ ok: true, efforts: { low: 1 } });
@@ -1076,9 +1078,9 @@ process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id
       cwd,
       model: "gemini-4-neon",
       effort: "high",
-      timeoutMs: 400,
+      timeoutMs: 1000,
       readEffort: true,
-      env: { HOME: fakeHome, AGY_RUN_BIN: fakeAgyCli, FAKE_CONV_ID: "conv-to-early", FAKE_HANG_MS: "15000" },
+      env: { HOME: fakeHome, AGY_RUN_BIN: fakeAgyCli, FAKE_CONV_ID: "conv-to-early", FAKE_HANG_SECS: "15" },
     });
     expect(timedOutEarly).toMatchObject({ ok: false, timedOut: true, efforts: null });
 
@@ -1087,15 +1089,15 @@ process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id
       cwd,
       model: "gemini-4-neon",
       effort: "high",
-      timeoutMs: 400,
+      timeoutMs: 1000,
       readEffort: true,
       env: {
         HOME: fakeHome,
         AGY_RUN_BIN: fakeAgyCli,
         FAKE_CONV_ID: "conv-to-after",
-        FAKE_HANG_MS: "15000",
+        FAKE_HANG_SECS: "15",
         FAKE_PARTIAL_TEXT: "working",
-        FAKE_TX_RECORDS: JSON.stringify([{ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-low" }]),
+        FAKE_TX_JSONL: txJsonl([{ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-low" }]),
       },
     });
     expect(timedOutAfterTurn).toMatchObject({ ok: false, timedOut: true, efforts: { low: 1 } });
