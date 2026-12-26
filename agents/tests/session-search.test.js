@@ -27,6 +27,16 @@ function makeTempHome() {
   return dir;
 }
 
+function makeIsolatedCliEnv(home, baseEnv = process.env) {
+  const env = { ...baseEnv, HOME: home };
+  delete env.BOARD_HOME;
+  delete env.T3CODE_HOME;
+  delete env.XDG_STATE_HOME;
+  delete env.COCKPIT_PATHS_CONFIG;
+  delete env.COCKPIT_PATHS_LOCAL;
+  return env;
+}
+
 function writeJsonl(filePath, records) {
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(
@@ -554,6 +564,8 @@ transcript_globs = [
     const linked = join(binDir, "session-search");
     symlinkSync(BIN, linked);
 
+    const cliEnv = makeIsolatedCliEnv(home);
+
     const jsonRun = spawnSync(
       linked,
       [
@@ -566,7 +578,7 @@ transcript_globs = [
         "--json",
       ],
       {
-        env: { ...process.env, HOME: home },
+        env: cliEnv,
         encoding: "utf8",
       },
     );
@@ -581,7 +593,7 @@ transcript_globs = [
       linked,
       ["--limit", "2", "--config", BASE_CONFIG, "--no-local-config"],
       {
-        env: { ...process.env, HOME: home },
+        env: cliEnv,
         encoding: "utf8",
       },
     );
@@ -591,14 +603,14 @@ transcript_globs = [
     expect(textRun.stdout).toContain("Showing 2 of 4 sessions");
 
     const badSince = spawnSync(linked, ["--since", "not-a-date"], {
-      env: { ...process.env, HOME: home },
+      env: cliEnv,
       encoding: "utf8",
     });
     expect(badSince.status).toBe(2);
     expect(badSince.stderr).toContain("Invalid --since");
 
     const badLimit = spawnSync(linked, ["--limit", "0"], {
-      env: { ...process.env, HOME: home },
+      env: cliEnv,
       encoding: "utf8",
     });
     expect(badLimit.status).toBe(2);
@@ -609,6 +621,107 @@ transcript_globs = [
     expect(() => parseCliArgs(["--query="])).toThrow("--query requires a non-empty value");
     expect(() => parseCliArgs(["--config="])).toThrow("--config requires a non-empty path");
     expect(() => parseCliArgs(["--local-config="])).toThrow("--local-config requires a non-empty path");
+  });
+
+  test("isolated CLI env strips inherited BOARD_HOME/T3CODE_HOME/XDG_STATE_HOME so host transcripts cannot leak", () => {
+    const home = makeTempHome();
+    seedAllFourSources(home);
+
+    const hostRoot = makeTempHome();
+    const hostBoardHome = join(hostRoot, "host-board");
+    const hostT3Home = join(hostRoot, "host-t3");
+    const hostXdgState = join(hostRoot, "host-xdg-state");
+
+    writeJsonl(join(hostBoardHome, "state/transcripts/run-host-leak.jsonl"), [
+      {
+        at: "2026-12-27T01:00:00Z",
+        dir: "client",
+        run_id: "run-host-leak",
+        payload: {
+          method: "session/prompt",
+          params: { prompt: [{ text: "HOST_BOARD_LEAK_TOKEN" }] },
+        },
+      },
+    ]);
+    writeJsonl(
+      join(
+        hostT3Home,
+        "userdata/providers/antigravity/acct-host/antigravity-acp/brain/host-t3-leak/.system_generated/logs/transcript.jsonl",
+      ),
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: "2026-12-27T02:00:00Z",
+          content: "<USER_REQUEST>\nHOST_T3_LEAK_TOKEN\n</USER_REQUEST>",
+        },
+      ],
+    );
+
+    const pollutedParentEnv = {
+      ...process.env,
+      BOARD_HOME: hostBoardHome,
+      T3CODE_HOME: hostT3Home,
+      XDG_STATE_HOME: hostXdgState,
+      COCKPIT_PATHS_CONFIG: join(hostRoot, "nonexistent-config.toml"),
+      COCKPIT_PATHS_LOCAL: join(hostRoot, "nonexistent-local.toml"),
+    };
+
+    // Sanity check: un-isolated BOARD_HOME/T3CODE_HOME would redirect discovery to host transcripts.
+    const unisolatedRun = spawnSync(
+      BIN,
+      ["--limit", "10", "--config", BASE_CONFIG, "--no-local-config", "--json"],
+      {
+        env: { ...makeIsolatedCliEnv(home), BOARD_HOME: hostBoardHome, T3CODE_HOME: hostT3Home },
+        encoding: "utf8",
+      },
+    );
+    expect(unisolatedRun.status, unisolatedRun.stderr).toBe(0);
+    const unisolatedIds = JSON.parse(unisolatedRun.stdout).results.map((r) => r.session_id);
+    expect(unisolatedIds).toContain("run-host-leak");
+    expect(unisolatedIds).toContain("host-t3-leak");
+
+    const isolatedEnv = makeIsolatedCliEnv(home, pollutedParentEnv);
+    expect("BOARD_HOME" in isolatedEnv).toBe(false);
+    expect("T3CODE_HOME" in isolatedEnv).toBe(false);
+    expect("XDG_STATE_HOME" in isolatedEnv).toBe(false);
+    expect("COCKPIT_PATHS_CONFIG" in isolatedEnv).toBe(false);
+    expect("COCKPIT_PATHS_LOCAL" in isolatedEnv).toBe(false);
+
+    const isolatedRun = spawnSync(
+      BIN,
+      ["--limit", "10", "--config", BASE_CONFIG, "--no-local-config", "--json"],
+      {
+        env: isolatedEnv,
+        encoding: "utf8",
+      },
+    );
+    expect(isolatedRun.status, isolatedRun.stderr).toBe(0);
+    const isolated = JSON.parse(isolatedRun.stdout);
+    expect(isolated.count).toBe(4);
+    expect(isolated.total_matched).toBe(4);
+    expect(isolated.results.map((r) => r.session_id)).toEqual([
+      "run-4444abcd",
+      "orca-session-2222",
+      "t3-session-1111",
+      "agy-session-3333",
+    ]);
+
+    // Default config resolution also stays isolated from inherited COCKPIT_PATHS_* overrides.
+    const fallbackRun = spawnSync(BIN, ["--limit", "10", "--json"], {
+      env: isolatedEnv,
+      encoding: "utf8",
+    });
+    expect(fallbackRun.status, fallbackRun.stderr).toBe(0);
+    const fallback = JSON.parse(fallbackRun.stdout);
+    expect(fallback.count).toBe(4);
+    expect(fallback.results.map((r) => r.session_id)).toEqual([
+      "run-4444abcd",
+      "orca-session-2222",
+      "t3-session-1111",
+      "agy-session-3333",
+    ]);
   });
 
   test("handles 32 KiB boundary straddling, noise-path cwd filtering, worktree subdirs, and chunked keyword scan", () => {
