@@ -13,10 +13,12 @@ import json
 import os
 import plistlib
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -26,6 +28,14 @@ DEFAULT_PORT = 6768
 DEFAULT_ORCA_BIN = "/Applications/Orca.app/Contents/Resources/bin/orca"
 TEMPLATE_PATH = Path(__file__).resolve().parent / "com.syz51.orca.serve.plist"
 MANAGED_PREFS_PATH = Path("/Library/Managed Preferences/com.stablyai.orca.plist")
+# Orca's --supervise wrapper waits SERVE_CHILD_FORCE_KILL_GRACE_MS = 35s
+# (10s renderer ack + 20s will-quit teardown + 5s scheduling margin) before
+# escalating to SIGKILL on orcad-server.js. Launchd's default ExitTimeOut (5s)
+# kills the supervisor before that SIGKILL can fire, stranding orcad.lock.
+MIN_EXIT_TIMEOUT_SECONDS = 45
+DEFAULT_EXIT_TIMEOUT_SECONDS = 90
+DEFAULT_STOP_GRACE_SECONDS = 18.0
+DEFAULT_READY_TIMEOUT_SECONDS = 30.0
 
 REQUIRED_DISABLED_TUI_AGENTS: tuple[str, ...] = (
     "claude",
@@ -95,6 +105,18 @@ def default_hooks_json(home: Optional[Path] = None) -> Path:
 def launch_agent_path(home: Optional[Path] = None) -> Path:
     base = home if home is not None else Path.home()
     return base / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+
+def orcad_lock_path(home: Optional[Path] = None) -> Path:
+    return orca_data_dir(home) / "orcad.lock"
+
+
+def orca_runtime_path(home: Optional[Path] = None) -> Path:
+    return orca_data_dir(home) / "orca-runtime.json"
+
+
+def serve_supervisor_brake_path(home: Optional[Path] = None) -> Path:
+    return orca_data_dir(home) / "serve-supervisor-brake.json"
 
 
 def validate_bind_address(bind: str) -> str:
@@ -234,6 +256,19 @@ def check_serve_plist_invariants(plist_obj: Mapping[str, Any], *, allow_placehol
             val = plist_obj.get(key)
             if isinstance(val, str) and ("__HOME__" in val or "__TAILSCALE_IP__" in val):
                 errors.append(f"{key} contains unresolved placeholder: {val}")
+
+    exit_timeout = plist_obj.get("ExitTimeOut")
+    if isinstance(exit_timeout, bool) or not isinstance(exit_timeout, int) or exit_timeout < MIN_EXIT_TIMEOUT_SECONDS:
+        errors.append(
+            f"ExitTimeOut must be an integer >= {MIN_EXIT_TIMEOUT_SECONDS} "
+            f"(so launchd waits past supervisor's 35s SIGKILL grace), got {exit_timeout!r}"
+        )
+
+    if plist_obj.get("AbandonProcessGroup") is not False:
+        errors.append(
+            f"AbandonProcessGroup must be false (so launchd reaps the serve process group), "
+            f"got {plist_obj.get('AbandonProcessGroup')!r}"
+        )
 
     return errors
 
@@ -529,6 +564,370 @@ def disable_hooks(
     return results
 
 
+_ROLE_ORDER: dict[str, int] = {"supervisor": 0, "orcad": 1, "sidecar": 2}
+
+
+def _parse_ps_table(stdout: str) -> dict[int, tuple[int, str]]:
+    table: dict[int, tuple[int, str]] = {}
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        if pid > 1:
+            table[pid] = (ppid, parts[2])
+    return table
+
+
+def _ancestor_pids(pid: int, table: Mapping[int, tuple[int, str]]) -> set[int]:
+    ancestors: set[int] = set()
+    cur = pid
+    while cur > 1 and cur not in ancestors:
+        ancestors.add(cur)
+        row = table.get(cur)
+        if row is None:
+            break
+        cur = row[0]
+    return ancestors
+
+
+def _read_pid_from_json(path: Path) -> Optional[int]:
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("pid")
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+        return pid
+    return None
+
+
+def _classify_serve_command(
+    command: str,
+    *,
+    data_dir: Path,
+    sidecar_dir: Path,
+    from_lock: bool = False,
+) -> Optional[str]:
+    # Never kill the persistent terminal PTY daemon (daemon-entry.js), which runs
+    # in its own session so live terminals survive orcad restarts, nor ourselves.
+    if "daemon-entry.js" in command or "orca_host.py" in command or "chrome_crashpad_handler" in command:
+        return None
+    data_dir_str = str(data_dir)
+    sidecar_dir_str = str(sidecar_dir)
+    if data_dir_str in command:
+        if "serve-supervisor" in command and " serve " in command and "--supervise" in command:
+            return "supervisor"
+        if "orcad-server.js" in command:
+            return "orcad"
+        if f"--user-data-dir={sidecar_dir_str}" in command:
+            return "sidecar"
+    if from_lock:
+        lower = command.lower()
+        if "orcad-server.js" in command or "orcad" in lower or ("orca" in lower and "serve" in lower):
+            return "orcad"
+    return None
+
+
+def find_lingering_serve_pids(
+    *,
+    home: Optional[Path] = None,
+    runner: Runner = _default_runner,
+    self_pid: Optional[int] = None,
+) -> list[dict[str, Any]]:
+    """Find live com.syz51.orca.serve supervisor, orcad-server, and sidecar processes.
+
+    Explicitly excludes the persistent terminal daemon (daemon-entry.js) and the
+    current process/ancestors. Lock/runtime JSON PIDs are cross-checked against `ps`
+    to guard against PID reuse.
+    """
+    resolved_home = (home if home is not None else Path.home()).expanduser()
+    data_dir = orca_data_dir(resolved_home)
+    sidecar_dir = sidecar_data_dir(resolved_home)
+
+    proc = runner(["ps", "-axo", "pid=,ppid=,command="])
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise OrcaHostError(f"ps failed while inspecting Orca serve processes: {detail}")
+
+    table = _parse_ps_table(proc.stdout)
+    excluded = _ancestor_pids(os.getpid() if self_pid is None else self_pid, table)
+
+    lock_pids: set[int] = set()
+    for path in (orcad_lock_path(resolved_home), orca_runtime_path(resolved_home)):
+        pid = _read_pid_from_json(path)
+        if pid is not None:
+            lock_pids.add(pid)
+
+    found: dict[int, dict[str, Any]] = {}
+    for pid, (ppid, command) in table.items():
+        if pid in excluded:
+            continue
+        role = _classify_serve_command(
+            command,
+            data_dir=data_dir,
+            sidecar_dir=sidecar_dir,
+            from_lock=(pid in lock_pids),
+        )
+        if role is not None:
+            found[pid] = {"pid": pid, "ppid": ppid, "role": role, "command": command}
+
+    return sorted(found.values(), key=lambda row: (_ROLE_ORDER.get(row["role"], 99), row["pid"]))
+
+
+def reap_lingering_serve_processes(
+    *,
+    home: Optional[Path] = None,
+    grace_seconds: float = DEFAULT_STOP_GRACE_SECONDS,
+    kill_wait_seconds: float = 5.0,
+    poll_interval: float = 0.25,
+    runner: Runner = _default_runner,
+    kill_fn: Callable[[int, int], None] = os.kill,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    self_pid: Optional[int] = None,
+) -> dict[str, Any]:
+    """Terminate lingering serve/orcad processes with SIGTERM, escalating to SIGKILL."""
+    if grace_seconds < 0:
+        raise OrcaHostError(f"grace_seconds must be >= 0, got {grace_seconds!r}")
+
+    termed: set[int] = set()
+    killed: set[int] = set()
+
+    def _send(rows: Sequence[Mapping[str, Any]], sig: int, bucket: set[int]) -> None:
+        for row in rows:
+            pid = int(row["pid"])
+            if pid in bucket:
+                continue
+            try:
+                kill_fn(pid, sig)
+            except ProcessLookupError:
+                continue
+            except PermissionError as exc:
+                raise OrcaHostError(f"permission denied signaling pid {pid} ({row['role']}): {exc}") from exc
+            bucket.add(pid)
+
+    def _sigterm_targets(current_rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+        primary = [r for r in current_rows if r["role"] in ("supervisor", "orcad")]
+        return primary if primary else list(current_rows)
+
+    rows = find_lingering_serve_pids(home=home, runner=runner, self_pid=self_pid)
+    if not rows:
+        return {"termed": [], "killed": [], "remaining": []}
+
+    _send(_sigterm_targets(rows), signal.SIGTERM, termed)
+    deadline = monotonic_fn() + grace_seconds
+    while rows and monotonic_fn() < deadline:
+        sleep_fn(poll_interval)
+        rows = find_lingering_serve_pids(home=home, runner=runner, self_pid=self_pid)
+        if rows:
+            _send(_sigterm_targets(rows), signal.SIGTERM, termed)
+
+    if rows:
+        _send(rows, signal.SIGKILL, killed)
+        kill_deadline = monotonic_fn() + kill_wait_seconds
+        while rows and monotonic_fn() < kill_deadline:
+            sleep_fn(poll_interval)
+            rows = find_lingering_serve_pids(home=home, runner=runner, self_pid=self_pid)
+            if rows:
+                _send(rows, signal.SIGKILL, killed)
+
+    if rows:
+        summary = ", ".join(f"{r['pid']}({r['role']})" for r in rows)
+        raise OrcaHostError(f"lingering Orca serve processes survived SIGKILL: {summary}")
+
+    return {"termed": sorted(termed), "killed": sorted(killed), "remaining": []}
+
+
+def clear_serve_supervisor_brake(home: Optional[Path] = None) -> bool:
+    """Clear serve-supervisor-brake.json so an explicit reload/restart starts clean."""
+    brake_path = serve_supervisor_brake_path(home)
+    if not brake_path.exists():
+        return False
+    brake_path.unlink(missing_ok=True)
+    return True
+
+
+def wait_for_serve_ready(
+    *,
+    home: Optional[Path] = None,
+    orca_bin: str = DEFAULT_ORCA_BIN,
+    timeout_seconds: float = DEFAULT_READY_TIMEOUT_SECONDS,
+    poll_interval: float = 0.5,
+    runner: Runner = _default_runner,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    self_pid: Optional[int] = None,
+) -> dict[str, Any]:
+    """Wait until local orcad reports ready/reachable with a single live orcad PID."""
+    resolved_home = (home if home is not None else Path.home()).expanduser()
+    cmd = [orca_bin, "status", "--environment", "local", "--json"]
+    run_env = dict(os.environ)
+    run_env["HOME"] = str(resolved_home)
+    run_env.pop("ORCA_ENVIRONMENT", None)
+    run_env.pop("ORCA_PAIRING_CODE", None)
+
+    deadline = monotonic_fn() + max(0.0, timeout_seconds)
+    last_detail = "no status response yet"
+
+    while True:
+        proc = runner(cmd, env=run_env, timeout=15.0)
+        if proc.returncode == 0 and proc.stdout.strip():
+            try:
+                payload = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                last_detail = f"invalid JSON from orca status: {exc}"
+            else:
+                result = payload.get("result") if isinstance(payload, dict) else None
+                runtime = result.get("runtime") if isinstance(result, dict) else None
+                app = result.get("app") if isinstance(result, dict) else None
+                state = runtime.get("state") if isinstance(runtime, dict) else None
+                reachable = runtime.get("reachable") if isinstance(runtime, dict) else None
+                pid = app.get("pid") if isinstance(app, dict) else None
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("ok") is True
+                    and state == "ready"
+                    and reachable is True
+                    and isinstance(pid, int)
+                    and not isinstance(pid, bool)
+                    and pid > 1
+                ):
+                    live_rows = find_lingering_serve_pids(home=resolved_home, runner=runner, self_pid=self_pid)
+                    orcad_pids = [int(r["pid"]) for r in live_rows if r["role"] == "orcad"]
+                    if not orcad_pids or orcad_pids == [pid]:
+                        return {
+                            "ready": True,
+                            "pid": pid,
+                            "runtimeId": runtime.get("runtimeId") if isinstance(runtime, dict) else None,
+                            "orcad_pids": orcad_pids or [pid],
+                        }
+                    last_detail = f"multiple/mismatched orcad PIDs active: status={pid}, ps={orcad_pids}"
+                else:
+                    last_detail = f"runtime state={state!r}, reachable={reachable!r}, pid={pid!r}"
+        else:
+            last_detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+
+        if monotonic_fn() >= deadline:
+            live_rows = find_lingering_serve_pids(home=resolved_home, runner=runner, self_pid=self_pid)
+            active = ", ".join(f"{r['pid']}({r['role']})" for r in live_rows) or "none"
+            raise OrcaHostError(
+                f"{LABEL} did not become ready within {timeout_seconds:.1f}s "
+                f"(last status: {last_detail}; active serve PIDs: {active})"
+            )
+        sleep_fn(poll_interval)
+
+
+def restart_serve(
+    *,
+    home: Optional[Path] = None,
+    plist_path: Optional[Path] = None,
+    orca_bin: str = DEFAULT_ORCA_BIN,
+    grace_seconds: float = DEFAULT_STOP_GRACE_SECONDS,
+    ready_timeout_seconds: float = DEFAULT_READY_TIMEOUT_SECONDS,
+    wait_ready: bool = True,
+    dry_run: bool = False,
+    uid: Optional[int] = None,
+    platform: Optional[str] = None,
+    runner: Runner = _default_runner,
+    kill_fn: Callable[[int, int], None] = os.kill,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    self_pid: Optional[int] = None,
+) -> dict[str, Any]:
+    """Cleanly restart com.syz51.orca.serve via bootout, stale-PID reaping, and bootstrap."""
+    active_platform = sys.platform if platform is None else platform
+    if active_platform != "darwin":
+        raise OrcaHostError(f"restart-serve is only supported on macOS (darwin), got {active_platform!r}")
+
+    resolved_home = (home if home is not None else Path.home()).expanduser()
+    target = plist_path if plist_path is not None else launch_agent_path(resolved_home)
+    if not target.exists():
+        raise OrcaHostError(f"LaunchAgent plist not found at {target}; run install-serve first")
+
+    resolved_uid = os.getuid() if uid is None else uid
+    domain = f"gui/{resolved_uid}"
+    service = f"{domain}/{LABEL}"
+
+    if dry_run:
+        lingering = find_lingering_serve_pids(home=resolved_home, runner=runner, self_pid=self_pid)
+        return {
+            "ok": True,
+            "dry_run": True,
+            "label": LABEL,
+            "service": service,
+            "plist": str(target),
+            "lingering": lingering,
+        }
+
+    runner(["launchctl", "bootout", service], timeout=max(30.0, grace_seconds + 15.0))
+
+    reap_report = reap_lingering_serve_processes(
+        home=resolved_home,
+        grace_seconds=grace_seconds,
+        runner=runner,
+        kill_fn=kill_fn,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+        self_pid=self_pid,
+    )
+
+    # Wait briefly for launchd to finish unregistering the service so bootstrap
+    # does not race with teardown (macOS error 5: Input/output error).
+    unload_deadline = monotonic_fn() + 5.0
+    while monotonic_fn() < unload_deadline:
+        chk = runner(["launchctl", "print", service])
+        if chk.returncode != 0:
+            break
+        sleep_fn(0.25)
+
+    brake_cleared = clear_serve_supervisor_brake(resolved_home)
+
+    boot: Optional[subprocess.CompletedProcess[str]] = None
+    for attempt in range(3):
+        boot = runner(["launchctl", "bootstrap", domain, str(target)])
+        if boot.returncode == 0:
+            break
+        if boot.returncode != 5 or attempt == 2:
+            detail = (boot.stderr or boot.stdout or f"exit {boot.returncode}").strip()
+            raise OrcaHostError(f"launchctl bootstrap failed: {detail}")
+        sleep_fn(1.0)
+
+    readiness: Optional[dict[str, Any]] = None
+    if wait_ready:
+        readiness = wait_for_serve_ready(
+            home=resolved_home,
+            orca_bin=orca_bin,
+            timeout_seconds=ready_timeout_seconds,
+            runner=runner,
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
+            self_pid=self_pid,
+        )
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "label": LABEL,
+        "service": service,
+        "plist": str(target),
+        "reaped": reap_report,
+        "brake_cleared": brake_cleared,
+        "readiness": readiness,
+    }
+
+
 def install_serve_plist(
     *,
     bind: str,
@@ -539,9 +938,15 @@ def install_serve_plist(
     output_path: Optional[Path] = None,
     dry_run: bool = False,
     load: bool = True,
+    wait_ready: bool = True,
+    grace_seconds: float = DEFAULT_STOP_GRACE_SECONDS,
+    ready_timeout_seconds: float = DEFAULT_READY_TIMEOUT_SECONDS,
     require_macos_tools: bool = False,
     runner: Runner = _default_runner,
     which: Callable[[str], Optional[str]] = shutil.which,
+    kill_fn: Callable[[int, int], None] = os.kill,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Render, validate (xmllint + plutil), atomically write, and optionally reload LaunchAgent."""
     resolved_home = home if home is not None else Path.home()
@@ -574,15 +979,29 @@ def install_serve_plist(
         raise
 
     loaded = False
+    restart_report: Optional[dict[str, Any]] = None
     if load and sys.platform == "darwin":
-        domain = f"gui/{os.getuid()}"
-        runner(["launchctl", "bootout", domain, str(target)])
-        boot = runner(["launchctl", "bootstrap", domain, str(target)])
-        if boot.returncode != 0:
-            raise OrcaHostError(f"launchctl bootstrap failed: {boot.stderr or boot.stdout}")
+        restart_report = restart_serve(
+            home=resolved_home,
+            plist_path=target,
+            orca_bin=orca_bin,
+            grace_seconds=grace_seconds,
+            ready_timeout_seconds=ready_timeout_seconds,
+            wait_ready=wait_ready,
+            runner=runner,
+            kill_fn=kill_fn,
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
+        )
         loaded = True
 
-    return {"ok": True, "dry_run": False, "path": str(target), "loaded": loaded}
+    return {
+        "ok": True,
+        "dry_run": False,
+        "path": str(target),
+        "loaded": loaded,
+        "restart": restart_report,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -607,6 +1026,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--output", type=Path, default=None, help="Override target LaunchAgent path")
     p_install.add_argument("--dry-run", action="store_true", help="Validate and print plist without writing")
     p_install.add_argument("--no-load", action="store_true", help="Write plist without calling launchctl")
+    p_install.add_argument("--no-wait", action="store_true", help="Do not wait for local orcad readiness after load")
+    p_install.add_argument(
+        "--grace-seconds",
+        type=float,
+        default=DEFAULT_STOP_GRACE_SECONDS,
+        help=f"Seconds to wait after SIGTERM before SIGKILL on lingering orcad PIDs (default {DEFAULT_STOP_GRACE_SECONDS})",
+    )
+    p_install.add_argument(
+        "--ready-timeout",
+        type=float,
+        default=DEFAULT_READY_TIMEOUT_SECONDS,
+        help=f"Seconds to wait for local orcad readiness (default {DEFAULT_READY_TIMEOUT_SECONDS})",
+    )
+
+    p_restart = sub.add_parser(
+        "restart-serve",
+        help="Cleanly restart com.syz51.orca.serve, reaping lingering orcad PIDs before bootstrap",
+    )
+    p_restart.add_argument("--home", type=Path, default=None, help="Override HOME directory")
+    p_restart.add_argument("--plist", type=Path, default=None, help="Override LaunchAgent plist path")
+    p_restart.add_argument("--orca-bin", default=DEFAULT_ORCA_BIN, help="Path to orca binary")
+    p_restart.add_argument(
+        "--grace-seconds",
+        type=float,
+        default=DEFAULT_STOP_GRACE_SECONDS,
+        help=f"Seconds to wait after SIGTERM before SIGKILL on lingering orcad PIDs (default {DEFAULT_STOP_GRACE_SECONDS})",
+    )
+    p_restart.add_argument(
+        "--ready-timeout",
+        type=float,
+        default=DEFAULT_READY_TIMEOUT_SECONDS,
+        help=f"Seconds to wait for local orcad readiness (default {DEFAULT_READY_TIMEOUT_SECONDS})",
+    )
+    p_restart.add_argument("--no-wait", action="store_true", help="Do not wait for local orcad readiness")
+    p_restart.add_argument("--dry-run", action="store_true", help="List lingering PIDs without restarting")
+    p_restart.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_disable = sub.add_parser("disable-hooks", help="Disable Orca status hooks on default + sidecar profiles")
     p_disable.add_argument("--home", type=Path, default=None, help="Override HOME directory")
@@ -659,13 +1114,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 output_path=args.output,
                 dry_run=args.dry_run,
                 load=not args.no_load,
+                wait_ready=not args.no_wait,
+                grace_seconds=args.grace_seconds,
+                ready_timeout_seconds=args.ready_timeout,
                 require_macos_tools=(sys.platform == "darwin"),
             )
             if res["dry_run"]:
                 sys.stdout.write(res["plist"])
             else:
                 state = "loaded" if res.get("loaded") else "written (not loaded)"
-                print(f"{LABEL}: {state} at {res['path']}")
+                restart_info = res.get("restart") or {}
+                ready = restart_info.get("readiness") or {}
+                pid_note = f" (orcad pid {ready['pid']})" if ready.get("pid") else ""
+                print(f"{LABEL}: {state} at {res['path']}{pid_note}")
+            return 0
+
+        if args.cmd == "restart-serve":
+            res = restart_serve(
+                home=args.home,
+                plist_path=args.plist,
+                orca_bin=args.orca_bin,
+                grace_seconds=args.grace_seconds,
+                ready_timeout_seconds=args.ready_timeout,
+                wait_ready=not args.no_wait,
+                dry_run=args.dry_run,
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+            elif res["dry_run"]:
+                pids = ", ".join(f"{r['pid']}({r['role']})" for r in res["lingering"]) or "none"
+                print(f"[dry-run] {LABEL}: plist={res['plist']} lingering={pids}")
+            else:
+                reaped = res["reaped"]
+                ready = res.get("readiness") or {}
+                pid_note = f"ready pid={ready['pid']}" if ready.get("pid") else "bootstrapped"
+                print(
+                    f"{LABEL}: restarted ({pid_note}; "
+                    f"termed={reaped['termed']} killed={reaped['killed']} "
+                    f"brake_cleared={res['brake_cleared']})"
+                )
             return 0
 
         if args.cmd == "disable-hooks":

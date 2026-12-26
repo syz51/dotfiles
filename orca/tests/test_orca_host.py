@@ -4,6 +4,7 @@ import ipaddress
 import json
 import plistlib
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -64,6 +65,33 @@ class TestOrcaHost(unittest.TestCase):
         self.assertEqual(oh.check_serve_plist_invariants(parsed, allow_placeholders=True), [])
         self.assertNotIn("--grant-desktop-control", parsed["ProgramArguments"])
         self.assertEqual(parsed["EnvironmentVariables"]["ORCA_SERVE_RUNTIME"], "orcad")
+        self.assertGreaterEqual(parsed["ExitTimeOut"], oh.MIN_EXIT_TIMEOUT_SECONDS)
+        self.assertIs(parsed["AbandonProcessGroup"], False)
+
+    def test_plist_invariants_reject_missing_or_short_exit_timeout_and_abandon_pg(self) -> None:
+        base = oh.validate_plist_bytes(oh.TEMPLATE_PATH.read_bytes(), require_macos_tools=False)
+
+        no_timeout = dict(base)
+        no_timeout.pop("ExitTimeOut")
+        errs = oh.check_serve_plist_invariants(no_timeout, allow_placeholders=True)
+        self.assertTrue(any("ExitTimeOut" in e for e in errs), msg=errs)
+
+        short_timeout = dict(base, ExitTimeOut=5)
+        errs_short = oh.check_serve_plist_invariants(short_timeout, allow_placeholders=True)
+        self.assertTrue(any("ExitTimeOut" in e for e in errs_short), msg=errs_short)
+
+        bool_timeout = dict(base, ExitTimeOut=True)
+        errs_bool = oh.check_serve_plist_invariants(bool_timeout, allow_placeholders=True)
+        self.assertTrue(any("ExitTimeOut" in e for e in errs_bool), msg=errs_bool)
+
+        abandon_true = dict(base, AbandonProcessGroup=True)
+        errs_abandon = oh.check_serve_plist_invariants(abandon_true, allow_placeholders=True)
+        self.assertTrue(any("AbandonProcessGroup" in e for e in errs_abandon), msg=errs_abandon)
+
+        abandon_missing = dict(base)
+        abandon_missing.pop("AbandonProcessGroup")
+        errs_missing = oh.check_serve_plist_invariants(abandon_missing, allow_placeholders=True)
+        self.assertTrue(any("AbandonProcessGroup" in e for e in errs_missing), msg=errs_missing)
 
     def test_validate_plist_rejects_trailing_shell_lines_after_closing_tag(self) -> None:
         raw = oh.TEMPLATE_PATH.read_bytes() + b"\nplutil -lint ~/Library/LaunchAgents/com.syz51.orca.serve.plist\n"
@@ -234,6 +262,180 @@ class TestOrcaHost(unittest.TestCase):
         with self.assertRaises(oh.OrcaHostError) as ctx2:
             oh.validate_plist_bytes(raw, runner=fail_plutil, which=lambda name: f"/usr/bin/{name}")
         self.assertIn("plutil", str(ctx2.exception))
+
+    def test_find_lingering_serve_pids_excludes_pty_daemon_self_and_reused_lock_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            data_dir = oh.orca_data_dir(fake_home)
+            sidecar_dir = oh.sidecar_data_dir(fake_home)
+            data_dir.mkdir(parents=True)
+            oh.orcad_lock_path(fake_home).write_text(json.dumps({"pid": 4444}), encoding="utf-8")
+            oh.orca_runtime_path(fake_home).write_text(json.dumps({"pid": 5555}), encoding="utf-8")
+
+            ps_out = "\n".join(
+                [
+                    f"1000 1 /Applications/Orca.app/Contents/MacOS/Orca {data_dir}/serve-supervisor/abc/out/cli/index.js serve --port 6768 --supervise",
+                    f"1001 1000 {data_dir}/orcad-artifacts/node {data_dir}/orcad-artifacts/orcad-server.js --port 6768",
+                    f"1002 1001 {data_dir}/orcad-artifacts/node {data_dir}/orcad-artifacts/daemon-entry.js --socket {data_dir}/daemon/daemon-v75.sock",
+                    f"1003 1001 /Applications/Orca.app/Contents/MacOS/Orca --serve --user-data-dir={sidecar_dir}",
+                    f"1004 1003 /Applications/Orca.app/Contents/Frameworks/Orca Helper --max-semi-space-size=4 daemon-entry.js --socket {sidecar_dir}/daemon/daemon-v75.sock",
+                    f"1005 1 /Applications/Orca.app/Contents/Frameworks/chrome_crashpad_handler --database={sidecar_dir}/Crashpad",
+                    "4444 1 /usr/bin/unrelated-reused-process --flag",
+                    "5555 1 /opt/node /custom/path/orcad-server.js --port 6768",
+                    f"9000 1 /usr/bin/python3 orca/orca_host.py restart-serve --home {fake_home}",
+                    "9001 9000 /usr/bin/python3 child-of-self",
+                ]
+            )
+
+            def fake_runner(cmd, *, env=None, timeout=30.0):
+                return subprocess.CompletedProcess(cmd, 0, stdout=ps_out, stderr="")
+
+            rows = oh.find_lingering_serve_pids(home=fake_home, runner=fake_runner, self_pid=9001)
+            self.assertEqual([(r["pid"], r["role"]) for r in rows], [
+                (1000, "supervisor"),
+                (1001, "orcad"),
+                (5555, "orcad"),
+                (1003, "sidecar"),
+            ])
+
+    def test_reap_lingering_serve_processes_escalates_sigterm_to_sigkill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            data_dir = oh.orca_data_dir(fake_home)
+            data_dir.mkdir(parents=True)
+
+            sidecar_dir = oh.sidecar_data_dir(fake_home)
+            alive: dict[int, str] = {
+                2001: f"2001 1 /Applications/Orca.app/Contents/MacOS/Orca {data_dir}/serve-supervisor/x/index.js serve --supervise",
+                2002: f"2002 2001 /node {data_dir}/orcad-artifacts/orcad-server.js --port 6768",
+                2003: f"2003 2002 /Applications/Orca.app/Contents/MacOS/Orca --serve --user-data-dir={sidecar_dir}",
+            }
+            signals_sent: list[tuple[int, int]] = []
+            clock = [0.0]
+
+            def fake_runner(cmd, *, env=None, timeout=30.0):
+                return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(alive.values()), stderr="")
+
+            def fake_kill(pid: int, sig: int) -> None:
+                signals_sent.append((pid, sig))
+                # Supervisor exits on SIGTERM; wedged orcad and sidecar only exit on SIGKILL.
+                if pid == 2001 and sig == signal.SIGTERM:
+                    alive.pop(2001, None)
+                elif pid in (2002, 2003) and sig == signal.SIGKILL:
+                    alive.pop(pid, None)
+
+            def fake_sleep(dt: float) -> None:
+                clock[0] += dt
+
+            report = oh.reap_lingering_serve_processes(
+                home=fake_home,
+                grace_seconds=1.0,
+                kill_wait_seconds=2.0,
+                poll_interval=0.5,
+                runner=fake_runner,
+                kill_fn=fake_kill,
+                sleep_fn=fake_sleep,
+                monotonic_fn=lambda: clock[0],
+                self_pid=9999,
+            )
+            self.assertEqual(report["termed"], [2001, 2002])
+            self.assertEqual(report["killed"], [2002, 2003])
+            self.assertEqual(report["remaining"], [])
+            self.assertEqual(
+                signals_sent,
+                [
+                    (2001, signal.SIGTERM),
+                    (2002, signal.SIGTERM),
+                    (2002, signal.SIGKILL),
+                    (2003, signal.SIGKILL),
+                ],
+            )
+
+    def test_restart_serve_bootout_reaps_clears_brake_bootstraps_and_waits_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            data_dir = oh.orca_data_dir(fake_home)
+            data_dir.mkdir(parents=True)
+            plist_path = oh.launch_agent_path(fake_home)
+            plist_path.parent.mkdir(parents=True)
+            plist_path.write_bytes(oh.render_serve_plist(bind="127.0.0.1", home=fake_home))
+            brake_path = oh.serve_supervisor_brake_path(fake_home)
+            brake_path.write_text(json.dumps({"schemaVersion": 1, "failures": [1, 2, 3]}), encoding="utf-8")
+
+            state = {
+                "bootstrapped": False,
+                "print_calls": 0,
+                "bootstrap_calls": 0,
+                "status_calls": 0,
+                "alive": {
+                    3001: f"3001 1 /node {data_dir}/orcad-artifacts/orcad-server.js --port 6768",
+                },
+            }
+            calls: list[list[str]] = []
+            clock = [0.0]
+
+            def fake_runner(cmd, *, env=None, timeout=30.0):
+                calls.append(list(cmd))
+                if cmd[0] == "ps":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(state["alive"].values()), stderr="")
+                if cmd[:2] == ["launchctl", "bootout"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:2] == ["launchctl", "print"]:
+                    state["print_calls"] += 1
+                    # First print still sees unloading service, second reports unloaded (exit 113)
+                    rc = 0 if state["print_calls"] == 1 else 113
+                    return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+                if cmd[:2] == ["launchctl", "bootstrap"]:
+                    state["bootstrap_calls"] += 1
+                    if state["bootstrap_calls"] == 1:
+                        return subprocess.CompletedProcess(cmd, 5, stdout="", stderr="Bootstrap failed: 5: Input/output error")
+                    state["bootstrapped"] = True
+                    state["alive"][4001] = f"4001 1 /node {data_dir}/orcad-artifacts/orcad-server.js --port 6768"
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if len(cmd) >= 2 and cmd[1] == "status":
+                    state["status_calls"] += 1
+                    if state["status_calls"] == 1:
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="starting")
+                    payload = {
+                        "ok": True,
+                        "result": {
+                            "app": {"running": True, "pid": 4001},
+                            "runtime": {"state": "ready", "reachable": True, "runtimeId": "rt-new"},
+                        },
+                    }
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            def fake_kill(pid: int, sig: int) -> None:
+                if pid == 3001 and sig == signal.SIGKILL:
+                    state["alive"].pop(3001, None)
+
+            def fake_sleep(dt: float) -> None:
+                clock[0] += dt
+
+            res = oh.restart_serve(
+                home=fake_home,
+                plist_path=plist_path,
+                orca_bin="/fake/orca",
+                grace_seconds=0.5,
+                ready_timeout_seconds=10.0,
+                uid=501,
+                platform="darwin",
+                runner=fake_runner,
+                kill_fn=fake_kill,
+                sleep_fn=fake_sleep,
+                monotonic_fn=lambda: clock[0],
+                self_pid=9999,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["brake_cleared"])
+            self.assertFalse(brake_path.exists())
+            self.assertEqual(res["reaped"]["termed"], [3001])
+            self.assertEqual(res["reaped"]["killed"], [3001])
+            self.assertEqual(res["readiness"]["pid"], 4001)
+            self.assertEqual(res["readiness"]["orcad_pids"], [4001])
+            self.assertIn(["launchctl", "bootout", f"gui/501/{oh.LABEL}"], calls)
+            self.assertEqual(state["bootstrap_calls"], 2)
 
 
 if __name__ == "__main__":
