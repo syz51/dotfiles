@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   ALLOW_ONCE_TTL_MS,
   classifyFileTool,
@@ -12,9 +12,11 @@ import {
   findFileWriteViolation,
   grantAllowOnce,
   isFixtureRelPath,
+  isScratchPath,
   isSecretFilename,
   parseWorktreePaths,
   resolveRealPath,
+  resolveWorktreeRoots,
   runGit,
 } from "./guard-file-writes.js";
 
@@ -173,6 +175,149 @@ describe("guard-file-writes helpers", () => {
           boardRoot,
         ),
       ).toHaveLength(1);
+    }
+
+    // Extra cockpit worktree roots (e.g. Orca ~/.orca/worktrees and ~/orca/workspaces)
+    const orcaRoots = ["/Users/me/.orca/worktrees", "/Users/me/orca/workspaces"];
+    expect(
+      parseWorktreePaths("/Users/me/.orca/worktrees/vps/wt-1/src/a.ts", t3Root, boardRoot, orcaRoots),
+    ).toEqual([
+      {
+        kind: "cockpit",
+        containerRoot: "/Users/me/.orca/worktrees/vps",
+        worktreeDir: "/Users/me/.orca/worktrees/vps/wt-1",
+        worktreeName: "wt-1",
+        relPath: "src/a.ts",
+      },
+    ]);
+    expect(
+      parseWorktreePaths("/Users/me/orca/workspaces/vps/wt-2/lib/b.ts", t3Root, boardRoot, orcaRoots),
+    ).toEqual([
+      {
+        kind: "cockpit",
+        containerRoot: "/Users/me/orca/workspaces/vps",
+        worktreeDir: "/Users/me/orca/workspaces/vps/wt-2",
+        worktreeName: "wt-2",
+        relPath: "lib/b.ts",
+      },
+    ]);
+
+    // Duplicate board root in extraWorktreeRoots never re-enables dot-prefixed internal directories
+    expect(
+      parseWorktreePaths("/Users/me/.local/share/agent-board/worktrees/.build-cache/cargo/file.txt", t3Root, boardRoot, [boardRoot]),
+    ).toEqual([]);
+  });
+
+  test("resolveWorktreeRoots loads active cockpit-paths.toml roots, honors T3CODE_HOME/BOARD_HOME, and preserves overrides", () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "gfw-resolve-roots-")));
+    try {
+      const fakeHome = join(tmp, "home");
+      const customT3 = join(tmp, "custom-t3");
+      const customBoard = join(tmp, "custom-board");
+      mkdirSync(fakeHome, { recursive: true });
+
+      // Default fallback: t3 enabled + core board root; orca disabled
+      expect(resolveWorktreeRoots({ home: fakeHome, env: {} })).toEqual({
+        t3WorktreesRoot: join(fakeHome, ".t3", "worktrees"),
+        boardWorktreesRoot: join(fakeHome, ".local", "share", "agent-board", "worktrees"),
+        extraWorktreeRoots: [],
+      });
+
+      // T3CODE_HOME and BOARD_HOME env vars
+      expect(resolveWorktreeRoots({ home: fakeHome, env: { T3CODE_HOME: customT3, BOARD_HOME: customBoard } })).toEqual({
+        t3WorktreesRoot: join(customT3, "worktrees"),
+        boardWorktreesRoot: join(customBoard, "worktrees"),
+        extraWorktreeRoots: [],
+      });
+
+      // Tilde-prefixed T3CODE_HOME expands against home
+      expect(resolveWorktreeRoots({ home: fakeHome, env: { T3CODE_HOME: "~/alt-t3" } })).toEqual({
+        t3WorktreesRoot: join(fakeHome, "alt-t3", "worktrees"),
+        boardWorktreesRoot: join(fakeHome, ".local", "share", "agent-board", "worktrees"),
+        extraWorktreeRoots: [],
+      });
+
+      // Host overlay enabling orca with multiple worktree roots (plus disabling t3) and filtering overly broad roots
+      const overlayPath = join(tmp, "cockpit-paths.local.toml");
+      writeFileSync(
+        overlayPath,
+        [
+          "schema_version = 1",
+          "[[cockpits]]",
+          'id = "t3"',
+          "enabled = false",
+          "[[cockpits]]",
+          'id = "orca"',
+          "enabled = true",
+          'worktree_roots = ["~/.orca/worktrees", "~/orca/workspaces", "~", "/"]',
+          "",
+        ].join("\n"),
+      );
+      expect(resolveWorktreeRoots({ home: fakeHome, env: { COCKPIT_PATHS_LOCAL: overlayPath } })).toEqual({
+        t3WorktreesRoot: null,
+        boardWorktreesRoot: join(fakeHome, ".local", "share", "agent-board", "worktrees"),
+        extraWorktreeRoots: [join(fakeHome, ".orca", "worktrees"), join(fakeHome, "orca", "workspaces")],
+      });
+
+      // Explicit overrides preserve custom paths and null-disabling while keeping other enabled cockpit roots
+      expect(
+        resolveWorktreeRoots({
+          home: fakeHome,
+          env: { COCKPIT_PATHS_LOCAL: overlayPath },
+          t3WorktreesRoot: join(customT3, "worktrees"),
+          boardWorktreesRoot: null,
+        }),
+      ).toEqual({
+        t3WorktreesRoot: join(customT3, "worktrees"),
+        boardWorktreesRoot: null,
+        extraWorktreeRoots: [join(fakeHome, ".orca", "worktrees"), join(fakeHome, "orca", "workspaces")],
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("isScratchPath anchors exemptions to home and enabled cockpit-paths.toml userdata bases", () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "gfw-scratch-")));
+    try {
+      const fakeHome = join(tmp, "home");
+      const customT3 = join(tmp, "custom-t3");
+      mkdirSync(fakeHome, { recursive: true });
+
+      const cliScratch = join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-1", "scratch", ".env");
+      const t3Scratch = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "h1", "brain", "conv-1", "scratch", ".env");
+      const customT3Scratch = join(customT3, "userdata", "providers", "antigravity", "h1", "brain", "conv-1", "scratch", ".env");
+      const orcaAgyScratch = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "s1", "brain", "c1", "scratch", ".env");
+      const orcaUserdataScratch = join(fakeHome, ".orca", "userdata", "providers", "antigravity", "h1", "brain", "c1", "scratch", ".env");
+      const inRepoGemini = join(fakeHome, "Developer", "vps", ".gemini", "antigravity-cli", "brain", "conv-1", "scratch", ".env");
+      const inRepoT3 = join(tmp, "repo", ".t3", "userdata", "providers", "antigravity", "h1", "brain", "conv-1", "scratch", ".env");
+      const nonScratchBrain = join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-1", "notes", "plan.md");
+
+      // Default (t3 enabled, orca disabled)
+      expect(isScratchPath(cliScratch, [], { home: fakeHome, env: {} })).toBe(true);
+      expect(isScratchPath(t3Scratch, [], { home: fakeHome, env: {} })).toBe(true);
+      expect(isScratchPath(customT3Scratch, [], { home: fakeHome, env: { T3CODE_HOME: customT3 } })).toBe(true);
+      expect(isScratchPath(orcaAgyScratch, [], { home: fakeHome, env: {} })).toBe(false);
+      expect(isScratchPath(orcaUserdataScratch, [], { home: fakeHome, env: {} })).toBe(false);
+      expect(isScratchPath(inRepoGemini, [], { home: fakeHome, env: {} })).toBe(false);
+      expect(isScratchPath(inRepoT3, [], { home: fakeHome, env: {} })).toBe(false);
+      expect(isScratchPath(nonScratchBrain, [], { home: fakeHome, env: {} })).toBe(false);
+
+      // Enable orca and disable t3 via cockpit-paths.local.toml
+      const overlayPath = join(tmp, "orca.local.toml");
+      writeFileSync(
+        overlayPath,
+        'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = false\n[[cockpits]]\nid = "orca"\nenabled = true\n',
+      );
+      const orcaEnv = { COCKPIT_PATHS_LOCAL: overlayPath };
+      expect(isScratchPath(orcaAgyScratch, [], { home: fakeHome, env: orcaEnv })).toBe(true);
+      expect(isScratchPath(orcaUserdataScratch, [], { home: fakeHome, env: orcaEnv })).toBe(true);
+      expect(isScratchPath(cliScratch, [], { home: fakeHome, env: orcaEnv })).toBe(true);
+      expect(isScratchPath(t3Scratch, [], { home: fakeHome, env: orcaEnv })).toBe(false);
+      expect(isScratchPath(inRepoGemini, [], { home: fakeHome, env: orcaEnv })).toBe(false);
+      expect(isScratchPath(inRepoT3, [], { home: fakeHome, env: orcaEnv })).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });
@@ -505,6 +650,139 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
       ).toContain(boardWtB);
     });
 
+    test("respects T3CODE_HOME and enabled cockpit-paths.toml worktree_roots (including Orca and custom roots)", () => {
+      // Custom T3CODE_HOME worktrees
+      const customT3Home = join(root, "custom-t3-home");
+      const customT3RepoContainer = join(customT3Home, "worktrees", "vps");
+      mkdirSync(customT3RepoContainer, { recursive: true });
+      const customT3WtA = join(customT3RepoContainer, "wt-t3-a");
+      const customT3WtB = join(customT3RepoContainer, "wt-t3-b");
+      runGitChecked(mainRepo, "worktree", "add", "-q", customT3WtA, "-b", "custom-t3-a");
+      runGitChecked(mainRepo, "worktree", "add", "-q", customT3WtB, "-b", "custom-t3-b");
+
+      const t3EnvOpts = opts({ t3WorktreesRoot: undefined, env: { T3CODE_HOME: customT3Home } });
+      const t3Phantom = findFileWriteViolation(
+        { toolName: "write_file", filePath: join(customT3RepoContainer, "wt-phantom", "src", "a.ts"), cwd: customT3WtA },
+        t3EnvOpts,
+      );
+      expect(t3Phantom).toContain("not an existing git worktree");
+      expect(t3Phantom).toContain(join(customT3WtA, "src", "a.ts"));
+
+      const t3Sibling = findFileWriteViolation(
+        { toolName: "edit_file", filePath: join(customT3WtB, "README.md"), cwd: customT3WtA },
+        t3EnvOpts,
+      );
+      expect(t3Sibling).toContain(customT3WtB);
+      expect(t3Sibling).toContain(join(customT3WtA, "README.md"));
+
+      expect(
+        findFileWriteViolation(
+          { toolName: "write_file", filePath: join(customT3WtA, "src", "ok.ts"), cwd: customT3WtA },
+          t3EnvOpts,
+        ),
+      ).toBeUndefined();
+
+      // Explicit t3WorktreesRoot: null disables T3CODE_HOME worktree check
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(customT3WtB, "README.md"), cwd: customT3WtA },
+          opts({ t3WorktreesRoot: null, env: { T3CODE_HOME: customT3Home } }),
+        ),
+      ).toBeUndefined();
+
+      // Orca default (~/.orca/worktrees) and custom (~/orca/workspaces) worktree roots
+      const orcaDefaultContainer = join(home, ".orca", "worktrees", "vps");
+      const orcaCustomContainer = join(home, "orca", "workspaces", "vps");
+      mkdirSync(orcaDefaultContainer, { recursive: true });
+      mkdirSync(orcaCustomContainer, { recursive: true });
+      const orcaWtA = join(orcaDefaultContainer, "orca-a");
+      const orcaWtB = join(orcaDefaultContainer, "orca-b");
+      const orcaWsA = join(orcaCustomContainer, "ws-a");
+      const orcaWsB = join(orcaCustomContainer, "ws-b");
+      runGitChecked(mainRepo, "worktree", "add", "-q", orcaWtA, "-b", "orca-a");
+      runGitChecked(mainRepo, "worktree", "add", "-q", orcaWtB, "-b", "orca-b");
+      runGitChecked(mainRepo, "worktree", "add", "-q", orcaWsA, "-b", "orca-ws-a");
+      runGitChecked(mainRepo, "worktree", "add", "-q", orcaWsB, "-b", "orca-ws-b");
+
+      // Disabled by default: Part A does not flag Orca sibling worktree
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(orcaWtB, "README.md"), cwd: orcaWtA },
+          opts({ t3WorktreesRoot: undefined }),
+        ),
+      ).toBeUndefined();
+
+      // Enable Orca with both ~/.orca/worktrees and ~/orca/workspaces (and disable t3)
+      const orcaOverlay = join(root, "orca-worktrees.local.toml");
+      writeFileSync(
+        orcaOverlay,
+        [
+          "schema_version = 1",
+          "[[cockpits]]",
+          'id = "t3"',
+          "enabled = false",
+          "[[cockpits]]",
+          'id = "orca"',
+          "enabled = true",
+          'worktree_roots = ["~/.orca/worktrees", "~/orca/workspaces"]',
+          "",
+        ].join("\n"),
+      );
+      const orcaOpts = opts({ t3WorktreesRoot: undefined, env: { COCKPIT_PATHS_LOCAL: orcaOverlay } });
+
+      // Blocks phantom & sibling under ~/.orca/worktrees
+      const orcaPhantom = findFileWriteViolation(
+        { toolName: "write_file", filePath: join(orcaDefaultContainer, "orca-phantom", "src", "x.ts"), cwd: orcaWtA },
+        orcaOpts,
+      );
+      expect(orcaPhantom).toContain("not an existing git worktree");
+      expect(orcaPhantom).toContain(join(orcaWtA, "src", "x.ts"));
+
+      const orcaSibling = findFileWriteViolation(
+        { toolName: "edit_file", filePath: join(orcaWtB, "README.md"), cwd: orcaWtA },
+        orcaOpts,
+      );
+      expect(orcaSibling).toContain(orcaWtB);
+      expect(orcaSibling).toContain(join(orcaWtA, "README.md"));
+
+      expect(
+        findFileWriteViolation(
+          { toolName: "write_file", filePath: join(orcaWtA, "src", "ok.ts"), cwd: orcaWtA },
+          orcaOpts,
+        ),
+      ).toBeUndefined();
+
+      // Blocks phantom & sibling under custom ~/orca/workspaces
+      const wsPhantom = findFileWriteViolation(
+        { toolName: "write_file", filePath: join(orcaCustomContainer, "ws-phantom", "lib", "y.ts"), cwd: orcaWsA },
+        orcaOpts,
+      );
+      expect(wsPhantom).toContain("not an existing git worktree");
+      expect(wsPhantom).toContain(join(orcaWsA, "lib", "y.ts"));
+
+      const wsSibling = findFileWriteViolation(
+        { toolName: "edit_file", filePath: join(orcaWsB, "README.md"), cwd: orcaWsA },
+        orcaOpts,
+      );
+      expect(wsSibling).toContain(orcaWsB);
+      expect(wsSibling).toContain(join(orcaWsA, "README.md"));
+
+      expect(
+        findFileWriteViolation(
+          { toolName: "write_file", filePath: join(orcaWsA, "lib", "ok.ts"), cwd: orcaWsA },
+          orcaOpts,
+        ),
+      ).toBeUndefined();
+
+      // Disabled t3 cockpit is no longer enforced when t3WorktreesRoot is not overridden
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(t3WtB, "README.md"), cwd: t3WtA },
+          orcaOpts,
+        ),
+      ).toBeUndefined();
+    });
+
     test("allows legitimate writes/edits inside the session's own worktree and normal non-worktree paths", () => {
       expect(
         findFileWriteViolation({ toolName: "write_file", filePath: join(t3WtA, "new-sub", "file.ts"), cwd: t3WtA }, opts()),
@@ -808,6 +1086,110 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
         findFileWriteViolation({ toolName: "edit_file", filePath: join(t3WtA, ".env"), cwd: t3WtA }, opts()),
       ).toBeUndefined();
     });
+
+    test("exempts enabled Orca conversation scratch paths while refusing in-repo /.gemini/.../brain/<id>/scratch/ bypasses", () => {
+      // In-repo scratch-like paths must NEVER bypass Part B (shared main checkout) or Part C (unignored secrets)
+      const inMainGemini = join(mainRepo, ".gemini", "antigravity-cli", "brain", "conv-1", "scratch", "README.md");
+      const inMainT3 = join(mainRepo, ".t3", "userdata", "providers", "antigravity", "h1", "brain", "conv-1", "scratch", "README.md");
+      const inWtGeminiSecret = join(t3WtA, ".gemini", "antigravity-cli", "brain", "conv-1", "scratch", ".env");
+      const inWtT3Secret = join(t3WtA, ".t3", "userdata", "providers", "antigravity", "h1", "brain", "conv-1", "scratch", "token");
+
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: inMainGemini, cwd: mainRepo }, opts()),
+      ).toContain("shared main checkout");
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: inMainT3, cwd: mainRepo }, opts()),
+      ).toContain("shared main checkout");
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: inWtGeminiSecret, cwd: t3WtA }, opts()),
+      ).toContain("unignored secret-like file");
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: inWtT3Secret, cwd: t3WtA }, opts()),
+      ).toContain("unignored secret-like file");
+
+      // Even a repo living under ~/Developer/in-home-repo cannot spoof ~/.gemini/.../brain/<id>/scratch/
+      const inHomeRepo = join(home, "Developer", "in-home-repo");
+      mkdirSync(dirname(inHomeRepo), { recursive: true });
+      runGitChecked(root, "init", "-q", inHomeRepo);
+      writeFileSync(join(inHomeRepo, "README.md"), "in-home\n");
+      runGitChecked(inHomeRepo, "add", ".");
+      runGitChecked(inHomeRepo, "commit", "-q", "-m", "init");
+      expect(
+        findFileWriteViolation(
+          {
+            toolName: "write_file",
+            filePath: join(inHomeRepo, ".gemini", "antigravity-cli", "brain", "conv-1", "scratch", ".env"),
+            cwd: inHomeRepo,
+          },
+          opts(),
+        ),
+      ).toContain("unignored secret-like file");
+
+      // Orca conversation scratch repo under ~/Library/Application Support/orca/agy-sessions/<id>/brain/<conv>/scratch
+      const orcaScratchRepo = join(
+        home,
+        "Library",
+        "Application Support",
+        "orca",
+        "agy-sessions",
+        "sess-1",
+        "brain",
+        "conv-1",
+        "scratch",
+        "scratch-clone",
+      );
+      mkdirSync(orcaScratchRepo, { recursive: true });
+      runGitChecked(root, "init", "-q", orcaScratchRepo);
+      writeFileSync(join(orcaScratchRepo, "README.md"), "orca scratch\n");
+      runGitChecked(orcaScratchRepo, "add", ".");
+      runGitChecked(orcaScratchRepo, "commit", "-q", "-m", "init");
+
+      // While Orca is disabled (default), Orca scratch repo is NOT exempted from Part B / Part C
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(orcaScratchRepo, "README.md"), cwd: orcaScratchRepo },
+          opts(),
+        ),
+      ).toContain("shared main checkout");
+      expect(
+        findFileWriteViolation(
+          { toolName: "write_file", filePath: join(orcaScratchRepo, ".env"), cwd: orcaScratchRepo },
+          opts(),
+        ),
+      ).toContain("unignored secret-like file");
+
+      // Once Orca is enabled in cockpit-paths.local.toml, Orca conversation scratch IS exempted
+      const orcaOverlay = join(root, "orca-scratch.local.toml");
+      writeFileSync(
+        orcaOverlay,
+        'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = false\n[[cockpits]]\nid = "orca"\nenabled = true\n',
+      );
+      const orcaOpts = opts({ t3WorktreesRoot: undefined, env: { COCKPIT_PATHS_LOCAL: orcaOverlay } });
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(orcaScratchRepo, "README.md"), cwd: orcaScratchRepo },
+          orcaOpts,
+        ),
+      ).toBeUndefined();
+      expect(
+        findFileWriteViolation(
+          { toolName: "write_file", filePath: join(orcaScratchRepo, ".env"), cwd: orcaScratchRepo },
+          orcaOpts,
+        ),
+      ).toBeUndefined();
+
+      // Symlink inside Orca scratch pointing out to mainRepo or linked worktree secret is still blocked
+      const linkOutMain = join(orcaScratchRepo, "escape-main.md");
+      symlinkSync(join(mainRepo, "README.md"), linkOutMain);
+      expect(
+        findFileWriteViolation({ toolName: "edit_file", filePath: linkOutMain, cwd: orcaScratchRepo }, orcaOpts),
+      ).toContain("shared main checkout");
+      const linkOutSecret = join(orcaScratchRepo, "escape-secret");
+      symlinkSync(join(t3WtA, ".env"), linkOutSecret);
+      expect(
+        findFileWriteViolation({ toolName: "write_file", filePath: linkOutSecret, cwd: orcaScratchRepo }, orcaOpts),
+      ).toContain("unignored secret-like file");
+    });
   });
 
   describe("Lazy isGitIgnored and conservative linked-worktree fast-path", () => {
@@ -1023,7 +1405,9 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
     mkdirSync(isolatedTmp, { recursive: true });
     const runHook = (payload, extraEnv = {}) => {
       const env = { ...GIT_ENV, HOME: home, TMPDIR: isolatedTmp, ...extraEnv };
-      if (!("BOARD_HOME" in extraEnv)) delete env.BOARD_HOME;
+      for (const key of ["BOARD_HOME", "T3CODE_HOME", "COCKPIT_PATHS_CONFIG", "COCKPIT_PATHS_LOCAL"]) {
+        if (!(key in extraEnv)) delete env[key];
+      }
       return spawnSync(process.execPath, [HOOK], {
         input: JSON.stringify(payload),
         encoding: "utf8",
@@ -1131,6 +1515,40 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
         cwd: configRepo,
       });
       expect(okIgnored.status).toBe(0);
+
+      // Part C: in-repo /.gemini/.../brain/<id>/scratch/.env cannot bypass via CLI
+      const inRepoScratchBypass = runHook({
+        tool_name: "Write",
+        tool_input: {
+          file_path: join(t3WtA, ".gemini", "antigravity-cli", "brain", "conv-1", "scratch", ".env"),
+        },
+        cwd: t3WtA,
+      });
+      expect(inRepoScratchBypass.status).toBe(2);
+      expect(inRepoScratchBypass.stderr).toContain("unignored secret-like file");
+
+      // Part A via CLI with enabled Orca overlay in cockpit-paths.local.toml
+      const cliOrcaOverlay = join(root, "cli-orca.local.toml");
+      writeFileSync(
+        cliOrcaOverlay,
+        'schema_version = 1\n[[cockpits]]\nid = "orca"\nenabled = true\n',
+      );
+      const cliOrcaContainer = join(home, ".orca", "worktrees", "cli-vps");
+      mkdirSync(cliOrcaContainer, { recursive: true });
+      const cliOrcaWt = join(cliOrcaContainer, "wt-cli-orca");
+      runGitChecked(mainRepo, "worktree", "add", "-q", cliOrcaWt, "-b", "cli-orca-a");
+
+      const partAOrcaCli = runHook(
+        {
+          tool_name: "Write",
+          tool_input: { file_path: join(cliOrcaContainer, "wt-cli-orca-phantom", "src", "a.ts") },
+          cwd: cliOrcaWt,
+        },
+        { COCKPIT_PATHS_LOCAL: cliOrcaOverlay },
+      );
+      expect(partAOrcaCli.status).toBe(2);
+      expect(partAOrcaCli.stderr).toContain("not an existing git worktree");
+      expect(partAOrcaCli.stderr).toContain(join(cliOrcaWt, "src", "a.ts"));
     });
   });
 });
