@@ -266,6 +266,26 @@ describe("shared hooks and timeouts", () => {
     }
   });
 
+  // Orca's managed hooks stay disabled (`agentStatusHooksEnabled = false`; dotfiles-1093,
+  // dotfiles-1105): Orca follows the `~/.gemini/config/hooks.json` symlink (`realpath`),
+  // injects hardcoded per-user paths + `gemini/hooks.json.bak`, and its startup script
+  // refresher rewrites even `$HOME`-based `orca-status` entries back to hardcoded paths.
+  test("gemini/hooks.json and codex/hooks.json contain no hardcoded home paths or Orca auto-injected hooks (dotfiles-1105)", () => {
+    expect(Object.keys(geminiHooks)).not.toContain("orca-status");
+    const commands = [
+      ...Object.values(geminiHooks).flatMap((events) =>
+        Object.values(events).flatMap((groups) =>
+          groups.flatMap((group) => (Array.isArray(group.hooks) ? group.hooks : [group]).map((h) => h.command)),
+        ),
+      ),
+      ...Object.values(codexHooks.hooks).flatMap((groups) => groups.flatMap((group) => group.hooks.map((h) => h.command))),
+    ];
+    for (const cmd of commands) {
+      expect(cmd).not.toMatch(/(?:^|[\s'"=:/])\/(?:Users|home)\/[^/\s'"]+/);
+      expect(cmd).not.toContain(".orca/agent-hooks/");
+    }
+  });
+
   test("every relative module imported by agents/hooks/*.js is tracked beside it", () => {
     const files = [...new Bun.Glob("agents/hooks/*.js").scanSync({ cwd: REPO })].filter((f) => !f.endsWith(".test.js"));
     expect(files).toContain("agents/hooks/shell.js");
