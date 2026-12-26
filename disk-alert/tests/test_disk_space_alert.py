@@ -1285,7 +1285,7 @@ class CommandLineTest(unittest.TestCase):
         out_test = io.StringIO()
         with contextlib.redirect_stdout(out_test):
             code_test = alert.main(
-                ["test", "--state-dir", str(self.state_dir),
+                ["test", "--volume", "/", "--state-dir", str(self.state_dir),
                  "--interactive-notify", "--board", self.board, "--osascript", self.osascript]
             )
         self.assertEqual(code_test, 0)
