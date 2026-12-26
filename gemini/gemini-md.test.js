@@ -557,7 +557,8 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
       "~/.config/agents/bin/session-search",
       "`orca search`",
       "`agentprof`",
-      "COCKPIT_PATHS_CONFIG=~/.config/agents/cockpit-paths.toml",
+      "`agentprof scan --project <dir> --out <out-dir>`",
+      "`--cockpit-paths <path>`",
       "`agent-schedule inspect`",
       "`board runs`",
       "`board logs`",
@@ -570,6 +571,7 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     ]) {
       expect(diagDoc, `session-history-and-diagnostics.md should contain ${needle}`).toContain(needle);
     }
+    expect(diagDoc).not.toContain("COCKPIT_PATHS_CONFIG=~/.config/agents/cockpit-paths.toml");
     expect(existsSync(join(REPO, "agents/bin/session-search"))).toBe(true);
     expect(existsSync(join(REPO, "agents/bin/session-search.js"))).toBe(true);
   });
