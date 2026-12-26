@@ -12,6 +12,7 @@ const REFERENCE_DOCS = [
   "gemini/docs/storage-remote-desktop.md",
   "gemini/docs/delegation-and-t3.md",
   "gemini/docs/work-board-reference.md",
+  "gemini/docs/session-history-and-diagnostics.md",
 ];
 
 describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => {
@@ -531,5 +532,45 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(delegationDoc).toContain("## Cockpit Appendix: Orca, Herdr & Future Layer-3 UIs");
     expect(delegationDoc).toContain("orca agent hooks off");
     expect(delegationDoc).toContain("browser-sidecar-profile");
+  });
+
+  test("documents unified session history, cockpit-paths.toml sources, diagnostic toolset, and session-search CLI (dotfiles-1114)", () => {
+    const diagDoc = docs["gemini/docs/session-history-and-diagnostics.md"];
+    expect(geminiMd).toContain("~/.config/gemini/docs/session-history-and-diagnostics.md");
+    expect(geminiMd).toContain("`session-search`");
+    expect(geminiMd).toContain("`orca search`");
+    expect(geminiMd).toContain("`agentprof`");
+    expect(geminiMd).toContain("`agent-schedule inspect`");
+    expect(geminiMd).toContain("`board runs`/`logs`/`stats`");
+    expect(geminiMd).toContain("~/.config/agents/cockpit-paths.toml");
+    expect(geminiMd).toContain("`exclude_paths`");
+
+    for (const needle of [
+      "~/.config/agents/cockpit-paths.toml",
+      "~/.local/state/agents/cockpit-paths.local.toml",
+      "~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl",
+      "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
+      "~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl",
+      "~/.local/share/agent-board/state/transcripts/**/*.jsonl",
+      "transcript_full.jsonl",
+      "`session-search`",
+      "~/.config/agents/bin/session-search",
+      "`orca search`",
+      "`agentprof`",
+      "COCKPIT_PATHS_CONFIG=~/.config/agents/cockpit-paths.toml",
+      "`agent-schedule inspect`",
+      "`board runs`",
+      "`board logs`",
+      "`board stats`",
+      "agents/hooks/guard-file-reads.js",
+      "statev2.sqlite",
+      "antigravity-accounts/vault",
+      "orca-e2ee-keypair.json",
+      "agent-session-authority.key",
+    ]) {
+      expect(diagDoc, `session-history-and-diagnostics.md should contain ${needle}`).toContain(needle);
+    }
+    expect(existsSync(join(REPO, "agents/bin/session-search"))).toBe(true);
+    expect(existsSync(join(REPO, "agents/bin/session-search.js"))).toBe(true);
   });
 });

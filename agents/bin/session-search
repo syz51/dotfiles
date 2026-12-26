@@ -1,0 +1,11 @@
+#!/bin/sh
+# Read-only session discovery and search across T3, Orca, agy-cli, and agent-board transcripts
+# configured in ~/.config/agents/cockpit-paths.toml (plus cockpit-paths.local.toml).
+# Link it on each Mac:
+#   ln -s ~/.config/agents/bin/session-search ~/.local/bin/session-search
+set -eu
+
+# The real folder, also when $0 is a link such as ~/.local/bin/session-search.
+here=$(dirname -- "$(realpath -- "$0")")
+bun=$(command -v bun 2>/dev/null || printf '%s' "$HOME/.bun/bin/bun")
+exec "$bun" "$here/session-search.js" "$@"
