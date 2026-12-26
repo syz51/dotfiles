@@ -1176,6 +1176,14 @@ same locks, then starts afresh in a folder still tagged. The worktree's sources 
 never touched; its next build is a full one. `--board-worktrees` and `--worktrees` point
 the sweep at alternate folders.
 
+Under low or critical disk space, the sweep also prunes board daemon CoW build-cache
+slots (`$BOARD_HOME/worktrees/.build-cache/<repo>/<slot>`), skipping `.staging`,
+recently active staging, Cargo-locked targets, and slots with open file handles or
+running processes: oldest non-`_baseline` per-task slots under `low`, and `_baseline`
+too under `critical`. After unpinning targets, `.build-cache` slots, or lingering trash
+(and on `critical` space), the sweep runs `kache gc` when no `cargo`/`rustc` build is
+active so newly unpinned APFS extents in `kache` are reclaimed.
+
 The sweep renames each folder it removes into `~/.local/state/disk-space-alert/trash/`,
 so it leaves its place at once, and then deletes it there. If the trash folder cannot
 be made or a rename fails, the folder is deleted in place. A sweep stops after
