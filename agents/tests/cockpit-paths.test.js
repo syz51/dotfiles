@@ -112,6 +112,7 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     );
     expect(cockpitById.orca.profiler.extra_sqlite_dbs).toEqual([
       "~/Library/Application Support/orca/agent-session-domain.db",
+      "~/Library/Application Support/orca/orchestration.db",
     ]);
     expect(cockpitById.orca.backup.sqlite_db).toBe(
       "~/Library/Application Support/orca/profiles/local-default/profile-state.db",
@@ -119,6 +120,9 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(cockpitById.orca.backup.extra_sqlite_dbs).toEqual([
       "~/Library/Application Support/orca/agent-session-domain.db",
     ]);
+    expect(cockpitById.orca.backup.extra_sqlite_dbs).not.toContain(
+      "~/Library/Application Support/orca/orchestration.db",
+    );
     expect(cockpitById.orca.retention.lsof_guard).toBe(true);
     expect(cockpitById.orca.retention.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.orca.retention.exclude).toContain(
@@ -175,6 +179,16 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(orca.transcript_globs).toEqual([
       "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
     ]);
+    expect(orca.profiler.extra_sqlite_dbs).toEqual([
+      "~/Library/Application Support/orca/agent-session-domain.db",
+      "~/Library/Application Support/orca/orchestration.db",
+    ]);
+    expect(orca.backup.extra_sqlite_dbs).toEqual([
+      "~/Library/Application Support/orca/agent-session-domain.db",
+    ]);
+    expect(orca.backup.extra_sqlite_dbs).not.toContain(
+      "~/Library/Application Support/orca/orchestration.db",
+    );
   });
 
   test("merges host overlay cockpit-paths.local.toml by id to toggle T3 off and Orca/Herdr on", () => {
@@ -550,6 +564,9 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
         join(fakeHome, "Library", "Application Support", "orca", "agent-session-domain.db"),
         join(fakeHome, "Library", "Application Support", "orca", "agent-session-domain.db-wal"),
         join(fakeHome, "Library", "Application Support", "orca", "agent-session-domain.db-shm"),
+        join(fakeHome, "Library", "Application Support", "orca", "orchestration.db"),
+        join(fakeHome, "Library", "Application Support", "orca", "orchestration.db-wal"),
+        join(fakeHome, "Library", "Application Support", "orca", "orchestration.db-shm"),
         join(fakeHome, ".herdr", "userdata", "herdr.sqlite"),
         join(fakeHome, ".herdr", "userdata", "herdr.sqlite-wal"),
         join(fakeHome, ".herdr", "userdata", "herdr.sqlite-shm"),

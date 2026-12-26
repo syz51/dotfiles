@@ -1676,6 +1676,12 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- **Top workers:** {ws}")
         lines.append("")
 
+    def _fmt_mb(val: Any) -> str:
+        num = float(val or 0.0)
+        if 0 < num < 10 and not round(num, 1).is_integer():
+            return f"{num:.1f}M"
+        return f"{num:.0f}M"
+
     lines.append("## Hosts")
     lines.append("| Host | Status | Free GiB | Cockpit DB (WAL) | auth_sessions (+24h) | Trace MB/hr | watch.log W/E | Worktrees |")
     lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
@@ -1687,19 +1693,45 @@ def render_markdown(report: dict[str, Any]) -> str:
             continue
         free = f"{h['disk_avail_gib']:.1f}" if h.get("disk_avail_gib") is not None else "—"
         cockpits_map = h.get("cockpits") if isinstance(h.get("cockpits"), dict) else {}
-        db_parts = [
-            f"{cid}:{c['db_mb']:.0f}M ({c.get('wal_mb', 0):.0f}M)"
-            for cid, c in cockpits_map.items()
-            if isinstance(c, dict) and c.get("db_mb") is not None
-        ]
+        db_parts: list[str] = []
+        only_plain_t3 = True
+        for cid, c in cockpits_map.items():
+            if not isinstance(c, dict):
+                continue
+            scid = sanitize_untrusted(cid, 24)
+            extras = [
+                edb
+                for edb in (c.get("extra_dbs") or [])
+                if isinstance(edb, dict) and edb.get("db_mb") is not None
+            ]
+            has_primary = c.get("db_mb") is not None
+            if not has_primary and not extras:
+                continue
+            if cid != "t3" or extras:
+                only_plain_t3 = False
+            if has_primary:
+                entry_s = f"{scid}:{_fmt_mb(c['db_mb'])} ({_fmt_mb(c.get('wal_mb', 0))})"
+                if extras:
+                    extra_s = " + ".join(
+                        f"{sanitize_untrusted(edb.get('name'), 48) or 'extra.db'}:{_fmt_mb(edb['db_mb'])} ({_fmt_mb(edb.get('wal_mb', 0))})"
+                        for edb in extras
+                    )
+                    entry_s = f"{entry_s} + {extra_s}"
+                db_parts.append(entry_s)
+            else:
+                extra_s = ", ".join(
+                    f"{scid}:{sanitize_untrusted(edb.get('name'), 48) or 'extra.db'}:{_fmt_mb(edb['db_mb'])} ({_fmt_mb(edb.get('wal_mb', 0))})"
+                    for edb in extras
+                )
+                db_parts.append(extra_s)
         if db_parts:
-            if len(db_parts) == 1 and "t3" in cockpits_map and cockpits_map["t3"].get("db_mb") is not None:
+            if len(db_parts) == 1 and only_plain_t3 and "t3" in cockpits_map and cockpits_map["t3"].get("db_mb") is not None:
                 c = cockpits_map["t3"]
-                t3s = f"{c['db_mb']:.0f}M ({c.get('wal_mb',0):.0f}M)"
+                t3s = f"{_fmt_mb(c['db_mb'])} ({_fmt_mb(c.get('wal_mb', 0))})"
             else:
                 t3s = ", ".join(db_parts)
         elif h.get("t3_db_mb") is not None:
-            t3s = f"{h['t3_db_mb']:.0f}M ({h.get('t3_wal_mb',0):.0f}M)"
+            t3s = f"{_fmt_mb(h['t3_db_mb'])} ({_fmt_mb(h.get('t3_wal_mb', 0))})"
         else:
             t3s = "—"
         auths = f"{h['auth_sessions_total']:,} (+{h.get('auth_sessions_24h',0):,})" if h.get("auth_sessions_total") is not None else "—"

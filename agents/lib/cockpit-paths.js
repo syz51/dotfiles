@@ -151,7 +151,10 @@ export function defaultFallbackRegistry() {
         },
         profiler: {
           sqlite_db: "~/Library/Application Support/orca/profiles/local-default/profile-state.db",
-          extra_sqlite_dbs: ["~/Library/Application Support/orca/agent-session-domain.db"],
+          extra_sqlite_dbs: [
+            "~/Library/Application Support/orca/agent-session-domain.db",
+            "~/Library/Application Support/orca/orchestration.db",
+          ],
           db_warn_mb: 2048,
           db_red_mb: 4096,
           wal_warn_mb: 128,
