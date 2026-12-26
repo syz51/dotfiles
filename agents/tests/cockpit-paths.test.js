@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   activeNoiseFragments,
   activeWorktreeRoots,
+  cockpitReadDenyPaths,
   CockpitPathsError,
   enabledCockpits,
   loadCockpitPaths,
@@ -365,6 +366,94 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     );
     expect(() => loadCockpitPaths({ configPath: badScrubColumn, localPath: null, home: fakeHome })).toThrow(
       /must be valid table\.column/,
+    );
+  });
+
+  test("cockpitReadDenyPaths collects enabled and disabled cockpit transcript roots, sqlite_db (+ -wal/-shm), Orca macOS/XDG dirs, and T3CODE_HOME", () => {
+    const fakeHome = join(root, "home-deny");
+    const customT3 = join(root, "custom-t3-home");
+    const overlay = join(root, "deny-overlay.toml");
+    writeFileSync(
+      overlay,
+      [
+        "schema_version = 1",
+        "[[cockpits]]",
+        'id = "herdr"',
+        "enabled = false",
+        'transcript_globs = ["~/.herdr/sessions/*/transcript.jsonl", "~/*.jsonl", "/*.jsonl"]',
+        "[cockpits.profiler]",
+        'sqlite_db = "~/.herdr/userdata/herdr.sqlite"',
+        'sqlite_wal = "~/.herdr/userdata/custom.wal"',
+      ].join("\n"),
+    );
+
+    const reg = loadCockpitPaths({
+      configPath: REPO_REGISTRY,
+      localPath: overlay,
+      home: fakeHome,
+      env: { HOME: fakeHome, T3CODE_HOME: customT3 },
+    });
+    const denies = cockpitReadDenyPaths(reg, {
+      home: fakeHome,
+      env: { HOME: fakeHome, T3CODE_HOME: customT3 },
+    });
+
+    expect(denies.dirs).toEqual(
+      expect.arrayContaining([
+        join(fakeHome, "Library", "Application Support", "orca"),
+        join(fakeHome, ".orca"),
+        join(fakeHome, ".t3", "userdata", "providers", "antigravity"),
+        join(customT3, "userdata", "providers", "antigravity"),
+        join(fakeHome, ".orca", "userdata", "providers", "antigravity"),
+        join(fakeHome, ".orca", "sessions"),
+        join(fakeHome, "Library", "Application Support", "orca", "agy-sessions"),
+        join(fakeHome, ".herdr", "sessions"),
+      ]),
+    );
+    expect(denies.dirs).not.toContain(fakeHome);
+    expect(denies.dirs).not.toContain("/");
+
+    expect(denies.files).toEqual(
+      expect.arrayContaining([
+        join(fakeHome, ".t3", "userdata", "statev2.sqlite"),
+        join(fakeHome, ".t3", "userdata", "statev2.sqlite-wal"),
+        join(fakeHome, ".t3", "userdata", "statev2.sqlite-shm"),
+        join(customT3, "userdata", "statev2.sqlite"),
+        join(customT3, "userdata", "statev2.sqlite-wal"),
+        join(customT3, "userdata", "statev2.sqlite-shm"),
+        join(fakeHome, ".orca", "userdata", "state.sqlite"),
+        join(fakeHome, ".orca", "userdata", "state.sqlite-wal"),
+        join(fakeHome, ".orca", "userdata", "state.sqlite-shm"),
+        join(fakeHome, ".herdr", "userdata", "herdr.sqlite"),
+        join(fakeHome, ".herdr", "userdata", "herdr.sqlite-wal"),
+        join(fakeHome, ".herdr", "userdata", "herdr.sqlite-shm"),
+        join(fakeHome, ".herdr", "userdata", "custom.wal"),
+      ]),
+    );
+
+    // Also loads directly from env (honoring tilde-prefixed T3CODE_HOME and local overlay) and falls back safely on bad overlay
+    const tildeHome = join(root, "home-deny-tilde");
+    mkdirSync(join(tildeHome, ".local", "state", "agents"), { recursive: true });
+    writeFileSync(join(tildeHome, ".local", "state", "agents", "cockpit-paths.local.toml"), "not valid = [toml");
+    const fallbackDenies = cockpitReadDenyPaths(null, {
+      home: tildeHome,
+      env: { HOME: tildeHome, T3CODE_HOME: "~/alt-t3" },
+    });
+    expect(fallbackDenies.dirs).toEqual(
+      expect.arrayContaining([
+        join(tildeHome, "Library", "Application Support", "orca"),
+        join(tildeHome, ".orca"),
+        join(tildeHome, "alt-t3", "userdata", "providers", "antigravity"),
+        join(tildeHome, ".t3", "userdata", "providers", "antigravity"),
+      ]),
+    );
+    expect(fallbackDenies.files).toEqual(
+      expect.arrayContaining([
+        join(tildeHome, "alt-t3", "userdata", "statev2.sqlite"),
+        join(tildeHome, "alt-t3", "userdata", "statev2.sqlite-wal"),
+        join(tildeHome, "alt-t3", "userdata", "statev2.sqlite-shm"),
+        join(tildeHome, ".t3", "userdata", "statev2.sqlite"),
+      ]),
     );
   });
 });

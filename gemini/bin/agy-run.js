@@ -29,6 +29,7 @@ import {
   evaluateToolCall,
   expandHome,
 } from "./agy-run-policy.js";
+import { cockpitReadDenyPaths } from "../../agents/lib/cockpit-paths.js";
 
 const DEFAULT_MODEL = "gemini-4-neon";
 const DEFAULT_EFFORT = "low";
@@ -775,26 +776,35 @@ export async function runAgyPrompt({
     const customBoardSecretsDir = env.XDG_STATE_HOME?.trim()
       ? join(resolve(callerBase, expandHome(env.XDG_STATE_HOME.trim(), home)), "agent-board", "secrets")
       : null;
+    const customT3Home = env.T3CODE_HOME?.trim()
+      ? resolve(callerBase, expandHome(env.T3CODE_HOME.trim(), home))
+      : null;
+    const cockpitDenyEnv = customT3Home ? { ...env, T3CODE_HOME: customT3Home } : env;
+    const cockpitDenies = cockpitReadDenyPaths(null, { home, env: cockpitDenyEnv });
 
     const internalDenyPaths = [
-      policyPath,
-      cliSettingsPath,
-      ...(schemaPath ? [schemaPath] : []),
-      ...(minimalHome ? [minimalHome.isolatedHome] : []),
-      join(home, "Library", "Keychains"),
-      join(home, ".gemini", "antigravity-cli"),
-      join(home, ".gemini", "config"),
-      ...(customGeminiConfigDir ? [customGeminiConfigDir] : []),
-      join(home, ".t3", "userdata", "providers", "antigravity"),
-      join(home, ".config", "agent-desktop"),
-      join(home, ".config", "colab-cli", "accounts"),
-      join(home, ".config", "kb-rag-agent"),
-      join(home, ".config", "rclone", "colab-drive.conf"),
-      join(home, ".config", "zenodo"),
-      join(home, ".local", "share", "vps-infra", "recovery"),
-      join(home, ".local", "share", "vps-infra", "secrets"),
-      join(home, ".local", "state", "agent-board", "secrets"),
-      ...(customBoardSecretsDir ? [customBoardSecretsDir] : []),
+      ...new Set([
+        policyPath,
+        cliSettingsPath,
+        ...(schemaPath ? [schemaPath] : []),
+        ...(minimalHome ? [minimalHome.isolatedHome] : []),
+        join(home, "Library", "Keychains"),
+        join(home, ".gemini", "antigravity-cli"),
+        join(home, ".gemini", "config"),
+        ...(customGeminiConfigDir ? [customGeminiConfigDir] : []),
+        join(home, ".t3", "userdata", "providers", "antigravity"),
+        ...cockpitDenies.dirs,
+        ...cockpitDenies.files,
+        join(home, ".config", "agent-desktop"),
+        join(home, ".config", "colab-cli", "accounts"),
+        join(home, ".config", "kb-rag-agent"),
+        join(home, ".config", "rclone", "colab-drive.conf"),
+        join(home, ".config", "zenodo"),
+        join(home, ".local", "share", "vps-infra", "recovery"),
+        join(home, ".local", "share", "vps-infra", "secrets"),
+        join(home, ".local", "state", "agent-board", "secrets"),
+        ...(customBoardSecretsDir ? [customBoardSecretsDir] : []),
+      ]),
     ];
 
     const policy = buildAgyPolicy({

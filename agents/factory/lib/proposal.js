@@ -4,6 +4,7 @@
 import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
+import { cockpitReadDenyPaths } from "../../lib/cockpit-paths.js";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { initEvent } from "../../tests/lib/stream.js";
 import { antigravityBrainRoots } from "./antigravity.js";
@@ -17,16 +18,21 @@ const LEAK_RUN = 40;
 // The proposer runs with the user's configuration; whatever it allows, these stay unread:
 // credentials, and the private sources the leak check never sees (raw transcripts, the skill
 // feedback notes taken from them, the state folder with its scores and evidence files, the work board's local cache).
-const DENY_READ = ["~/.ssh/**", "~/.aws/**", "~/.gnupg/**", "~/.config/gh/**", "~/.config/agent-desktop/**", "~/.config/colab-cli/accounts/**", "~/.config/kb-rag-agent/**", "~/.config/rclone/colab-drive.conf", "~/.config/zenodo/**", "~/.local/share/vps-infra/recovery/**", "~/.local/share/vps-infra/secrets/**", "~/.netrc", "~/.claude.json", "~/.docker/config.json", "~/.claude/projects/**", "~/.codex/**", "~/.t3/userdata/providers/antigravity/**", "~/.gemini/antigravity-cli/**", "~/.gemini/config/mcp_config.json", "~/.local/share/agent-skills/skill-feedback/**", "~/.local/share/agent-board/**", "~/.local/state/agent-board/secrets/**"];
+const DENY_READ = ["~/.ssh/**", "~/.aws/**", "~/.gnupg/**", "~/.config/gh/**", "~/.config/agent-desktop/**", "~/.config/colab-cli/accounts/**", "~/.config/kb-rag-agent/**", "~/.config/rclone/colab-drive.conf", "~/.config/zenodo/**", "~/.local/share/vps-infra/recovery/**", "~/.local/share/vps-infra/secrets/**", "~/.netrc", "~/.claude.json", "~/.docker/config.json", "~/.claude/projects/**", "~/.codex/**", "~/.t3/userdata/providers/antigravity/**", "~/.t3/userdata/statev2.sqlite", "~/.t3/userdata/statev2.sqlite-wal", "~/.t3/userdata/statev2.sqlite-shm", "~/Library/Application Support/orca/**", "~/.orca/**", "~/.gemini/antigravity-cli/**", "~/.gemini/config/mcp_config.json", "~/.local/share/agent-skills/skill-feedback/**", "~/.local/share/agent-board/**", "~/.local/state/agent-board/secrets/**"];
 
-// Read deny rules for DENY_READ and the given absolute folders. A rule takes an absolute
-// path as //path; a folder under home gets its ~/ form as well.
-export function readDenies(folders, home = homedir()) {
+// Read deny rules for DENY_READ, the given absolute folders, and optional exact files.
+// A rule takes an absolute path as //path; a path under home gets its ~/ form as well.
+export function readDenies(folders, home = homedir(), { files = [] } = {}) {
   const paths = [...DENY_READ];
-  const expand = (path) => (path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path);
-  for (const folder of folders.map((path) => resolve(expand(path)))) {
+  const resolvedHome = resolve(home);
+  const expand = (path) => (path === "~" ? resolvedHome : path.startsWith("~/") ? join(resolvedHome, path.slice(2)) : path);
+  for (const folder of folders.filter(Boolean).map((path) => resolve(expand(path)))) {
     paths.push(`/${folder}/**`);
-    if (folder.startsWith(`${home}/`)) paths.push(`~/${relative(home, folder)}/**`);
+    if (folder.startsWith(`${resolvedHome}/`)) paths.push(`~/${relative(resolvedHome, folder)}/**`);
+  }
+  for (const file of files.filter(Boolean).map((path) => resolve(expand(path)))) {
+    paths.push(`/${file}`);
+    if (file.startsWith(`${resolvedHome}/`)) paths.push(`~/${relative(resolvedHome, file)}`);
   }
   return [...new Set(paths)].map((path) => `Read(${path})`);
 }
@@ -134,19 +140,28 @@ export async function publish(clone, { branch, base, title, body, onPushed }) {
 }
 
 // The board client keeps its token and cache in BOARD_HOME when that is set.
-export const proposerSettings = () => JSON.stringify({
-  permissions: {
-    deny: readDenies([
-      stateDir(),
-      projectsRoot(),
-      ...antigravityBrainRoots(),
-      ...(process.env.T3CODE_HOME ? [join(process.env.T3CODE_HOME, "userdata", "providers", "antigravity")] : []),
-      ...(process.env.BOARD_HOME ? [process.env.BOARD_HOME] : []),
-      ...(process.env.XDG_STATE_HOME?.trim() ? [join(process.env.XDG_STATE_HOME.trim(), "agent-board", "secrets")] : []),
-      ...(process.env.GEMINI_CONFIG_DIR?.trim() ? [process.env.GEMINI_CONFIG_DIR.trim()] : []),
-    ]),
-  },
-});
+export const proposerSettings = () => {
+  const env = process.env;
+  const home = env.HOME?.trim() || homedir();
+  const cockpitDenies = cockpitReadDenyPaths(null, { home, env });
+  return JSON.stringify({
+    permissions: {
+      deny: readDenies(
+        [
+          stateDir(),
+          projectsRoot(),
+          ...antigravityBrainRoots(),
+          ...cockpitDenies.dirs,
+          ...(env.BOARD_HOME?.trim() ? [env.BOARD_HOME.trim()] : []),
+          ...(env.XDG_STATE_HOME?.trim() ? [join(env.XDG_STATE_HOME.trim(), "agent-board", "secrets")] : []),
+          ...(env.GEMINI_CONFIG_DIR?.trim() ? [env.GEMINI_CONFIG_DIR.trim()] : []),
+        ],
+        home,
+        { files: cockpitDenies.files },
+      ),
+    },
+  });
+};
 
 // Every file under a clone's .git with its size and modification time. Only the proposer
 // runs between two readings, so a difference means it wrote there: a hook or a config

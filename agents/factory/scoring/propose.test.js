@@ -165,14 +165,22 @@ describe("proposal rules", () => {
   });
 
   test("the proposer may not read private sources: a folder gets its absolute rule, and its ~/ rule under home", () => {
-    const denies = readDenies(["/home/me/.local/share/claude-factory", "/srv/state", "/home/me/.claude/projects", "~/custom-gemini"], "/home/me");
-    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.config/agent-desktop/**)", "Read(~/.config/colab-cli/accounts/**)", "Read(~/.config/kb-rag-agent/**)", "Read(~/.config/rclone/colab-drive.conf)", "Read(~/.config/zenodo/**)", "Read(~/.local/share/vps-infra/recovery/**)", "Read(~/.local/share/vps-infra/secrets/**)", "Read(~/.local/state/agent-board/secrets/**)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.gemini/antigravity-cli/**)", "Read(~/.gemini/config/mcp_config.json)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
-      "Read(//home/me/.local/share/claude-factory/**)", "Read(~/.local/share/claude-factory/**)", "Read(//srv/state/**)", "Read(//home/me/.claude/projects/**)", "Read(//home/me/custom-gemini/**)", "Read(~/custom-gemini/**)"]));
+    const denies = readDenies(
+      ["/home/me/.local/share/claude-factory", "/srv/state", "/home/me/.claude/projects", "~/custom-gemini"],
+      "/home/me",
+      { files: ["/home/me/.t3/userdata/statev2.sqlite", "/srv/custom/state.sqlite-wal"] },
+    );
+    expect(denies).toEqual(expect.arrayContaining(["Read(~/.ssh/**)", "Read(~/.config/agent-desktop/**)", "Read(~/.config/colab-cli/accounts/**)", "Read(~/.config/kb-rag-agent/**)", "Read(~/.config/rclone/colab-drive.conf)", "Read(~/.config/zenodo/**)", "Read(~/.local/share/vps-infra/recovery/**)", "Read(~/.local/share/vps-infra/secrets/**)", "Read(~/.local/state/agent-board/secrets/**)", "Read(~/.claude/projects/**)", "Read(~/.codex/**)", "Read(~/.t3/userdata/providers/antigravity/**)", "Read(~/.t3/userdata/statev2.sqlite)", "Read(~/.t3/userdata/statev2.sqlite-wal)", "Read(~/.t3/userdata/statev2.sqlite-shm)", "Read(~/Library/Application Support/orca/**)", "Read(~/.orca/**)", "Read(~/.gemini/antigravity-cli/**)", "Read(~/.gemini/config/mcp_config.json)", "Read(~/.local/share/agent-skills/skill-feedback/**)",
+      "Read(//home/me/.local/share/claude-factory/**)", "Read(~/.local/share/claude-factory/**)", "Read(//srv/state/**)", "Read(//home/me/.claude/projects/**)", "Read(//home/me/custom-gemini/**)", "Read(~/custom-gemini/**)",
+      "Read(//home/me/.t3/userdata/statev2.sqlite)", "Read(//srv/custom/state.sqlite-wal)"]));
+    expect(denies).not.toContain("Read(//home/me/.t3/userdata/statev2.sqlite/**)");
+    expect(denies).not.toContain("Read(//srv/custom/state.sqlite-wal/**)");
     expect(denies.filter((rule) => rule === "Read(~/.claude/projects/**)")).toHaveLength(1);
+    expect(denies.filter((rule) => rule === "Read(~/.t3/userdata/statev2.sqlite)")).toHaveLength(1);
     expect(denies.some((rule) => rule.startsWith("Read(~/") && rule.includes("srv"))).toBe(false);
   });
 
-  test("proposerSettings denies Antigravity provider data, ~/.gemini/config/mcp_config.json, GEMINI_CONFIG_DIR, and antigravityBrainRoots(), and agy-run policy blocks read_file", () => {
+  test("proposerSettings denies Antigravity provider data, Orca state, SQLite DBs, disabled cockpits, ~/.gemini/config/mcp_config.json, GEMINI_CONFIG_DIR, and antigravityBrainRoots(), and agy-run policy blocks read_file", () => {
     const customBrain = join(scratch, "custom-brain");
     const t3Home = join(scratch, "t3-home");
     const t3Providers = join(t3Home, "userdata", "providers", "antigravity");
@@ -180,6 +188,7 @@ describe("proposal rules", () => {
     const customGeminiConfig = join(scratch, "custom-gemini-config");
     const customGeminiMcp = join(customGeminiConfig, "mcp_config.json");
     const customGeminiSibling = join(scratch, "custom-gemini-config-note.txt");
+    const overlayPath = join(scratch, "cockpit-paths.local.toml");
     const work = join(scratch, "work");
     mkdirSync(customBrain, { recursive: true });
     mkdirSync(t3Brain, { recursive: true });
@@ -188,12 +197,36 @@ describe("proposal rules", () => {
     writeFileSync(join(work, "CLAUDE.md"), "ok");
     writeFileSync(customGeminiMcp, '{"mcpServers":{}}\n');
     writeFileSync(customGeminiSibling, "ok\n");
+    writeFileSync(
+      overlayPath,
+      [
+        "schema_version = 1",
+        "[[cockpits]]",
+        'id = "herdr"',
+        "enabled = false",
+        'transcript_globs = ["~/.herdr/sessions/*/transcript.jsonl"]',
+        "[cockpits.profiler]",
+        'sqlite_db = "~/.herdr/userdata/herdr.sqlite"',
+      ].join("\n"),
+    );
 
-    setEnv({ AGY_BRAIN_ROOT: customBrain, T3CODE_HOME: undefined, GEMINI_CONFIG_DIR: "   " });
+    setEnv({ AGY_BRAIN_ROOT: customBrain, T3CODE_HOME: undefined, GEMINI_CONFIG_DIR: "   ", COCKPIT_PATHS_LOCAL: overlayPath });
     const withBrainOverride = JSON.parse(proposerSettings());
     expect(withBrainOverride.permissions.deny).toEqual(
       expect.arrayContaining([
         "Read(~/.t3/userdata/providers/antigravity/**)",
+        "Read(~/.t3/userdata/statev2.sqlite)",
+        "Read(~/.t3/userdata/statev2.sqlite-wal)",
+        "Read(~/.t3/userdata/statev2.sqlite-shm)",
+        "Read(~/Library/Application Support/orca/**)",
+        "Read(~/.orca/**)",
+        "Read(~/.orca/userdata/state.sqlite)",
+        "Read(~/.orca/userdata/state.sqlite-wal)",
+        "Read(~/.orca/userdata/state.sqlite-shm)",
+        "Read(~/.herdr/sessions/**)",
+        "Read(~/.herdr/userdata/herdr.sqlite)",
+        "Read(~/.herdr/userdata/herdr.sqlite-wal)",
+        "Read(~/.herdr/userdata/herdr.sqlite-shm)",
         "Read(~/.gemini/config/mcp_config.json)",
         "Read(~/.config/agent-desktop/**)",
         "Read(~/.config/colab-cli/accounts/**)",
@@ -206,13 +239,22 @@ describe("proposal rules", () => {
       ]),
     );
     expect(withBrainOverride.permissions.deny).not.toContain(`Read(/${work}/**)`);
+    expect(withBrainOverride.permissions.deny).not.toContain("Read(~/.t3/userdata/statev2.sqlite/**)");
+    expect(withBrainOverride.permissions.deny).not.toContain("Read(~/.herdr/userdata/herdr.sqlite/**)");
 
-    setEnv({ AGY_BRAIN_ROOT: undefined, T3CODE_HOME: t3Home, GEMINI_CONFIG_DIR: customGeminiConfig });
+    setEnv({ AGY_BRAIN_ROOT: undefined, T3CODE_HOME: t3Home, GEMINI_CONFIG_DIR: customGeminiConfig, COCKPIT_PATHS_LOCAL: overlayPath });
     const rawSettings = proposerSettings();
     const withT3Home = JSON.parse(rawSettings);
     expect(withT3Home.permissions.deny).toEqual(
       expect.arrayContaining([
         "Read(~/.t3/userdata/providers/antigravity/**)",
+        "Read(~/.t3/userdata/statev2.sqlite)",
+        "Read(~/.t3/userdata/statev2.sqlite-wal)",
+        "Read(~/.t3/userdata/statev2.sqlite-shm)",
+        "Read(~/Library/Application Support/orca/**)",
+        "Read(~/.orca/**)",
+        "Read(~/.herdr/sessions/**)",
+        "Read(~/.herdr/userdata/herdr.sqlite)",
         "Read(~/.gemini/config/mcp_config.json)",
         "Read(~/.config/agent-desktop/**)",
         "Read(~/.config/colab-cli/accounts/**)",
@@ -223,9 +265,13 @@ describe("proposal rules", () => {
         "Read(~/.local/share/vps-infra/secrets/**)",
         `Read(/${t3Brain}/**)`,
         `Read(/${t3Providers}/**)`,
+        `Read(/${join(t3Home, "userdata", "statev2.sqlite")})`,
+        `Read(/${join(t3Home, "userdata", "statev2.sqlite-wal")})`,
+        `Read(/${join(t3Home, "userdata", "statev2.sqlite-shm")})`,
         `Read(/${customGeminiConfig}/**)`,
       ]),
     );
+    expect(withT3Home.permissions.deny).not.toContain(`Read(/${join(t3Home, "userdata", "statev2.sqlite")}/**)`);
 
     const policy = buildAgyPolicy({
       cwd: work,
@@ -238,9 +284,24 @@ describe("proposal rules", () => {
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: "~/.config/colab-cli/accounts.json" } } }).decision).toBe("allow");
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: "~/.local/share/vps-infra/bootstrap/note.txt" } } }).decision).toBe("allow");
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: "~/.gemini/config/GEMINI.md" } } }).decision).toBe("allow");
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: "~/.t3/userdata/settings.json" } } }).decision).toBe("allow");
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: "~/Library/Application Support/orca-notes.txt" } } }).decision).toBe("allow");
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: customGeminiSibling } } }).decision).toBe("allow");
     for (const deniedPath of [
       "~/.t3/userdata/providers/antigravity/hash/antigravity-acp/antigravity-oauth-token",
+      "~/.t3/userdata/statev2.sqlite",
+      "~/.t3/userdata/statev2.sqlite-wal",
+      "~/.t3/userdata/statev2.sqlite-shm",
+      "~/Library/Application Support/orca/agy-sessions/s1/brain/c1/.system_generated/logs/transcript.jsonl",
+      "~/Library/Application Support/orca/profiles/local-default/profile-state.db",
+      "~/Library/Application Support/orca/agent-session-domain.db",
+      "~/.orca/userdata/state.sqlite",
+      "~/.orca/userdata/state.sqlite-wal",
+      "~/.orca/sessions/s1.jsonl",
+      "~/.herdr/sessions/s1/transcript.jsonl",
+      "~/.herdr/userdata/herdr.sqlite",
+      "~/.herdr/userdata/herdr.sqlite-wal",
+      "~/.herdr/userdata/herdr.sqlite-shm",
       "~/.gemini/config/mcp_config.json",
       "~/.config/agent-desktop/token",
       "~/.config/agent-desktop/fleet.toml",
@@ -257,6 +318,9 @@ describe("proposal rules", () => {
       customGeminiMcp,
       join(t3Brain, "conv-1", ".system_generated", "logs", "transcript.jsonl"),
       join(t3Providers, "abc123", "antigravity-acp", "acp_token.json"),
+      join(t3Home, "userdata", "statev2.sqlite"),
+      join(t3Home, "userdata", "statev2.sqlite-wal"),
+      join(t3Home, "userdata", "statev2.sqlite-shm"),
     ]) {
       expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: deniedPath } } }).decision, deniedPath).toBe("deny");
     }
