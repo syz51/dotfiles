@@ -53,4 +53,14 @@ describe("guard-file-reads", () => {
     expect(findFileReadViolation({ toolName: "read_file", filePath: customSecret, cwd: root }, opts)).toBeDefined();
     expect(findFileReadViolation({ toolName: "read_file", filePath: normalFile, cwd: root }, opts)).toBeUndefined();
   });
+
+  test("denies reads into Orca antigravity-accounts/vault", () => {
+    const vaultDir = join(home, "Library", "Application Support", "orca", "antigravity-accounts", "vault");
+    const vaultFile = join(vaultDir, "oauth.enc");
+    mkdirSync(vaultDir, { recursive: true });
+    writeFileSync(vaultFile, "ciphertext\n", { mode: 0o600 });
+
+    const opts = { home, env: { HOME: home } };
+    expect(findFileReadViolation({ toolName: "read_file", filePath: vaultFile, cwd: root }, opts)).toBeDefined();
+  });
 });

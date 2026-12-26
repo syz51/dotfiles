@@ -22,9 +22,10 @@ noise_path_fragments = [
   ".gemini/antigravity-cli",
 ]
 # Always excluded from backups and retention across all core/cockpit entries,
-# and blocked from agent read-file / proposer context (agent-board-1065).
+# and blocked from agent read-file / proposer context (agent-board-1065, dotfiles-1093).
 exclude_paths = [
   "~/.local/state/agent-board/secrets",
+  "~/Library/Application Support/orca/antigravity-accounts/vault",
 ]
 
 [[project_backups]]
@@ -145,44 +146,53 @@ exclude = [
 
 [[cockpits]]
 id = "orca"
-enabled = false
+enabled = true
 entrypoint = "orca"
 transcript_globs = [
-  "~/.orca/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl",
-  "~/.orca/sessions/**/*.jsonl",
   "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
 ]
 worktree_roots = [
-  "~/.orca/worktrees",
+  "~/orca/workspaces",
 ]
 noise_path_fragments = [
-  ".orca/userdata",
+  "Library/Application Support/orca",
 ]
 
 [cockpits.retention]
 lsof_guard = true
 roots = [
-  { path = "~/.orca/worktrees", kind = "worktrees", idle_hours = 48 },
+  { path = "~/orca/workspaces", kind = "worktrees", idle_hours = 48 },
 ]
 exclude = [
   "~/.local/state/agent-board/secrets",
+  "~/Library/Application Support/orca/antigravity-accounts/vault",
 ]
 
 [cockpits.profiler]
-sqlite_db = "~/.orca/userdata/state.sqlite"
+sqlite_db = "~/Library/Application Support/orca/profiles/local-default/profile-state.db"
+extra_sqlite_dbs = [
+  "~/Library/Application Support/orca/agent-session-domain.db",
+]
 db_warn_mb = 2048.0
 db_red_mb = 4096.0
 wal_warn_mb = 128.0
 wal_red_mb = 512.0
 owner_board = "dotfiles"
-worktree_root = "~/.orca/worktrees"
+worktree_root = "~/orca/workspaces"
 
 [cockpits.backup]
+# Strict allowlist: never wildcard raw ~/Library/Application Support/orca and never
+# include antigravity-accounts/vault (Keychain-encrypted OAuth vault),
+# orca-e2ee-keypair.json, or agent-session-authority.key.
 settings_allowlist = [
-  "~/.orca/config.toml",
-  "~/.orca/settings.json",
+  "~/Library/Application Support/orca/orca-profile-index.json",
+  "~/Library/Application Support/orca/orca-stats.json",
+  "~/Library/Application Support/orca/runtime-network-source-policy.json",
 ]
-sqlite_db = "~/.orca/userdata/state.sqlite"
+sqlite_db = "~/Library/Application Support/orca/profiles/local-default/profile-state.db"
+extra_sqlite_dbs = [
+  "~/Library/Application Support/orca/agent-session-domain.db",
+]
 scrub_tables = [
   "auth_sessions",
 ]
@@ -192,4 +202,5 @@ scrub_columns = [
 ]
 exclude = [
   "~/.local/state/agent-board/secrets",
+  "~/Library/Application Support/orca/antigravity-accounts/vault",
 ]

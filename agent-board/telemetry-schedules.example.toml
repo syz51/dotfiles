@@ -1,7 +1,11 @@
-# Example `[telemetry]` and `[schedules]` snippet for `~/.local/share/agent-board/config.toml`.
+# Example `[interactive_host]`, `[telemetry]` and `[schedules]` snippet for `~/.local/share/agent-board/config.toml`.
 # Copy and customize per host (private host snippets live in `~/.config/local/telemetry-schedules.<host>.toml` when present),
 # replacing `<HOME>` with your local `$HOME` path in both `[telemetry.version_probes]` and `[schedules]`.
 # Streamed automatically every 60s by `board watch` and on demand via `POST /v1/health/refresh`.
+
+[interactive_host]
+# Switch from `"t3"` / `"auto"` to `"orca"` once Orca host setup is complete (see `~/.config/orca/README.md`).
+kind = "orca"
 
 [telemetry]
 enabled = true
@@ -11,7 +15,8 @@ tailscale = true
 # List only long-running daemons here; omit one-shot RunAtLoad `/usr/bin/open`
 # login launchers (such as `com.syz51.t3code.desktop`), which exit after launch
 # and make `/health` permanently report them as stopped (keep them in
-# `[schedules] launchd_exclude` below instead).
+# `[schedules] launchd_exclude` below instead). On headless Air also include
+# `com.syz51.orca.serve`.
 launchd_services = [
   "dev.agent-board.watch",
   "com.syz.agent-desktop",
@@ -19,6 +24,7 @@ launchd_services = [
 ]
 
 [telemetry.version_probes]
+orca = ["/Applications/Orca.app/Contents/Resources/bin/orca", "--version"]
 t3code = ["defaults", "read", "/Applications/T3 Code (Beta).app/Contents/Info.plist", "CFBundleShortVersionString"]
 agent_desktop = ["<HOME>/.local/bin/desktop", "--version"]
 
