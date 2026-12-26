@@ -2339,3 +2339,129 @@ describe("agy-run lossless conversation_id and transcript_path JSON output", () 
     expect(run.stderr).toContain(`(conversation_id=${convId})`);
   });
 });
+
+describe("agy-run cockpit read-deny paths", () => {
+  test("internalDenyPaths denies Orca macOS/XDG state, T3/Orca SQLite DBs (+ -wal/-shm), T3CODE_HOME, and disabled cockpits from cockpit-paths.toml", () => {
+    const home = createTestHome("cockpit-deny-home");
+    const work = join(scratch, "work-cockpit-deny");
+    const customT3 = join(scratch, "custom-t3");
+    const orcaMacDir = join(home, "Library", "Application Support", "orca");
+    const orcaXdgDir = join(home, ".orca");
+    const defaultT3Userdata = join(home, ".t3", "userdata");
+    const customT3Providers = join(customT3, "userdata", "providers", "antigravity", "h1", "antigravity-acp");
+    const herdrSessions = join(home, ".herdr", "sessions", "s1");
+    const herdrUserdata = join(home, ".herdr", "userdata");
+    const localStateAgents = join(home, ".local", "state", "agents");
+
+    mkdirSync(work, { recursive: true });
+    mkdirSync(join(orcaMacDir, "agy-sessions", "s1", "brain", "c1", ".system_generated", "logs"), { recursive: true });
+    mkdirSync(join(orcaMacDir, "profiles", "local-default"), { recursive: true });
+    mkdirSync(join(orcaXdgDir, "userdata"), { recursive: true });
+    mkdirSync(defaultT3Userdata, { recursive: true });
+    mkdirSync(customT3Providers, { recursive: true });
+    mkdirSync(herdrSessions, { recursive: true });
+    mkdirSync(herdrUserdata, { recursive: true });
+    mkdirSync(localStateAgents, { recursive: true });
+
+    writeFileSync(
+      join(localStateAgents, "cockpit-paths.local.toml"),
+      [
+        "schema_version = 1",
+        "[[cockpits]]",
+        'id = "herdr"',
+        "enabled = false",
+        'transcript_globs = ["~/.herdr/sessions/*/transcript.jsonl"]',
+        "[cockpits.profiler]",
+        'sqlite_db = "~/.herdr/userdata/herdr.sqlite"',
+      ].join("\n"),
+    );
+
+    const orcaTranscript = join(orcaMacDir, "agy-sessions", "s1", "brain", "c1", ".system_generated", "logs", "transcript.jsonl");
+    const orcaProfileDb = join(orcaMacDir, "profiles", "local-default", "profile-state.db");
+    const orcaDomainDb = join(orcaMacDir, "agent-session-domain.db");
+    const orcaXdgDb = join(orcaXdgDir, "userdata", "state.sqlite");
+    const t3Db = join(defaultT3Userdata, "statev2.sqlite");
+    const t3DbWal = join(defaultT3Userdata, "statev2.sqlite-wal");
+    const t3DbShm = join(defaultT3Userdata, "statev2.sqlite-shm");
+    const t3Settings = join(defaultT3Userdata, "settings.json");
+    const customT3Token = join(customT3Providers, "acp_token.json");
+    const customT3Db = join(customT3, "userdata", "statev2.sqlite");
+    const customT3DbWal = join(customT3, "userdata", "statev2.sqlite-wal");
+    const herdrTranscript = join(herdrSessions, "transcript.jsonl");
+    const herdrDb = join(herdrUserdata, "herdr.sqlite");
+    const herdrDbShm = join(herdrUserdata, "herdr.sqlite-shm");
+    const orcaSibling = join(home, "Library", "Application Support", "orca-notes.txt");
+
+    for (const file of [
+      orcaTranscript,
+      orcaProfileDb,
+      orcaDomainDb,
+      orcaXdgDb,
+      t3Db,
+      t3DbWal,
+      t3DbShm,
+      t3Settings,
+      customT3Token,
+      customT3Db,
+      customT3DbWal,
+      herdrTranscript,
+      herdrDb,
+      herdrDbShm,
+      orcaSibling,
+    ]) {
+      writeFileSync(file, "data\n");
+    }
+
+    const deniedFiles = [
+      orcaTranscript,
+      orcaProfileDb,
+      orcaDomainDb,
+      orcaXdgDb,
+      t3Db,
+      t3DbWal,
+      t3DbShm,
+      customT3Token,
+      customT3Db,
+      customT3DbWal,
+      herdrTranscript,
+      herdrDb,
+      herdrDbShm,
+    ];
+    const allowedFiles = [t3Settings, orcaSibling];
+
+    const { bin, logFile } = createFakeAgyCli({
+      hookChecks: [
+        ...allowedFiles.map((p) => ({ cwd: work, toolCall: { name: "read_file", args: { Path: p } } })),
+        ...deniedFiles.map((p) => ({ cwd: work, toolCall: { name: "read_file", args: { Path: p } } })),
+        ...deniedFiles.map((p) => ({ cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: p } } })),
+      ],
+      reply: "done",
+    });
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect cockpit state",
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, T3CODE_HOME: customT3, AGY_RUN_BIN: bin },
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const log = JSON.parse(readFileSync(logFile, "utf8"));
+    const results = log.hookResults.map((r) => ({ tool: r.tool, path: r.path, decision: r.output?.decision }));
+    expect(results).toEqual([
+      ...allowedFiles.map((p) => ({ tool: "read_file", path: p, decision: "allow" })),
+      ...deniedFiles.map((p) => ({ tool: "read_file", path: p, decision: "deny" })),
+      ...deniedFiles.map((p) => ({ tool: "view_file", path: p, decision: "deny" })),
+    ]);
+  });
+});

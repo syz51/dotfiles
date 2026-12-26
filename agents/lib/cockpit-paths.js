@@ -192,6 +192,12 @@ function resolveHome(home, env = process.env) {
   return stripTrailingSlashes(homedir());
 }
 
+function expandHomePrefix(raw, resolvedHome) {
+  if (raw === "~") return resolvedHome;
+  if (raw.startsWith("~/")) return join(resolvedHome, raw.slice(2));
+  return raw;
+}
+
 /**
  * Expands `~` and honors `T3CODE_HOME` (for `~/.t3/...` paths) and `BOARD_HOME` (for
  * `~/.local/share/agent-board/...` paths) when present in `env`.
@@ -203,7 +209,7 @@ export function expandCockpitPath(rawPath, { home, env = process.env } = {}) {
   const resolvedHome = resolveHome(home, env);
 
   const t3Home = typeof env?.T3CODE_HOME === "string" && env.T3CODE_HOME.trim()
-    ? stripTrailingSlashes(env.T3CODE_HOME.trim())
+    ? stripTrailingSlashes(expandHomePrefix(env.T3CODE_HOME.trim(), resolvedHome))
     : null;
   if (t3Home && (trimmed === "~/.t3" || trimmed.startsWith("~/.t3/"))) {
     const suffix = trimmed.slice("~/.t3".length);
@@ -211,7 +217,7 @@ export function expandCockpitPath(rawPath, { home, env = process.env } = {}) {
   }
 
   const boardHome = typeof env?.BOARD_HOME === "string" && env.BOARD_HOME.trim()
-    ? stripTrailingSlashes(env.BOARD_HOME.trim())
+    ? stripTrailingSlashes(expandHomePrefix(env.BOARD_HOME.trim(), resolvedHome))
     : null;
   if (boardHome && (trimmed === "~/.local/share/agent-board" || trimmed.startsWith("~/.local/share/agent-board/"))) {
     const suffix = trimmed.slice("~/.local/share/agent-board".length);
@@ -941,4 +947,134 @@ export function matchWorktreeRootFromRegistry(filePath, registry, { home, env = 
   const claudeRe = /^(.+?\/\.claude\/worktrees\/[^/]+)(?:\/|$)/;
   const claudeMatch = claudeRe.exec(normalizedFile);
   return claudeMatch ? claudeMatch[1] : null;
+}
+
+function staticRootFromGlob(expandedPath, resolvedHome) {
+  if (typeof expandedPath !== "string" || !expandedPath.trim()) return null;
+  const normalized = stripTrailingSlashes(expandedPath.replace(/\\/g, "/"));
+  if (!normalized) return null;
+  const wildIdx = normalized.search(/[*?[{]/);
+  let candidate;
+  if (wildIdx === -1) {
+    candidate = normalized;
+  } else {
+    const slashBefore = normalized.lastIndexOf("/", wildIdx);
+    if (slashBefore <= 0) return null;
+    candidate = stripTrailingSlashes(normalized.slice(0, slashBefore));
+  }
+  if (!candidate || candidate === "/") return null;
+  if (normalizeCmp(candidate) === normalizeCmp(resolvedHome)) return null;
+  return candidate;
+}
+
+/**
+ * Collects sensitive cockpit read-deny paths across all declared `[[cockpits]]`
+ * (both `enabled = true` and `enabled = false`, honoring `T3CODE_HOME` and
+ * `cockpit-paths.local.toml`): wildcard-stripped transcript roots, `sqlite_db`
+ * (+ `-wal`/`-shm` and optional `sqlite_wal`), plus baseline Orca macOS/XDG state
+ * directories (`~/Library/Application Support/orca` and `~/.orca`).
+ *
+ * Returns `{ dirs, files }` with deduplicated absolute paths so callers can emit
+ * directory globs (`/**`) for `dirs` and exact file rules for `files`.
+ */
+export function cockpitReadDenyPaths(registry = null, { home, env = process.env } = {}) {
+  const resolvedHome = resolveHome(home, env);
+  let reg = registry;
+  if (!reg) {
+    try {
+      reg = loadCockpitPaths({ home: resolvedHome, env, fallback: true });
+    } catch {
+      try {
+        reg = loadCockpitPaths({ home: resolvedHome, env, localPath: null, fallback: true });
+      } catch {
+        reg = defaultFallbackRegistry();
+      }
+    }
+  }
+
+  const dirs = [];
+  const files = [];
+  const seenDirs = new Set();
+  const seenFiles = new Set();
+
+  const addDir = (p) => {
+    if (typeof p !== "string" || !p.trim()) return;
+    const abs = stripTrailingSlashes(resolve(p));
+    if (!abs || abs === "/" || normalizeCmp(abs) === normalizeCmp(resolvedHome)) return;
+    const key = normalizeCmp(abs);
+    if (seenDirs.has(key)) return;
+    seenDirs.add(key);
+    dirs.push(abs);
+  };
+
+  const addFile = (p) => {
+    if (typeof p !== "string" || !p.trim()) return;
+    const abs = stripTrailingSlashes(resolve(p));
+    if (!abs || abs === "/" || normalizeCmp(abs) === normalizeCmp(resolvedHome)) return;
+    const key = normalizeCmp(abs);
+    if (seenFiles.has(key)) return;
+    seenFiles.add(key);
+    files.push(abs);
+  };
+
+  const addSqliteDb = (dbPath) => {
+    if (typeof dbPath !== "string" || !dbPath.trim()) return;
+    const abs = stripTrailingSlashes(resolve(dbPath));
+    if (!abs || abs === "/" || normalizeCmp(abs) === normalizeCmp(resolvedHome)) return;
+    addFile(abs);
+    addFile(`${abs}-wal`);
+    addFile(`${abs}-shm`);
+  };
+
+  // Always deny live Orca macOS and XDG state roots regardless of cockpit enabled state.
+  addDir(join(resolvedHome, "Library", "Application Support", "orca"));
+  addDir(join(resolvedHome, ".orca"));
+
+  const hasT3Home = typeof env?.T3CODE_HOME === "string" && Boolean(env.T3CODE_HOME.trim());
+  const defaultEnv = { HOME: resolvedHome };
+  const expandVariants = (rawPath) => {
+    const out = [];
+    const withEnv = expandCockpitPath(rawPath, { home: resolvedHome, env });
+    if (withEnv) out.push(withEnv);
+    if (hasT3Home && (rawPath === "~/.t3" || rawPath.startsWith("~/.t3/"))) {
+      const withHome = expandCockpitPath(rawPath, { home: resolvedHome, env: defaultEnv });
+      if (withHome && normalizeCmp(withHome) !== normalizeCmp(withEnv)) out.push(withHome);
+    }
+    return out;
+  };
+
+  for (const cockpit of reg?.cockpits ?? []) {
+    for (const rawGlob of cockpit?.transcript_globs ?? []) {
+      for (const expanded of expandVariants(rawGlob)) {
+        const hasWild = /[*?[{]/.test(expanded);
+        const root = staticRootFromGlob(expanded, resolvedHome);
+        if (!root) continue;
+        if (!hasWild && /\.(?:jsonl|json|ndjson|log)$/i.test(root)) {
+          addFile(root);
+        } else {
+          addDir(root);
+        }
+      }
+    }
+    for (const rawDb of [cockpit?.profiler?.sqlite_db, cockpit?.backup?.sqlite_db]) {
+      if (typeof rawDb !== "string" || !rawDb.trim()) continue;
+      for (const expanded of expandVariants(rawDb)) {
+        addSqliteDb(expanded);
+      }
+    }
+    if (typeof cockpit?.profiler?.sqlite_wal === "string" && cockpit.profiler.sqlite_wal.trim()) {
+      for (const expanded of expandVariants(cockpit.profiler.sqlite_wal)) {
+        addFile(expanded);
+      }
+    }
+  }
+
+  // Always cover T3CODE_HOME provider & state DB even if a custom registry omits the t3 entry.
+  if (hasT3Home) {
+    const t3Base = stripTrailingSlashes(resolve(expandHomePrefix(env.T3CODE_HOME.trim(), resolvedHome)));
+    addDir(join(t3Base, "userdata", "providers", "antigravity"));
+    addSqliteDb(join(t3Base, "userdata", "statev2.sqlite"));
+  }
+
+  return { dirs, files };
 }
