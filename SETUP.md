@@ -48,7 +48,7 @@ fetch failing for over 24 hours, or an instruction/launcher link (`~/.gemini/con
 Codex's `AGENTS.md`, `~/.local/bin` launchers, or `~/.local/bin/tailscale` when
 `Tailscale.app` is installed) that is a copy, wrong link, broken link, or missing. Under
 `~/.gemini/config`, `GEMINI.md`, `SKILLS_CATALOG.md`, `hooks.json`, the six dotfiles skill
-links (pointing to `~/.config/agents/skills/*`), and `~/.local/bin/{agy-run,gnotebook,gnotebook-monitor,deck-view,no-session-env}`
+links (pointing to `~/.config/agents/skills/*`), and `~/.local/bin/{agent-schedule,agy-run,gnotebook,gnotebook-monitor,deck-view,no-session-env}`
 stay verified as symlinks, while `~/.gemini/config/mcp_config.json` accepts either a symlink
 to `~/.config/gemini/mcp_config.json` or a `0600` regular JSON file (for example when T3 Code /
 Antigravity replaces the symlink to add a host-local `t3-code` relay entry). When it is a
