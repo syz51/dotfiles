@@ -529,5 +529,7 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(delegationDoc).toContain("~/.local/state/agent-board/secrets/");
     expect(delegationDoc).toContain("## Cockpit Appendix: T3 Code");
     expect(delegationDoc).toContain("## Cockpit Appendix: Orca, Herdr & Future Layer-3 UIs");
+    expect(delegationDoc).toContain("orca agent hooks off");
+    expect(delegationDoc).toContain("browser-sidecar-profile");
   });
 });
