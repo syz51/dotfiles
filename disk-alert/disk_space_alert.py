@@ -133,6 +133,13 @@ UNKNOWN_REGISTER_RE = re.compile(
     r"|found argument\s+['\"`]?--register\b.*wasn't expected",
     re.IGNORECASE,
 )
+UNKNOWN_HOST_SUBCOMMAND_RE = re.compile(
+    r"(?:unrecognized|unknown|invalid|unexpected)\s+(?:subcommand|command)\s+"
+    r"(?:['\"`]host['\"`]|host(?=$|[\s.,:;!?]))",
+    re.IGNORECASE,
+)
+UNSUPPORTED_BOARD_HOST_REASON = "board CLI does not support `board host`"
+UNSUPPORTED_BOARD_HOST_SKIPPED = f"{UNSUPPORTED_BOARD_HOST_REASON}; skipping interactive delivery"
 BOARD_ALREADY_CLOSED_RE = re.compile(
     r"\b(?:already|not\s+open|answered|withdrawn|invalid_transition|not\s+found)\b",
     re.IGNORECASE,
@@ -3091,6 +3098,7 @@ class InteractiveDelivery:
     error: Optional[str] = None
     retry: bool = False
     delivered: bool = False
+    skipped: Optional[str] = None
 
 
 def parse_json_object(stdout: str) -> Optional[dict]:
@@ -3156,6 +3164,17 @@ def _extract_host_error(result: subprocess.CompletedProcess) -> tuple[Optional[s
     return None, detail
 
 
+def _unknown_host_subcommand(result: subprocess.CompletedProcess) -> bool:
+    """Return True when an older `board` CLI rejected the `host` subcommand itself."""
+    if result.returncode in (0, TIMEOUT_EXIT):
+        return False
+    parsed = parse_json_object(result.stdout)
+    if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+        return False
+    output = f"{result.stderr or ''}\n{result.stdout or ''}"
+    return bool(UNKNOWN_HOST_SUBCOMMAND_RE.search(output))
+
+
 def _interactive_board_cli(config: Config) -> Optional[str]:
     return config.interactive_board or config.board
 
@@ -3184,6 +3203,13 @@ def query_interactive_host_info(run: Runner, config: Config) -> dict:
             "project": project,
             "error": f"board host info returned non-JSON output: {res.stdout.strip()[:200]}",
         }
+    if _unknown_host_subcommand(res):
+        return {
+            "available": False,
+            "unsupported": True,
+            "project": project,
+            "reason": UNSUPPORTED_BOARD_HOST_REASON,
+        }
     code, detail = _extract_host_error(res)
     info: dict = {
         "available": False,
@@ -3210,7 +3236,9 @@ def deliver_interactive(
     `board host launch` (with `--worktree none`) when starting an episode or when sending
     fails outright. Timeouts and responses lacking a `session_id` are recorded without
     retrying so interactive sessions are never duplicated; `no_interactive_host` is also
-    recorded without retrying.
+    recorded without retrying. If the installed `board` CLI does not yet implement the
+    `host` subcommand, interactive delivery is skipped cleanly without error or retry so
+    native macOS and `board ask` alerts still succeed.
     """
     if not config.interactive_notify:
         return InteractiveDelivery(session_id=session_id, host_kind=host_kind)
@@ -3249,6 +3277,14 @@ def deliver_interactive(
                 session_id=session_id,
                 host_kind=host_kind,
                 error="; ".join(errors),
+            )
+        elif _unknown_host_subcommand(sent):
+            return InteractiveDelivery(
+                session_id=session_id,
+                host_kind=host_kind,
+                retry=False,
+                delivered=False,
+                skipped=UNSUPPORTED_BOARD_HOST_SKIPPED,
             )
         else:
             code, detail = _extract_host_error(sent)
@@ -3294,6 +3330,14 @@ def deliver_interactive(
         detail = (launched.stderr or launched.stdout).strip() or "timed out"
         errors.append(f"launch {detail}, not retrying in case it went through")
         return InteractiveDelivery(error="; ".join(errors))
+    if _unknown_host_subcommand(launched):
+        return InteractiveDelivery(
+            session_id=session_id,
+            host_kind=host_kind,
+            retry=False,
+            delivered=False,
+            skipped=UNSUPPORTED_BOARD_HOST_SKIPPED,
+        )
     code, detail = _extract_host_error(launched)
     errors.append(f"launch exit {launched.returncode}: {detail}")
     return InteractiveDelivery(
@@ -3364,6 +3408,8 @@ def check(
     record["host_session_id"] = delivery.session_id
     record["host_kind"] = delivery.host_kind
     record["host_error"] = delivery.error
+    if delivery.skipped is not None:
+        record["host_skipped"] = delivery.skipped
     if config.board or state.ask_id is not None or board_delivery.error is not None:
         record["ask_id"] = board_delivery.ask_id
         record["board_error"] = board_delivery.error
@@ -3388,6 +3434,8 @@ def check(
             body += " Interactive host could not be reached; retrying."
         elif delivery.error and not delivery.delivered:
             body += " Interactive host may not have received it; see events.jsonl."
+        elif delivery.skipped:
+            body += " Interactive host skipped (board CLI lacks `board host`)."
         elif config.interactive_notify:
             host_label = (
                 f"interactive host ({delivery.host_kind})"
@@ -3456,7 +3504,11 @@ def run_check(
                 summary["disk"]["body"] = f"{free:.1f} GB free on {config.volume}; the low-space alert has cleared."
         if config.interactive_notify:
             host_info = query_interactive_host_info(run, config)
-            host_info["action"] = "send" if prev_disk.host_session_id else "launch"
+            host_info["action"] = (
+                "skip"
+                if host_info.get("unsupported")
+                else ("send" if prev_disk.host_session_id else "launch")
+            )
             host_info["existing_session_id"] = prev_disk.host_session_id
             host_info["existing_host_kind"] = prev_disk.host_kind
             summary["interactive_host"] = host_info
@@ -3750,6 +3802,8 @@ def run_test(config: Config, run: Runner, now: datetime) -> int:
         body += " Board/Telegram alert sent."
     if delivery.error:
         body += " Interactive host did not confirm a session."
+    elif delivery.skipped:
+        body += " Interactive host skipped (board CLI lacks `board host`)."
     elif config.interactive_notify:
         host_label = (
             f"interactive host ({delivery.host_kind})"
@@ -3767,6 +3821,7 @@ def run_test(config: Config, run: Runner, now: datetime) -> int:
         "host_session_id": delivery.session_id,
         "host_kind": delivery.host_kind,
         "host_error": delivery.error,
+        **({"host_skipped": delivery.skipped} if delivery.skipped is not None else {}),
         "notify_error": notify_error,
     }
     append_event(config.state_dir, record)

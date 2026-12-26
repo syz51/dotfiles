@@ -304,6 +304,48 @@ class CheckTest(unittest.TestCase):
         self.assertIn("no_interactive_host: kind=none", record["host_error"])
         self.assertIn("configure [interactive_host]", record["host_error"])
 
+    def test_unsupported_board_host_subcommand_on_launch_skips_cleanly_without_retry(self):
+        clap_err = "error: unrecognized subcommand 'host'\n\nUsage: board [OPTIONS] <COMMAND>\n"
+        run = FakeRunner(start_code=2, start_stderr=clap_err)
+        state, record = alert.check(19.3, alert.State(), NOW, CONFIG, run)
+        self.assertEqual(run.kinds(), ["launch", "notify"])
+        self.assertEqual(state.level, "critical")
+        self.assertFalse(state.pending)
+        self.assertIsNone(state.host_session_id)
+        self.assertIsNone(record["host_error"])
+        self.assertEqual(record["host_skipped"], alert.UNSUPPORTED_BOARD_HOST_SKIPPED)
+        self.assertIn("Interactive host skipped (board CLI lacks `board host`).", run.calls[-1][0][-1])
+        self.assertNotIn("Details in interactive host", run.calls[-1][0][-1])
+
+    def test_unsupported_board_host_subcommand_on_send_skips_launch_and_clears_retry(self):
+        clap_err = "error: unrecognized subcommand 'host'\n\nUsage: board [OPTIONS] <COMMAND>\n"
+        run = FakeRunner(send_code=2, send_stderr=clap_err, start_code=2, start_stderr=clap_err)
+        pending = alert.State("critical", THREAD, None, NOW.isoformat(timespec="seconds"), True, 272, False)
+        state, record = alert.check(19.5, pending, NOW + timedelta(minutes=10), CONFIG, run)
+        self.assertEqual(run.kinds(), ["send"])
+        self.assertFalse(state.pending)
+        self.assertEqual(state.host_session_id, THREAD)
+        self.assertEqual(state.ask_id, 272)
+        self.assertEqual(record["event"], "retry")
+        self.assertIsNone(record["host_error"])
+        self.assertEqual(record["host_skipped"], alert.UNSUPPORTED_BOARD_HOST_SKIPPED)
+
+        # Next check does not retry again.
+        later, later_record = alert.check(19.5, state, NOW + timedelta(minutes=20), CONFIG, run)
+        self.assertEqual(run.kinds(), ["send"])
+        self.assertIsNone(later_record)
+        self.assertFalse(later.pending)
+
+    def test_structured_host_error_envelope_is_not_misclassified_as_unsupported_subcommand(self):
+        err_json = json.dumps(
+            {"error": {"code": "host_error", "message": "unrecognized subcommand 'host'"}}
+        )
+        run = FakeRunner(start_code=1, start_stdout=err_json, start_stderr="unrecognized subcommand 'host'")
+        state, record = alert.check(25.0, alert.State(), NOW, CONFIG, run)
+        self.assertTrue(state.pending)
+        self.assertIn("host_error", record["host_error"])
+        self.assertNotIn("host_skipped", record)
+
     def test_failed_send_and_launch_keeps_session_and_retries(self):
         run = FakeRunner(send_code=1, start_code=1)
         previous = alert.State("low", THREAD, "t3", (NOW - timedelta(days=2)).isoformat(), False)
@@ -1045,14 +1087,17 @@ class CommandLineTest(unittest.TestCase):
             printf 'board %s\\n' "$*" >> '{self.log}'
             case " $* " in
               *" host info "*)
+                [ -f '{self.root}/host-unsupported' ] && {{ printf "error: unrecognized subcommand 'host'\\n\\nUsage: board [OPTIONS] <COMMAND>\\n" >&2; exit 2; }}
                 [ -f '{self.root}/host-down' ] && {{ echo '{{"error":{{"code":"host_offline","message":"connection refused"}}}}'; echo 'connection refused' >&2; exit 1; }}
                 echo '{{"kind":"t3","device":"test-mac","available":true,"capabilities":{{"supports_steer":true}}}}'
                 ;;
               *" host launch "*)
+                [ -f '{self.root}/host-unsupported' ] && {{ printf "error: unrecognized subcommand 'host'\\n\\nUsage: board [OPTIONS] <COMMAND>\\n" >&2; exit 2; }}
                 [ -f '{self.root}/host-down' ] && {{ echo 'connection refused' >&2; exit 1; }}
                 echo '{{"session_id":"{THREAD}","host_kind":"t3","status":"starting"}}'
                 ;;
               *" host send "*)
+                [ -f '{self.root}/host-unsupported' ] && {{ printf "error: unrecognized subcommand 'host'\\n\\nUsage: board [OPTIONS] <COMMAND>\\n" >&2; exit 2; }}
                 [ -f '{self.root}/host-down' ] && {{ echo 'connection refused' >&2; exit 1; }}
                 echo '{{"session_id":"{THREAD}","host_kind":"t3","delivered":true,"status":"queued"}}'
                 ;;
@@ -1165,6 +1210,89 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual(rec["host_session_id"], THREAD)
         self.assertEqual(rec["host_kind"], "t3")
         self.assertIn("board host launch --json --project /scratch --worktree none", self.log.read_text())
+
+    def test_unsupported_board_host_cli_exits_zero_for_check_retry_dry_run_and_test(self):
+        (self.root / "host-unsupported").touch()
+
+        # 1. Critical escalation with --t3-notify still succeeds via board ask + osascript and exits 0.
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = alert.main(
+                ["check", "--free-gb", "19.3", "--state-dir", str(self.state_dir),
+                 "--t3-notify", "--board", self.board, "--board-slug", "dotfiles",
+                 "--osascript", self.osascript]
+            )
+        self.assertEqual(code, 0)
+        rec = json.loads(out.getvalue())
+        self.assertEqual(rec["event"], "escalated")
+        self.assertEqual(rec["level"], "critical")
+        self.assertEqual(rec["ask_id"], 77)
+        self.assertIsNone(rec["board_error"])
+        self.assertIsNone(rec["host_error"])
+        self.assertEqual(rec["host_skipped"], alert.UNSUPPORTED_BOARD_HOST_SKIPPED)
+        saved = json.loads((self.state_dir / "state.json").read_text())
+        self.assertFalse(saved["pending"])
+        self.assertEqual(saved["ask_id"], 77)
+
+        # 2. Pre-existing pending retry state with persisted session clears cleanly on `send` without calling `launch`.
+        (self.state_dir / "state.json").write_text(
+            json.dumps(
+                {
+                    "level": "critical",
+                    "host_session_id": THREAD,
+                    "host_kind": None,
+                    "last_alert_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "pending": True,
+                    "ask_id": 272,
+                    "board_pending": False,
+                }
+            )
+        )
+        self.log.unlink()
+        out_retry = io.StringIO()
+        with contextlib.redirect_stdout(out_retry), contextlib.redirect_stderr(io.StringIO()):
+            code_retry = alert.main(
+                ["check", "--free-gb", "19.5", "--state-dir", str(self.state_dir),
+                 "--t3-notify", "--board", self.board, "--board-slug", "dotfiles",
+                 "--osascript", self.osascript]
+            )
+        self.assertEqual(code_retry, 0)
+        rec_retry = json.loads(out_retry.getvalue())
+        self.assertEqual(rec_retry["event"], "retry")
+        self.assertIsNone(rec_retry["host_error"])
+        self.assertEqual(rec_retry["host_skipped"], alert.UNSUPPORTED_BOARD_HOST_SKIPPED)
+        retry_log = self.log.read_text()
+        self.assertIn(f"board host send --json {THREAD}", retry_log)
+        self.assertNotIn("board host launch", retry_log)
+        self.assertFalse(json.loads((self.state_dir / "state.json").read_text())["pending"])
+
+        # 3. `check --dry-run --interactive-notify` probes `host info` and exits 0 with action="skip".
+        out_dry = io.StringIO()
+        with contextlib.redirect_stdout(out_dry):
+            code_dry = alert.main(
+                ["check", "--dry-run", "--free-gb", "19.5", "--state-dir", str(self.state_dir),
+                 "--interactive-notify", "--board", self.board, "--osascript", self.osascript]
+            )
+        self.assertEqual(code_dry, 0)
+        dry_payload = json.loads(out_dry.getvalue())
+        self.assertFalse(dry_payload["interactive_host"]["available"])
+        self.assertTrue(dry_payload["interactive_host"]["unsupported"])
+        self.assertEqual(dry_payload["interactive_host"]["action"], "skip")
+        self.assertNotIn("error", dry_payload["interactive_host"])
+
+        # 4. `test --interactive-notify` exits 0 with host_skipped when `board host` is unsupported.
+        out_test = io.StringIO()
+        with contextlib.redirect_stdout(out_test):
+            code_test = alert.main(
+                ["test", "--state-dir", str(self.state_dir),
+                 "--interactive-notify", "--board", self.board, "--osascript", self.osascript]
+            )
+        self.assertEqual(code_test, 0)
+        test_rec = json.loads(out_test.getvalue())
+        self.assertIsNone(test_rec["host_error"])
+        self.assertEqual(test_rec["host_skipped"], alert.UNSUPPORTED_BOARD_HOST_SKIPPED)
+        self.assertEqual(test_rec["ask_id"], 77)
 
     def test_dry_run_with_interactive_notify_probes_board_host_info_read_only(self):
         out = io.StringIO()
