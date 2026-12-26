@@ -3994,7 +3994,7 @@ esac
     expect(cmdGuards).toBeDefined();
     expect(cmdGuards.hooks.some((h) => h.command.includes("guard-docker"))).toBe(true);
 
-    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-pr-merge,guard-asks";
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-launchctl,guard-pr-merge,guard-asks";
 
     const ancestorDeny = runAdaptedHook("pre-tool-use", combined, {
       cwd: "/tmp",
@@ -4067,8 +4067,95 @@ esac
     ).toEqual({ decision: "allow" });
   });
 
+  test("gemini/hooks.json and codex/hooks.json wire guard-launchctl and run-hook blocks domain-level launchctl bootout (dotfiles-1115)", () => {
+    const hooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "hooks.json"), "utf8"));
+    const cmdGuards = hooksJson["command-guards"].PreToolUse.find((g) => g.matcher === "run_command");
+    expect(cmdGuards).toBeDefined();
+    expect(cmdGuards.hooks.some((h) => h.command.includes("guard-launchctl"))).toBe(true);
+
+    const codexHooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "..", "codex", "hooks.json"), "utf8"));
+    const codexBash = codexHooksJson.hooks.PreToolUse.find((g) => g.matcher === "^Bash$");
+    expect(codexBash).toBeDefined();
+    expect(codexBash.hooks.some((h) => h.command.includes("guard-launchctl.js"))).toBe(true);
+
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-launchctl,guard-pr-merge,guard-asks";
+
+    const bareDeny = runAdaptedHook("pre-tool-use", combined, {
+      cwd: "/tmp",
+      toolCall: {
+        id: "lc1",
+        name: "run_command",
+        args: { CommandLine: "sudo /bin/launchctl bootout --wait gui/501/" },
+      },
+    });
+    expect(bareDeny.decision).toBe("deny");
+    expect(bareDeny.reason).toContain("guard-launchctl");
+    expect(bareDeny.reason).toContain("gui/501/");
+
+    const varDeny = runAdaptedHook("pre-tool-use", combined, {
+      cwd: "/tmp",
+      toolCall: {
+        id: "lc2",
+        name: "run_command",
+        args: { CommandLine: 'launchctl bootout "gui/${UID}/${LABEL}"' },
+      },
+    });
+    expect(varDeny.decision).toBe("deny");
+    expect(varDeny.reason).toContain("guard-launchctl");
+
+    const heredocDeny = runAdaptedHook("pre-tool-use", combined, {
+      cwd: "/tmp",
+      toolCall: {
+        id: "lc3",
+        name: "run_command",
+        args: {
+          CommandLine: [
+            "ssh deploy@remote-host 'bash -s' <<'EOF'",
+            'cat > "$PLIST" <<PLIST',
+            "<plist/>",
+            "EOF",
+            "launchctl bootout gui/501/com.example.foo",
+            "PLIST",
+            "EOF",
+          ].join("\n"),
+        },
+      },
+    });
+    expect(heredocDeny.decision).toBe("deny");
+    expect(heredocDeny.reason).toContain("guard-launchctl");
+    expect(heredocDeny.reason).toContain("mismatched nested heredoc");
+
+    // Line-continuation evasion cannot bypass run-hook's prefilter
+    const contDeny = runAdaptedHook("pre-tool-use", combined, {
+      cwd: "/tmp",
+      toolCall: {
+        id: "lc4",
+        name: "run_command",
+        args: { CommandLine: "laun\\\nchctl bootout system" },
+      },
+    });
+    expect(contDeny.decision).toBe("deny");
+    expect(contDeny.reason).toContain("guard-launchctl");
+
+    // Safe service-scoped and plist-scoped bootouts are allowed
+    for (const CommandLine of [
+      "launchctl bootout gui/501/com.example.foo",
+      "launchctl bootout --wait gui/501/com.example.foo",
+      "launchctl bootout gui/501 /path/to/foo.plist",
+      'launchctl bootout "gui/${UID}/${LABEL:?}"',
+    ]) {
+      expect(
+        runAdaptedHook("pre-tool-use", combined, {
+          cwd: "/tmp",
+          toolCall: { id: `lc-allow-${CommandLine}`, name: "run_command", args: { CommandLine } },
+        }),
+        CommandLine,
+      ).toEqual({ decision: "allow" });
+    }
+  });
+
   test("PreToolUse rewrites local bare python/python3 -c and - via top-level overwrite with full multi-guard re-validation (dotfiles-1031)", () => {
-    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-pr-merge,guard-asks";
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-launchctl,guard-pr-merge,guard-asks";
 
     // Standalone, safe flags, stdin/heredoc with positional args, pipelines, compound scripts, and $(...)
     for (const [inputCmd, expectedCmd] of [
@@ -4150,6 +4237,7 @@ esac
       ["python3 -c 'print(1)' && sh -c 'python3 -c \"print(2)\"'", "guard-runtimes", {}],
       ["python3 -c 'print(1)' && git push --force origin main", "guard-git-push", {}],
       ["python3 -c 'print(1)' && docker volume prune", "guard-docker", {}],
+      ["python3 -c 'print(1)' && launchctl bootout gui/501/", "guard-launchctl", {}],
       ["python3 -c 'print(1)' && gh pr merge 1 --admin", "guard-pr-merge", {}],
       ["python3 -c 'print(1)' && board ask \"missing reason\"", "guard-asks", {}],
       [
@@ -4378,7 +4466,7 @@ esac
   });
 
   test("PreToolUse guard-runtimes blocks line-continued runtimes, models, and CRLF variants while allowing benign commands (dotfiles-944)", () => {
-    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-pr-merge,guard-asks";
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-launchctl,guard-pr-merge,guard-asks";
 
     const blocked = [
       "py\\\nthon3 -c 1",

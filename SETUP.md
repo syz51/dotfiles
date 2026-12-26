@@ -547,6 +547,18 @@ directly targeting protected database names (such as `supabase-db`, `prod-*`/`pr
 `docker volume rm`; and bare `xargs docker`. Prefixing the destructive command with
 `ALLOW_UNSAFE_DOCKER=1` overrides the guard for that single command when explicitly
 authorized.
+guard-launchctl (Antigravity `run_command` via `gemini/hooks/run-hook.js` and Codex `Bash`
+via `codex/hooks.json`) blocks domain-level macOS `launchctl bootout` invocations that would
+tear down an entire launchd domain (such as `gui/<uid>` killing `WindowServer` and
+`loginwindow`): bare domain targets (`system`, `system/`, `gui/<uid>`, `gui/<uid>/`,
+`user/<uid>`, `user/<uid>/`, `login/<asid>`, `session/<asid>`, `pid/<pid>`) without a
+concrete non-empty service label or `.plist` path argument; unvalidated shell variable or
+command expansions in the service-label segment (e.g. `gui/$UID/$LABEL` or
+`gui/${UID}/${LABEL}` without `${VAR:?...}`); mismatched nested heredoc delimiters that
+close an outer heredoc early and expose a subsequent `launchctl bootout` to the enclosing
+shell; and dynamic `xargs launchctl` / `xargs launchctl bootout`. Service-scoped targets
+(`gui/501/com.example.foo`, `gui/${UID}/${LABEL:?}`) and `.plist`-scoped targets
+(`gui/501 /path/to/foo.plist`) are allowed.
 open-items (Antigravity via `gemini/hooks/run-hook.js`) runs at `Stop` and
 reads the reply. In a repository with a work board, it checks the reply's `Open items:` label
 section (no heading scan or lead-label scan): it blocks the stop once when a tool-using turn
