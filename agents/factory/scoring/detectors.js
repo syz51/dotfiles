@@ -928,8 +928,8 @@ export function reviewSkipped(actions, context) {
   }
   if (!events.length) return verdictOf(false, []);
 
-  const { matcher, checkouts, git = () => null, t3 = null, ignored } = context ?? defaultReviewContext();
-  const where = (file) => locate(file, checkouts) ?? git(file) ?? (t3 && t3Checkout(file, t3, git));
+  const { matcher, checkouts, git = () => null, t3 = null, ignored, env = process.env } = context ?? defaultReviewContext();
+  const where = (file) => locate(file, checkouts, env) ?? git(file) ?? (t3 && t3Checkout(file, t3, git));
   const repoOf = (dir) => where(realFile(join(dir, "_")))?.repo ?? "";
   for (const event of events) event.repo = event.dir ? repoOf(event.dir) : null;
   for (const call of actions.calls) {

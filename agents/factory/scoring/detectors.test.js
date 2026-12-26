@@ -759,6 +759,93 @@ describe("review-skipped", () => {
     expect(detect([edit("/u/.local/share/agent-board/worktrees/github.com-o-app/run-123/hooks/pre.sh"), bash("git push")]).hits[0].files).toEqual(["o/app:hooks/pre.sh"]);
   });
 
+  test("locate resolves Orca ~/orca/workspaces (local + cross-host), custom cockpit-paths.local.toml worktree_roots, and $T3CODE_HOME/worktrees; reviewSkipped flags removed Orca worktrees", () => {
+    const app = { repo: "github.com/o/app", root: "/w/app" };
+    const docs = { repo: "github.com/o/app-docs", root: "/w/app/docs" };
+    const lib = { repo: "github.com/o/lib", root: "/w/lib" };
+    const fakeHome = realpathSync(mkdtempSync(join(tmpdir(), "review-cockpit-")));
+    cleanup.push(fakeHome);
+    const defaultEnv = { HOME: fakeHome };
+
+    // Default Orca ~/orca/workspaces (expanded host root + cross-host suffix + nested Claude worktree).
+    expect(locate(join(fakeHome, "orca", "workspaces", "app", "wt-1", "src", "main.rs"), checkouts, defaultEnv)).toEqual({ ...app, path: "src/main.rs" });
+    expect(locate(join(fakeHome, "orca", "workspaces", "docs", "wt-2", ".claude", "worktrees", "sub", "index.md"), checkouts, defaultEnv)).toEqual({ ...docs, path: "index.md" });
+    expect(locate("/Users/other/orca/workspaces/app/wt-1/src/main.rs", checkouts, defaultEnv)).toEqual({ ...app, path: "src/main.rs" });
+    expect(locate("/Users/other/orca/workspaces/app-docs/wt-2/index.md", checkouts, defaultEnv)).toEqual({ ...docs, path: "index.md" });
+    expect(locate("/Users/other/orca/workspaces/unknown/wt-1/src/main.rs", checkouts, defaultEnv)).toBeNull();
+    // Explicit $T3CODE_HOME/worktrees resolves even when not named .t3.
+    expect(locate("/custom/t3home/worktrees/app/t3-9/src/main.rs", checkouts, { ...defaultEnv, T3CODE_HOME: "/custom/t3home" })).toEqual({ ...app, path: "src/main.rs" });
+
+    // reviewSkipped flags unreviewed pushes from removed Orca worktrees (local and cross-host) even when gitCheckout returns null.
+    const removedLocal = join(fakeHome, "orca", "workspaces", "app", "removed-wt");
+    const removedRemote = "/Users/other/orca/workspaces/app/removed-wt";
+    for (const worktree of [removedLocal, removedRemote]) {
+      const ctx = { matcher, checkouts, git: gitCheckout, ignored: () => false, env: defaultEnv };
+      expect(gitCheckout(join(worktree, "hooks", "pre.sh"))).toBeNull();
+      const unreviewed = reviewSkipped(actions([edit(join(worktree, "hooks", "pre.sh")), bash("git push -u origin feat/orca", { cwd: worktree })]), ctx);
+      expect(unreviewed.verdict, worktree).toBe("fail");
+      expect(unreviewed.hits[0].files, worktree).toEqual(["o/app:hooks/pre.sh"]);
+      const reviewed = reviewSkipped(actions([edit(join(worktree, "hooks", "pre.sh")), review(), bash("git push", { cwd: worktree })]), ctx);
+      expect(reviewed.verdict, worktree).toBe("pass");
+    }
+
+    // Custom cockpit-paths.local.toml worktree_roots (home-relative + absolute + unsafe ~ / ignored) with t3 disabled.
+    const stateDir = join(fakeHome, ".local", "state", "agents");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(
+      join(stateDir, "cockpit-paths.local.toml"),
+      [
+        "[[cockpits]]",
+        'id = "t3"',
+        "enabled = false",
+        "",
+        "[[cockpits]]",
+        'id = "orca"',
+        "enabled = true",
+        'worktree_roots = ["~/orca/workspaces", "~/.orca/worktrees", "/Volumes/fast/orca-ws", "~", "/"]',
+        "",
+      ].join("\n"),
+    );
+    expect(locate(join(fakeHome, ".orca", "worktrees", "app", "wt-3", "src", "main.rs"), checkouts, defaultEnv)).toEqual({ ...app, path: "src/main.rs" });
+    expect(locate("/Users/other/.orca/worktrees/docs/wt-4/index.md", checkouts, defaultEnv)).toEqual({ ...docs, path: "index.md" });
+    expect(locate("/Volumes/fast/orca-ws/lib/wt-5/src/lib.rs", checkouts, defaultEnv)).toEqual({ ...lib, path: "src/lib.rs" });
+    // Broad ~ and / roots are ignored and do not swallow arbitrary paths.
+    expect(locate(join(fakeHome, "app", "wt-1", "src", "main.rs"), checkouts, defaultEnv)).toBeNull();
+    expect(locate("/app/wt-1/src/main.rs", checkouts, defaultEnv)).toBeNull();
+    // Existing T3_WORKTREE, explicit $T3CODE_HOME/worktrees, direct checkout, and $BOARD_HOME/worktrees resolution stay intact.
+    expect(locate("/u/.t3/worktrees/docs/t3-1/index.md", checkouts, defaultEnv)).toEqual({ ...docs, path: "index.md" });
+    expect(locate("/custom/t3home/worktrees/app/t3-9/src/main.rs", checkouts, { ...defaultEnv, T3CODE_HOME: "/custom/t3home" })).toEqual({ ...app, path: "src/main.rs" });
+    expect(locate("/u/.local/share/agent-board/worktrees/github.com-o-app/run-123/src/main.rs", checkouts, defaultEnv)).toEqual({ ...app, path: "src/main.rs" });
+  });
+
+  test("t3Projects skips opening statev2.sqlite (including a corrupt file) when t3 is disabled in cockpit-paths.local.toml and T3CODE_HOME is unset", () => {
+    const fakeHome = realpathSync(mkdtempSync(join(tmpdir(), "review-t3-disabled-")));
+    cleanup.push(fakeHome);
+    const t3Userdata = join(fakeHome, ".t3", "userdata");
+    mkdirSync(t3Userdata, { recursive: true });
+    const corruptDb = join(t3Userdata, "statev2.sqlite");
+    writeFileSync(corruptDb, "not a sqlite database");
+
+    // With t3 enabled by default, opening the corrupt DB fails loudly.
+    expect(() => t3Projects({ HOME: fakeHome })).toThrow(`T3 Code project list in ${corruptDb}:`);
+
+    // Disabling t3 in cockpit-paths.local.toml skips opening statev2.sqlite when T3CODE_HOME is unset.
+    const stateDir = join(fakeHome, ".local", "state", "agents");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "cockpit-paths.local.toml"), '[[cockpits]]\nid = "t3"\nenabled = false\n');
+    expect(t3Projects({ HOME: fakeHome })).toEqual({ worktrees: join(fakeHome, ".t3", "worktrees"), roots: [] });
+
+    // Explicit T3CODE_HOME still overrides the disabled cockpit flag.
+    expect(() => t3Projects({ HOME: fakeHome, T3CODE_HOME: join(fakeHome, ".t3") })).toThrow(`T3 Code project list in ${corruptDb}:`);
+    const validT3 = join(fakeHome, "explicit-t3");
+    mkdirSync(join(validT3, "userdata"), { recursive: true });
+    const db = new Database(join(validT3, "userdata", "statev2.sqlite"));
+    db.run("CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, deleted_at TEXT)");
+    db.run("INSERT INTO projection_projects VALUES ('p1', '/w/app', NULL)");
+    db.close();
+    expect(t3Projects({ HOME: fakeHome, T3CODE_HOME: validT3 })).toEqual({ worktrees: join(validT3, "worktrees"), roots: ["/w/app"] });
+  });
+
   test("resolves symbolic links, and asks git which files it ignores", () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "review-skipped-")));
     cleanup.push(dir);
