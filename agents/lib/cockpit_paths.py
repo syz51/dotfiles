@@ -158,7 +158,10 @@ def default_fallback_registry() -> dict[str, Any]:
                 },
                 "profiler": {
                     "sqlite_db": "~/Library/Application Support/orca/profiles/local-default/profile-state.db",
-                    "extra_sqlite_dbs": ["~/Library/Application Support/orca/agent-session-domain.db"],
+                    "extra_sqlite_dbs": [
+                        "~/Library/Application Support/orca/agent-session-domain.db",
+                        "~/Library/Application Support/orca/orchestration.db",
+                    ],
                     "db_warn_mb": 2048.0,
                     "db_red_mb": 4096.0,
                     "wal_warn_mb": 128.0,

@@ -229,6 +229,9 @@ describe("proposal rules", () => {
         "Read(~/Library/Application Support/orca/agent-session-domain.db)",
         "Read(~/Library/Application Support/orca/agent-session-domain.db-wal)",
         "Read(~/Library/Application Support/orca/agent-session-domain.db-shm)",
+        "Read(~/Library/Application Support/orca/orchestration.db)",
+        "Read(~/Library/Application Support/orca/orchestration.db-wal)",
+        "Read(~/Library/Application Support/orca/orchestration.db-shm)",
         "Read(~/.orca/**)",
         "Read(~/.herdr/sessions/**)",
         "Read(~/.herdr/userdata/herdr.sqlite)",
@@ -249,6 +252,7 @@ describe("proposal rules", () => {
     expect(withBrainOverride.permissions.deny).not.toContain("Read(~/.t3/userdata/statev2.sqlite/**)");
     expect(withBrainOverride.permissions.deny).not.toContain("Read(~/Library/Application Support/orca/profiles/local-default/profile-state.db/**)");
     expect(withBrainOverride.permissions.deny).not.toContain("Read(~/Library/Application Support/orca/agent-session-domain.db/**)");
+    expect(withBrainOverride.permissions.deny).not.toContain("Read(~/Library/Application Support/orca/orchestration.db/**)");
     expect(withBrainOverride.permissions.deny).not.toContain("Read(~/.herdr/userdata/herdr.sqlite/**)");
 
     setEnv({ AGY_BRAIN_ROOT: undefined, T3CODE_HOME: t3Home, GEMINI_CONFIG_DIR: customGeminiConfig, COCKPIT_PATHS_LOCAL: overlayPath });
@@ -308,6 +312,9 @@ describe("proposal rules", () => {
       "~/Library/Application Support/orca/agent-session-domain.db",
       "~/Library/Application Support/orca/agent-session-domain.db-wal",
       "~/Library/Application Support/orca/agent-session-domain.db-shm",
+      "~/Library/Application Support/orca/orchestration.db",
+      "~/Library/Application Support/orca/orchestration.db-wal",
+      "~/Library/Application Support/orca/orchestration.db-shm",
       "~/Library/Application Support/orca/antigravity-accounts/vault/oauth.enc",
       "~/.orca/userdata/state.sqlite",
       "~/.orca/userdata/state.sqlite-wal",

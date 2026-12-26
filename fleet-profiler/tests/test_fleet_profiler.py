@@ -643,7 +643,18 @@ repo-a\t M config.toml;
                     )
                 self.assertEqual(
                     orca["profiler"]["extra_sqlite_dbs"],
+                    [
+                        "~/Library/Application Support/orca/agent-session-domain.db",
+                        "~/Library/Application Support/orca/orchestration.db",
+                    ],
+                )
+                self.assertEqual(
+                    orca["backup"]["extra_sqlite_dbs"],
                     ["~/Library/Application Support/orca/agent-session-domain.db"],
+                )
+                self.assertNotIn(
+                    "~/Library/Application Support/orca/orchestration.db",
+                    orca["backup"]["extra_sqlite_dbs"],
                 )
 
             # 1b. attachments_allowlist secret overlap and invalid SQL scrub rules fail closed
@@ -775,6 +786,10 @@ repo-a\t M config.toml;
             orca_wal.write_bytes(b"\x00" * (2 * 1_048_576))
             extra_db = orca_dir / "userdata" / "agent-session-domain.db"
             extra_db.write_bytes(b"\x00" * (2 * 1_048_576))
+            orch_db = orca_dir / "userdata" / "orchestration.db"
+            orch_db.write_bytes(b"\x00" * int(1.1 * 1_048_576))
+            orch_wal = Path(f"{orch_db}-wal")
+            orch_wal.write_bytes(b"\x00" * int(3.9 * 1_048_576))
 
             custom_reg = root / "cockpit-paths.toml"
             custom_reg.write_text(
@@ -789,7 +804,7 @@ repo-a\t M config.toml;
                     "enabled = true",
                     "[cockpits.profiler]",
                     f'sqlite_db = "{orca_db}"',
-                    f'extra_sqlite_dbs = ["{extra_db}"]',
+                    f'extra_sqlite_dbs = ["{extra_db}", "{orch_db}"]',
                     "db_warn_mb = 1.0",
                     "db_red_mb = 10.0",
                     "wal_warn_mb = 1.0",
@@ -834,6 +849,8 @@ repo-a\t M config.toml;
             self.assertIn(("YELLOW", "cockpit_sqlite_bloat", "mac-orca:orca", "dotfiles"), codes)
             self.assertIn(("YELLOW", "cockpit_wal_large", "mac-orca:orca", "dotfiles"), codes)
             self.assertIn(("YELLOW", "cockpit_sqlite_bloat", "mac-orca:orca:agent-session-domain.db", "dotfiles"), codes)
+            self.assertIn(("YELLOW", "cockpit_sqlite_bloat", "mac-orca:orca:orchestration.db", "dotfiles"), codes)
+            self.assertIn(("YELLOW", "cockpit_wal_large", "mac-orca:orca:orchestration.db", "dotfiles"), codes)
 
             md = fp.render_markdown({
                 "overall_status": "YELLOW",
@@ -844,7 +861,10 @@ repo-a\t M config.toml;
                 "board": {"status": "skipped"},
                 "hosts": [host],
             })
-            self.assertIn("orca:", md)
+            self.assertIn(
+                "orca:2M (2M) + agent-session-domain.db:2M (0M) + orchestration.db:1.1M (3.9M)",
+                md,
+            )
 
             # Peer script/parser round-trip for non-T3 cockpit
             specs = fp.resolve_cockpit_profiler_specs(cfg)
@@ -874,6 +894,81 @@ repo-a\t M config.toml;
             self.assertEqual(parsed["cockpits"]["orca"]["extra_dbs"][0]["name"], "agent-session-domain.db")
             self.assertEqual(parsed["cockpits"]["orca"]["extra_dbs"][0]["db_mb"], 2.0)
             self.assertEqual(parsed["cockpits"]["orca"]["worktrees_count"], 2)
+
+    def test_render_markdown_cockpit_extra_dbs_and_edge_cases(self) -> None:
+        base_report = {
+            "overall_status": "GREEN",
+            "generated_at": "2026-12-26T00:00:00Z",
+            "duration_secs": 0.1,
+            "anomalies": [],
+            "derived": {},
+            "board": {"status": "skipped"},
+        }
+        md = fp.render_markdown({
+            **base_report,
+            "hosts": [
+                {
+                    "name": "t3-only",
+                    "status": "ok",
+                    "disk_avail_gib": 100.0,
+                    "cockpits": {"t3": {"db_mb": 120.0, "wal_mb": 5.0}},
+                },
+                {
+                    "name": "t3-and-orca",
+                    "status": "ok",
+                    "disk_avail_gib": 200.0,
+                    "cockpits": {
+                        "t3": {"db_mb": 120.0, "wal_mb": 5.0},
+                        "orca": {
+                            "db_mb": 0.1,
+                            "wal_mb": 1.0,
+                            "extra_dbs": [
+                                {"name": "agent-session-domain.db", "db_mb": 0.8, "wal_mb": 0.0},
+                                {"name": "orchestration.db", "db_mb": 1.1, "wal_mb": 3.9},
+                            ],
+                        },
+                    },
+                },
+                {
+                    "name": "extra-only",
+                    "status": "ok",
+                    "disk_avail_gib": 50.0,
+                    "cockpits": {
+                        "orca": {
+                            "extra_dbs": [
+                                {"name": "orchestration.db", "db_mb": 1.1, "wal_mb": 3.9},
+                            ],
+                        },
+                    },
+                },
+                {
+                    "name": "t3-with-extra",
+                    "status": "ok",
+                    "disk_avail_gib": 50.0,
+                    "cockpits": {
+                        "t3": {
+                            "db_mb": 50.0,
+                            "wal_mb": 2.0,
+                            "extra_dbs": [{"name": "aux|bad\n.db", "db_mb": 1.5, "wal_mb": 0.2}],
+                        },
+                    },
+                },
+            ],
+        })
+        rows = {
+            line.split("|")[1].strip(): [cell.strip() for cell in line.split("|")[1:-1]]
+            for line in md.splitlines()
+            if line.startswith("| ") and not line.startswith("| Host |") and not line.startswith("| --- |")
+        }
+        self.assertEqual(rows["t3-only"][3], "120M (5M)")
+        self.assertEqual(
+            rows["t3-and-orca"][3],
+            "t3:120M (5M), orca:0.1M (1M) + agent-session-domain.db:0.8M (0M) + orchestration.db:1.1M (3.9M)",
+        )
+        self.assertEqual(rows["extra-only"][3], "orca:orchestration.db:1.1M (3.9M)")
+        # Sanitized extra DB name must not inject extra Markdown columns or newlines
+        self.assertEqual(len(rows["t3-with-extra"]), 8)
+        self.assertEqual(rows["t3-with-extra"][3], "t3:50M (2M) + aux\\/bad .db:1.5M (0.2M)")
 
 
 if __name__ == "__main__":
