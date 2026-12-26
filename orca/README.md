@@ -24,9 +24,20 @@ Render, validate (both `xmllint --noout` and `plutil -lint`), and install withou
 # Dry-run preview + strict XML/plist validation
 uv run --no-project --python 3.11 python -B orca/orca_host.py render-plist --bind <air-ts-ip> --dry-run
 
-# Atomic install + launchctl reload on headless Air
+# Atomic install + clean launchctl reload on headless Air
 uv run --no-project --python 3.11 python -B orca/orca_host.py install-serve --bind <air-ts-ip>
+
+# Clean restart (reaps any wedged orcad PIDs before bootstrapping, preserves PTY daemon)
+uv run --no-project --python 3.11 python -B orca/orca_host.py restart-serve
 ```
+
+### Clean Restarts (`ExitTimeOut`, `AbandonProcessGroup`, and `restart-serve`)
+
+`com.syz51.orca.serve.plist` sets `ExitTimeOut = 90` and `AbandonProcessGroup = false`:
+
+- `orcad-server.js` allows up to 15s for graceful `SIGTERM` teardown, and `orca serve --supervise` waits 35s (`SERVE_CHILD_FORCE_KILL_GRACE_MS`) before escalating to `SIGKILL`. Without `ExitTimeOut`, macOS `launchd` defaults to a 5s exit timeout and `SIGKILL`s the supervisor before it can reap a wedged `orcad-server.js`, leaving the old PID holding `orcad.lock` so subsequent `orca repo add` calls fail with `remote_runtime_unavailable`.
+- `AbandonProcessGroup = false` lets `launchd` clean up any remaining processes in the supervisor's process group (`orcad-server.js` and `browser-sidecar-profile`) on exit while leaving the persistent terminal PTY daemon (`daemon-entry.js`, which runs in its own session) untouched so active terminals survive restarts.
+- Prefer `orca_host.py restart-serve` over raw `launchctl kickstart -k`: it runs `launchctl bootout`, escalates `SIGTERM` -> `SIGKILL` on any lingering supervisor/`orcad-server.js`/sidecar PIDs (never touching `daemon-entry.js`), clears stale `serve-supervisor-brake.json`, runs `launchctl bootstrap`, and verifies `orca status --environment local --json` reports `ready` with a single live `orcad` PID.
 
 ## Sidecar-Safe Settings & Hook Guardrails
 
