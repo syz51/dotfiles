@@ -31,7 +31,11 @@ one path per line, `#` comments and blank lines ignored; missing means none) nam
 main checkouts to keep current on each host. Each listed checkout is fetched and fast-forwarded
 on its own default branch (`origin/HEAD`, falling back to `ls-remote --symref origin HEAD` and
 `main`/`master`) with the same safety rules and problem reporting, without the
-instruction-link checks.
+instruction-link checks. To avoid tripping GitHub SSH port 22 connection-burst resets across
+large `repos.txt` lists, extra checkouts are paced between fetches, transient SSH
+handshake/connection-reset failures are retried with backoff, and execution order prioritizes
+previously failing checkouts while rotating healthy checkouts across check intervals so tail
+entries are never starved.
 
 An active run can hold a lock file in `~/.local/state/config-sync/locks/` containing its PID.
 While a lock's process is alive, a check skips everything (the pull, link checks, and extra
@@ -74,8 +78,17 @@ HOME = Path.home()
 LABEL = "com.syz51.config-sync"
 INTERVAL_SECONDS = 1800
 FETCH_GRACE = timedelta(hours=24)
+FETCH_PACE_SECONDS = 1.5
+FETCH_RETRY_BACKOFFS = (5.0, 15.0, 30.0)
 COMMAND_TIMEOUT_SECONDS = 120
 COMMAND_TIMEOUT_EXIT = 124
+_TRANSIENT_SSH_ERROR_RE = re.compile(
+    r"kex_exchange_identification:"
+    r"|ssh_exchange_identification:"
+    r"|connection reset by (?:peer|\S+ port \d+)"
+    r"|connection closed by (?:remote host|\S+ port \d+)",
+    re.IGNORECASE,
+)
 DEFAULT_REPO = HOME / ".config"
 DEFAULT_STATE_DIR = HOME / ".local" / "state" / "config-sync"
 REPOS_FILE = "repos.txt"
@@ -556,7 +569,79 @@ def load_repos(path: Path, primary: Path) -> tuple[list[Path], Optional[str]]:
     return repos, None
 
 
-def default_branch(repo: Path, run: Runner) -> str:
+def _is_transient_ssh_error(result: subprocess.CompletedProcess) -> bool:
+    if result.returncode in (0, COMMAND_TIMEOUT_EXIT):
+        return False
+    output = f"{result.stderr or ''}\n{result.stdout or ''}"
+    return bool(_TRANSIENT_SSH_ERROR_RE.search(output))
+
+
+def _run_git_remote(
+    repo: Path,
+    run: Runner,
+    args: list,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    held: Callable[[], list] = list,
+    retry_backoffs: tuple[float, ...] = FETCH_RETRY_BACKOFFS,
+) -> subprocess.CompletedProcess:
+    result = run(args)
+    subcommand = _git_subcommand(args)
+    for delay in retry_backoffs:
+        if not _is_transient_ssh_error(result) or held():
+            break
+        print(
+            f"retrying git {subcommand} for {short(repo)} after transient SSH error in {delay:g}s",
+            file=sys.stderr,
+        )
+        if delay > 0:
+            sleep(delay)
+        if held():
+            break
+        result = run(args)
+    return result
+
+
+def _parse_failure_timestamp(value: object) -> Optional[datetime]:
+    if not isinstance(value, str) or not value:
+        return None
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return datetime.max.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def order_extra_repos(extra_repos: list[Path], repo_states: dict, now: datetime) -> list[Path]:
+    """Order extra checkouts so repos with an active fetch failure run first (oldest
+    failure first) and healthy repos rotate their starting offset across check intervals."""
+    if len(extra_repos) <= 1:
+        return list(extra_repos)
+    failing: list[tuple[datetime, int, Path]] = []
+    healthy: list[Path] = []
+    for index, path in enumerate(extra_repos):
+        entry = repo_states.get(short(path))
+        since = _parse_failure_timestamp(entry.get("fetch_failing_since")) if isinstance(entry, dict) else None
+        if since is not None:
+            failing.append((since, index, path))
+        else:
+            healthy.append(path)
+    failing.sort(key=lambda item: (item[0], item[1]))
+    if len(healthy) > 1:
+        offset = int(now.timestamp() // INTERVAL_SECONDS) % len(healthy)
+        healthy = healthy[offset:] + healthy[:offset]
+    return [path for _, _, path in failing] + healthy
+
+
+def default_branch(
+    repo: Path,
+    run: Runner,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    held: Callable[[], list] = list,
+    retry_backoffs: tuple[float, ...] = FETCH_RETRY_BACKOFFS,
+) -> str:
     """Resolve `repo`'s default branch from origin/HEAD, falling back to ls-remote and main/master."""
     git = lambda *args: run(["git", "-C", str(repo), *args])  # noqa: E731
     prefix = f"refs/remotes/{REMOTE}/"
@@ -565,7 +650,14 @@ def default_branch(repo: Path, run: Runner) -> str:
         ref = symref.stdout.strip()
         if ref.startswith(prefix):
             return ref[len(prefix) :]
-    remote_head = git("ls-remote", "--symref", REMOTE, "HEAD")
+    remote_head = _run_git_remote(
+        repo,
+        run,
+        ["git", "-C", str(repo), "ls-remote", "--symref", REMOTE, "HEAD"],
+        sleep=sleep,
+        held=held,
+        retry_backoffs=retry_backoffs,
+    )
     if remote_head.returncode == 0:
         for line in remote_head.stdout.splitlines():
             if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
@@ -788,14 +880,33 @@ def sync(
     sync_gemini_mcp: bool = True,
     gemini_mcp_servers: Optional[list] = None,
     clock: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+    pace_seconds: float = 0.0,
+    retry_backoffs: tuple[float, ...] = FETCH_RETRY_BACKOFFS,
 ) -> Outcome:
     """Fetch and fast-forward when safe; return the problems found. A fetch can take
     minutes, so a live run may take a lock meanwhile: held() is asked again after it."""
     problems = []
     repo_run = _git_runner(repo, run, problems, held=held, clock=clock)
     git = lambda *args: repo_run(["git", "-C", str(repo), *args])  # noqa: E731
-    target_branch = default_branch(repo, repo_run) if branch is None else branch
-    fetched = git("fetch", "--quiet", REMOTE, target_branch)
+    if pace_seconds > 0:
+        sleep(pace_seconds)
+        late = held()
+        if late:
+            return Outcome([], fetch_failed=False, held=late, branch=branch or BRANCH)
+    target_branch = (
+        default_branch(repo, repo_run, sleep=sleep, held=held, retry_backoffs=retry_backoffs)
+        if branch is None
+        else branch
+    )
+    fetched = _run_git_remote(
+        repo,
+        repo_run,
+        ["git", "-C", str(repo), "fetch", "--quiet", REMOTE, target_branch],
+        sleep=sleep,
+        held=held,
+        retry_backoffs=retry_backoffs,
+    )
     fetch_failed = fetched.returncode != 0
     late = held()
     if late:
@@ -883,7 +994,15 @@ def sync(
     )
 
 
-def sync_extra(repo: Path, run: Runner, *, clock: Callable[[], float] = time.time) -> Outcome:
+def sync_extra(
+    repo: Path,
+    run: Runner,
+    *,
+    clock: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+    pace_seconds: float = 0.0,
+    retry_backoffs: tuple[float, ...] = FETCH_RETRY_BACKOFFS,
+) -> Outcome:
     """Validate and sync one listed extra checkout on its default branch."""
     if not repo.exists():
         return Outcome([("missing", f"{short(repo)} does not exist")])
@@ -905,6 +1024,9 @@ def sync_extra(repo: Path, run: Runner, *, clock: Callable[[], float] = time.tim
         sync_headless_browser=False,
         sync_gemini_mcp=False,
         clock=clock,
+        sleep=sleep,
+        pace_seconds=pace_seconds,
+        retry_backoffs=retry_backoffs,
     )
 
 
@@ -1212,6 +1334,10 @@ def check(
     now: datetime,
     host: str,
     repos_file: Optional[Path] = None,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    pace_seconds: float = FETCH_PACE_SECONDS,
+    retry_backoffs: tuple[float, ...] = FETCH_RETRY_BACKOFFS,
 ) -> int:
     state_path = state_dir / "state.json"
     state = load_state(state_path)
@@ -1224,6 +1350,8 @@ def check(
             run,
             lambda: holds(state_dir, now),
             gemini_mcp_servers=state.gemini_mcp_servers,
+            sleep=sleep,
+            retry_backoffs=retry_backoffs,
         )
     )
     if held or outcome.held:
@@ -1250,15 +1378,22 @@ def check(
     if outcome.gemini_mcp_servers is not None:
         state.gemini_mcp_servers = outcome.gemini_mcp_servers
     if repos_error is None:
-        new_repos_state = {}
-        for extra in extra_repos:
+        ordered_extra = order_extra_repos(extra_repos, state.repos, now)
+        results_by_key = {}
+        for extra in ordered_extra:
             key = short(extra)
             existing = state.repos.get(key)
             entry = dict(existing) if isinstance(existing, dict) else {"reported": [], "fetch_failing_since": None, "head": None}
-            extra_outcome = sync_extra(extra, run)
+            extra_outcome = sync_extra(
+                extra,
+                run,
+                sleep=sleep,
+                pace_seconds=pace_seconds,
+                retry_backoffs=retry_backoffs,
+            )
             record_outcome(extra, extra_outcome, entry, state_dir, run, board, now, host, primary=False)
-            new_repos_state[key] = entry
-        state.repos = new_repos_state
+            results_by_key[key] = entry
+        state.repos = {short(extra): results_by_key[short(extra)] for extra in extra_repos}
     state.last_check = now.isoformat()
     save_state(state_path, state)
     return 0
