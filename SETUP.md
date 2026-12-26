@@ -48,7 +48,7 @@ fetch failing for over 24 hours, or an instruction/launcher link (`~/.gemini/con
 Codex's `AGENTS.md`, `~/.local/bin` launchers, or `~/.local/bin/tailscale` when
 `Tailscale.app` is installed) that is a copy, wrong link, broken link, or missing. Under
 `~/.gemini/config`, `GEMINI.md`, `SKILLS_CATALOG.md`, `hooks.json`, the six dotfiles skill
-links (pointing to `~/.config/agents/skills/*`), and `~/.local/bin/{agent-schedule,agy-run,gnotebook,gnotebook-monitor,deck-view,no-session-env}`
+links (pointing to `~/.config/agents/skills/*`), and `~/.local/bin/{agent-schedule,agy-run,gnotebook,gnotebook-monitor,deck-view,no-session-env,session-search}`
 stay verified as symlinks, while `~/.gemini/config/mcp_config.json` accepts either a symlink
 to `~/.config/gemini/mcp_config.json` or a `0600` regular JSON file (for example when T3 Code /
 Antigravity replaces the symlink to add a host-local `t3-code` relay entry). When it is a
@@ -570,6 +570,11 @@ path for the T3 `html_render` tool and records the deck's sha256 in
 session's transcript names it, the hook blocks the stop once and asks for a new render. A
 deck never rendered is not watched. Link the command on each Mac:
 `ln -sfn ~/.config/agents/bin/deck-view ~/.local/bin/deck-view`.
+`agents/bin/session-search` (`session-search.js`) provides read-only discovery and search
+across enabled `t3`, `orca`, `agy-cli`, and `board` transcripts from
+`agents/cockpit-paths.toml` (plus `~/.local/state/agents/cockpit-paths.local.toml`) while
+strictly enforcing `exclude_paths` and never opening raw SQLite state DBs or vault files.
+Link it on each Mac: `ln -sfn ~/.config/agents/bin/session-search ~/.local/bin/session-search`.
 guard-wakeup (Antigravity via `gemini/hooks/run-hook.js`) also runs at
 `Stop`. When a reply promises a timed check-back (such as "Checking back in 4 minutes") or
 an automatic wakeup/continuation after an in-flight event without any active timer, PR

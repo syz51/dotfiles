@@ -809,6 +809,7 @@ class InstallTests(unittest.TestCase):
             (Path.home() / ".local/bin/gnotebook-monitor", Path("/r/gemini/bin/gnotebook-monitor")),
             (Path.home() / ".local/bin/deck-view", Path("/r/agents/bin/deck-view")),
             (Path.home() / ".local/bin/no-session-env", Path("/r/agents/bin/no-session-env")),
+            (Path.home() / ".local/bin/session-search", Path("/r/agents/bin/session-search")),
         ])
 
     def test_tailscale_app_checks_local_bin_tailscale_launcher_link(self):
