@@ -2,11 +2,14 @@
 // Shared PreToolUse file-read guard for Antigravity (`read_file|view_file|view_file_outline|
 // view_code_item`) and Claude Code (`Read`).
 //
-// Blocks reading secret files under `~/.local/state/agent-board/secrets/` (and
-// `$XDG_STATE_HOME/agent-board/secrets/` when set), including through symlinks or relative
-// `..` traversals, so agents can only pass the 0600 secret file path to commands such as
-// `sudo -S -p '' <cmd> < "$file"` without loading secret bytes into LLM context
-// (agent-board-1065, dotfiles-1096).
+// Blocks reading protected secret files and directories — including
+// `~/.local/state/agent-board/secrets/` (and `$XDG_STATE_HOME/agent-board/secrets/` when set),
+// `~/Library/Application Support/orca/antigravity-accounts/vault`,
+// `~/Library/Application Support/orca/orca-e2ee-keypair.json`,
+// `~/Library/Application Support/orca/agent-session-authority.key`, and any additional
+// `[core] exclude_paths` from `cockpit-paths.toml` — including through symlinks or relative
+// `..` traversals, so agents never load secret bytes into LLM context (agent-board-1065,
+// dotfiles-1096, dotfiles-1109).
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -43,7 +46,7 @@ export function isReadFileTool(toolName) {
   return typeof toolName === "string" && READ_TOOLS.has(toolName);
 }
 
-/** Resolves all denied secret directories (always includes ~/.local/state/agent-board/secrets). */
+/** Resolves all denied secret paths (files and directories; always includes mandatory secret excludes). */
 export function resolveDeniedReadDirs({ home = homedir(), env = process.env, registry = null } = {}) {
   let reg = registry;
   if (!reg) {
@@ -79,7 +82,7 @@ export function resolveDeniedReadDirs({ home = homedir(), env = process.env, reg
 }
 
 /**
- * Evaluates a file-read tool call against denied secret directories.
+ * Evaluates a file-read tool call against denied secret paths (files and directories).
  * Returns a human-readable deny reason string, or `undefined` when allowed.
  * Fails closed if symlink resolution throws (e.g. symlink loop).
  */
@@ -100,12 +103,16 @@ export function findFileReadViolation(
   }
 
   const dirs = deniedDirs ?? resolveDeniedReadDirs({ home, env, registry });
-  for (const secretDir of dirs) {
-    if (isWithinDir(realPath, secretDir)) {
+  for (const secretPath of dirs) {
+    if (isWithinDir(realPath, secretPath)) {
+      const relation = normalizeCmp(realPath) === normalizeCmp(secretPath)
+        ? `matches protected secret path "${secretPath}"`
+        : `lies inside protected secret path "${secretPath}"`;
       return (
-        `reading "${filePath}" (resolves to "${realPath}") is denied because it lies inside "${secretDir}", ` +
-        "which holds 0600 request_secret files. Never read secret bytes into LLM context; pass the file path " +
-        'directly to the consuming command instead (for example `sudo -S -p \'\' <cmd> < "$file"`).'
+        `reading "${filePath}" (resolves to "${realPath}") is denied because it ${relation} ` +
+        "(protected secret files/directories such as 0600 request_secret files and Orca vault/keys). " +
+        "Never read secret bytes into LLM context; pass secret file paths directly to the consuming " +
+        'command when needed (for example `sudo -S -p \'\' <cmd> < "$file"`).'
       );
     }
   }

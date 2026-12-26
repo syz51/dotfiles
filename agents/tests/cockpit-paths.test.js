@@ -39,6 +39,8 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(reg.core.worktree_roots).toContain("~/.local/share/agent-board/worktrees");
     expect(reg.core.exclude_paths).toContain("~/.local/state/agent-board/secrets");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/antigravity-accounts/vault");
+    expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/orca-e2ee-keypair.json");
+    expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/agent-session-authority.key");
 
     const backupById = Object.fromEntries(reg.project_backups.map((b) => [b.id, b]));
     expect(backupById.investment).toMatchObject({
@@ -122,9 +124,21 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(cockpitById.orca.retention.exclude).toContain(
       "~/Library/Application Support/orca/antigravity-accounts/vault",
     );
+    expect(cockpitById.orca.retention.exclude).toContain(
+      "~/Library/Application Support/orca/orca-e2ee-keypair.json",
+    );
+    expect(cockpitById.orca.retention.exclude).toContain(
+      "~/Library/Application Support/orca/agent-session-authority.key",
+    );
     expect(cockpitById.orca.backup.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.orca.backup.exclude).toContain(
       "~/Library/Application Support/orca/antigravity-accounts/vault",
+    );
+    expect(cockpitById.orca.backup.exclude).toContain(
+      "~/Library/Application Support/orca/orca-e2ee-keypair.json",
+    );
+    expect(cockpitById.orca.backup.exclude).toContain(
+      "~/Library/Application Support/orca/agent-session-authority.key",
     );
     expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["t3", "orca"]);
   });
@@ -140,6 +154,12 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     );
     expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
       join(emptyHome, "Library", "Application Support", "orca", "antigravity-accounts", "vault"),
+    );
+    expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
+      join(emptyHome, "Library", "Application Support", "orca", "orca-e2ee-keypair.json"),
+    );
+    expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
+      join(emptyHome, "Library", "Application Support", "orca", "agent-session-authority.key"),
     );
     const backupIds = reg.project_backups.map((b) => b.id);
     expect(backupIds).toEqual(["investment", "investment-legacy-t3", "investment-state", "chess"]);
@@ -416,6 +436,62 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(() => loadCockpitPaths({ configPath: orcaWildcardBackup, localPath: null, home: fakeHome })).toThrow(
       /wildcard/,
     );
+
+    // Reject targeting or enclosing Orca private key files via backup.settings_allowlist,
+    // retention.roots, and local overlay (including .. traversal)
+    for (const [slug, keyPath] of [
+      ["e2ee", "~/Library/Application Support/orca/orca-e2ee-keypair.json"],
+      ["e2ee-dotdot", "~/Library/Application Support/orca/sub/../orca-e2ee-keypair.json"],
+      ["authority", "~/Library/Application Support/orca/agent-session-authority.key"],
+      ["authority-dotdot", "~/Library/Application Support/orca/sub/../agent-session-authority.key"],
+    ]) {
+      const badBackupOverlay = join(root, `orca-key-backup-${slug}.toml`);
+      writeFileSync(
+        badBackupOverlay,
+        [
+          "schema_version = 1",
+          "[[cockpits]]",
+          'id = "orca"',
+          "[cockpits.backup]",
+          `settings_allowlist = ["${keyPath}"]`,
+        ].join("\n"),
+      );
+      expect(() =>
+        loadCockpitPaths({ configPath: REPO_REGISTRY, localPath: badBackupOverlay, home: fakeHome, env: { HOME: fakeHome } }),
+      ).toThrow(/Orca vault\/keys/);
+
+      const badRetentionOverlay = join(root, `orca-key-retention-${slug}.toml`);
+      writeFileSync(
+        badRetentionOverlay,
+        [
+          "schema_version = 1",
+          "[[cockpits]]",
+          'id = "orca"',
+          "[cockpits.retention]",
+          "lsof_guard = true",
+          `roots = [{ path = "${keyPath}", kind = "dir" }]`,
+        ].join("\n"),
+      );
+      expect(() =>
+        loadCockpitPaths({ configPath: REPO_REGISTRY, localPath: badRetentionOverlay, home: fakeHome, env: { HOME: fakeHome } }),
+      ).toThrow(/Orca vault\/keys/);
+    }
+
+    const enclosingRetentionOverlay = join(root, "orca-enclosing-retention.toml");
+    writeFileSync(
+      enclosingRetentionOverlay,
+      [
+        "schema_version = 1",
+        "[[cockpits]]",
+        'id = "orca"',
+        "[cockpits.retention]",
+        "lsof_guard = true",
+        'roots = [{ path = "~/Library/Application Support/orca", kind = "dir" }]',
+      ].join("\n"),
+    );
+    expect(() =>
+      loadCockpitPaths({ configPath: REPO_REGISTRY, localPath: enclosingRetentionOverlay, home: fakeHome, env: { HOME: fakeHome } }),
+    ).toThrow(/Orca vault\/keys/);
   });
 
   test("cockpitReadDenyPaths collects enabled and disabled cockpit transcript roots, sqlite_db (+ -wal/-shm), Orca macOS/XDG dirs, and T3CODE_HOME", () => {
