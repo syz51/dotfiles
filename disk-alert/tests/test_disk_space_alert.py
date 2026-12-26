@@ -37,6 +37,7 @@ alert.DEFAULT_BOARD_DB = alert.DEFAULT_BOARD_HOME / "state" / "daemon.db"
 alert.DEFAULT_BOARD_CONFIG = alert.DEFAULT_BOARD_HOME / "config.toml"
 alert.DEFAULT_BOARD = Path(SANDBOX.name) / "absent-board"
 alert.BOARD_SEARCH_PATH = str(Path(SANDBOX.name) / "empty-bin")
+alert.KACHE_SEARCH_PATH = str(Path(SANDBOX.name) / "empty-bin")
 alert.DEFAULT_BUN_CACHE = Path(SANDBOX.name) / "bun-cache"
 alert.DEFAULT_PLAYWRIGHT_CACHE = Path(SANDBOX.name) / "ms-playwright"
 os.environ.pop("BOARD_HOME", None)
@@ -4089,6 +4090,215 @@ class CockpitPathsRetentionTest(unittest.TestCase):
         )
         self.assertEqual(alert.sweep_retention_roots(sec_cfg, open_lsof, self.now, dry_run=False), [])
         self.assertTrue(secret_file.exists())
+
+
+class BuildCacheAndKacheGcTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.board_worktrees = self.root / "agent-board" / "worktrees"
+        self.cache_root = self.board_worktrees / ".build-cache" / "github.com-syz51-agent-board"
+        self.now = NOW
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_slot(self, name: str, updated_at: datetime, payload: bytes = b"artifact") -> Path:
+        slot = self.cache_root / name
+        deps = slot / "target" / "debug" / "deps"
+        deps.mkdir(parents=True, exist_ok=True)
+        (slot / "target" / "CACHEDIR.TAG").write_bytes(alert.CARGO_TAG + b"\n")
+        (deps / "libx.rlib").write_bytes(payload)
+        (slot / "meta.json").write_text(
+            json.dumps({
+                "task_id": None if name == "_baseline" else name,
+                "repo_slug": "github.com-syz51-agent-board",
+                "source_kind": "worker",
+                "source_run_id": f"run-{name}",
+                "updated_at": updated_at.isoformat(),
+            }),
+            encoding="utf-8",
+        )
+        return slot
+
+    def make_fake_kache(self) -> tuple[Path, Path]:
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        kache = bin_dir / "kache"
+        kache.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        kache.chmod(0o755)
+        return bin_dir, kache
+
+    def test_low_prunes_non_baseline_oldest_first_and_critical_also_prunes_baseline(self):
+        older = self.make_slot("agent-board-1", self.now - timedelta(hours=3))
+        newer = self.make_slot("agent-board-2", self.now - timedelta(hours=1))
+        baseline = self.make_slot("_baseline", self.now - timedelta(hours=2))
+        staging = self.board_worktrees / ".build-cache" / ".staging" / "old-orphan"
+        staging.mkdir(parents=True)
+        old_ts = (self.now - timedelta(hours=2)).timestamp()
+        os.utime(staging, (old_ts, old_ts))
+
+        config = alert.Config(state_dir=self.root / "state", board_worktrees=self.board_worktrees)
+        runner = FakeRunner()
+
+        swept_low = alert.sweep_build_cache(config, runner, self.now, level="low")
+        self.assertEqual([item.path for item in swept_low], [str(older), str(newer)])
+        self.assertTrue(all(item.kind == "build_cache" for item in swept_low))
+        self.assertFalse(older.exists())
+        self.assertFalse(newer.exists())
+        self.assertTrue(baseline.exists())
+        self.assertTrue(staging.exists())
+
+        swept_crit = alert.sweep_build_cache(config, runner, self.now, level="critical")
+        self.assertEqual([item.path for item in swept_crit], [str(baseline)])
+        self.assertFalse(baseline.exists())
+        self.assertTrue(staging.exists())
+
+    def test_skips_active_staging_in_use_slot_and_cargo_locked_slot(self):
+        slot_open = self.make_slot("agent-board-open", self.now - timedelta(hours=2))
+        slot_locked = self.make_slot("agent-board-locked", self.now - timedelta(hours=1))
+        lock_file = slot_locked / "target" / "debug" / ".cargo-lock"
+        lock_file.write_bytes(b"")
+
+        config = alert.Config(state_dir=self.root / "state", board_worktrees=self.board_worktrees)
+
+        # Active staging skips the whole pass.
+        staging = self.board_worktrees / ".build-cache" / ".staging" / "in-flight"
+        staging.mkdir(parents=True)
+        now_ts = self.now.timestamp()
+        os.utime(staging, (now_ts, now_ts))
+        self.assertEqual(alert.sweep_build_cache(config, FakeRunner(), self.now, level="low"), [])
+        self.assertTrue(slot_open.exists())
+
+        # Once staging is gone, open file descriptor (distinct from cwd) and held cargo lock
+        # still protect their slots.
+        staging.rmdir()
+        import fcntl
+        fd = os.open(lock_file, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            open_file = slot_open.resolve() / "target" / "debug" / "deps" / "libx.rlib"
+
+            def fd_only_runner(args, input_text):
+                if args[0] == "ps":
+                    return subprocess.CompletedProcess(args, 0, "/sbin/launchd\n", "")
+                if args[0] == "lsof" and "-d" in args and "cwd" in args:
+                    return subprocess.CompletedProcess(args, 0, "p1\nn/\n", "")
+                if args[0] == "lsof" and "-u" in args:
+                    return subprocess.CompletedProcess(args, 0, f"p42\nn{open_file}\n", "")
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            swept = alert.sweep_build_cache(config, fd_only_runner, self.now, level="low")
+            self.assertEqual(swept, [])
+            self.assertTrue(slot_open.exists())
+            self.assertTrue(slot_locked.exists())
+        finally:
+            os.close(fd)
+
+    def test_sweep_invokes_kache_gc_after_unpinning_and_skips_when_cargo_running(self):
+        slot = self.make_slot("agent-board-9", self.now - timedelta(hours=1))
+        bin_dir, kache = self.make_fake_kache()
+        config = alert.Config(
+            state_dir=self.root / "state",
+            board_worktrees=self.board_worktrees,
+            kache_search_path=str(bin_dir),
+        )
+
+        # Dry run lists the slot and never invokes kache gc.
+        dry_runner = FakeRunner()
+        swept_dry, failures_dry, _ = alert.sweep(config, dry_runner, self.now, level="low", dry_run=True)
+        self.assertEqual([item.path for item in swept_dry], [str(slot)])
+        self.assertEqual(failures_dry, [])
+        self.assertTrue(slot.exists())
+        self.assertFalse(any(call[0][0] == str(kache) for call in dry_runner.calls))
+
+        # Active cargo skips kache gc while still pruning the unlocked build-cache slot.
+        cargo_runner = FakeRunner(ps="/usr/bin/cargo test --workspace\n")
+        swept_cargo, failures_cargo, _ = alert.sweep(config, cargo_runner, self.now, level="low")
+        self.assertEqual([item.path for item in swept_cargo], [str(slot)])
+        self.assertEqual(failures_cargo, [])
+        self.assertFalse(any(call[0][0] == str(kache) for call in cargo_runner.calls))
+
+        # With no cargo running, unpinning a build-cache slot runs `kache gc`.
+        slot2 = self.make_slot("agent-board-10", self.now - timedelta(hours=1))
+        ok_runner = FakeRunner()
+        swept_ok, failures_ok, _ = alert.sweep(config, ok_runner, self.now, level="low")
+        self.assertEqual([item.path for item in swept_ok], [str(slot2)])
+        self.assertEqual(failures_ok, [])
+        self.assertTrue(any(call[0] == [str(kache), "gc"] for call in ok_runner.calls))
+
+    def test_kache_gc_critical_trash_failures_daily_exclusion_and_reporting(self):
+        bin_dir, kache = self.make_fake_kache()
+        config = alert.Config(
+            state_dir=self.root / "state",
+            board_worktrees=self.board_worktrees,
+            kache_search_path=str(bin_dir),
+        )
+
+        # Critical sweep runs kache gc even when nothing new was swept, and records failures.
+        fail_calls = []
+
+        def failing_kache(args, input_text):
+            fail_calls.append(list(args))
+            if args[0] == "ps":
+                return subprocess.CompletedProcess(args, 0, "/sbin/launchd\n", "")
+            if args[0] == "lsof":
+                return subprocess.CompletedProcess(args, 0, "p1\nn/\n", "")
+            if args[0] == str(kache):
+                return subprocess.CompletedProcess(args, 1, "", "kache gc failed")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        swept, failures, _ = alert.sweep(config, failing_kache, self.now, level="critical")
+        self.assertEqual(swept, [])
+        self.assertIn([str(kache), "gc"], fail_calls)
+        self.assertEqual([(f["sweep"], f["error"]) for f in failures], [("kache_gc", "kache gc failed")])
+
+        # Timeout warning is surfaced as a kache_gc failure (not silently dropped).
+        def timeout_kache(args, input_text):
+            if args[0] == "ps":
+                return subprocess.CompletedProcess(args, 0, "/sbin/launchd\n", "")
+            if args[0] == "lsof":
+                return subprocess.CompletedProcess(args, 0, "p1\nn/\n", "")
+            if args[0] == str(kache):
+                return subprocess.CompletedProcess(args, alert.TIMEOUT_EXIT, "", "timed out")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        _, timeout_failures, _ = alert.sweep(config, timeout_kache, self.now, level="critical")
+        self.assertEqual([(f["sweep"], f["error"]) for f in timeout_failures], [("kache_gc", "timed out")])
+
+        # Unreadable processes skips kache gc cleanly without invoking it.
+        unreadable_runner = FakeRunner(ps_code=1)
+        res = alert.run_kache_gc(config, unreadable_runner)
+        self.assertEqual(res["skipped"], "unreadable_processes")
+        self.assertFalse(any(call[0][0] == str(kache) for call in unreadable_runner.calls))
+
+        # Emptying prior trash under `low` triggers kache gc even when nothing new was swept.
+        leftover = alert.trash_dir(config) / "old-target"
+        leftover.mkdir(parents=True)
+        (leftover / "blob").write_bytes(b"data")
+        trash_runner = FakeRunner()
+        _, trash_failures, _ = alert.sweep(config, trash_runner, self.now, level="low")
+        self.assertEqual(trash_failures, [])
+        self.assertTrue(any(call[0] == [str(kache), "gc"] for call in trash_runner.calls))
+
+        # Daily level neither prunes .build-cache nor runs kache gc.
+        slot = self.make_slot("agent-board-daily", self.now - timedelta(hours=2))
+        daily_runner = FakeRunner()
+        swept_daily, daily_failures, _ = alert.sweep(config, daily_runner, self.now, level="daily")
+        self.assertEqual(swept_daily, [])
+        self.assertEqual(daily_failures, [])
+        self.assertTrue(slot.exists())
+        self.assertFalse(any(call[0][0] == str(kache) for call in daily_runner.calls))
+
+        # sweep_note and run_sweep report build_cache items cleanly.
+        note = alert.sweep_note([alert.Swept(str(slot), 5_000_000, None, "build_cache")])
+        self.assertIn("1 agent-board build-cache slot", note)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = alert.run_sweep(config, FakeRunner(), self.now, dry_run=True)
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual([item["path"] for item in payload["build_cache"]], [str(slot)])
 
 
 if __name__ == "__main__":

@@ -40,6 +40,14 @@ are taken first and held to the end. Emptying keeps the tag and the lock files, 
 build that starts meanwhile waits on the same locks and then starts afresh in a folder
 still tagged.
 
+Under low or critical disk space, the sweep also prunes board daemon CoW build-cache
+slots (`$BOARD_HOME/worktrees/.build-cache/<repo>/<slot>`), skipping `.staging`,
+actively staged clones, Cargo-locked targets, and slots with open file handles or
+running processes: oldest non-`_baseline` per-task slots under `low`, and `_baseline`
+as well under `critical`. After targets, `.build-cache`, or lingering trash are
+reclaimed (and under `critical`), the sweep runs `kache gc` when no `cargo`/`rustc`
+build is active so newly unpinned APFS extents are freed.
+
 Sweeping moves each folder to remove into `trash/` in the state folder with one
 rename, so it leaves its place at once, and then deletes it there. A sweep stops after
 `--sweep-minutes` (5 by default), so the run ends and launchd can start the next
@@ -127,6 +135,10 @@ BOARD_AGENT_PREFIX = "disk-alert"
 MAX_AGENT_NATIVE_LEN = 40
 MAX_ASK_CHARS = 1500
 BOARD_BUILD_CACHE_DIR = ".build-cache"
+BOARD_BUILD_CACHE_BASELINE_SLOT = "_baseline"
+BOARD_BUILD_CACHE_STAGING_DIR = ".staging"
+BUILD_CACHE_STAGING_ACTIVE_WINDOW = timedelta(minutes=10)
+KACHE_GC_TIMEOUT_SECONDS = 60
 ACTIVE_BOARD_RUN_STATES = ("intent", "starting", "running")
 UNKNOWN_REGISTER_RE = re.compile(
     r"(?:unexpected|unknown|unrecognized)\s+(?:argument|option|flag)\s+['\"`]?--register\b"
@@ -217,6 +229,7 @@ LOCK_SEARCH_DEPTH = 3
 PLAYWRIGHT_DIR = re.compile(r"^(?P<browser>[a-z][a-z0-9_]*)-(?P<rev>\d+)$")
 ACTIVE_T3_RUN_STATUSES = ("queued", "preparing", "starting", "running", "waiting")
 BREW_COMMAND = re.compile(r"(?:^|/|\s)brew(?:\.rb)?(?:\s|$)")
+CARGO_OR_RUSTC_COMMAND = re.compile(r"(?:^|/|\s)(?:cargo|rustc)(?:\s|$)")
 BUN_MUTATING_COMMAND = re.compile(
     r"(?:^|/|\s)(?:bunx(?:\s|$)|bun\s+(?:-\S+(?:\s+[^\s-]+)?\s+)*(?:install|i|add|a|update|up|ci|pm|x)(?:\s|$))"
 )
@@ -228,6 +241,7 @@ DAILY_SEARCH_PATH = (
     f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:{HOME / '.bun' / 'bin'}"
     ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 )
+KACHE_SEARCH_PATH = DAILY_SEARCH_PATH
 
 Runner = Callable[[list, Optional[str]], subprocess.CompletedProcess]
 
@@ -364,6 +378,9 @@ class Config:
     t3_db: Optional[Path] = None
     prune_worktrees: bool = True
     sweep_targets_enabled: bool = True
+    sweep_build_cache_enabled: bool = True
+    kache_gc_enabled: bool = True
+    kache_search_path: Optional[str] = None
     bun_cache: Optional[Path] = None
     bun_cache_max_gb: float = DEFAULT_BUN_CACHE_MAX_GB
     playwright_cache: Optional[Path] = None
@@ -1644,31 +1661,225 @@ def sweep_targets(
     return swept
 
 
+def _build_cache_staging_active(staging_dir: Path, now: datetime) -> bool:
+    """True when `.build-cache/.staging` holds an entry modified within the active window."""
+    if not staging_dir.is_dir() or staging_dir.is_symlink():
+        return False
+    cutoff = (now - BUILD_CACHE_STAGING_ACTIVE_WINDOW).timestamp()
+    try:
+        entries = list(staging_dir.iterdir())
+    except OSError:
+        return True
+    for entry in entries:
+        try:
+            if entry.lstat().st_mtime >= cutoff:
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _build_cache_slot_timestamp(slot: Path) -> float:
+    """Best-effort Unix timestamp for a `.build-cache/<repo>/<slot>` entry (oldest-first sort)."""
+    meta_path = slot / "meta.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(meta, dict):
+            parsed = parse_iso_utc(meta.get("updated_at"))
+            if parsed is not None:
+                return parsed.timestamp()
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        return slot.lstat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _is_valid_build_cache_slot(slot: Path) -> bool:
+    if not slot.is_dir() or slot.is_symlink():
+        return False
+    target = slot / "target"
+    if not target.is_dir() or target.is_symlink():
+        return False
+    return is_cargo_target(target) or (slot / "meta.json").is_file()
+
+
+def sweep_build_cache(
+    config: Config, run: Runner, now: datetime, level: str = "low", dry_run: bool = False,
+    clock: Callable[[], float] = time.monotonic, limit: Optional[Limit] = None,
+) -> list:
+    """Prune agent-board CoW `.build-cache` slots during low or critical disk space.
+    Under `low`, prunes non-`_baseline` per-task slots oldest-first and preserves `_baseline`.
+    Under `critical`, prunes non-`_baseline` slots oldest-first and then `_baseline` as well.
+    Always skips `.staging`, actively staged clones, Cargo-locked targets, and in-use paths."""
+    if level not in ("low", "critical") or not config.sweep_build_cache_enabled:
+        return []
+    if config.board_worktrees is None:
+        return []
+    cache_root = config.board_worktrees / BOARD_BUILD_CACHE_DIR
+    if not cache_root.is_dir() or cache_root.is_symlink():
+        return []
+    if is_excluded_path(cache_root, mandatory_secret_excludes(config)):
+        return []
+    limit = limit or Limit()
+    if _build_cache_staging_active(cache_root / BOARD_BUILD_CACHE_STAGING_DIR, now):
+        return []
+
+    task_slots: list[tuple[float, str, Path]] = []
+    baseline_slots: list[tuple[float, str, Path]] = []
+    for repo_dir in subfolders(cache_root):
+        if repo_dir.name == BOARD_BUILD_CACHE_STAGING_DIR:
+            continue
+        for slot in subfolders(repo_dir):
+            if not _is_valid_build_cache_slot(slot):
+                continue
+            item = (_build_cache_slot_timestamp(slot), str(slot), slot)
+            if slot.name == BOARD_BUILD_CACHE_BASELINE_SLOT:
+                baseline_slots.append(item)
+            else:
+                task_slots.append(item)
+
+    task_slots.sort()
+    baseline_slots.sort()
+    candidates = [slot for _, _, slot in task_slots]
+    if level == "critical":
+        candidates.extend(slot for _, _, slot in baseline_slots)
+    if not candidates:
+        return []
+
+    swept = []
+    processes, open_fds, taken = None, None, 0.0
+    staging_dir = cache_root / BOARD_BUILD_CACHE_STAGING_DIR
+    for slot in candidates:
+        if limit.passed():
+            return swept
+        if _build_cache_staging_active(staging_dir, now):
+            return swept
+        target = slot / "target"
+        lock_files = build_lock_files(target)
+        held = take_build_locks(lock_files)
+        if held is None:
+            continue
+        try:
+            if processes is None or open_fds is None or clock() - taken > PROCESS_SNAPSHOT_SECONDS:
+                processes = running_processes(run, None)
+                open_fds = open_paths(run)
+                taken = clock()
+                if processes is None or open_fds is None:
+                    return swept
+            if processes.inside(slot) or path_has_open_handles(slot, open_fds):
+                continue
+            size = tree_size(slot)
+            error = None
+            if not dry_run:
+                try:
+                    discard([slot], trash_dir(config), limit)
+                except SweepStopped as stop:
+                    swept.append(Swept(str(slot), size, str(stop) if stop.in_place else None, "build_cache"))
+                    return swept
+                except OSError as failure:
+                    error = str(failure)
+            swept.append(Swept(str(slot), size, error, "build_cache"))
+        finally:
+            release(held)
+    return swept
+
+
+def run_kache_gc(
+    config: Config, run: Runner, dry_run: bool = False, limit: Optional[Limit] = None,
+) -> Optional[dict]:
+    """Run `kache gc` when `kache` is installed and no `cargo`/`rustc` build is active so
+    APFS blocks newly unpinned by target or `.build-cache` pruning are actually freed."""
+    if not config.kache_gc_enabled:
+        return None
+    limit = limit or Limit()
+    if limit.passed():
+        return None
+    search_path = KACHE_SEARCH_PATH if config.kache_search_path is None else config.kache_search_path
+    kache = shutil.which("kache", path=search_path)
+    if not kache:
+        return None
+    procs = running_processes(run, None)
+    if procs is None:
+        return {"tool": "kache", "skipped": "unreadable_processes", "ran": False, "error": None}
+    if CARGO_OR_RUSTC_COMMAND.search(procs.commands):
+        return {"tool": "kache", "skipped": "cargo_running", "ran": False, "error": None}
+    if dry_run:
+        return {"tool": "kache", "action": "would run kache gc", "ran": False, "error": None}
+    timeout = KACHE_GC_TIMEOUT_SECONDS
+    if limit.deadline != float("inf"):
+        remaining = int(limit.deadline - limit.clock())
+        if remaining <= 0:
+            limit.reached = True
+            return None
+        timeout = min(KACHE_GC_TIMEOUT_SECONDS, remaining)
+    res = run_with_timeout(run, [kache, "gc"], None, timeout)
+    if res.returncode == TIMEOUT_EXIT:
+        warn = (res.stderr or res.stdout).strip() or f"timed out after {timeout} seconds"
+        return {"tool": "kache", "action": "kache gc", "ran": True, "error": None, "warning": warn}
+    err = None if res.returncode == 0 else ((res.stderr or res.stdout).strip() or f"exit {res.returncode}")
+    return {"tool": "kache", "action": "kache gc", "ran": True, "error": err}
+
+
 def sweep(
     config: Config, run: Runner, now: datetime, level: str = "low", dry_run: bool = False,
     clock: Callable[[], float] = time.monotonic, trash_only: bool = False,
     limit: Optional[Limit] = None,
 ) -> tuple:
     """What earlier sweeps left in the trash, then (unless trash_only) idle session
-    scratch, then idle cargo target folders, all within config.sweep_minutes. Returns what they removed, a
-    failure record for each step that raised, and a `sweep_stopped` record or None; one
-    step failing does not stop the next or lose what it removed."""
+    scratch, idle cargo target folders, and (on low/critical) `.build-cache` slots +
+    `kache gc`, all within config.sweep_minutes. Returns what they removed, a failure
+    record for each step that raised, and a `sweep_stopped` record or None; one step
+    failing does not stop the next or lose what it removed."""
     limit = limit or Limit(clock() + config.sweep_minutes * 60, clock)
     swept, failures = [], []
+    trash_emptied = False
 
     def empty() -> list:
-        empty_trash(trash_dir(config), limit)
+        nonlocal trash_emptied
+        trash = trash_dir(config)
+        had_entries = False
+        if trash.is_dir():
+            try:
+                had_entries = any(trash.iterdir())
+            except OSError:
+                had_entries = False
+        empty_trash(trash, limit)
+        if had_entries:
+            trash_emptied = True
+        return []
+
+    def kache_step() -> list:
+        if dry_run or level not in ("low", "critical"):
+            return []
+        unpinned = trash_emptied or any(
+            item.kind in ("target", "build_cache") and item.error is None for item in swept
+        )
+        if not unpinned and level != "critical":
+            return []
+        res = run_kache_gc(config, run, dry_run=False, limit=limit)
+        if res is not None:
+            problem = res.get("error") or res.get("warning")
+            if problem:
+                failures.append(
+                    {"at": now.isoformat(timespec="seconds"), "event": "sweep_failed", "sweep": "kache_gc", "error": problem}
+                )
         return []
 
     steps = (
         ("trash", empty),
         ("sessions", lambda: sweep_sessions(config, run, now, dry_run, limit=limit)),
         ("targets", lambda: sweep_targets(config, run, now, level, dry_run, limit=limit)),
+        ("build_cache", lambda: sweep_build_cache(config, run, now, level, dry_run, clock=clock, limit=limit)),
+        ("kache_gc", kache_step),
     )
     for name, step in steps:
         if (dry_run and name == "trash") or (trash_only and name != "trash"):
             continue
         if name == "targets" and not config.sweep_targets_enabled:
+            continue
+        if name == "build_cache" and (not config.sweep_build_cache_enabled or level not in ("low", "critical")):
             continue
         try:
             swept += step()
@@ -2831,12 +3042,15 @@ def sweep_note(swept: list) -> str:
     if not removed:
         return ""
     sessions = sum(1 for item in removed if item.kind == "session")
-    targets = len(removed) - sessions
+    targets = sum(1 for item in removed if item.kind == "target")
+    build_caches = sum(1 for item in removed if item.kind == "build_cache")
     parts = []
     if sessions:
         parts.append(f"{sessions} idle Claude Code session scratch folder{'s' if sessions != 1 else ''}")
     if targets:
         parts.append(f"{targets} idle Rust target folder{'s' if targets != 1 else ''} in agent worktrees")
+    if build_caches:
+        parts.append(f"{build_caches} agent-board build-cache slot{'s' if build_caches != 1 else ''}")
     return (
         f"The monitor removed {' and '.join(parts)} "
         f"(about {format_size(sum(item.bytes for item in removed))})."
@@ -3640,6 +3854,7 @@ def run_sweep(config: Config, run: Runner, now: datetime, dry_run: bool) -> int:
             "freed_gb": round(sum(item.bytes for item in swept if item.error is None) / 1e9, 2),
             "sessions": [asdict(item) for item in swept if item.kind == "session"],
             "targets": [asdict(item) for item in swept if item.kind == "target"],
+            "build_cache": [asdict(item) for item in swept if item.kind == "build_cache"],
             "failures": failures,
             "stopped": stopped is not None,
         },
