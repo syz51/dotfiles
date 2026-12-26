@@ -31,7 +31,7 @@ Use the read-only CLI tools below instead of ad-hoc filesystem greps or opening 
   - Full-text indexed search across Orca sessions on the selected host: `orca search "<query>" [--path <dir>] [--since <iso>] [--limit <n>] [--sort relevance|newest] [--json]` (check index health with `orca search --index-status`).
 - **`agentprof`**:
   - Session profiling for time, tokens, cost, and wasteful patterns across Antigravity/T3/Orca/Codex sessions:
-    `COCKPIT_PATHS_CONFIG=~/.config/agents/cockpit-paths.toml agentprof scan --project <dir> --out <out-dir>` (or `--cockpit-paths ~/.config/agents/cockpit-paths.toml`), followed by `agentprof report <out-dir>`.
+    `agentprof scan --project <dir> --out <out-dir>` (automatically loads `~/.config/agents/cockpit-paths.toml` by default; override with `--cockpit-paths <path>`), followed by `agentprof report <out-dir>`.
 - **`agent-schedule inspect`**:
   - Audit scheduled `agy-run` job runs with lossless transcripts and metadata:
     `agent-schedule inspect <job-id> [--run <run-id>] [--compact] [--no-thinking] [--json]`.

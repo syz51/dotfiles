@@ -31,6 +31,14 @@ uv run --no-project --python 3.11 python -B orca/orca_host.py install-serve --bi
 uv run --no-project --python 3.11 python -B orca/orca_host.py restart-serve
 ```
 
+### Coexistence with `com.syz51.t3code.desktop` on Air
+
+`com.syz51.t3code.desktop` (`~/Library/LaunchAgents/com.syz51.t3code.desktop.plist`, symlinked to the host-local gitignored `~/.config/t3/com.syz51.t3code.desktop.plist`) is intentionally kept loaded on Air—and absent on Pro—while `com.syz51.orca.serve` runs alongside it:
+
+- Air acts as the headless T3 Connect desktop host, so the login launcher starts `T3 Code (Beta).app` in the background (`open -g -a "/Applications/T3 Code (Beta).app"`, `RunAtLoad = true`, exiting 0 once launched) while Pro opens `T3 Code (Beta).app` interactively when needed.
+- Both `t3` and `orca` remain `enabled = true` in `agents/cockpit-paths.toml` until T3 Code is explicitly retired.
+- When T3 Code is explicitly retired on Air, disable the login launcher without deleting historical `~/.t3` data via `launchctl bootout "gui/$(id -u)/com.syz51.t3code.desktop"` and `unlink "$HOME/Library/LaunchAgents/com.syz51.t3code.desktop.plist"`.
+
 ### Clean Restarts (`ExitTimeOut`, `AbandonProcessGroup`, and `restart-serve`)
 
 `com.syz51.orca.serve.plist` sets `ExitTimeOut = 90` and `AbandonProcessGroup = false`:
