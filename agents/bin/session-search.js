@@ -9,17 +9,17 @@
 import {
   closeSync,
   existsSync,
-  lstatSync,
   openSync,
   readdirSync,
-  readFileSync,
   readSync,
   realpathSync,
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
+  activeNoiseFragments,
   enabledCockpits,
   expandCockpitPath,
   loadCockpitPaths,
@@ -30,6 +30,7 @@ import {
 const CASE_INSENSITIVE = process.platform === "darwin";
 const HEAD_READ_BYTES = 32 * 1024;
 const TAIL_READ_BYTES = 16 * 1024;
+const SCAN_CHUNK_BYTES = 256 * 1024;
 const FULL_PROMPT_HEAD_BYTES = 24 * 1024;
 const MAX_SNIPPET_CHARS = 180;
 const BLOCKED_FILE_EXT_RE = /\.(?:sqlite|sqlite3|db|sqlite-wal|sqlite-shm|db-wal|db-shm|key|pem|p12)$/i;
@@ -403,22 +404,33 @@ function readHeadAndTail(filePath, sizeBytes) {
   let fd;
   try {
     fd = openSync(filePath, "r");
-    const headLen = Math.min(sizeBytes, HEAD_READ_BYTES);
-    const headBuf = Buffer.allocUnsafe(headLen);
-    const headRead = headLen > 0 ? readSync(fd, headBuf, 0, headLen, 0) : 0;
+    if (sizeBytes <= HEAD_READ_BYTES + TAIL_READ_BYTES) {
+      const buf = Buffer.allocUnsafe(sizeBytes);
+      const bytesRead = sizeBytes > 0 ? readSync(fd, buf, 0, sizeBytes, 0) : 0;
+      return {
+        headText: buf.subarray(0, bytesRead).toString("utf8"),
+        tailText: "",
+        headTruncated: false,
+        tailPartialFirst: false,
+      };
+    }
+
+    const headBuf = Buffer.allocUnsafe(HEAD_READ_BYTES);
+    const headRead = readSync(fd, headBuf, 0, HEAD_READ_BYTES, 0);
     const headText = headBuf.subarray(0, headRead).toString("utf8");
 
-    let tailText = "";
-    if (sizeBytes > HEAD_READ_BYTES) {
-      const tailLen = Math.min(sizeBytes - HEAD_READ_BYTES, TAIL_READ_BYTES);
-      const tailPos = Math.max(0, sizeBytes - tailLen);
-      const tailBuf = Buffer.allocUnsafe(tailLen);
-      const tailRead = readSync(fd, tailBuf, 0, tailLen, tailPos);
-      tailText = tailBuf.subarray(0, tailRead).toString("utf8");
-    }
-    return { headText, tailText };
+    const tailPos = sizeBytes - TAIL_READ_BYTES;
+    const tailBuf = Buffer.allocUnsafe(TAIL_READ_BYTES);
+    const tailRead = readSync(fd, tailBuf, 0, TAIL_READ_BYTES, tailPos);
+    const tailText = tailBuf.subarray(0, tailRead).toString("utf8");
+    return {
+      headText,
+      tailText,
+      headTruncated: true,
+      tailPartialFirst: tailPos > 0,
+    };
   } catch {
-    return { headText: "", tailText: "" };
+    return { headText: "", tailText: "", headTruncated: false, tailPartialFirst: false };
   } finally {
     if (fd !== undefined) {
       try {
@@ -531,9 +543,9 @@ function extractUserPromptFromAgyRecord(record, transcriptFullPath) {
 function deriveProjectFromCwd(cwd) {
   if (typeof cwd !== "string" || !cwd.trim()) return null;
   const clean = stripTrailingSlashes(cwd.replace(/\\/g, "/"));
-  const worktreeRepoMatch = /\/(?:worktrees|workspaces)\/([^/]+)\/[^/]+$/.exec(clean);
+  const worktreeRepoMatch = /\/(?:worktrees|workspaces)\/([^/]+)\/[^/]+(?:\/|$)/.exec(clean);
   if (worktreeRepoMatch) {
-    return worktreeRepoMatch[1];
+    return worktreeRepoMatch[1] === ".config" ? "dotfiles" : worktreeRepoMatch[1];
   }
   const devMatch = /\/Developer\/([^/]+)(?:\/|$)/.exec(clean);
   if (devMatch) {
@@ -544,9 +556,24 @@ function deriveProjectFromCwd(cwd) {
   return base || null;
 }
 
+function isGlobalDocOrNoisePath(filePath, noiseFragments) {
+  const norm = filePath.replace(/\\/g, "/");
+  for (const frag of noiseFragments) {
+    if (frag && norm.includes(frag)) return true;
+  }
+  return (
+    norm.includes("/.config/gemini/docs/") ||
+    norm.includes("/.config/agents/skills/") ||
+    norm.includes("/.config/agents/hooks/") ||
+    norm.includes("/.gemini/config/")
+  );
+}
+
 function extractCwdAndProjectFromAgy(records, registry, { home, env }) {
   let cwd = null;
+  let fallbackConfigCwd = null;
   let project = null;
+  const noiseFragments = activeNoiseFragments(registry);
 
   for (const rec of records) {
     if (!cwd && typeof rec.cwd === "string" && rec.cwd.trim()) {
@@ -579,11 +606,23 @@ function extractCwdAndProjectFromAgy(records, registry, { home, env }) {
       for (const tc of rec.tool_calls) {
         const args = tc?.args;
         if (!args || typeof args !== "object") continue;
-        for (const key of ["Path", "TargetFile", "DirectoryPath", "SearchPath", "Cwd", "cwd", "path"]) {
+        for (const cwdKey of ["Cwd", "cwd"]) {
+          const rawCwd = args[cwdKey];
+          if (typeof rawCwd !== "string") continue;
+          const cleaned = rawCwd.replace(/^"+|"+$/g, "").trim();
+          if (cleaned.startsWith("/") && !isGlobalDocOrNoisePath(cleaned, noiseFragments)) {
+            cwd = cleaned;
+            break;
+          }
+        }
+        if (cwd) break;
+
+        for (const key of ["Path", "TargetFile", "DirectoryPath", "SearchPath", "path"]) {
           const rawVal = args[key];
           if (typeof rawVal !== "string") continue;
           const cleaned = rawVal.replace(/^"+|"+$/g, "").trim();
           if (!cleaned.startsWith("/")) continue;
+          if (isGlobalDocOrNoisePath(cleaned, noiseFragments)) continue;
           const wt = matchWorktreeRootFromRegistry(cleaned, registry, { home, env });
           if (wt) {
             cwd = wt;
@@ -594,10 +633,9 @@ function extractCwdAndProjectFromAgy(records, registry, { home, env }) {
             cwd = devMatch[1];
             break;
           }
-          const cfgMatch = /^(\/.*?\/\.config)(?:\/|$)/.exec(cleaned);
-          if (cfgMatch) {
-            cwd = cfgMatch[1];
-            break;
+          if (!fallbackConfigCwd) {
+            const cfgMatch = /^(\/.*?\/\.config)(?:\/|$)/.exec(cleaned);
+            if (cfgMatch) fallbackConfigCwd = cfgMatch[1];
           }
         }
         if (cwd) break;
@@ -606,6 +644,9 @@ function extractCwdAndProjectFromAgy(records, registry, { home, env }) {
     if (cwd && project) break;
   }
 
+  if (!cwd && fallbackConfigCwd && (!project || project.toLowerCase().includes("dotfiles"))) {
+    cwd = fallbackConfigCwd;
+  }
   if (!project && cwd) {
     project = deriveProjectFromCwd(cwd);
   }
@@ -646,10 +687,12 @@ function deriveSessionIdFromPath(transcriptPath, source) {
  * Extracts normalized metadata for one transcript file using bounded head+tail reads.
  */
 export function inspectTranscript(entry, registry, { home = homedir(), env = process.env } = {}) {
-  const { headText, tailText } = readHeadAndTail(entry.transcriptPath, entry.sizeBytes);
-  const truncatedHead = entry.sizeBytes > HEAD_READ_BYTES;
-  const headRecords = parseJsonLines(headText, { dropLastPartial: truncatedHead });
-  const tailRecords = tailText ? parseJsonLines(tailText, { dropFirstPartial: true }) : [];
+  const { headText, tailText, headTruncated, tailPartialFirst } = readHeadAndTail(
+    entry.transcriptPath,
+    entry.sizeBytes,
+  );
+  const headRecords = parseJsonLines(headText, { dropLastPartial: headTruncated });
+  const tailRecords = tailText ? parseJsonLines(tailText, { dropFirstPartial: tailPartialFirst }) : [];
 
   let startedMs = null;
   let updatedMs = null;
@@ -755,6 +798,54 @@ function findKeywordInText(text, query, caseSensitive) {
   return text.toLowerCase().indexOf(query.toLowerCase());
 }
 
+function scanFileForKeyword(filePath, query, { caseSensitive = false } = {}) {
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const overlapChars = Math.max(query.length + MAX_SNIPPET_CHARS, 512);
+  let fd;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(SCAN_CHUNK_BYTES);
+    const decoder = new StringDecoder("utf8");
+    let carry = "";
+    let pos = 0;
+
+    while (true) {
+      const bytesRead = readSync(fd, buf, 0, SCAN_CHUNK_BYTES, pos);
+      if (bytesRead <= 0) break;
+      pos += bytesRead;
+      const chunk = decoder.write(buf.subarray(0, bytesRead));
+      const window = carry + chunk;
+      const hay = caseSensitive ? window : window.toLowerCase();
+      const idx = hay.indexOf(needle);
+      if (idx !== -1) {
+        return { matched: true, snippet: buildMatchSnippet(window, idx, query.length) };
+      }
+      carry = window.length > overlapChars ? window.slice(-overlapChars) : window;
+    }
+
+    const flushed = decoder.end();
+    if (flushed) {
+      const window = carry + flushed;
+      const hay = caseSensitive ? window : window.toLowerCase();
+      const idx = hay.indexOf(needle);
+      if (idx !== -1) {
+        return { matched: true, snippet: buildMatchSnippet(window, idx, query.length) };
+      }
+    }
+    return { matched: false, snippet: "" };
+  } catch {
+    return { matched: false, snippet: "" };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error on read-only fd.
+      }
+    }
+  }
+}
+
 function matchesKeyword(meta, query, { caseSensitive = false, includeFull = false } = {}) {
   if (!query) return { matched: true, snippet: meta.snippet };
 
@@ -767,28 +858,17 @@ function matchesKeyword(meta, query, { caseSensitive = false, includeFull = fals
     }
   }
 
-  // 2. Scan compact transcript.jsonl.
-  let raw = "";
-  try {
-    raw = readFileSync(meta.transcript_path, "utf8");
-  } catch {
-    return { matched: false, snippet: meta.snippet };
-  }
-  const compactIdx = findKeywordInText(raw, query, caseSensitive);
-  if (compactIdx !== -1) {
-    return { matched: true, snippet: buildMatchSnippet(raw, compactIdx, query.length) };
+  // 2. Stream-scan compact transcript.jsonl in bounded chunks.
+  const compactHit = scanFileForKeyword(meta.transcript_path, query, { caseSensitive });
+  if (compactHit.matched) {
+    return compactHit;
   }
 
-  // 3. Optionally scan transcript_full.jsonl when --full is requested.
+  // 3. Optionally stream-scan transcript_full.jsonl when --full is requested.
   if (includeFull && meta.transcript_full_path) {
-    try {
-      const fullRaw = readFileSync(meta.transcript_full_path, "utf8");
-      const fullIdx = findKeywordInText(fullRaw, query, caseSensitive);
-      if (fullIdx !== -1) {
-        return { matched: true, snippet: buildMatchSnippet(fullRaw, fullIdx, query.length) };
-      }
-    } catch {
-      // Ignore unreadable full transcript.
+    const fullHit = scanFileForKeyword(meta.transcript_full_path, query, { caseSensitive });
+    if (fullHit.matched) {
+      return fullHit;
     }
   }
 
@@ -919,7 +999,13 @@ export function parseCliArgs(argv, nowMs = Date.now()) {
     } else if (arg === "--no-local-config") {
       opts.localPath = null;
     } else if (arg === "--query" || arg === "-q") {
-      opts.queryParts.push(nextVal(arg));
+      const val = nextVal(arg);
+      if (!val.trim()) throw new Error(`${arg} requires a non-empty value`);
+      opts.queryParts.push(val);
+    } else if (arg.startsWith("--query=")) {
+      const val = arg.slice("--query=".length);
+      if (!val.trim()) throw new Error("--query requires a non-empty value");
+      opts.queryParts.push(val);
     } else if (arg === "--source") {
       const val = nextVal(arg);
       for (const part of val.split(",")) {
@@ -965,13 +1051,21 @@ export function parseCliArgs(argv, nowMs = Date.now()) {
       }
       opts.limit = parsed;
     } else if (arg === "--config") {
-      opts.configPath = nextVal(arg);
+      const val = nextVal(arg).trim();
+      if (!val) throw new Error("--config requires a non-empty path");
+      opts.configPath = val;
     } else if (arg.startsWith("--config=")) {
-      opts.configPath = arg.slice("--config=".length);
+      const val = arg.slice("--config=".length).trim();
+      if (!val) throw new Error("--config requires a non-empty path");
+      opts.configPath = val;
     } else if (arg === "--local-config") {
-      opts.localPath = nextVal(arg);
+      const val = nextVal(arg).trim();
+      if (!val) throw new Error("--local-config requires a non-empty path");
+      opts.localPath = val;
     } else if (arg.startsWith("--local-config=")) {
-      opts.localPath = arg.slice("--local-config=".length);
+      const val = arg.slice("--local-config=".length).trim();
+      if (!val) throw new Error("--local-config requires a non-empty path");
+      opts.localPath = val;
     } else if (arg === "--") {
       opts.queryParts.push(...argv.slice(i + 1));
       break;

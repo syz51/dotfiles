@@ -605,5 +605,141 @@ transcript_globs = [
     expect(badLimit.stderr).toContain("Invalid --limit");
 
     expect(() => parseCliArgs(["--unknown-flag"])).toThrow("Unknown option");
+    expect(parseCliArgs(["--query=needle"]).query).toBe("needle");
+    expect(() => parseCliArgs(["--query="])).toThrow("--query requires a non-empty value");
+    expect(() => parseCliArgs(["--config="])).toThrow("--config requires a non-empty path");
+    expect(() => parseCliArgs(["--local-config="])).toThrow("--local-config requires a non-empty path");
+  });
+
+  test("handles 32 KiB boundary straddling, noise-path cwd filtering, worktree subdirs, and chunked keyword scan", () => {
+    const home = makeTempHome();
+
+    // 1. Transcript slightly over 32 KiB whose final line straddles byte 32,768
+    const straddleFile = join(
+      home,
+      ".gemini/antigravity-cli/brain/straddle-session/.system_generated/logs/transcript.jsonl",
+    );
+    writeJsonl(straddleFile, [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-12-20T01:00:00Z",
+        content: `Padding ${"x".repeat(32_400)}`,
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-26T15:00:00Z",
+        content: `Final straddling line ${"y".repeat(800)}`,
+      },
+    ]);
+
+    // 2. Session that reads ~/.config/gemini/docs first, then uses explicit Cwd outside ~/Developer
+    const noiseCwdFile = join(
+      home,
+      "Library/Application Support/orca/agy-sessions/p1/brain/noise-cwd-session/.system_generated/logs/transcript.jsonl",
+    );
+    writeJsonl(noiseCwdFile, [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-12-26T14:00:00Z",
+        content: "Work on custom app",
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-26T14:01:00Z",
+        tool_calls: [
+          { name: "read_file", args: { Path: `${home}/.config/gemini/docs/delegation-and-t3.md` } },
+          { name: "run_command", args: { Cwd: "/opt/custom-app" } },
+        ],
+      },
+    ]);
+
+    // 3. Worktree subdir & .config worktree project derivation + >256 KiB chunked keyword scan across boundary
+    const boardSubdirFile = join(
+      home,
+      ".local/share/agent-board/state/transcripts/run-subdir.jsonl",
+    );
+    writeJsonl(boardSubdirFile, [
+      {
+        at: "2026-12-26T14:30:00Z",
+        dir: "client",
+        run_id: "run-subdir",
+        payload: { method: "session/new", params: { cwd: `${home}/orca/workspaces/myrepo/wt1/apps/web` } },
+      },
+      {
+        at: "2026-12-26T14:31:00Z",
+        dir: "client",
+        run_id: "run-subdir",
+        payload: {
+          method: "session/prompt",
+          params: { prompt: [{ text: `${"a".repeat(262_130)}CHUNK_BOUNDARY_NEEDLE_999${"b".repeat(500)}` }] },
+        },
+      },
+    ]);
+
+    const boardDotfilesWt = join(
+      home,
+      ".local/share/agent-board/state/transcripts/run-dotfiles-wt.jsonl",
+    );
+    writeJsonl(boardDotfilesWt, [
+      {
+        at: "2026-12-26T14:20:00Z",
+        dir: "client",
+        run_id: "run-dotfiles-wt",
+        payload: { method: "session/new", params: { cwd: `${home}/.t3/worktrees/.config/t3-wt9` } },
+      },
+    ]);
+
+    // Straddling tail timestamp (15:00) must be preserved and pass --since 2026-12-26T14:45:00Z
+    const recent = searchSessions({
+      sinceMs: Date.parse("2026-12-26T14:45:00Z"),
+      configPath: BASE_CONFIG,
+      localPath: null,
+      home,
+      env: { HOME: home },
+    });
+    expect(recent.results.map((r) => r.session_id)).toEqual(["straddle-session"]);
+    expect(recent.results[0].timestamp).toBe("2026-12-26T15:00:00.000Z");
+
+    // Global doc read under ~/.config/gemini/docs must not hijack cwd away from /opt/custom-app
+    const customApp = searchSessions({
+      cwdFilters: ["custom-app"],
+      configPath: BASE_CONFIG,
+      localPath: null,
+      home,
+      env: { HOME: home },
+    });
+    expect(customApp.results.map((r) => r.session_id)).toEqual(["noise-cwd-session"]);
+    expect(customApp.results[0].cwd).toBe("/opt/custom-app");
+
+    // Worktree subdir derives repo name ("myrepo"), .config worktree derives "dotfiles"
+    const myrepo = searchSessions({
+      cwdFilters: ["myrepo"],
+      query: "CHUNK_BOUNDARY_NEEDLE_999",
+      configPath: BASE_CONFIG,
+      localPath: null,
+      home,
+      env: { HOME: home },
+    });
+    expect(myrepo.count).toBe(1);
+    expect(myrepo.results[0].project).toBe("myrepo");
+    expect(myrepo.results[0].snippet).toContain("CHUNK_BOUNDARY_NEEDLE_999");
+
+    const dotfilesWt = searchSessions({
+      cwdFilters: ["dotfiles"],
+      configPath: BASE_CONFIG,
+      localPath: null,
+      home,
+      env: { HOME: home },
+    });
+    expect(dotfilesWt.results.map((r) => r.session_id)).toEqual(["run-dotfiles-wt"]);
+    expect(dotfilesWt.results[0].project).toBe("dotfiles");
   });
 });
