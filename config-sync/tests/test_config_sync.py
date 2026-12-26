@@ -803,6 +803,7 @@ class InstallTests(unittest.TestCase):
             (Path.home() / ".gemini/config/skills/headless-browser", Path("/r/agents/skills/headless-browser")),
             (Path.home() / ".gemini/config/skills/ui-climb", Path("/r/agents/skills/ui-climb")),
             (Path.home() / ".gemini/config/skills/work-stages", Path("/r/agents/skills/work-stages")),
+            (Path.home() / ".local/bin/agent-schedule", Path("/r/gemini/bin/agent-schedule")),
             (Path.home() / ".local/bin/agy-run", Path("/r/gemini/bin/agy-run")),
             (Path.home() / ".local/bin/gnotebook", Path("/r/gemini/bin/gnotebook")),
             (Path.home() / ".local/bin/gnotebook-monitor", Path("/r/gemini/bin/gnotebook-monitor")),
