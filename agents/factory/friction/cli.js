@@ -16,7 +16,7 @@ import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns } f
 import { judge } from "../lib/claude.js";
 import { codexSessionsRoot, rolloutThreads } from "../lib/codex.js";
 import { hostId } from "../lib/host.js";
-import { agentStatus, installAgent, plistPath, plistText, toolPath, uninstallAgent } from "../lib/launchd.js";
+import { agentStatus, installAgent, plistPath, plistText, storageLaunchdEnv, toolPath, uninstallAgent } from "../lib/launchd.js";
 import { SNAPSHOT_INTERVAL_MS, storagectlBin } from "../lib/snapshots.js";
 import { acquireLock, appendJsonl, readJson, readJsonl, stateDir, statePath, writeJsonAtomic } from "../lib/state.js";
 import { isAutomation, projectsRoot, sessionFiles } from "../lib/transcripts.js";
@@ -884,8 +884,8 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
 }
 
 // The LaunchAgent: every hour. launchd starts no second copy while one is running.
-export function plist({ bun = process.execPath, cli = DEFAULT_CLI, path = process.env.PATH, home = homedir(), logs = stateDir() } = {}) {
-  return plistText({ label: LABEL, args: [bun, cli, "friction", "run"], schedule: { everySeconds: 3600 }, path, home, logs, logName: "friction" });
+export function plist({ bun = process.execPath, cli = DEFAULT_CLI, path = process.env.PATH, home = homedir(), env = storageLaunchdEnv(), logs = stateDir() } = {}) {
+  return plistText({ label: LABEL, args: [bun, cli, "friction", "run"], schedule: { everySeconds: 3600 }, path, home, env, logs, logName: "friction" });
 }
 
 async function status() {

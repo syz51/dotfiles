@@ -1720,6 +1720,27 @@ if (process.env.FAKE_SNAP_FAIL) { console.error("sai offline"); process.exit(1);
     expect(console.error.mock.calls.flat().join("\n")).toContain("Snapshot sync warning (non-fatal): sai offline");
   }, FRICTION_TIMEOUT);
 
+  test("logs the underlying storagectl error instead of a Bun codeframe when weekly snapshot fails", async () => {
+    const roots = fixture();
+    const failingStoragectl = script(join(scratch, "failing-storagectl"), `#!/bin/sh
+echo "storagectl: cannot read catalog infra/environments/production/storage.yml: No such file or directory (os error 2)" >&2
+exit 1
+`);
+    setEnv({
+      CLAUDE_FACTORY_SNAPSHOT_SYNC: "1",
+      CLAUDE_FACTORY_STORAGECTL: failingStoragectl,
+      CLAUDE_FACTORY_WEEKLY_CLI: DEFAULT_CLI,
+      CLAUDE_CONFIG_DIR: join(scratch, "empty-c"),
+      CODEX_HOME: join(scratch, "empty-x"),
+      AGY_BRAIN_ROOT: join(scratch, "empty-a"),
+    });
+    expect(await run(["run"], context(roots))).toBe(0);
+    const errText = console.error.mock.calls.flat().join("\n");
+    expect(errText).toContain("Snapshot sync warning (non-fatal): Snapshot failed:");
+    expect(errText).toContain("storagectl: cannot read catalog infra/environments/production/storage.yml");
+    expect(errText).not.toContain("const result = await runProcess");
+  }, FRICTION_TIMEOUT);
+
   test("install loads it, status reports it, uninstall removes it", async () => {
     const agents = join(scratch, "agents");
     const launchctl = script(join(scratch, "launchctl"), `#!/bin/sh\necho "$@" >> "${join(scratch, "launchctl.log")}"\n[ "$1" = bootout ] && exit 3\nexit 0\n`);
@@ -1730,12 +1751,28 @@ if (process.env.FAKE_SNAP_FAIL) { console.error("sai offline"); process.exit(1);
     script(join(tools, "agy-run"), "#!/bin/sh\n");
     script(join(tools, "storagectl"), "#!/bin/sh\n");
     script(join(brewBin, "rclone"), "#!/bin/sh\n");
-    setEnv({ CLAUDE_FACTORY_LAUNCH_AGENTS: agents, CLAUDE_FACTORY_LAUNCHCTL: launchctl, PATH: `${tools}:${brewBin}:/usr/bin:/bin` });
+    setEnv({
+      CLAUDE_FACTORY_LAUNCH_AGENTS: agents,
+      CLAUDE_FACTORY_LAUNCHCTL: launchctl,
+      PATH: `${tools}:${brewBin}:/usr/bin:/bin`,
+      STORAGE_CATALOG: "/Users/test/Library/Application Support/Sai Storage/storage.yml",
+      STORAGE_MACHINE: "pro",
+      STORAGE_CREDENTIAL_DIR: "/Users/test/.config/storage-creds",
+    });
     expect(await run(["install"])).toBe(0);
     const file = join(agents, `${LABEL}.plist`);
     const installedPlist = readFileSync(file, "utf8");
     expect(installedPlist).toContain(`<string>${tools}:`);
     expect(installedPlist).toContain(brewBin);
+    expect(installedPlist).toContain("<key>STORAGE_CATALOG</key>\n\t\t<string>/Users/test/Library/Application Support/Sai Storage/storage.yml</string>");
+    expect(installedPlist).toContain("<key>STORAGE_MACHINE</key>\n\t\t<string>pro</string>");
+    expect(installedPlist).toContain("<key>STORAGE_CREDENTIAL_DIR</key>\n\t\t<string>/Users/test/.config/storage-creds</string>");
+    setEnv({ STORAGE_CATALOG: undefined, STORAGE_MACHINE: undefined, STORAGE_CREDENTIAL_DIR: undefined });
+    expect(await run(["install"])).toBe(0);
+    const strippedPlist = readFileSync(file, "utf8");
+    expect(strippedPlist).not.toContain("STORAGE_CATALOG");
+    expect(strippedPlist).not.toContain("STORAGE_MACHINE");
+    expect(strippedPlist).not.toContain("STORAGE_CREDENTIAL_DIR");
     expect(await run(["status"])).toBe(0);
     expect(console.log.mock.calls.flat().join("\n")).toContain(`LaunchAgent: ${file}; loaded`);
     expect(readFileSync(join(scratch, "launchctl.log"), "utf8")).toMatch(new RegExp(`bootout gui/\\d+/${LABEL}\\nbootstrap gui/\\d+ .*\\nprint gui/\\d+/${LABEL}`));

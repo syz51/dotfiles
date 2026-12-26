@@ -4,6 +4,7 @@
 // an egress-free Tailscale storagectl destination (default: sai:factory/snapshots),
 // and the weekly aggregator on Air pulls other hosts' snapshots to combine them.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { countCorrections } from "../metrics/corrections.js";
@@ -28,6 +29,21 @@ export const snapshotDest = (env = process.env) =>
 
 export const storagectlBin = (env = process.env) =>
   env.CLAUDE_FACTORY_STORAGECTL || "storagectl";
+
+export function defaultStorageCatalog(env = process.env) {
+  const home = env.HOME || homedir();
+  return join(home, "Library", "Application Support", "Sai Storage", "storage.yml");
+}
+
+export function storagectlEnv(env = process.env) {
+  const resolved = childEnv(env);
+  if (!resolved.STORAGE_CATALOG?.trim()) {
+    const candidate = defaultStorageCatalog(env);
+    if (existsSync(candidate)) resolved.STORAGE_CATALOG = candidate;
+    else if (resolved.STORAGE_CATALOG === undefined) delete resolved.STORAGE_CATALOG;
+  }
+  return resolved;
+}
 
 export const remoteSnapshotsDir = (state = stateDir()) => join(state, "snapshots", "remote");
 export const localSnapshotFile = (host = hostId(), state = stateDir()) => join(state, "snapshots", `${host}.json`);
@@ -319,7 +335,7 @@ export async function uploadSnapshot(file, { host, dest, env = process.env } = {
   const resolvedHost = host ?? hostId(env);
   const resolvedDest = (dest ?? snapshotDest(env)).replace(/\/+$/, "");
   const target = `${resolvedDest}/${resolvedHost}.json`;
-  const result = await runProcess([storagectlBin(env), "put", file, target], { env: childEnv(env), timeout: 60_000 });
+  const result = await runProcess([storagectlBin(env), "put", file, target], { env: storagectlEnv(env), timeout: 60_000 });
   if (result.code !== 0) {
     const detail = result.stderr.trim() || result.stdout.trim() || "no output";
     throw new Error(`storagectl put ${target} exited ${result.code}: ${detail}`);
@@ -365,9 +381,10 @@ export async function syncRemoteSnapshots({
   const resolvedScoresPath = scoresPath ?? join(resolvedState, "scores.jsonl");
   const errors = [];
   const downloaded = [];
+  const runEnv = storagectlEnv(env);
   let listing;
   try {
-    listing = await runProcess([storagectlBin(env), "ls", resolvedDest], { env: childEnv(env), timeout: 30_000 });
+    listing = await runProcess([storagectlBin(env), "ls", resolvedDest], { env: runEnv, timeout: 30_000 });
   } catch (error) {
     errors.push(`storagectl ls ${resolvedDest}: ${error.message}`);
     const cached = loadRemoteSnapshots(resolvedRemoteDir, { localHost: resolvedHost });
@@ -399,7 +416,7 @@ export async function syncRemoteSnapshots({
     const target = join(resolvedRemoteDir, name);
     const tmp = `${target}.${process.pid}.tmp`;
     try {
-      const got = await runProcess([storagectlBin(env), "get", remotePath, tmp], { env: childEnv(env), timeout: 60_000 });
+      const got = await runProcess([storagectlBin(env), "get", remotePath, tmp], { env: runEnv, timeout: 60_000 });
       if (got.code !== 0) {
         rmSync(tmp, { force: true });
         errors.push(`storagectl get ${remotePath} exited ${got.code}: ${got.stderr.trim() || got.stdout.trim() || "no output"}`);

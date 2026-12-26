@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { hostId } from "../lib/host.js";
-import { agentStatus, installAgent, plistPath, plistText, toolPath, uninstallAgent } from "../lib/launchd.js";
+import { agentStatus, installAgent, plistPath, plistText, storageLaunchdEnv, toolPath, uninstallAgent } from "../lib/launchd.js";
 import { publishHostSnapshot, snapshotDest, syncRemoteSnapshots } from "../lib/snapshots.js";
 import { acquireLock, readJsonl, stateDir, statePath, writeJsonAtomic } from "../lib/state.js";
 const apiStateDir = (env = process.env) =>
@@ -272,8 +272,8 @@ export async function runWeekly({ pr = true, scoreUsd, sample, dest, sync = true
 
 // The LaunchAgent: Mondays at 13:30.
 // launchd runs a missed calendar job once when the Mac wakes.
-export function plist({ bun = process.execPath, cli = DEFAULT_CLI, path = process.env.PATH, home = homedir(), logs = stateDir() } = {}) {
-  return plistText({ label: LABEL, args: [bun, cli, "weekly", "run", "--notify"], schedule: { weekday: 1, hour: 13, minute: 30 }, path, home, logs, logName: "weekly" });
+export function plist({ bun = process.execPath, cli = DEFAULT_CLI, path = process.env.PATH, home = homedir(), env = storageLaunchdEnv(), logs = stateDir() } = {}) {
+  return plistText({ label: LABEL, args: [bun, cli, "weekly", "run", "--notify"], schedule: { weekday: 1, hour: 13, minute: 30 }, path, home, env, logs, logName: "weekly" });
 }
 
 async function install({ print }) {
@@ -293,7 +293,15 @@ export async function runSnapshot({ days = 14, scoreSample = 0, runScoring = tru
     const scoreCode = await runScore(["--days", String(days), "--sample", String(scoreSample)]);
     if (scoreCode !== 0) console.error(`Local scoring exited ${scoreCode}; exporting available score records anyway.`);
   }
-  const { file, target, snapshot } = await publishHostSnapshot({ host: hostId(), days, dest, upload, out });
+  let published;
+  try {
+    published = await publishHostSnapshot({ host: hostId(), days, dest, upload, out });
+  } catch (error) {
+    const detail = String(error?.message ?? error).replace(/\s+/g, " ").trim() || "unknown error";
+    console.error(`Snapshot failed: ${detail}`);
+    return 1;
+  }
+  const { file, target, snapshot } = published;
   console.log(`Snapshot for ${snapshot.host}: ${snapshot.sessions.length} sessions, ${snapshot.scores.length} scores -> ${file}${target ? ` (uploaded to ${target})` : ""}`);
   return 0;
 }
