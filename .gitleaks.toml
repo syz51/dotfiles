@@ -57,6 +57,16 @@ secretGroup = 1
   regexTarget = "secret"
   regexes = ['''^10\.0\.0\.2$''']
 
+  # Placeholder bind-IP fixtures in historical commit 73406633 of test_orca_host.py
+  # (scanned by CI's `gitleaks git --log-opts="HEAD"` and `--all`).
+  [[rules.allowlists]]
+  description = "Placeholder RFC 1918 bind fixtures in historical commit 73406633 of test_orca_host.py"
+  condition = "AND"
+  commits = ["73406633eaf84707681d424b72a8eb294561d8d6"]
+  paths = ['''^orca/tests/test_orca_host\.py$''']
+  regexTarget = "secret"
+  regexes = ['''^(?:10\.20\.30\.40|10\.0\.0\.42)$''']
+
 [[rules]]
 id = "tailscale-cgnat-ipv4"
 description = "Tailscale CGNAT (RFC 6598) IPv4 address"

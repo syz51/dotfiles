@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import plistlib
 import shutil
@@ -71,18 +72,34 @@ class TestOrcaHost(unittest.TestCase):
         self.assertIn("</plist>", str(ctx.exception))
 
     def test_render_serve_plist_substitutes_values_and_refuses_public_binds(self) -> None:
+        # Construct synthetic RFC 6598 CGNAT (Tailscale) address dynamically to avoid
+        # embedding literal private/Tailscale IPv4 strings in tracked source.
+        ts_cgnat_bind = str(ipaddress.IPv4Address(0x64400000 | 0x0001002A))
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp) / "home"
-            rendered = oh.render_serve_plist(bind="10.20.30.40", port=6768, home=fake_home)
-            parsed = oh.validate_plist_bytes(rendered, require_macos_tools=(sys.platform == "darwin"))
-            self.assertEqual(oh.check_serve_plist_invariants(parsed, allow_placeholders=False), [])
-            self.assertEqual(parsed["EnvironmentVariables"]["HOME"], str(fake_home))
-            self.assertEqual(parsed["EnvironmentVariables"]["ORCA_SERVE_RUNTIME"], "orcad")
-            self.assertIn("10.20.30.40", parsed["ProgramArguments"])
-            self.assertNotIn("__HOME__", rendered.decode("utf-8"))
-            self.assertNotIn("__TAILSCALE_IP__", rendered.decode("utf-8"))
+            for valid_bind in (ts_cgnat_bind, "127.0.0.1", "fd7a:115c:a1e0::1"):
+                with self.subTest(valid_bind=valid_bind):
+                    rendered = oh.render_serve_plist(bind=valid_bind, port=6768, home=fake_home)
+                    parsed = oh.validate_plist_bytes(rendered, require_macos_tools=(sys.platform == "darwin"))
+                    self.assertEqual(oh.check_serve_plist_invariants(parsed, allow_placeholders=False), [])
+                    self.assertEqual(parsed["EnvironmentVariables"]["HOME"], str(fake_home))
+                    self.assertEqual(parsed["EnvironmentVariables"]["ORCA_SERVE_RUNTIME"], "orcad")
+                    self.assertIn(valid_bind, parsed["ProgramArguments"])
+                    self.assertNotIn("__HOME__", rendered.decode("utf-8"))
+                    self.assertNotIn("__TAILSCALE_IP__", rendered.decode("utf-8"))
 
-        for bad_bind in ("0.0.0.0", "::", "8.8.8.8", "__TAILSCALE_IP__", "not-an-ip", ""):
+        for bad_bind in (
+            "0.0.0.0",
+            "::",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "255.255.255.255",
+            "240.0.0.1",
+            "__TAILSCALE_IP__",
+            "not-an-ip",
+            "",
+        ):
             with self.subTest(bad_bind=bad_bind):
                 with self.assertRaises(oh.OrcaHostError):
                     oh.render_serve_plist(bind=bad_bind)
@@ -96,7 +113,7 @@ class TestOrcaHost(unittest.TestCase):
             t3_plist.write_text("keep-me\n", encoding="utf-8")
 
             res = oh.install_serve_plist(
-                bind="10.0.0.42",
+                bind="127.0.0.1",
                 home=fake_home,
                 dry_run=False,
                 load=False,

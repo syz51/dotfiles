@@ -43,6 +43,10 @@ DELETE_WITH_WORKSPACE_KEYS: tuple[str, ...] = (
     "deleteOrcaChatsWithWorkspace",
 )
 
+# RFC 6598 Shared Address Space (Tailscale IPv4 CGNAT /10); Python ipaddress
+# reports is_private=False for this range.
+_TAILSCALE_CGNAT_NET = ipaddress.IPv4Network((0x64400000, 10))
+
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
@@ -103,7 +107,8 @@ def validate_bind_address(bind: str) -> str:
         raise OrcaHostError(f"invalid bind IP address {bind!r}: {exc}") from exc
     if ip.is_unspecified or ip.is_multicast:
         raise OrcaHostError(f"refusing public/unspecified/multicast bind address {raw!r}")
-    if not (ip.is_private or ip.is_loopback or ip.is_link_local):
+    is_cgnat = isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT_NET
+    if not (is_cgnat or ip.is_loopback or ip.is_link_local or (ip.is_private and not ip.is_reserved)):
         raise OrcaHostError(
             f"refusing non-private bind address {raw!r}; bind to Tailscale/private or loopback IP only"
         )
