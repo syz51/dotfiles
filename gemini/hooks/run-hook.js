@@ -5,11 +5,11 @@
  * Usage: bun run-hook.js <event> <hook-name[,hook-name,...]>
  *   event:     pre-tool-use | post-tool-use | session-start | stop
  *   hook-name: guard-git-push | guard-runtimes | guard-main-checkout | guard-docker |
- *              guard-launchctl | guard-pr-merge | guard-asks | guard-file-writes |
+ *              guard-launchctl | guard-check-runs | guard-pr-merge | guard-asks | guard-file-writes |
  *              board-launch | auto-merge | stale-base | open-items | deck-view | guard-wakeup
  *
  * Hot-path guards (guard-git-push, guard-runtimes, guard-main-checkout, guard-docker,
- * guard-launchctl, guard-pr-merge, guard-asks, guard-file-writes, auto-merge) and Stop hooks (guard-wakeup,
+ * guard-launchctl, guard-check-runs, guard-pr-merge, guard-asks, guard-file-writes, auto-merge) and Stop hooks (guard-wakeup,
  * open-items, deck-view) execute in-process via lazily loaded exported functions so a single Bun
  * invocation handles combined PreToolUse or Stop guards instead of spawning nested Bun VMs.
  * Low-frequency hooks (stale-base) still delegate via spawnSync to share the exact same
@@ -904,6 +904,21 @@ export function translateInput(event, hookName, agyInput, { runners = {} } = {})
       }
       if (!isShellTool(agyInput)) return null;
     }
+    if (hookName === "guard-check-runs") {
+      const toolName = agyInput?.toolCall?.name ?? "";
+      const { classifyCheckRunFileTool, extractCheckRunFilePathArg } = loadHookModule("guard-check-runs");
+      const op = classifyCheckRunFileTool(toolName);
+      if (op) {
+        const filePath = extractCheckRunFilePathArg(agyInput?.toolCall?.args);
+        return {
+          cwd,
+          tool_name: op === "write" ? "Write" : "Edit",
+          tool_input: { file_path: filePath ?? "" },
+        };
+      }
+      if (!isShellTool(agyInput)) return null;
+      return { cwd, tool_name: "Bash", tool_input: { command: extractCommand(agyInput) } };
+    }
     if (hookName === "guard-file-writes") {
       const toolName = agyInput?.toolCall?.name ?? "";
       const { classifyFileTool, extractFilePathArg } = loadHookModule("guard-file-writes");
@@ -1129,6 +1144,37 @@ function runInProcessGuardAsks(agyInput, command, cwd, runners = {}) {
   return { decision: "allow" };
 }
 
+function runInProcessGuardCheckRuns(agyInput, command, cwd, runners = {}) {
+  const toolName = agyInput?.toolCall?.name ?? "";
+  const {
+    classifyCheckRunFileTool,
+    extractCheckRunFilePathArg,
+    findCheckRunCommandViolation,
+    findCheckRunFileViolation,
+    mightTouchCheckRuns,
+  } = loadHookModule("guard-check-runs");
+  const options = {};
+  if (runners.home !== undefined) options.home = runners.home;
+  if (runners.env !== undefined) options.env = runners.env;
+  if (runners.tempRoots !== undefined) options.tempRoots = runners.tempRoots;
+  if (runners.projectDir !== undefined) options.projectDir = runners.projectDir;
+  if (runners.git !== undefined) options.git = runners.git;
+
+  if (classifyCheckRunFileTool(toolName)) {
+    const filePath = extractCheckRunFilePathArg(agyInput?.toolCall?.args);
+    if (!filePath) return { decision: "allow" };
+    const violation = findCheckRunFileViolation({ toolName, filePath, cwd }, options);
+    if (violation) return { decision: "deny", reason: `Blocked by the guard-check-runs hook: ${violation}` };
+    return { decision: "allow" };
+  }
+
+  if (command && isShellTool(agyInput) && mightTouchCheckRuns(command, cwd)) {
+    const violation = findCheckRunCommandViolation(command, cwd, options);
+    if (violation) return { decision: "deny", reason: `Blocked by the guard-check-runs hook: ${violation}` };
+  }
+  return { decision: "allow" };
+}
+
 function runInProcessGuardFileWrites(agyInput, cwd, runners = {}) {
   const toolName = agyInput?.toolCall?.name ?? "";
   const { classifyFileTool, extractFilePathArg, findFileWriteViolation } = loadHookModule("guard-file-writes");
@@ -1206,6 +1252,7 @@ const IN_PROCESS_PRE = new Set([
   "guard-main-checkout",
   "guard-docker",
   "guard-launchctl",
+  "guard-check-runs",
   "guard-pr-merge",
   "guard-asks",
   "guard-file-writes",
@@ -1289,6 +1336,11 @@ function evaluatePreToolUseHooks(hookNames, effectiveInput, command, cwd, { useI
         }
         if (hookName === "guard-pr-merge") {
           const res = runInProcessGuardPrMerge(effectiveInput, command, cwd, runners);
+          if (res && res.decision === "deny") return res;
+          continue;
+        }
+        if (hookName === "guard-check-runs") {
+          const res = runInProcessGuardCheckRuns(effectiveInput, command, cwd, runners);
           if (res && res.decision === "deny") return res;
           continue;
         }

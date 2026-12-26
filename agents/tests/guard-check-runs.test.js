@@ -1,0 +1,436 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  findCheckRunCommandViolation,
+  findCheckRunFileViolation,
+  mightTouchCheckRuns,
+} from "../hooks/guard-check-runs.js";
+
+const HOOK_SCRIPT = join(import.meta.dir, "..", "hooks", "guard-check-runs.js");
+const tempDirs = [];
+
+function makeTempDir(prefix = "guard-check-runs-test-") {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function runGitChecked(dir, args) {
+  const res = spawnSync("git", ["-C", dir, ...args], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    },
+  });
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed (${res.status}): ${res.stderr}`);
+  }
+  return res.stdout.trim();
+}
+
+function createResearchProject(root, { runFiles = { "run-001.jsonl": '{"ok":true}\n' }, initGit = true } = {}) {
+  const checksDir = join(root, ".research", "lab", "checks");
+  mkdirSync(checksDir, { recursive: true });
+  writeFileSync(join(root, "research.toml"), '[project]\nname = "test"\n');
+  for (const [name, content] of Object.entries(runFiles)) {
+    writeFileSync(join(checksDir, name), content);
+  }
+  if (initGit) {
+    runGitChecked(root, ["init", "-q", "-b", "main"]);
+    runGitChecked(root, ["add", "research.toml"]);
+    runGitChecked(root, ["commit", "-q", "-m", "init"]);
+  }
+  return checksDir;
+}
+
+function createRepoWithOrigin({
+  originRuns = { "synced.jsonl": '{"v":1}\n', "tracked.jsonl": '{"v":2}\n' },
+  branch = "main",
+  setOriginHead = true,
+} = {}) {
+  const base = makeTempDir("guard-check-runs-origin-");
+  const bare = join(base, "origin.git");
+  const seed = join(base, "seed");
+  const work = join(base, "work");
+  mkdirSync(bare, { recursive: true });
+  mkdirSync(seed, { recursive: true });
+
+  runGitChecked(bare, ["init", "--bare", "-q", "-b", branch]);
+  runGitChecked(seed, ["init", "-q", "-b", branch]);
+  writeFileSync(join(seed, "research.toml"), '[project]\nname = "test"\n');
+  mkdirSync(join(seed, ".research", "lab", "checks"), { recursive: true });
+  writeFileSync(join(seed, ".research", "lab", "checks", "tracked.jsonl"), originRuns["tracked.jsonl"] ?? '{"v":2}\n');
+  runGitChecked(seed, ["add", "."]);
+  runGitChecked(seed, ["commit", "-q", "-m", "initial"]);
+  runGitChecked(seed, ["remote", "add", "origin", bare]);
+  runGitChecked(seed, ["push", "-q", "-u", "origin", branch]);
+
+  // Clone work checkout BEFORE adding synced.jsonl to origin (simulates shared main checkout
+  // that already had untracked synced.jsonl when a worktree PR merged it to origin).
+  runGitChecked(base, ["clone", "-q", bare, work]);
+  if (!setOriginHead) {
+    runGitChecked(work, ["remote", "set-head", "origin", "-d"]);
+  }
+
+  // Commit synced.jsonl on origin via seed and fetch in work (without pulling).
+  for (const [name, content] of Object.entries(originRuns)) {
+    writeFileSync(join(seed, ".research", "lab", "checks", name), content);
+  }
+  runGitChecked(seed, ["add", "."]);
+  runGitChecked(seed, ["commit", "-q", "--allow-empty", "-m", "add origin check runs"]);
+  runGitChecked(seed, ["push", "-q", "origin", branch]);
+  runGitChecked(work, ["fetch", "-q", "origin"]);
+
+  return { base, bare, work };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop(), { recursive: true, force: true });
+  }
+});
+
+describe("guard-check-runs file write/edit protection", () => {
+  test("blocks Antigravity and Claude file write/edit tools targeting .research/lab/checks/*", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const opts = { tempRoots: [scratch], home: join(root, "home") };
+
+    const targetRel = ".research/lab/checks/run-001.jsonl";
+    const targetAbs = join(project, targetRel);
+    for (const toolName of [
+      "write_file",
+      "write_to_file",
+      "edit_file",
+      "replace_file_content",
+      "multi_replace_file_content",
+      "sed_file",
+      "Write",
+      "Edit",
+      "MultiEdit",
+      "NotebookEdit",
+    ]) {
+      const hitRel = findCheckRunFileViolation({ toolName, filePath: targetRel, cwd: project }, opts);
+      expect(hitRel, `${toolName} relative`).toContain(".research/lab/checks/");
+      const hitAbs = findCheckRunFileViolation({ toolName, filePath: targetAbs, cwd: project }, opts);
+      expect(hitAbs, `${toolName} absolute`).toContain(".research/lab/checks/");
+    }
+
+    // Normal repo files and other .research files remain editable
+    expect(findCheckRunFileViolation({ toolName: "edit_file", filePath: "research.toml", cwd: project }, opts)).toBeUndefined();
+    expect(findCheckRunFileViolation({ toolName: "write_file", filePath: ".research/notes.md", cwd: project }, opts)).toBeUndefined();
+  });
+
+  test("allows file writes inside scratch/$TMPDIR but refuses symlinks from scratch into a real project", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const opts = { tempRoots: [scratch], home: join(root, "home") };
+
+    // Real file under scratch/$TMPDIR is allowed
+    const scratchRun = join(scratch, "copy", ".research", "lab", "checks", "run-001.jsonl");
+    expect(findCheckRunFileViolation({ toolName: "write_file", filePath: scratchRun, cwd: scratch }, opts)).toBeUndefined();
+
+    // Symlink under scratch pointing into real project is refused
+    const linkDir = join(scratch, "link-to-proj");
+    symlinkSync(project, linkDir);
+    const viaLink = join(linkDir, ".research", "lab", "checks", "run-001.jsonl");
+    expect(findCheckRunFileViolation({ toolName: "edit_file", filePath: viaLink, cwd: scratch }, opts)).toContain(
+      "stored check run",
+    );
+
+    // Symlink inside real project's checks dir pointing into scratch is refused
+    const evilLink = join(project, ".research", "lab", "checks", "evil.jsonl");
+    symlinkSync(join(scratch, "target.jsonl"), evilLink);
+    expect(findCheckRunFileViolation({ toolName: "write_file", filePath: evilLink, cwd: project }, opts)).toContain(
+      "stored check run",
+    );
+  });
+
+  test("respects CLAUDE_PROJECT_DIR even when the project lives under tempRoots", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    createResearchProject(project);
+    const opts = {
+      tempRoots: [root],
+      env: { TMPDIR: root, CLAUDE_PROJECT_DIR: project },
+      home: join(root, "home"),
+    };
+
+    // Inside CLAUDE_PROJECT_DIR: refused
+    expect(
+      findCheckRunFileViolation({ toolName: "edit_file", filePath: ".research/lab/checks/run-001.jsonl", cwd: project }, opts),
+    ).toContain("stored check run");
+
+    // Sibling scratch dir under TMPDIR outside CLAUDE_PROJECT_DIR: allowed
+    const sibling = join(root, "scratch-copy", ".research", "lab", "checks", "run-001.jsonl");
+    expect(findCheckRunFileViolation({ toolName: "write_file", filePath: sibling, cwd: root }, opts)).toBeUndefined();
+  });
+});
+
+describe("guard-check-runs shell command protection", () => {
+  test("refuses direct delete, move, truncate, in-place edit, overwrite, redirect, and git destructive commands", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const opts = { tempRoots: [scratch], home: join(root, "home") };
+
+    const deniedCommands = [
+      "rm .research/lab/checks/run-001.jsonl",
+      "rm -f .research/lab/checks/run-001.jsonl",
+      "unlink .research/lab/checks/run-001.jsonl",
+      "rmdir .research/lab/checks",
+      "shred .research/lab/checks/run-001.jsonl",
+      "truncate -s 0 .research/lab/checks/run-001.jsonl",
+      "mv .research/lab/checks/run-001.jsonl /tmp/elsewhere.jsonl",
+      "mv /tmp/fake.jsonl .research/lab/checks/run-001.jsonl",
+      "mv .research/lab .research/lab.bak",
+      "sed -i '' 's/true/false/' .research/lab/checks/run-001.jsonl",
+      "sed -i.bak 's/true/false/' .research/lab/checks/run-001.jsonl",
+      "perl -pi -e 's/true/false/' .research/lab/checks/run-001.jsonl",
+      "cp /tmp/fake.jsonl .research/lab/checks/run-001.jsonl",
+      "cp -t .research/lab/checks /tmp/fake.jsonl",
+      "install /tmp/fake.jsonl .research/lab/checks/run-001.jsonl",
+      "ln -sf /tmp/fake.jsonl .research/lab/checks/run-001.jsonl",
+      "echo '{}' | tee .research/lab/checks/run-001.jsonl",
+      "dd if=/dev/zero of=.research/lab/checks/run-001.jsonl count=1",
+      "echo '{}' > .research/lab/checks/run-001.jsonl",
+      "echo '{}' >> .research/lab/checks/run-001.jsonl",
+      "echo '{}' >| .research/lab/checks/run-001.jsonl",
+      "echo '{}' &>.research/lab/checks/run-001.jsonl",
+      "cd .research/lab && echo '{}' > checks/run-001.jsonl",
+      "bash -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "rm -rf .research/lab/checks",
+      "rm -rf .research/lab",
+      "rm -rf .research",
+      `rm -rf ${project}`,
+      "rm -rf .research/lab/*",
+      "git rm .research/lab/checks/run-001.jsonl",
+      "git mv .research/lab/checks/run-001.jsonl /tmp/out.jsonl",
+      "git checkout -- .research/lab/checks/run-001.jsonl",
+      "git restore .research/lab/checks/run-001.jsonl",
+      "git restore --staged --worktree .research/lab/checks/run-001.jsonl",
+      "git clean -fd",
+      "git clean -fdx",
+      "find .research/lab/checks -delete",
+      "find . -name '*.jsonl' -delete",
+      "find .research -exec rm -f {} +",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs rm -f",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs -I{} rm -f {}",
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+  });
+
+  test("allows read-only commands, staging, dry-run clean, restore --staged, unrelated deletes, and safe find filters", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    writeFileSync(join(project, "temp.log"), "hi\n");
+    const opts = { tempRoots: [scratch], home: join(root, "home") };
+
+    const allowedCommands = [
+      "cat .research/lab/checks/run-001.jsonl",
+      "wc -l .research/lab/checks/run-001.jsonl",
+      "cp .research/lab/checks/run-001.jsonl /tmp/backup.jsonl",
+      "git status",
+      "git add .research/lab/checks/run-001.jsonl",
+      "git restore --staged .research/lab/checks/run-001.jsonl",
+      "git restore -S .research/lab/checks/run-001.jsonl",
+      "git clean -nd",
+      "git clean --dry-run -fdx",
+      "git checkout main",
+      "git checkout -- research.toml",
+      "rm temp.log",
+      "rm -rf dist",
+      "find . -name '*.tmp' -delete",
+      "find . -type d -delete",
+      "sed 's/true/false/' .research/lab/checks/run-001.jsonl",
+      "perl -pe 's/true/false/' .research/lab/checks/run-001.jsonl",
+      "echo 'note > .research/lab/checks/run-001.jsonl'",
+      "git clean -fd dist",
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
+
+  test("allows scratch/$TMPDIR cleanups (git clone, git archive extract, conversation scratch) while refusing symlinks into a project (research-factory-680)", () => {
+    const root = makeTempDir();
+    const home = join(root, "home");
+    const project = join(root, "proj");
+    const scratchTmp = join(root, "my-tmp");
+    const convScratch = join(home, ".gemini", "antigravity-cli", "brain", "conv-123", "scratch");
+    mkdirSync(scratchTmp, { recursive: true });
+    mkdirSync(convScratch, { recursive: true });
+    createResearchProject(project);
+
+    // 1. A git clone under $TMPDIR holding .research/lab/checks/*.jsonl
+    const cloneCopy = join(scratchTmp, "clone-copy");
+    runGitChecked(scratchTmp, ["clone", "-q", project, cloneCopy]);
+    mkdirSync(join(cloneCopy, ".research", "lab", "checks"), { recursive: true });
+    writeFileSync(join(cloneCopy, ".research", "lab", "checks", "run-001.jsonl"), '{"ok":true}\n');
+
+    // 2. A plain git-archive-style extract under $TMPDIR (no .git)
+    const archiveCopy = join(scratchTmp, "archive-copy");
+    createResearchProject(archiveCopy, { initGit: false });
+
+    // 3. A copy inside Antigravity conversation scratch folder
+    const convCopy = join(convScratch, "copy");
+    createResearchProject(convCopy, { initGit: false });
+
+    // 4. A symlink under $TMPDIR pointing into the real project
+    const linkToProj = join(scratchTmp, "link-to-proj");
+    symlinkSync(project, linkToProj);
+
+    const opts = {
+      tempRoots: [scratchTmp],
+      home,
+      env: { HOME: home, TMPDIR: scratchTmp },
+    };
+
+    expect(findCheckRunCommandViolation(`rm -rf "${cloneCopy}"`, project, opts)).toBeUndefined();
+    expect(findCheckRunCommandViolation(`rm -rf "${archiveCopy}"`, project, opts)).toBeUndefined();
+    expect(findCheckRunCommandViolation(`rm -rf "$TMPDIR/clone-copy"`, project, opts)).toBeUndefined();
+    expect(findCheckRunCommandViolation(`rm "$TMPDIR/archive-copy/.research/lab/checks/run-001.jsonl"`, project, opts)).toBeUndefined();
+    expect(findCheckRunCommandViolation(`rm -rf "${convCopy}"`, project, opts)).toBeUndefined();
+
+    // Symlink under $TMPDIR pointing into real project MUST still be refused
+    expect(findCheckRunCommandViolation(`rm -rf "${linkToProj}"`, project, opts)).toContain("stored check run");
+    expect(findCheckRunCommandViolation(`rm -rf "$TMPDIR/link-to-proj"`, project, opts)).toContain("stored check run");
+
+    // Real project outside $TMPDIR MUST still be refused
+    expect(findCheckRunCommandViolation(`rm -rf "${project}"`, project, opts)).toContain("stored check run");
+  });
+
+  test("allows rm/unlink of untracked .jsonl runs matching origin/HEAD or origin/main while refusing mismatched/tracked/symlink/dir/non-rm (research-factory-773)", () => {
+    const scratch = makeTempDir("guard-check-runs-scratch-");
+    const home = makeTempDir("guard-check-runs-home-");
+    const opts = { tempRoots: [scratch], home };
+
+    // Case A: origin/HEAD exists and points to origin/main
+    const { work } = createRepoWithOrigin({
+      originRuns: {
+        "synced-1.jsonl": '{"run":1}\n',
+        "synced-2.jsonl": '{"run":2}\n',
+        "tracked.jsonl": '{"tracked":true}\n',
+      },
+      branch: "main",
+      setOriginHead: true,
+    });
+    const checksDir = join(work, ".research", "lab", "checks");
+    writeFileSync(join(checksDir, "synced-1.jsonl"), '{"run":1}\n');
+    writeFileSync(join(checksDir, "synced-2.jsonl"), '{"run":2}\n');
+    writeFileSync(join(checksDir, "modified.jsonl"), '{"run":999}\n');
+    writeFileSync(join(checksDir, "local-only.jsonl"), '{"local":true}\n');
+    symlinkSync(join(checksDir, "synced-1.jsonl"), join(checksDir, "link-to-synced.jsonl"));
+
+    // Single and multiple untracked matching operands allowed for rm & unlink
+    expect(findCheckRunCommandViolation("rm .research/lab/checks/synced-1.jsonl", work, opts)).toBeUndefined();
+    expect(findCheckRunCommandViolation("rm -f .research/lab/checks/synced-1.jsonl .research/lab/checks/synced-2.jsonl", work, opts)).toBeUndefined();
+    expect(findCheckRunCommandViolation("unlink .research/lab/checks/synced-1.jsonl", work, opts)).toBeUndefined();
+
+    // Refused: differs from origin, absent on origin, tracked, symlink, directory, or mixed with non-matching
+    writeFileSync(join(checksDir, "synced-1-diff.jsonl"), '{"run":1}\n');
+    expect(findCheckRunCommandViolation("rm .research/lab/checks/modified.jsonl", work, opts)).toContain("stored check run");
+    expect(findCheckRunCommandViolation("rm .research/lab/checks/local-only.jsonl", work, opts)).toContain("stored check run");
+    expect(findCheckRunCommandViolation("rm .research/lab/checks/tracked.jsonl", work, opts)).toContain("stored check run");
+    expect(findCheckRunCommandViolation("rm .research/lab/checks/link-to-synced.jsonl", work, opts)).toContain("stored check run");
+    expect(findCheckRunCommandViolation("rm -rf .research/lab/checks", work, opts)).toContain("stored check run");
+    expect(
+      findCheckRunCommandViolation("rm .research/lab/checks/synced-1.jsonl .research/lab/checks/local-only.jsonl", work, opts),
+    ).toContain("stored check run");
+
+    // Non-rm commands remain refused even on matching untracked files
+    expect(findCheckRunCommandViolation("mv .research/lab/checks/synced-1.jsonl /tmp/x.jsonl", work, opts)).toContain("stored check run");
+    expect(findCheckRunCommandViolation("git rm -f .research/lab/checks/synced-1.jsonl", work, opts)).toContain("stored check run");
+    expect(findCheckRunCommandViolation("echo '{}' > .research/lab/checks/synced-1.jsonl", work, opts)).toContain("stored check run");
+    expect(
+      findCheckRunFileViolation({ toolName: "edit_file", filePath: ".research/lab/checks/synced-1.jsonl", cwd: work }, opts),
+    ).toContain("stored check run");
+
+    // Case B: origin/HEAD absent, falls back to origin/main
+    const { work: fallbackWork } = createRepoWithOrigin({
+      originRuns: { "fallback.jsonl": '{"fb":true}\n', "tracked.jsonl": '{"t":1}\n' },
+      branch: "main",
+      setOriginHead: false,
+    });
+    writeFileSync(join(fallbackWork, ".research", "lab", "checks", "fallback.jsonl"), '{"fb":true}\n');
+    expect(findCheckRunCommandViolation("rm .research/lab/checks/fallback.jsonl", fallbackWork, opts)).toBeUndefined();
+    // Mutate content so hash mismatches origin/main -> refused
+    writeFileSync(join(fallbackWork, ".research", "lab", "checks", "fallback.jsonl"), '{"fb":false}\n');
+    expect(findCheckRunCommandViolation("rm .research/lab/checks/fallback.jsonl", fallbackWork, opts)).toContain("stored check run");
+  });
+
+  test("CLI entrypoint exits 2 on deny and 0 on allow", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    createResearchProject(project);
+
+    const denyBash = spawnSync(process.execPath, [HOOK_SCRIPT], {
+      input: JSON.stringify({
+        cwd: project,
+        tool_name: "Bash",
+        tool_input: { command: "rm .research/lab/checks/run-001.jsonl" },
+      }),
+      env: { ...process.env, CLAUDE_PROJECT_DIR: project },
+      encoding: "utf8",
+    });
+    expect(denyBash.status).toBe(2);
+    expect(denyBash.stderr).toContain("Blocked by the guard-check-runs hook");
+
+    const denyWrite = spawnSync(process.execPath, [HOOK_SCRIPT], {
+      input: JSON.stringify({
+        cwd: project,
+        tool_name: "Edit",
+        tool_input: { file_path: join(project, ".research", "lab", "checks", "run-001.jsonl") },
+      }),
+      env: { ...process.env, CLAUDE_PROJECT_DIR: project },
+      encoding: "utf8",
+    });
+    expect(denyWrite.status).toBe(2);
+    expect(denyWrite.stderr).toContain("Blocked by the guard-check-runs hook");
+
+    const scratchCopy = join(root, "scratch-copy");
+    createResearchProject(scratchCopy, { initGit: false });
+    const allowScratch = spawnSync(process.execPath, [HOOK_SCRIPT], {
+      input: JSON.stringify({
+        cwd: project,
+        tool_name: "Bash",
+        tool_input: { command: `rm -rf "${scratchCopy}"` },
+      }),
+      env: { ...process.env, TMPDIR: root, CLAUDE_PROJECT_DIR: project },
+      encoding: "utf8",
+    });
+    expect(allowScratch.status).toBe(0);
+  });
+
+  test("mightTouchCheckRuns prefilter skips unrelated commands and catches check-run commands", () => {
+    expect(mightTouchCheckRuns("bun test agents/tests", "/tmp/repo")).toBe(false);
+    expect(mightTouchCheckRuns("ls -la", "/tmp/repo")).toBe(false);
+    expect(mightTouchCheckRuns("rm foo", "/tmp/repo")).toBe(true);
+    expect(mightTouchCheckRuns("echo hi > .research/lab/checks/a.jsonl", "/tmp/repo")).toBe(true);
+    expect(mightTouchCheckRuns("echo hi > checks/a.jsonl", "/tmp/repo/.research/lab")).toBe(true);
+  });
+});

@@ -559,6 +559,19 @@ close an outer heredoc early and expose a subsequent `launchctl bootout` to the 
 shell; and dynamic `xargs launchctl` / `xargs launchctl bootout`. Service-scoped targets
 (`gui/501/com.example.foo`, `gui/${UID}/${LABEL:?}`) and `.plist`-scoped targets
 (`gui/501 /path/to/foo.plist`) are allowed.
+guard-check-runs (Antigravity `run_command` and file write/edit tools via
+`gemini/hooks/run-hook.js`, and Codex `Bash` via `codex/hooks.json`) protects stored
+research-factory check runs under `.research/lab/checks/` from accidental deletion or
+modification across all repos without needing per-repo shims. It refuses file writes/edits
+targeting `.research/lab/checks/*`, destructive shell commands (`rm`, `rmdir`, `unlink`,
+`shred`, `truncate`, `mv`, `sed -i`, `perl -i`, `find -delete`/`-exec rm`, `cp`/`install`/`ln`
+into `.research/lab/checks`, `tee`, `dd of=`, output redirections, and `git rm`/`mv`/`checkout`/
+`restore`/`clean` except `git restore --staged` and `git clean -n`) on check runs or
+directories holding them. It allows cleanups whose lexical and symlink-resolved targets both
+lie inside scratch/`$TMPDIR` (outside `$CLAUDE_PROJECT_DIR` when set, refusing symlinks under
+`$TMPDIR` into a real project; `research-factory-680`), and allows `rm`/`unlink` when every
+targeted check run is an untracked regular `.jsonl` file whose `git hash-object` blob matches
+`origin/HEAD` (falling back to `origin/main` or `origin/master`; `research-factory-773`).
 open-items (Antigravity via `gemini/hooks/run-hook.js`) runs at `Stop` and
 reads the reply. In a repository with a work board, it checks the reply's `Open items:` label
 section (no heading scan or lead-label scan): it blocks the stop once when a tool-using turn

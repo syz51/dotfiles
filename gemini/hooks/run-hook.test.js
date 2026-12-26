@@ -4592,4 +4592,89 @@ esac
       rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  test("gemini/hooks.json and codex/hooks.json wire guard-check-runs for both run_command and file write/edit tools (dotfiles-1119)", () => {
+    const hooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "hooks.json"), "utf8"));
+    const cmdGuards = hooksJson["command-guards"].PreToolUse.find((g) => g.matcher === "run_command");
+    expect(cmdGuards).toBeDefined();
+    expect(cmdGuards.hooks.some((h) => h.command.includes("guard-check-runs"))).toBe(true);
+
+    const writeGuards = hooksJson["command-guards"].PreToolUse.find((g) => g.matcher.includes("write_file"));
+    expect(writeGuards).toBeDefined();
+    expect(writeGuards.hooks.some((h) => h.command.includes("guard-file-writes,guard-check-runs"))).toBe(true);
+
+    const codexHooksJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "..", "codex", "hooks.json"), "utf8"));
+    const codexBash = codexHooksJson.hooks.PreToolUse.find((g) => g.matcher === "^Bash$");
+    expect(codexBash).toBeDefined();
+    expect(codexBash.hooks.some((h) => h.command.includes("guard-check-runs.js"))).toBe(true);
+
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "run-hook-check-runs-")));
+    try {
+      const project = join(root, "repo");
+      const scratch = join(root, "scratch-tmp");
+      const scratchCopy = join(scratch, "copy");
+      mkdirSync(join(project, ".research", "lab", "checks"), { recursive: true });
+      mkdirSync(join(scratchCopy, ".research", "lab", "checks"), { recursive: true });
+      writeFileSync(join(project, "research.toml"), '[project]\nname = "demo"\n');
+      writeFileSync(join(project, ".research", "lab", "checks", "run-001.jsonl"), '{"ok":true}\n');
+      writeFileSync(join(scratchCopy, ".research", "lab", "checks", "run-001.jsonl"), '{"ok":true}\n');
+      const linkInScratch = join(scratch, "link-to-repo");
+      symlinkSync(project, linkInScratch);
+
+      const runners = { tempRoots: [scratch], home: join(root, "home"), env: { HOME: join(root, "home"), TMPDIR: scratch } };
+      const cmdSpec =
+        "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-launchctl,guard-check-runs,guard-pr-merge,guard-asks";
+      const fileSpec = "guard-file-writes,guard-check-runs";
+
+      // File write/edit tools denied on .research/lab/checks/*
+      for (const name of ["write_file", "edit_file"]) {
+        const res = runAdaptedHook(
+          "pre-tool-use",
+          fileSpec,
+          { cwd: project, toolCall: { id: `cr-${name}`, name, args: { Path: join(project, ".research", "lab", "checks", "run-001.jsonl") } } },
+          { runners },
+        );
+        expect(res.decision, name).toBe("deny");
+        expect(res.reason).toContain("guard-check-runs");
+      }
+
+      // Shell rm and redirect denied on project check runs
+      for (const CommandLine of [
+        "rm .research/lab/checks/run-001.jsonl",
+        "echo '{}' > .research/lab/checks/run-001.jsonl",
+        `rm -rf "${linkInScratch}"`,
+        "python3 -c 'print(1)' && rm .research/lab/checks/run-001.jsonl",
+      ]) {
+        const res = runAdaptedHook(
+          "pre-tool-use",
+          cmdSpec,
+          { cwd: project, toolCall: { id: "cr-cmd", name: "run_command", args: { CommandLine } } },
+          { runners },
+        );
+        expect(res.decision, CommandLine).toBe("deny");
+        expect(res.reason).toContain("guard-check-runs");
+      }
+
+      // Scratch/$TMPDIR cleanup and normal edits are allowed
+      expect(
+        runAdaptedHook(
+          "pre-tool-use",
+          cmdSpec,
+          { cwd: project, toolCall: { id: "cr-allow-scratch", name: "run_command", args: { CommandLine: `rm -rf "${scratchCopy}"` } } },
+          { runners },
+        ),
+      ).toEqual({ decision: "allow" });
+
+      expect(
+        runAdaptedHook(
+          "pre-tool-use",
+          fileSpec,
+          { cwd: project, toolCall: { id: "cr-allow-file", name: "edit_file", args: { Path: join(project, "research.toml") } } },
+          { runners },
+        ),
+      ).toEqual({ decision: "allow" });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
