@@ -89,11 +89,33 @@ class Sandbox(unittest.TestCase):
         git(self.upstream, "push", "origin", "HEAD:main")
         return git(self.upstream, "rev-parse", "HEAD")
 
-    def check(self, runner, now=NOW, board="board", repos_file=None, host="mac"):
+    def check(
+        self,
+        runner,
+        now=NOW,
+        board="board",
+        repos_file=None,
+        host="mac",
+        sleep=None,
+        pace_seconds=sync.FETCH_PACE_SECONDS,
+        retry_backoffs=sync.FETCH_RETRY_BACKOFFS,
+    ):
         """Runs a check; what it printed is in self.stdout and self.stderr."""
         self.stdout, self.stderr = io.StringIO(), io.StringIO()
+        sleep_fn = (lambda _: None) if sleep is None else sleep
         with contextlib.redirect_stdout(self.stdout), contextlib.redirect_stderr(self.stderr):
-            return sync.check(self.repo, self.state, runner, board, now, host, repos_file=repos_file)
+            return sync.check(
+                self.repo,
+                self.state,
+                runner,
+                board,
+                now,
+                host,
+                repos_file=repos_file,
+                sleep=sleep_fn,
+                pace_seconds=pace_seconds,
+                retry_backoffs=retry_backoffs,
+            )
 
     def head(self):
         return git(self.repo, "rev-parse", "HEAD")
@@ -1986,6 +2008,287 @@ class TimeoutLockTests(Sandbox):
         self.assertTrue(lock.exists())
         self.assertEqual(runner.reports(), [])
         self.assertIn("skipped: a live suite run holds", self.stdout.getvalue())
+
+
+class FetchBurstMitigationTests(Sandbox):
+    """Mitigate GitHub SSH port 22 burst resets across large repos.txt lists (dotfiles-1121)."""
+
+    KEX_RESET_STDERR = (
+        "kex_exchange_identification: read: Connection reset by peer\n"
+        "Connection reset by 20.27.163.208 port 22\n"
+        "fatal: Could not read from remote repository.\n"
+    )
+
+    def make_extra(self, name, branch="main"):
+        root = Path(self.temp.name) / "burst" / name
+        origin = root / "origin.git"
+        upstream = root / "upstream"
+        checkout = root / name
+        root.mkdir(parents=True)
+        git(root, "init", "--bare", "-b", branch, str(origin))
+        git(root, "clone", str(origin), str(upstream))
+        (upstream / "README.md").write_text(f"{name}\n")
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-m", "first")
+        git(upstream, "push", "origin", f"HEAD:{branch}")
+        git(root, "clone", str(origin), str(checkout))
+        return {"name": name, "branch": branch, "origin": origin, "upstream": upstream, "checkout": checkout}
+
+    def advance_extra(self, extra, filename="next"):
+        (extra["upstream"] / f"{filename}.txt").write_text(filename)
+        git(extra["upstream"], "add", ".")
+        git(extra["upstream"], "commit", "-m", filename)
+        git(extra["upstream"], "push", "origin", f"HEAD:{extra['branch']}")
+        return git(extra["upstream"], "rev-parse", "HEAD")
+
+    def write_repos(self, *lines):
+        target = self.state / "repos.txt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("\n".join(str(line) for line in lines) + "\n")
+        return target
+
+    def test_transient_ssh_fetch_errors_retry_with_backoff_and_succeed(self):
+        cases = [
+            ("kex_reset", self.KEX_RESET_STDERR),
+            ("kex_closed", "kex_exchange_identification: Connection closed by remote host\n"),
+            ("ssh_exchange", "ssh_exchange_identification: read: Connection reset by peer\n"),
+            ("port_reset", "Connection reset by 140.82.114.4 port 22\n"),
+            ("port_closed", "Connection closed by 20.27.163.208 port 22\n"),
+        ]
+        for label, stderr in cases:
+            with self.subTest(label):
+                target = self.advance(label)
+                attempts = {"fetch": 0}
+
+                class FlakyFetchRunner(Runner):
+                    def __call__(self, args):
+                        if args[0] == "git" and "fetch" in args:
+                            attempts["fetch"] += 1
+                            if attempts["fetch"] <= 2:
+                                return subprocess.CompletedProcess(args, 128, "", stderr)
+                        return super().__call__(args)
+
+                sleeps = []
+                runner = FlakyFetchRunner()
+                self.assertEqual(self.check(runner, sleep=sleeps.append), 0)
+                self.assertEqual(attempts["fetch"], 3)
+                self.assertEqual(sleeps, list(sync.FETCH_RETRY_BACKOFFS[:2]))
+                self.assertEqual(self.head(), target)
+                self.assertIsNone(self.state_json()["fetch_failing_since"])
+                self.assertEqual(runner.reports(), [])
+                self.assertIn("retrying git fetch for ~/.config after transient SSH error", self.stderr.getvalue())
+
+    def test_non_transient_fetch_errors_and_timeouts_do_not_retry(self):
+        cases = [
+            ("dns", 128, "ssh: Could not resolve hostname github.com: nodename nor servname provided\n"),
+            ("auth", 128, "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n"),
+            ("not_found", 128, "ERROR: Repository not found.\nfatal: Could not read from remote repository.\n"),
+            ("timeout", sync.COMMAND_TIMEOUT_EXIT, f"timed out after {sync.COMMAND_TIMEOUT_SECONDS}s"),
+        ]
+        for label, rc, stderr in cases:
+            with self.subTest(label):
+                (self.state / "state.json").unlink(missing_ok=True)
+                attempts = {"fetch": 0}
+
+                class FailingFetchRunner(Runner):
+                    def __call__(self, args):
+                        if args[0] == "git" and "fetch" in args:
+                            attempts["fetch"] += 1
+                            return subprocess.CompletedProcess(args, rc, "", stderr)
+                        return super().__call__(args)
+
+                sleeps = []
+                self.assertEqual(self.check(FailingFetchRunner(), sleep=sleeps.append), 0)
+                self.assertEqual(attempts["fetch"], 1)
+                self.assertEqual(sleeps, [])
+                self.assertEqual(self.state_json()["fetch_failing_since"], NOW.isoformat())
+
+    def test_exhausted_transient_ssh_retries_record_fetch_failing_since_without_immediate_report(self):
+        attempts = {"fetch": 0}
+
+        stderr = self.KEX_RESET_STDERR
+
+        class AlwaysResetRunner(Runner):
+            def __call__(self, args):
+                if args[0] == "git" and "fetch" in args:
+                    attempts["fetch"] += 1
+                    return subprocess.CompletedProcess(args, 128, "", stderr)
+                return super().__call__(args)
+
+        sleeps = []
+        runner = AlwaysResetRunner()
+        self.assertEqual(self.check(runner, sleep=sleeps.append), 0)
+        self.assertEqual(attempts["fetch"], 1 + len(sync.FETCH_RETRY_BACKOFFS))
+        self.assertEqual(sleeps, list(sync.FETCH_RETRY_BACKOFFS))
+        self.assertEqual(self.state_json()["fetch_failing_since"], NOW.isoformat())
+        self.assertEqual(runner.reports(), [])
+
+    def test_live_suite_lock_taken_before_or_during_retry_backoff_aborts_retries(self):
+        lock_path = self.state / "locks" / "live-suite-1.lock"
+
+        def create_lock():
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path.write_text(f"{os.getpid()}\n")
+            stamp = (NOW - timedelta(minutes=1)).timestamp()
+            os.utime(lock_path, (stamp, stamp))
+
+        stderr = self.KEX_RESET_STDERR
+
+        # Case 1: lock taken during initial failed fetch -> 0 backoff sleeps, no retry.
+        attempts = {"fetch": 0}
+
+        class LockOnFirstFailRunner(Runner):
+            def __call__(self, args):
+                if args[0] == "git" and "fetch" in args:
+                    attempts["fetch"] += 1
+                    create_lock()
+                    return subprocess.CompletedProcess(args, 128, "", stderr)
+                return super().__call__(args)
+
+        sleeps = []
+        self.assertEqual(self.check(LockOnFirstFailRunner(), sleep=sleeps.append), 0)
+        self.assertEqual(attempts["fetch"], 1)
+        self.assertEqual(sleeps, [])
+        self.assertIn("skipped: a live suite run holds", self.stdout.getvalue())
+        lock_path.unlink()
+
+        # Case 2: lock taken during backoff sleep -> stops before 2nd attempt.
+        attempts["fetch"] = 0
+
+        class ResetRunner(Runner):
+            def __call__(self, args):
+                if args[0] == "git" and "fetch" in args:
+                    attempts["fetch"] += 1
+                    return subprocess.CompletedProcess(args, 128, "", stderr)
+                return super().__call__(args)
+
+        sleeps = []
+
+        def sleep_and_lock(delay):
+            sleeps.append(delay)
+            create_lock()
+
+        self.assertEqual(self.check(ResetRunner(), sleep=sleep_and_lock), 0)
+        self.assertEqual(attempts["fetch"], 1)
+        self.assertEqual(sleeps, [sync.FETCH_RETRY_BACKOFFS[0]])
+        self.assertIn("skipped: a live suite run holds", self.stdout.getvalue())
+
+    def test_default_branch_ls_remote_retries_transient_ssh_reset(self):
+        extra = self.make_extra("t3code", branch="fork")
+        git(extra["checkout"], "remote", "set-head", "origin", "-d")
+        self.write_repos(extra["checkout"])
+        target = self.advance_extra(extra)
+        attempts = {"ls-remote": 0}
+
+        stderr = self.KEX_RESET_STDERR
+
+        class FlakyLsRemoteRunner(Runner):
+            def __call__(self, args):
+                if args[0] == "git" and "ls-remote" in args:
+                    attempts["ls-remote"] += 1
+                    if attempts["ls-remote"] == 1:
+                        return subprocess.CompletedProcess(args, 128, "", stderr)
+                return super().__call__(args)
+
+        sleeps = []
+        runner = FlakyLsRemoteRunner()
+        self.assertEqual(self.check(runner, sleep=sleeps.append), 0)
+        self.assertEqual(attempts["ls-remote"], 2)
+        self.assertEqual(sleeps, [sync.FETCH_PACE_SECONDS, sync.FETCH_RETRY_BACKOFFS[0]])
+        self.assertEqual(git(extra["checkout"], "rev-parse", "HEAD"), target)
+        self.assertEqual(runner.reports(), [])
+
+    def test_extra_repos_are_paced_skipping_missing_and_non_repo_entries(self):
+        first = self.make_extra("alpha")
+        second = self.make_extra("beta")
+        missing = Path(self.temp.name) / "missing-repo"
+        plain = Path(self.temp.name) / "plain-dir"
+        plain.mkdir()
+        self.write_repos(first["checkout"], missing, plain, second["checkout"])
+
+        sleeps = []
+        runner = Runner()
+        self.assertEqual(self.check(runner, sleep=sleeps.append), 0)
+        self.assertEqual(sleeps, [sync.FETCH_PACE_SECONDS, sync.FETCH_PACE_SECONDS])
+
+    def test_order_extra_repos_prioritizes_failing_and_rotates_healthy_across_25_repos(self):
+        repos = [self.home / "Developer" / f"repo-{i:02d}" for i in range(22)] + [
+            self.home / "Developer" / "slate",
+            self.home / "Developer" / "masters",
+            self.home / ".t3" / "projects" / "investment",
+        ]
+        # With active fetch failures on the tail 3 repos, they jump to the front oldest-first.
+        state_repos = {
+            "~/Developer/slate": {"fetch_failing_since": "2026-12-26T16:12:14Z"},
+            "~/Developer/masters": {"fetch_failing_since": "2026-12-26T16:52:10Z"},
+            "~/.t3/projects/investment": {"fetch_failing_since": "2026-12-26T16:12:14Z"},
+            "~/Developer/repo-00": {"fetch_failing_since": None},
+        }
+        ordered = sync.order_extra_repos(repos, state_repos, NOW)
+        self.assertEqual(
+            [sync.short(p) for p in ordered[:3]],
+            ["~/Developer/slate", "~/.t3/projects/investment", "~/Developer/masters"],
+        )
+        self.assertEqual(len(ordered), 25)
+        self.assertEqual(set(ordered), set(repos))
+
+        # When all 25 repos are healthy, consecutive 30-minute intervals rotate the starting repo
+        # through every position so tail repos are never perpetually last.
+        starts = set()
+        for step in range(25):
+            tick = NOW + timedelta(seconds=step * sync.INTERVAL_SECONDS)
+            rot = sync.order_extra_repos(repos, {}, tick)
+            self.assertEqual(len(rot), 25)
+            starts.add(rot[0])
+        self.assertEqual(starts, set(repos))
+
+        # Invalid timestamp strings do not crash and still sort ahead of healthy repos.
+        bad_state = {"~/Developer/slate": {"fetch_failing_since": "not-a-date"}}
+        ordered_bad = sync.order_extra_repos(repos, bad_state, NOW)
+        self.assertEqual(sync.short(ordered_bad[0]), "~/Developer/slate")
+
+    def test_failing_tail_repo_is_prioritized_on_next_check_and_clears_failure(self):
+        extras = [self.make_extra(name) for name in ("alpha", "beta", "gamma", "slate")]
+        self.write_repos(*(item["checkout"] for item in extras))
+        slate = extras[-1]
+        target = self.advance_extra(slate, "tail-update")
+
+        # Run 1: simulate a burst limit that resets every fetch after the first 3 extra repos,
+        # causing `slate` (4th) to exhaust retries and record fetch_failing_since.
+        run_fetches = []
+
+        class TailBurstRunner(Runner):
+            def __call__(self, args):
+                if args[0] == "git" and "fetch" in args:
+                    repo_path = args[2]
+                    if repo_path != str(self.primary_repo):
+                        if repo_path not in run_fetches:
+                            run_fetches.append(repo_path)
+                        if len(run_fetches) > 3:
+                            return subprocess.CompletedProcess(args, 128, "", FetchBurstMitigationTests.KEX_RESET_STDERR)
+                return super().__call__(args)
+
+        runner1 = TailBurstRunner()
+        runner1.primary_repo = self.repo
+        self.assertEqual(self.check(runner1, now=NOW), 0)
+        self.assertEqual(
+            [Path(p).name for p in run_fetches],
+            ["alpha", "beta", "gamma", "slate"],
+        )
+        self.assertEqual(self.state_json()["repos"][sync.short(slate["checkout"])]["fetch_failing_since"], NOW.isoformat())
+        self.assertNotEqual(git(slate["checkout"], "rev-parse", "HEAD"), target)
+
+        # Run 2 (30 minutes later): even under the exact same 3-repo burst cap, `slate` runs first,
+        # succeeds, fast-forwards to `target`, clears `fetch_failing_since`, and state.json preserves repos.txt order.
+        run_fetches.clear()
+        runner2 = TailBurstRunner()
+        runner2.primary_repo = self.repo
+        self.assertEqual(self.check(runner2, now=NOW + timedelta(minutes=30)), 0)
+        self.assertEqual(Path(run_fetches[0]).name, "slate")
+        self.assertEqual(git(slate["checkout"], "rev-parse", "HEAD"), target)
+        state_repos = self.state_json()["repos"]
+        self.assertIsNone(state_repos[sync.short(slate["checkout"])]["fetch_failing_since"])
+        self.assertEqual(list(state_repos.keys()), [sync.short(item["checkout"]) for item in extras])
 
 
 if __name__ == "__main__":
