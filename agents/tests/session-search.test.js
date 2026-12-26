@@ -662,6 +662,7 @@ transcript_globs = [
     ]);
 
     // 3. Worktree subdir & .config worktree project derivation + >256 KiB chunked keyword scan across boundary
+    // Use fixed synthetic cwd paths (not ${home}) so a CI TMPDIR containing "dotfiles" cannot pollute cwd matches.
     const boardSubdirFile = join(
       home,
       ".local/share/agent-board/state/transcripts/run-subdir.jsonl",
@@ -671,7 +672,7 @@ transcript_globs = [
         at: "2026-12-26T14:30:00Z",
         dir: "client",
         run_id: "run-subdir",
-        payload: { method: "session/new", params: { cwd: `${home}/orca/workspaces/myrepo/wt1/apps/web` } },
+        payload: { method: "session/new", params: { cwd: "/opt/example/orca/workspaces/myrepo/wt1/apps/web" } },
       },
       {
         at: "2026-12-26T14:31:00Z",
@@ -693,7 +694,7 @@ transcript_globs = [
         at: "2026-12-26T14:20:00Z",
         dir: "client",
         run_id: "run-dotfiles-wt",
-        payload: { method: "session/new", params: { cwd: `${home}/.t3/worktrees/.config/t3-wt9` } },
+        payload: { method: "session/new", params: { cwd: "/opt/example/.t3/worktrees/.config/t3-wt9" } },
       },
     ]);
 
