@@ -174,10 +174,14 @@ export function validateSchedule(rawSchedule, jobId) {
   const hasCalendar =
     rawSchedule.hour !== undefined ||
     rawSchedule.minute !== undefined ||
-    rawSchedule.weekdays !== undefined;
+    rawSchedule.weekdays !== undefined ||
+    rawSchedule.day !== undefined ||
+    rawSchedule.days !== undefined;
 
   if (hasInterval && hasCalendar) {
-    throw new Error(`job "${jobId}": schedule cannot combine every_seconds with hour/minute/weekdays`);
+    throw new Error(
+      `job "${jobId}": schedule cannot combine every_seconds with hour/minute/weekdays/day/days`,
+    );
   }
   if (!hasInterval && !hasCalendar) {
     throw new Error(`job "${jobId}": schedule must specify every_seconds or hour/minute`);
@@ -198,6 +202,16 @@ export function validateSchedule(rawSchedule, jobId) {
   if (hour < 0 || hour > 23) throw new Error(`job "${jobId}": schedule.hour must be 0..23`);
   if (minute < 0 || minute > 59) throw new Error(`job "${jobId}": schedule.minute must be 0..59`);
 
+  if (rawSchedule.day !== undefined && rawSchedule.days !== undefined) {
+    throw new Error(`job "${jobId}": schedule cannot combine day and days`);
+  }
+  if (
+    rawSchedule.weekdays !== undefined &&
+    (rawSchedule.day !== undefined || rawSchedule.days !== undefined)
+  ) {
+    throw new Error(`job "${jobId}": schedule cannot combine weekdays with day/days`);
+  }
+
   let weekdays = null;
   if (rawSchedule.weekdays !== undefined) {
     if (!Array.isArray(rawSchedule.weekdays) || rawSchedule.weekdays.length === 0) {
@@ -215,7 +229,29 @@ export function validateSchedule(rawSchedule, jobId) {
       }
     }
   }
-  return { type: "calendar", hour, minute, weekdays };
+
+  let days = null;
+  if (rawSchedule.day !== undefined) {
+    const d = parseInteger(rawSchedule.day, `job "${jobId}": schedule.day`);
+    if (d < 1 || d > 31) throw new Error(`job "${jobId}": schedule.day must be 1..31`);
+    days = [d];
+  } else if (rawSchedule.days !== undefined) {
+    if (!Array.isArray(rawSchedule.days) || rawSchedule.days.length === 0) {
+      throw new Error(`job "${jobId}": schedule.days must be a non-empty array of integers 1..31`);
+    }
+    const seen = new Set();
+    days = [];
+    for (const dayVal of rawSchedule.days) {
+      const d = parseInteger(dayVal, `job "${jobId}": schedule.days entry`);
+      if (d < 1 || d > 31) throw new Error(`job "${jobId}": schedule.days entry must be 1..31`);
+      if (!seen.has(d)) {
+        seen.add(d);
+        days.push(d);
+      }
+    }
+  }
+
+  return { type: "calendar", hour, minute, weekdays, days };
 }
 
 export function loadConfig(configPath, { home = homedir() } = {}) {
@@ -385,9 +421,18 @@ export function formatScheduleHuman(schedule) {
     if (secs % 60 === 0) return `every ${secs / 60}m`;
     return `every ${secs}s`;
   }
+  const hasWeekdays = Array.isArray(schedule.weekdays) && schedule.weekdays.length > 0;
+  const hasDays = Array.isArray(schedule.days) && schedule.days.length > 0;
+  if (hasWeekdays && hasDays) {
+    throw new Error("calendar schedule cannot combine weekdays with days");
+  }
   const hh = String(schedule.hour).padStart(2, "0");
   const mm = String(schedule.minute).padStart(2, "0");
-  if (!schedule.weekdays) return `daily ${hh}:${mm}`;
+  if (hasDays) {
+    const label = schedule.days.length === 1 ? "day" : "days";
+    return `monthly ${label} ${schedule.days.join(",")} ${hh}:${mm}`;
+  }
+  if (!hasWeekdays) return `daily ${hh}:${mm}`;
   const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   return `${schedule.weekdays.map((w) => names[w] ?? String(w)).join(",")} ${hh}:${mm}`;
 }
@@ -396,8 +441,16 @@ export function renderScheduleXml(schedule) {
   if (schedule.type === "interval") {
     return `\t<key>StartInterval</key>\n\t<integer>${schedule.everySeconds}</integer>`;
   }
-  const renderDict = (weekday) => {
+  const hasWeekdays = Array.isArray(schedule.weekdays) && schedule.weekdays.length > 0;
+  const hasDays = Array.isArray(schedule.days) && schedule.days.length > 0;
+  if (hasWeekdays && hasDays) {
+    throw new Error("calendar schedule cannot combine weekdays with days");
+  }
+  const renderDict = ({ weekday = null, day = null } = {}) => {
     const entries = [];
+    if (day !== null && day !== undefined) {
+      entries.push(["Day", day]);
+    }
     if (weekday !== null && weekday !== undefined) {
       entries.push(["Weekday", weekday]);
     }
@@ -407,10 +460,16 @@ export function renderScheduleXml(schedule) {
       .join("\n");
     return `\t<dict>\n${inner}\n\t</dict>`;
   };
-  if (schedule.weekdays && schedule.weekdays.length > 1) {
-    const dicts = schedule.weekdays
-      .map((wd) =>
-        renderDict(wd)
+  let slots = [{}];
+  if (hasDays) {
+    slots = schedule.days.map((day) => ({ day }));
+  } else if (hasWeekdays) {
+    slots = schedule.weekdays.map((weekday) => ({ weekday }));
+  }
+  if (slots.length > 1) {
+    const dicts = slots
+      .map((slot) =>
+        renderDict(slot)
           .split("\n")
           .map((line) => `\t${line}`)
           .join("\n"),
@@ -418,8 +477,7 @@ export function renderScheduleXml(schedule) {
       .join("\n");
     return `\t<key>StartCalendarInterval</key>\n\t<array>\n${dicts}\n\t</array>`;
   }
-  const singleWd = schedule.weekdays ? schedule.weekdays[0] : null;
-  return `\t<key>StartCalendarInterval</key>\n${renderDict(singleWd)}`;
+  return `\t<key>StartCalendarInterval</key>\n${renderDict(slots[0])}`;
 }
 
 export function buildPlistXml({

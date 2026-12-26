@@ -79,20 +79,36 @@ function initGitRepo(dir, { withBareOrigin = false } = {}) {
 }
 
 describe("schedule validation and plist generation", () => {
-  test("validates daily, single-weekday, multi-weekday, and interval schedules", () => {
+  test("validates daily, single-weekday, multi-weekday, monthly day/days, and interval schedules", () => {
     expect(validateSchedule({ hour: 9, minute: 30 }, "j1")).toEqual({
       type: "calendar",
       hour: 9,
       minute: 30,
       weekdays: null,
+      days: null,
     });
     expect(validateSchedule({ hour: 7, minute: 0, weekdays: [2, 3, 4, 5, 6] }, "j2")).toEqual({
       type: "calendar",
       hour: 7,
       minute: 0,
       weekdays: [2, 3, 4, 5, 6],
+      days: null,
     });
     expect(validateSchedule({ hour: 10, minute: 0, weekdays: [7, 0] }, "j3").weekdays).toEqual([0]);
+    expect(validateSchedule({ hour: 8, day: 1 }, "j-monthly-single")).toEqual({
+      type: "calendar",
+      hour: 8,
+      minute: 0,
+      weekdays: null,
+      days: [1],
+    });
+    expect(validateSchedule({ hour: 9, minute: 15, days: [1, 15, 1, 31] }, "j-monthly-multi")).toEqual({
+      type: "calendar",
+      hour: 9,
+      minute: 15,
+      weekdays: null,
+      days: [1, 15, 31],
+    });
     expect(validateSchedule({ every_seconds: 21600 }, "j4")).toEqual({
       type: "interval",
       everySeconds: 21600,
@@ -103,6 +119,19 @@ describe("schedule validation and plist generation", () => {
     expect(() => validateSchedule({ hour: 9, minute: 60 }, "bad")).toThrow(/0..59/);
     expect(() => validateSchedule({ hour: 9, minute: 0, weekdays: [8] }, "bad")).toThrow(/0..7/);
     expect(() => validateSchedule({ every_seconds: 300, hour: 9 }, "bad")).toThrow(/cannot combine/);
+    expect(() => validateSchedule({ every_seconds: 300, day: 1 }, "bad")).toThrow(/cannot combine/);
+    expect(() => validateSchedule({ every_seconds: 300, days: [1, 15] }, "bad")).toThrow(/cannot combine/);
+    expect(() => validateSchedule({ hour: 9, day: 1, days: [15] }, "bad")).toThrow(/cannot combine day and days/);
+    expect(() => validateSchedule({ hour: 9, weekdays: [1], day: 1 }, "bad")).toThrow(/cannot combine weekdays/);
+    expect(() => validateSchedule({ hour: 9, weekdays: [1], days: [1, 15] }, "bad")).toThrow(/cannot combine weekdays/);
+    expect(() => validateSchedule({ day: 1 }, "bad")).toThrow(/schedule\.hour must be an integer/);
+    expect(() => validateSchedule({ hour: 9, day: 0 }, "bad")).toThrow(/1..31/);
+    expect(() => validateSchedule({ hour: 9, day: 32 }, "bad")).toThrow(/1..31/);
+    expect(() => validateSchedule({ hour: 9, day: 1.5 }, "bad")).toThrow(/integer/);
+    expect(() => validateSchedule({ hour: 9, days: [] }, "bad")).toThrow(/non-empty array/);
+    expect(() => validateSchedule({ hour: 9, days: 1 }, "bad")).toThrow(/non-empty array/);
+    expect(() => validateSchedule({ hour: 9, days: [1, 0] }, "bad")).toThrow(/1..31/);
+    expect(() => validateSchedule({ hour: 9, days: [32] }, "bad")).toThrow(/1..31/);
   });
 
   test("formats human schedules and renders valid launchd XML passing plutil -lint", () => {
@@ -127,6 +156,35 @@ describe("schedule validation and plist generation", () => {
         mustContain: ["<key>StartCalendarInterval</key>", "<array>", "<integer>2</integer>", "<integer>6</integer>"],
       },
       {
+        id: "monthly-first",
+        schedule: { type: "calendar", hour: 9, minute: 0, weekdays: null, days: [1] },
+        human: "monthly day 1 09:00",
+        mustContain: [
+          "<key>StartCalendarInterval</key>",
+          "<key>Day</key>",
+          "<integer>1</integer>",
+          "<key>Hour</key>",
+          "<integer>9</integer>",
+          "<key>Minute</key>",
+          "<integer>0</integer>",
+        ],
+        mustNotContain: ["<key>StartCalendarInterval</key>\n\t<array>", "<key>Weekday</key>"],
+      },
+      {
+        id: "monthly-bimonthly",
+        schedule: { type: "calendar", hour: 8, minute: 30, weekdays: null, days: [1, 15] },
+        human: "monthly days 1,15 08:30",
+        mustContain: [
+          "<key>StartCalendarInterval</key>",
+          "<array>",
+          "<key>Day</key>\n\t\t\t<integer>1</integer>",
+          "<key>Day</key>\n\t\t\t<integer>15</integer>",
+          "<key>Hour</key>\n\t\t\t<integer>8</integer>",
+          "<key>Minute</key>\n\t\t\t<integer>30</integer>",
+        ],
+        mustNotContain: ["<key>Weekday</key>"],
+      },
+      {
         id: "every-6h",
         schedule: { type: "interval", everySeconds: 21600 },
         human: "every 6h",
@@ -145,6 +203,9 @@ describe("schedule validation and plist generation", () => {
       for (const token of c.mustContain) {
         expect(xml).toContain(token);
       }
+      for (const token of c.mustNotContain ?? []) {
+        expect(xml).not.toContain(token);
+      }
       expect(xml).toContain("<key>RunAtLoad</key>\n\t<false/>");
       const plistFile = join(tmp, `${c.id}.plist`);
       writeFileSync(plistFile, xml);
@@ -159,6 +220,22 @@ describe("schedule validation and plist generation", () => {
     const single = renderScheduleXml({ type: "calendar", hour: 9, minute: 0, weekdays: [6] });
     expect(single).not.toContain("<array>");
     expect(single).toContain("<integer>6</integer>");
+
+    const singleDay = renderScheduleXml({ type: "calendar", hour: 6, minute: 45, weekdays: null, days: [28] });
+    expect(singleDay).not.toContain("<array>");
+    expect(singleDay).toContain("<key>Day</key>\n\t\t<integer>28</integer>");
+
+    const multiDay = renderScheduleXml({ type: "calendar", hour: 6, minute: 45, weekdays: null, days: [1, 15] });
+    expect(multiDay).toContain("<array>");
+    expect(multiDay).toContain("<key>Day</key>\n\t\t\t<integer>1</integer>");
+    expect(multiDay).toContain("<key>Day</key>\n\t\t\t<integer>15</integer>");
+
+    expect(() =>
+      renderScheduleXml({ type: "calendar", hour: 9, minute: 0, weekdays: [1], days: [1] }),
+    ).toThrow(/cannot combine weekdays with days/);
+    expect(() =>
+      formatScheduleHuman({ type: "calendar", hour: 9, minute: 0, weekdays: [1], days: [1] }),
+    ).toThrow(/cannot combine weekdays with days/);
   });
 });
 
@@ -168,8 +245,16 @@ describe("config loading and board agent naming", () => {
     const cfg = loadConfig(examplePath);
     expect(cfg.defaults.model).toBe("gemini-4-neon");
     expect(cfg.defaults.effort).toBe("high");
-    expect(cfg.jobs.length).toBeGreaterThanOrEqual(2);
+    expect(cfg.jobs.length).toBeGreaterThanOrEqual(3);
     expect(cfg.jobs[0].id).toBe("daily-dependabot-sweep");
+    const monthlyExample = cfg.jobs.find((j) => j.id === "monthly-review-example");
+    expect(monthlyExample?.schedule).toEqual({
+      type: "calendar",
+      hour: 9,
+      minute: 0,
+      weekdays: null,
+      days: [1],
+    });
 
     const tmp = makeTempDir();
     const badDup = join(tmp, "dup.toml");
@@ -647,6 +732,113 @@ minute = 0
     uninstallJobs({ config, jobIds: ["enabled-job"], home: tmp, env, execSyncImpl: fakeExec });
     expect(existsSync(join(launchAgentsDir, "com.syz51.agent-schedule.enabled-job.plist"))).toBe(false);
     expect(loadedLabels.size).toBe(0);
+  });
+
+  test("CLI validate, install, and status support monthly day and days schedules end-to-end", () => {
+    const tmp = makeTempDir();
+    const configPath = join(tmp, "schedules.toml");
+    const launchAgentsDir = join(tmp, "LaunchAgents");
+    const stateDir = join(tmp, "state");
+    const fakeLaunchctl = join(tmp, "fake-launchctl");
+    writeFileSync(
+      fakeLaunchctl,
+      `#!/bin/sh
+if [ "$1" = "print" ]; then
+  label="\${2##*/}"
+  [ -f "${launchAgentsDir}/\${label}.plist" ] && exit 0 || exit 113
+fi
+exit 0
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      configPath,
+      `
+[[job]]
+id = "monthly-horizon"
+title = "Monthly Horizon Scan"
+enabled = true
+repo = "${tmp}"
+prompt = "Run monthly horizon scan."
+[job.schedule]
+hour = 9
+minute = 0
+day = 1
+
+[[job]]
+id = "semimonthly-check"
+title = "Semimonthly Check"
+enabled = true
+repo = "${tmp}"
+prompt = "Run semimonthly check."
+[job.schedule]
+hour = 8
+minute = 30
+days = [1, 15]
+`,
+    );
+
+    const scriptPath = join(import.meta.dir, "agent-schedule.js");
+    const cliEnv = {
+      ...process.env,
+      HOME: tmp,
+      AGENT_SCHEDULE_LAUNCH_AGENTS: launchAgentsDir,
+      AGENT_SCHEDULE_LAUNCHCTL: fakeLaunchctl,
+    };
+
+    const valRes = spawnSync(
+      process.execPath,
+      [scriptPath, "validate", "--config", configPath, "--json"],
+      { encoding: "utf8", env: cliEnv },
+    );
+    expect(valRes.status, valRes.stderr).toBe(0);
+    expect(JSON.parse(valRes.stdout).ok).toBe(true);
+
+    const instRes = spawnSync(
+      process.execPath,
+      [scriptPath, "install", "--config", configPath, "--state-dir", stateDir, "--json"],
+      { encoding: "utf8", env: cliEnv },
+    );
+    expect(instRes.status, instRes.stderr).toBe(0);
+    const installed = JSON.parse(instRes.stdout);
+    expect(installed.find((r) => r.jobId === "monthly-horizon")?.schedule).toBe("monthly day 1 09:00");
+    expect(installed.find((r) => r.jobId === "semimonthly-check")?.schedule).toBe("monthly days 1,15 08:30");
+
+    const singlePlistPath = join(launchAgentsDir, "com.syz51.agent-schedule.monthly-horizon.plist");
+    const multiPlistPath = join(launchAgentsDir, "com.syz51.agent-schedule.semimonthly-check.plist");
+    const singleXml = readFileSync(singlePlistPath, "utf8");
+    const multiXml = readFileSync(multiPlistPath, "utf8");
+    expect(singleXml).toContain("<key>StartCalendarInterval</key>\n\t<dict>");
+    expect(singleXml).toContain("<key>Day</key>\n\t\t<integer>1</integer>");
+    expect(singleXml).not.toContain("<key>StartCalendarInterval</key>\n\t<array>");
+    expect(multiXml).toContain("<key>StartCalendarInterval</key>\n\t<array>");
+    expect(multiXml).toContain("<key>Day</key>\n\t\t\t<integer>1</integer>");
+    expect(multiXml).toContain("<key>Day</key>\n\t\t\t<integer>15</integer>");
+
+    if (process.platform === "darwin" && existsSync("/usr/bin/plutil")) {
+      for (const p of [singlePlistPath, multiPlistPath]) {
+        const lint = spawnSync("/usr/bin/plutil", ["-lint", p], { encoding: "utf8" });
+        expect(lint.status, lint.stderr || lint.stdout).toBe(0);
+      }
+    }
+
+    const statusRes = spawnSync(
+      process.execPath,
+      [scriptPath, "status", "--config", configPath, "--state-dir", stateDir, "--json"],
+      { encoding: "utf8", env: cliEnv },
+    );
+    expect(statusRes.status, statusRes.stderr).toBe(0);
+    const statusRows = JSON.parse(statusRes.stdout);
+    expect(statusRows.find((r) => r.id === "monthly-horizon")).toMatchObject({
+      schedule: "monthly day 1 09:00",
+      plistExists: true,
+      loaded: true,
+    });
+    expect(statusRows.find((r) => r.id === "semimonthly-check")).toMatchObject({
+      schedule: "monthly days 1,15 08:30",
+      plistExists: true,
+      loaded: true,
+    });
   });
 
   test("defaultProgramArguments supports both direct bun script and custom launcher", () => {

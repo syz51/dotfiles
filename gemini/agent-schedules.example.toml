@@ -59,3 +59,24 @@ prompt_file = "~/.config/local/example-audit-prompt.md"
 hour = 9
 minute = 0
 weekdays = [1]
+
+[[job]]
+id = "monthly-review-example"
+title = "Monthly review (example)"
+enabled = false
+repo = "~/Developer/example-repo"
+worktree = true
+base_ref = "origin/main"
+start_from_origin = true
+model = "gemini-4-neon"
+effort = "high"
+timeout_ms = 2400000
+category = "monitoring"
+alert_board = "dotfiles"
+prompt_file = "~/.config/local/example-monthly-prompt.md"
+
+[job.schedule]
+# Use `day = 1` for a single day of the month or `days = [1, 15]` for multiple days (1..31).
+hour = 9
+minute = 0
+day = 1
