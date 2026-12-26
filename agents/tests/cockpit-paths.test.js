@@ -22,7 +22,7 @@ const root = mkdtempSync(join(tmpdir(), "cockpit-paths-test-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 describe("agents/cockpit-paths.toml schema and parser", () => {
-  test("tracked agents/cockpit-paths.toml validates cleanly with t3 enabled, orca disabled, project backups, and secret excludes", () => {
+  test("tracked agents/cockpit-paths.toml validates cleanly with t3 and orca enabled, real macOS Orca paths, project backups, and secret excludes", () => {
     const fakeHome = join(root, "home-tracked");
     const reg = loadCockpitPaths({
       configPath: REPO_REGISTRY,
@@ -38,6 +38,7 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     ]);
     expect(reg.core.worktree_roots).toContain("~/.local/share/agent-board/worktrees");
     expect(reg.core.exclude_paths).toContain("~/.local/state/agent-board/secrets");
+    expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/antigravity-accounts/vault");
 
     const backupById = Object.fromEntries(reg.project_backups.map((b) => [b.id, b]));
     expect(backupById.investment).toMatchObject({
@@ -99,14 +100,33 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     ]);
     expect(cockpitById.t3.profiler.sqlite_db).toBe("~/.t3/userdata/statev2.sqlite");
 
-    expect(cockpitById.orca.enabled).toBe(false);
-    expect(cockpitById.orca.transcript_globs).toContain(
+    expect(cockpitById.orca.enabled).toBe(true);
+    expect(cockpitById.orca.transcript_globs).toEqual([
       "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
+    ]);
+    expect(cockpitById.orca.worktree_roots).toEqual(["~/orca/workspaces"]);
+    expect(cockpitById.orca.profiler.sqlite_db).toBe(
+      "~/Library/Application Support/orca/profiles/local-default/profile-state.db",
     );
+    expect(cockpitById.orca.profiler.extra_sqlite_dbs).toEqual([
+      "~/Library/Application Support/orca/agent-session-domain.db",
+    ]);
+    expect(cockpitById.orca.backup.sqlite_db).toBe(
+      "~/Library/Application Support/orca/profiles/local-default/profile-state.db",
+    );
+    expect(cockpitById.orca.backup.extra_sqlite_dbs).toEqual([
+      "~/Library/Application Support/orca/agent-session-domain.db",
+    ]);
     expect(cockpitById.orca.retention.lsof_guard).toBe(true);
     expect(cockpitById.orca.retention.exclude).toContain("~/.local/state/agent-board/secrets");
+    expect(cockpitById.orca.retention.exclude).toContain(
+      "~/Library/Application Support/orca/antigravity-accounts/vault",
+    );
     expect(cockpitById.orca.backup.exclude).toContain("~/.local/state/agent-board/secrets");
-    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["t3"]);
+    expect(cockpitById.orca.backup.exclude).toContain(
+      "~/Library/Application Support/orca/antigravity-accounts/vault",
+    );
+    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["t3", "orca"]);
   });
 
   test("falls back safely when default cockpit-paths.toml is absent", () => {
@@ -114,9 +134,12 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     const reg = loadCockpitPaths({ home: emptyHome, env: { HOME: emptyHome } });
     expect(reg.source).toBe("fallback");
     expect(reg.schema_version).toBe(1);
-    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["t3"]);
+    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["t3", "orca"]);
     expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
       join(emptyHome, ".local", "state", "agent-board", "secrets"),
+    );
+    expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
+      join(emptyHome, "Library", "Application Support", "orca", "antigravity-accounts", "vault"),
     );
     const backupIds = reg.project_backups.map((b) => b.id);
     expect(backupIds).toEqual(["investment", "investment-legacy-t3", "investment-state", "chess"]);
@@ -127,9 +150,11 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(t3.backup.scrub_columns).toContain("scheduled_tasks.webhook_token");
     expect(t3.backup.scrub_columns).toContain("scheduled_tasks.webhook_secret");
     const orca = reg.cockpits.find((c) => c.id === "orca");
-    expect(orca.transcript_globs).toContain(
+    expect(orca.enabled).toBe(true);
+    expect(orca.worktree_roots).toEqual(["~/orca/workspaces"]);
+    expect(orca.transcript_globs).toEqual([
       "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
-    );
+    ]);
   });
 
   test("merges host overlay cockpit-paths.local.toml by id to toggle T3 off and Orca/Herdr on", () => {
@@ -167,29 +192,19 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["orca", "herdr"]);
     expect(activeWorktreeRoots(reg, { home: fakeHome, env: { HOME: fakeHome } }).map((r) => r.path)).toEqual([
       join(fakeHome, ".local", "share", "agent-board", "worktrees"),
-      join(fakeHome, ".orca", "worktrees"),
+      join(fakeHome, "orca", "workspaces"),
       join(fakeHome, ".herdr", "worktrees"),
     ]);
-    expect(activeNoiseFragments(reg)).toContain(".orca/userdata");
+    expect(activeNoiseFragments(reg)).toContain("Library/Application Support/orca");
     expect(activeNoiseFragments(reg)).toContain(".herdr/userdata");
     expect(activeNoiseFragments(reg)).not.toContain(".t3/userdata");
 
-    const orcaBrain = join(fakeHome, ".orca", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain");
     const orcaAgyBrain = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "sess-1", "brain");
-    mkdirSync(orcaBrain, { recursive: true });
     mkdirSync(orcaAgyBrain, { recursive: true });
     expect(resolveBrainRootsFromRegistry(reg, { home: fakeHome, env: { HOME: fakeHome } })).toEqual([
-      orcaBrain,
       orcaAgyBrain,
     ]);
 
-    expect(
-      matchTranscriptEntrypoint(
-        join(orcaBrain, "conv-1", ".system_generated", "logs", "transcript.jsonl"),
-        reg,
-        { home: fakeHome, env: { HOME: fakeHome } },
-      ),
-    ).toBe("orca");
     expect(
       matchTranscriptEntrypoint(
         join(orcaAgyBrain, "conv-orca-agy", ".system_generated", "logs", "transcript.jsonl"),
@@ -213,11 +228,11 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     ).toBe("antigravity-cli");
     expect(
       matchWorktreeRootFromRegistry(
-        join(fakeHome, ".orca", "worktrees", "dotfiles", "task-1", "agents", "x.js"),
+        join(fakeHome, "orca", "workspaces", "dotfiles", "task-1", "agents", "x.js"),
         reg,
         { home: fakeHome, env: { HOME: fakeHome } },
       ),
-    ).toBe(join(fakeHome, ".orca", "worktrees", "dotfiles", "task-1"));
+    ).toBe(join(fakeHome, "orca", "workspaces", "dotfiles", "task-1"));
   });
 
   test("rejects unsupported schema_version, missing/false lsof_guard, and secret-path overlap", () => {
@@ -367,6 +382,40 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(() => loadCockpitPaths({ configPath: badScrubColumn, localPath: null, home: fakeHome })).toThrow(
       /must be valid table\.column/,
     );
+
+    const orcaRawBackup = join(root, "orca-raw-backup.toml");
+    writeFileSync(
+      orcaRawBackup,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[cockpits]]",
+        'id = "orca"',
+        "enabled = true",
+        "[cockpits.backup]",
+        'settings_allowlist = ["~/Library/Application Support/orca"]',
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: orcaRawBackup, localPath: null, home: fakeHome })).toThrow(
+      /Orca vault/,
+    );
+
+    const orcaWildcardBackup = join(root, "orca-wildcard-backup.toml");
+    writeFileSync(
+      orcaWildcardBackup,
+      [
+        "schema_version = 1",
+        "[core]",
+        "[[cockpits]]",
+        'id = "orca"',
+        "enabled = true",
+        "[cockpits.backup]",
+        'settings_allowlist = ["~/Library/Application Support/orca/*.json"]',
+      ].join("\n"),
+    );
+    expect(() => loadCockpitPaths({ configPath: orcaWildcardBackup, localPath: null, home: fakeHome })).toThrow(
+      /wildcard/,
+    );
   });
 
   test("cockpitReadDenyPaths collects enabled and disabled cockpit transcript roots, sqlite_db (+ -wal/-shm), Orca macOS/XDG dirs, and T3CODE_HOME", () => {
@@ -404,8 +453,6 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
         join(fakeHome, ".orca"),
         join(fakeHome, ".t3", "userdata", "providers", "antigravity"),
         join(customT3, "userdata", "providers", "antigravity"),
-        join(fakeHome, ".orca", "userdata", "providers", "antigravity"),
-        join(fakeHome, ".orca", "sessions"),
         join(fakeHome, "Library", "Application Support", "orca", "agy-sessions"),
         join(fakeHome, ".herdr", "sessions"),
       ]),
@@ -421,9 +468,12 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
         join(customT3, "userdata", "statev2.sqlite"),
         join(customT3, "userdata", "statev2.sqlite-wal"),
         join(customT3, "userdata", "statev2.sqlite-shm"),
-        join(fakeHome, ".orca", "userdata", "state.sqlite"),
-        join(fakeHome, ".orca", "userdata", "state.sqlite-wal"),
-        join(fakeHome, ".orca", "userdata", "state.sqlite-shm"),
+        join(fakeHome, "Library", "Application Support", "orca", "profiles", "local-default", "profile-state.db"),
+        join(fakeHome, "Library", "Application Support", "orca", "profiles", "local-default", "profile-state.db-wal"),
+        join(fakeHome, "Library", "Application Support", "orca", "profiles", "local-default", "profile-state.db-shm"),
+        join(fakeHome, "Library", "Application Support", "orca", "agent-session-domain.db"),
+        join(fakeHome, "Library", "Application Support", "orca", "agent-session-domain.db-wal"),
+        join(fakeHome, "Library", "Application Support", "orca", "agent-session-domain.db-shm"),
         join(fakeHome, ".herdr", "userdata", "herdr.sqlite"),
         join(fakeHome, ".herdr", "userdata", "herdr.sqlite-wal"),
         join(fakeHome, ".herdr", "userdata", "herdr.sqlite-shm"),

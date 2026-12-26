@@ -6,10 +6,14 @@ import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
 
 export const SCHEMA_VERSION = 1;
-export const MANDATORY_SECRET_EXCLUDES = Object.freeze(["~/.local/state/agent-board/secrets"]);
+export const MANDATORY_SECRET_EXCLUDES = Object.freeze([
+  "~/.local/state/agent-board/secrets",
+  "~/Library/Application Support/orca/antigravity-accounts/vault",
+]);
 
 const CASE_INSENSITIVE = process.platform === "darwin";
 const SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const GLOB_META_RE = /[*?[]/;
 
 export class CockpitPathsError extends Error {
   constructor(message) {
@@ -131,32 +135,36 @@ export function defaultFallbackRegistry() {
       },
       {
         id: "orca",
-        enabled: false,
+        enabled: true,
         entrypoint: "orca",
         transcript_globs: [
-          "~/.orca/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl",
-          "~/.orca/sessions/**/*.jsonl",
           "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
         ],
-        worktree_roots: ["~/.orca/worktrees"],
-        noise_path_fragments: [".orca/userdata"],
+        worktree_roots: ["~/orca/workspaces"],
+        noise_path_fragments: ["Library/Application Support/orca"],
         retention: {
           lsof_guard: true,
-          roots: [{ path: "~/.orca/worktrees", kind: "worktrees", idle_hours: 48 }],
+          roots: [{ path: "~/orca/workspaces", kind: "worktrees", idle_hours: 48 }],
           exclude: [...MANDATORY_SECRET_EXCLUDES],
         },
         profiler: {
-          sqlite_db: "~/.orca/userdata/state.sqlite",
+          sqlite_db: "~/Library/Application Support/orca/profiles/local-default/profile-state.db",
+          extra_sqlite_dbs: ["~/Library/Application Support/orca/agent-session-domain.db"],
           db_warn_mb: 2048,
           db_red_mb: 4096,
           wal_warn_mb: 128,
           wal_red_mb: 512,
           owner_board: "dotfiles",
-          worktree_root: "~/.orca/worktrees",
+          worktree_root: "~/orca/workspaces",
         },
         backup: {
-          settings_allowlist: ["~/.orca/config.toml", "~/.orca/settings.json"],
-          sqlite_db: "~/.orca/userdata/state.sqlite",
+          settings_allowlist: [
+            "~/Library/Application Support/orca/orca-profile-index.json",
+            "~/Library/Application Support/orca/orca-stats.json",
+            "~/Library/Application Support/orca/runtime-network-source-policy.json",
+          ],
+          sqlite_db: "~/Library/Application Support/orca/profiles/local-default/profile-state.db",
+          extra_sqlite_dbs: ["~/Library/Application Support/orca/agent-session-domain.db"],
           scrub_tables: ["auth_sessions"],
           scrub_columns: ["auth_sessions.token", "auth_sessions.secret"],
           exclude: [...MANDATORY_SECRET_EXCLUDES],
@@ -255,7 +263,10 @@ export function secretExcludePaths(registry = null, { home, env = process.env } 
 
 function mandatorySecretDirs({ home, env = process.env } = {}) {
   const resolvedHome = resolveHome(home, env);
-  const dirs = [stripTrailingSlashes(join(resolvedHome, ".local", "state", "agent-board", "secrets"))];
+  const dirs = [
+    stripTrailingSlashes(join(resolvedHome, ".local", "state", "agent-board", "secrets")),
+    stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "antigravity-accounts", "vault")),
+  ];
   if (typeof env?.XDG_STATE_HOME === "string" && env.XDG_STATE_HOME.trim()) {
     const xdgState = expandCockpitPath(env.XDG_STATE_HOME.trim(), { home: resolvedHome, env });
     if (xdgState) dirs.push(stripTrailingSlashes(join(xdgState, "agent-board", "secrets")));
@@ -385,6 +396,13 @@ function validateProfiler(profiler, cockpitId, source) {
     }
     out.sqlite_db = profiler.sqlite_db.trim();
   }
+  if (profiler.extra_sqlite_dbs !== undefined) {
+    out.extra_sqlite_dbs = assertStringArray(
+      profiler.extra_sqlite_dbs,
+      `cockpits[${cockpitId}].profiler.extra_sqlite_dbs`,
+      source,
+    );
+  }
   if (profiler.sqlite_wal !== undefined) {
     if (typeof profiler.sqlite_wal !== "string" || !profiler.sqlite_wal.trim()) {
       throw new CockpitPathsError(`${source}: cockpits[${cockpitId}].profiler.sqlite_wal must be a non-empty string`);
@@ -424,9 +442,14 @@ function validateBackup(backup, cockpitId, coreExcludes, source, pathOpts) {
     source,
   );
   for (const item of settings_allowlist) {
+    if (GLOB_META_RE.test(item)) {
+      throw new CockpitPathsError(
+        `${source}: cockpits[${cockpitId}].backup.settings_allowlist (${item}) must not contain wildcard characters`,
+      );
+    }
     if (overlapsSecrets(item, pathOpts)) {
       throw new CockpitPathsError(
-        `${source}: cockpits[${cockpitId}].backup.settings_allowlist (${item}) must not target or enclose agent-board secrets`,
+        `${source}: cockpits[${cockpitId}].backup.settings_allowlist (${item}) must not target or enclose agent-board secrets or Orca vault`,
       );
     }
   }
@@ -436,9 +459,14 @@ function validateBackup(backup, cockpitId, coreExcludes, source, pathOpts) {
     source,
   );
   for (const item of attachments_allowlist) {
+    if (GLOB_META_RE.test(item)) {
+      throw new CockpitPathsError(
+        `${source}: cockpits[${cockpitId}].backup.attachments_allowlist (${item}) must not contain wildcard characters`,
+      );
+    }
     if (overlapsSecrets(item, pathOpts)) {
       throw new CockpitPathsError(
-        `${source}: cockpits[${cockpitId}].backup.attachments_allowlist (${item}) must not target or enclose agent-board secrets`,
+        `${source}: cockpits[${cockpitId}].backup.attachments_allowlist (${item}) must not target or enclose agent-board secrets or Orca vault`,
       );
     }
   }
@@ -448,9 +476,31 @@ function validateBackup(backup, cockpitId, coreExcludes, source, pathOpts) {
       throw new CockpitPathsError(`${source}: cockpits[${cockpitId}].backup.sqlite_db must be a non-empty string`);
     }
     sqlite_db = backup.sqlite_db.trim();
+    if (GLOB_META_RE.test(sqlite_db)) {
+      throw new CockpitPathsError(
+        `${source}: cockpits[${cockpitId}].backup.sqlite_db (${sqlite_db}) must not contain wildcard characters`,
+      );
+    }
     if (overlapsSecrets(sqlite_db, pathOpts)) {
       throw new CockpitPathsError(
-        `${source}: cockpits[${cockpitId}].backup.sqlite_db (${sqlite_db}) must not target or enclose agent-board secrets`,
+        `${source}: cockpits[${cockpitId}].backup.sqlite_db (${sqlite_db}) must not target or enclose agent-board secrets or Orca vault`,
+      );
+    }
+  }
+  const extra_sqlite_dbs = assertStringArray(
+    backup.extra_sqlite_dbs,
+    `cockpits[${cockpitId}].backup.extra_sqlite_dbs`,
+    source,
+  );
+  for (const item of extra_sqlite_dbs) {
+    if (GLOB_META_RE.test(item)) {
+      throw new CockpitPathsError(
+        `${source}: cockpits[${cockpitId}].backup.extra_sqlite_dbs (${item}) must not contain wildcard characters`,
+      );
+    }
+    if (overlapsSecrets(item, pathOpts)) {
+      throw new CockpitPathsError(
+        `${source}: cockpits[${cockpitId}].backup.extra_sqlite_dbs (${item}) must not target or enclose agent-board secrets or Orca vault`,
       );
     }
   }
@@ -480,6 +530,7 @@ function validateBackup(backup, cockpitId, coreExcludes, source, pathOpts) {
     settings_allowlist,
     attachments_allowlist,
     ...(sqlite_db ? { sqlite_db } : {}),
+    ...(extra_sqlite_dbs.length > 0 ? { extra_sqlite_dbs } : {}),
     scrub_tables,
     scrub_columns,
     exclude,
@@ -1056,7 +1107,12 @@ export function cockpitReadDenyPaths(registry = null, { home, env = process.env 
         }
       }
     }
-    for (const rawDb of [cockpit?.profiler?.sqlite_db, cockpit?.backup?.sqlite_db]) {
+    for (const rawDb of [
+      cockpit?.profiler?.sqlite_db,
+      ...(cockpit?.profiler?.extra_sqlite_dbs ?? []),
+      cockpit?.backup?.sqlite_db,
+      ...(cockpit?.backup?.extra_sqlite_dbs ?? []),
+    ]) {
       if (typeof rawDb !== "string" || !rawDb.trim()) continue;
       for (const expanded of expandVariants(rawDb)) {
         addSqliteDb(expanded);

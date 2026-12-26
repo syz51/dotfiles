@@ -1584,12 +1584,20 @@ describe("agent-board telemetry and schedules templates", () => {
     "other",
   ]);
 
+  const allowedInteractiveHostKeys = new Set(["kind", "auto_surface_ask_reasons"]);
+  const allowedInteractiveHostKinds = new Set(["auto", "none", "t3", "orca", "herdr", "herder"]);
+
   for (const rel of ["agent-board/telemetry-schedules.example.toml"]) {
     test(`${rel} parses with valid agent-board config keys and no personal paths`, () => {
       const raw = read(rel);
       expect(raw).not.toMatch(/\/Users\/[a-zA-Z0-9._-]+/);
       const parsed = Bun.TOML.parse(raw);
-      expect(Object.keys(parsed).sort()).toEqual(["schedules", "telemetry"]);
+      expect(Object.keys(parsed).sort()).toEqual(["interactive_host", "schedules", "telemetry"]);
+      for (const key of Object.keys(parsed.interactive_host)) {
+        expect(allowedInteractiveHostKeys.has(key)).toBe(true);
+      }
+      expect(allowedInteractiveHostKinds.has(parsed.interactive_host.kind)).toBe(true);
+      expect(parsed.interactive_host.kind).toBe("orca");
       for (const key of Object.keys(parsed.telemetry)) {
         expect(allowedTelemetryKeys.has(key)).toBe(true);
       }

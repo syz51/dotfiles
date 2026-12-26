@@ -16,9 +16,13 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 SCHEMA_VERSION = 1
-MANDATORY_SECRET_EXCLUDES: tuple[str, ...] = ("~/.local/state/agent-board/secrets",)
+MANDATORY_SECRET_EXCLUDES: tuple[str, ...] = (
+    "~/.local/state/agent-board/secrets",
+    "~/Library/Application Support/orca/antigravity-accounts/vault",
+)
 CASE_INSENSITIVE = sys.platform == "darwin"
 _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_GLOB_META_RE = re.compile(r"[*?\[]")
 
 
 class CockpitPathsError(ValueError):
@@ -138,32 +142,36 @@ def default_fallback_registry() -> dict[str, Any]:
             },
             {
                 "id": "orca",
-                "enabled": False,
+                "enabled": True,
                 "entrypoint": "orca",
                 "transcript_globs": [
-                    "~/.orca/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl",
-                    "~/.orca/sessions/**/*.jsonl",
                     "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
                 ],
-                "worktree_roots": ["~/.orca/worktrees"],
-                "noise_path_fragments": [".orca/userdata"],
+                "worktree_roots": ["~/orca/workspaces"],
+                "noise_path_fragments": ["Library/Application Support/orca"],
                 "retention": {
                     "lsof_guard": True,
-                    "roots": [{"path": "~/.orca/worktrees", "kind": "worktrees", "idle_hours": 48}],
+                    "roots": [{"path": "~/orca/workspaces", "kind": "worktrees", "idle_hours": 48}],
                     "exclude": list(MANDATORY_SECRET_EXCLUDES),
                 },
                 "profiler": {
-                    "sqlite_db": "~/.orca/userdata/state.sqlite",
+                    "sqlite_db": "~/Library/Application Support/orca/profiles/local-default/profile-state.db",
+                    "extra_sqlite_dbs": ["~/Library/Application Support/orca/agent-session-domain.db"],
                     "db_warn_mb": 2048.0,
                     "db_red_mb": 4096.0,
                     "wal_warn_mb": 128.0,
                     "wal_red_mb": 512.0,
                     "owner_board": "dotfiles",
-                    "worktree_root": "~/.orca/worktrees",
+                    "worktree_root": "~/orca/workspaces",
                 },
                 "backup": {
-                    "settings_allowlist": ["~/.orca/config.toml", "~/.orca/settings.json"],
-                    "sqlite_db": "~/.orca/userdata/state.sqlite",
+                    "settings_allowlist": [
+                        "~/Library/Application Support/orca/orca-profile-index.json",
+                        "~/Library/Application Support/orca/orca-stats.json",
+                        "~/Library/Application Support/orca/runtime-network-source-policy.json",
+                    ],
+                    "sqlite_db": "~/Library/Application Support/orca/profiles/local-default/profile-state.db",
+                    "extra_sqlite_dbs": ["~/Library/Application Support/orca/agent-session-domain.db"],
                     "scrub_tables": ["auth_sessions"],
                     "scrub_columns": ["auth_sessions.token", "auth_sessions.secret"],
                     "exclude": list(MANDATORY_SECRET_EXCLUDES),
@@ -238,7 +246,10 @@ def _mandatory_secret_dirs(
 ) -> list[Path]:
     resolved_home = _resolve_home(home, env)
     effective_env = os.environ if env is None else env
-    dirs = [resolved_home / ".local" / "state" / "agent-board" / "secrets"]
+    dirs = [
+        resolved_home / ".local" / "state" / "agent-board" / "secrets",
+        resolved_home / "Library" / "Application Support" / "orca" / "antigravity-accounts" / "vault",
+    ]
     xdg_state = (effective_env.get("XDG_STATE_HOME") or "").strip()
     if xdg_state:
         dirs.append(expand_cockpit_path(xdg_state, home=resolved_home, env=effective_env) / "agent-board" / "secrets")
@@ -398,6 +409,10 @@ def _validate_profiler(profiler: Any, cockpit_id: str, source: str) -> Optional[
             if not isinstance(val, str) or not val.strip():
                 raise CockpitPathsError(f"{source}: cockpits[{cockpit_id}].profiler.{key} must be a non-empty string")
             out[key] = val.strip()
+    if "extra_sqlite_dbs" in profiler:
+        out["extra_sqlite_dbs"] = _assert_string_list(
+            profiler["extra_sqlite_dbs"], f"cockpits[{cockpit_id}].profiler.extra_sqlite_dbs", source
+        )
     for key in ("db_warn_mb", "db_red_mb", "wal_warn_mb", "wal_red_mb"):
         if key in profiler:
             out[key] = _assert_positive_number(profiler[key], f"cockpits[{cockpit_id}].profiler.{key}", source)
@@ -425,19 +440,29 @@ def _validate_backup(
         backup.get("settings_allowlist"), f"cockpits[{cockpit_id}].backup.settings_allowlist", source
     )
     for item in allowlist:
+        if _GLOB_META_RE.search(item):
+            raise CockpitPathsError(
+                f"{source}: cockpits[{cockpit_id}].backup.settings_allowlist ({item}) "
+                "must not contain wildcard characters"
+            )
         if _overlaps_secrets(item, home=home, env=env):
             raise CockpitPathsError(
                 f"{source}: cockpits[{cockpit_id}].backup.settings_allowlist ({item}) "
-                "must not target or enclose agent-board secrets"
+                "must not target or enclose agent-board secrets or Orca vault"
             )
     attachments_allowlist = _assert_string_list(
         backup.get("attachments_allowlist"), f"cockpits[{cockpit_id}].backup.attachments_allowlist", source
     )
     for item in attachments_allowlist:
+        if _GLOB_META_RE.search(item):
+            raise CockpitPathsError(
+                f"{source}: cockpits[{cockpit_id}].backup.attachments_allowlist ({item}) "
+                "must not contain wildcard characters"
+            )
         if _overlaps_secrets(item, home=home, env=env):
             raise CockpitPathsError(
                 f"{source}: cockpits[{cockpit_id}].backup.attachments_allowlist ({item}) "
-                "must not target or enclose agent-board secrets"
+                "must not target or enclose agent-board secrets or Orca vault"
             )
     scrub_tables = _assert_string_list(
         backup.get("scrub_tables"), f"cockpits[{cockpit_id}].backup.scrub_tables", source
@@ -471,12 +496,33 @@ def _validate_backup(
         val = backup["sqlite_db"]
         if not isinstance(val, str) or not val.strip():
             raise CockpitPathsError(f"{source}: cockpits[{cockpit_id}].backup.sqlite_db must be a non-empty string")
+        if _GLOB_META_RE.search(val.strip()):
+            raise CockpitPathsError(
+                f"{source}: cockpits[{cockpit_id}].backup.sqlite_db ({val.strip()}) "
+                "must not contain wildcard characters"
+            )
         if _overlaps_secrets(val.strip(), home=home, env=env):
             raise CockpitPathsError(
                 f"{source}: cockpits[{cockpit_id}].backup.sqlite_db ({val.strip()}) "
-                "must not target or enclose agent-board secrets"
+                "must not target or enclose agent-board secrets or Orca vault"
             )
         out["sqlite_db"] = val.strip()
+    extra_sqlite_dbs = _assert_string_list(
+        backup.get("extra_sqlite_dbs"), f"cockpits[{cockpit_id}].backup.extra_sqlite_dbs", source
+    )
+    for item in extra_sqlite_dbs:
+        if _GLOB_META_RE.search(item):
+            raise CockpitPathsError(
+                f"{source}: cockpits[{cockpit_id}].backup.extra_sqlite_dbs ({item}) "
+                "must not contain wildcard characters"
+            )
+        if _overlaps_secrets(item, home=home, env=env):
+            raise CockpitPathsError(
+                f"{source}: cockpits[{cockpit_id}].backup.extra_sqlite_dbs ({item}) "
+                "must not target or enclose agent-board secrets or Orca vault"
+            )
+    if extra_sqlite_dbs:
+        out["extra_sqlite_dbs"] = extra_sqlite_dbs
     return out
 
 
@@ -840,6 +886,7 @@ def active_profiler_specs(
             "wal_red_mb": prof.get("wal_red_mb", 512.0),
             "sqlite_db_raw": prof.get("sqlite_db"),
             "sqlite_wal_raw": prof.get("sqlite_wal"),
+            "extra_sqlite_dbs_raw": list(prof.get("extra_sqlite_dbs") or []),
             "trace_logs_dir_raw": prof.get("trace_logs_dir"),
             "trace_basename": prof.get("trace_basename", "server.trace.ndjson"),
             "worktree_root_raw": prof.get("worktree_root"),
@@ -854,6 +901,10 @@ def active_profiler_specs(
                 if prof.get("sqlite_wal")
                 else Path(f"{db_path}-wal")
             )
+        if prof.get("extra_sqlite_dbs"):
+            spec["extra_sqlite_dbs"] = [
+                expand_cockpit_path(p, home=home, env=env) for p in prof["extra_sqlite_dbs"]
+            ]
         if prof.get("trace_logs_dir"):
             spec["trace_logs_dir"] = expand_cockpit_path(prof["trace_logs_dir"], home=home, env=env)
         if prof.get("worktree_root"):

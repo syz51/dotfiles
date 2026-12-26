@@ -10,6 +10,7 @@ import { RUBRIC } from "./rubric.js";
 import { allowedPath, alreadyProposed, failureGroups, leakedEvidence, readDenies, run } from "./propose.js";
 
 const FAKE = join(import.meta.dir, "..", "lib", "testing", "fake-claude.js");
+const REPO_COCKPIT_PATHS = join(import.meta.dir, "..", "..", "cockpit-paths.toml");
 let scratch;
 let output;
 const saved = {};
@@ -97,6 +98,8 @@ beforeEach(() => {
     CLAUDE_FACTORY_STATE: join(scratch, "state"),
     CLAUDE_FACTORY_BIN: FAKE,
     CLAUDE_FACTORY_GH: gh,
+    COCKPIT_PATHS_CONFIG: REPO_COCKPIT_PATHS,
+    COCKPIT_PATHS_LOCAL: undefined,
     FAKE_CLAUDE_MODE: "script",
     FAKE_CLAUDE_SCRIPT: proposer,
     FAKE_CLAUDE_LOG: join(scratch, "claude.jsonl"),
@@ -219,10 +222,14 @@ describe("proposal rules", () => {
         "Read(~/.t3/userdata/statev2.sqlite-wal)",
         "Read(~/.t3/userdata/statev2.sqlite-shm)",
         "Read(~/Library/Application Support/orca/**)",
+        "Read(~/Library/Application Support/orca/agy-sessions/**)",
+        "Read(~/Library/Application Support/orca/profiles/local-default/profile-state.db)",
+        "Read(~/Library/Application Support/orca/profiles/local-default/profile-state.db-wal)",
+        "Read(~/Library/Application Support/orca/profiles/local-default/profile-state.db-shm)",
+        "Read(~/Library/Application Support/orca/agent-session-domain.db)",
+        "Read(~/Library/Application Support/orca/agent-session-domain.db-wal)",
+        "Read(~/Library/Application Support/orca/agent-session-domain.db-shm)",
         "Read(~/.orca/**)",
-        "Read(~/.orca/userdata/state.sqlite)",
-        "Read(~/.orca/userdata/state.sqlite-wal)",
-        "Read(~/.orca/userdata/state.sqlite-shm)",
         "Read(~/.herdr/sessions/**)",
         "Read(~/.herdr/userdata/herdr.sqlite)",
         "Read(~/.herdr/userdata/herdr.sqlite-wal)",
@@ -240,6 +247,8 @@ describe("proposal rules", () => {
     );
     expect(withBrainOverride.permissions.deny).not.toContain(`Read(/${work}/**)`);
     expect(withBrainOverride.permissions.deny).not.toContain("Read(~/.t3/userdata/statev2.sqlite/**)");
+    expect(withBrainOverride.permissions.deny).not.toContain("Read(~/Library/Application Support/orca/profiles/local-default/profile-state.db/**)");
+    expect(withBrainOverride.permissions.deny).not.toContain("Read(~/Library/Application Support/orca/agent-session-domain.db/**)");
     expect(withBrainOverride.permissions.deny).not.toContain("Read(~/.herdr/userdata/herdr.sqlite/**)");
 
     setEnv({ AGY_BRAIN_ROOT: undefined, T3CODE_HOME: t3Home, GEMINI_CONFIG_DIR: customGeminiConfig, COCKPIT_PATHS_LOCAL: overlayPath });
@@ -294,7 +303,12 @@ describe("proposal rules", () => {
       "~/.t3/userdata/statev2.sqlite-shm",
       "~/Library/Application Support/orca/agy-sessions/s1/brain/c1/.system_generated/logs/transcript.jsonl",
       "~/Library/Application Support/orca/profiles/local-default/profile-state.db",
+      "~/Library/Application Support/orca/profiles/local-default/profile-state.db-wal",
+      "~/Library/Application Support/orca/profiles/local-default/profile-state.db-shm",
       "~/Library/Application Support/orca/agent-session-domain.db",
+      "~/Library/Application Support/orca/agent-session-domain.db-wal",
+      "~/Library/Application Support/orca/agent-session-domain.db-shm",
+      "~/Library/Application Support/orca/antigravity-accounts/vault/oauth.enc",
       "~/.orca/userdata/state.sqlite",
       "~/.orca/userdata/state.sqlite-wal",
       "~/.orca/sessions/s1.jsonl",

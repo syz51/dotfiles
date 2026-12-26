@@ -1817,7 +1817,6 @@ describe("glob command names matching git or gh (dotfiles-305)", () => {
     try {
       const localDir = join(fakeHome, ".local", "state", "agents");
       mkdirSync(localDir, { recursive: true });
-      const orcaScratch = join(fakeHome, ".orca", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain", "conv-1", "scratch", "repo");
       const orcaAgyScratch = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "s1", "brain", "c1", "scratch", "repo");
       const orcaAgyScratchRoot = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "s1", "brain", "c1", "scratch");
       const orcaAgyNonScratch = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "s1", "brain", "c1", "not-scratch", "repo");
@@ -1825,14 +1824,20 @@ describe("glob command names matching git or gh (dotfiles-305)", () => {
       const t3Scratch = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "h1", "antigravity-acp", "brain", "conv-1", "scratch", "repo");
       const env = { HOME: fakeHome };
 
-      // Before enabling orca, Orca agy-sessions scratch is not exempted.
+      // By default (Orca enabled), Orca agy-sessions scratch is exempted.
+      expect(isConversationScratchPath(orcaAgyScratch, { home: fakeHome, env })).toBe(true);
+
+      // Disabling orca via overlay stops exempting Orca agy-sessions scratch.
+      writeFileSync(
+        join(localDir, "cockpit-paths.local.toml"),
+        'schema_version = 1\n[[cockpits]]\nid = "orca"\nenabled = false\n',
+      );
       expect(isConversationScratchPath(orcaAgyScratch, { home: fakeHome, env })).toBe(false);
 
       writeFileSync(
         join(localDir, "cockpit-paths.local.toml"),
         'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = false\n[[cockpits]]\nid = "orca"\nenabled = true\n',
       );
-      expect(isConversationScratchPath(orcaScratch, { home: fakeHome, env })).toBe(true);
       expect(isConversationScratchPath(orcaAgyScratch, { home: fakeHome, env })).toBe(true);
       expect(isConversationScratchPath(orcaAgyScratch, {
         home: fakeHome,

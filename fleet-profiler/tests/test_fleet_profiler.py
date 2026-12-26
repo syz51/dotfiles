@@ -570,7 +570,7 @@ repo-a\t M config.toml;
             # 1. Tracked registry validates cleanly in Python with full backup parity
             reg = cp.load_cockpit_paths(config_path=repo_registry, disable_local=True, home=root, env={"HOME": str(root)})
             self.assertEqual(reg["schema_version"], 1)
-            self.assertEqual([c["id"] for c in cp.enabled_cockpits(reg)], ["t3"])
+            self.assertEqual([c["id"] for c in cp.enabled_cockpits(reg)], ["t3", "orca"])
 
             expected_t3_settings = [
                 "~/.t3/userdata/settings.json",
@@ -620,9 +620,19 @@ repo-a\t M config.toml;
                 self.assertEqual(t3_backup["scrub_tables"], expected_t3_scrub_tables)
                 self.assertEqual(t3_backup["scrub_columns"], expected_t3_scrub_columns)
                 orca = next(c for c in loaded["cockpits"] if c["id"] == "orca")
-                self.assertIn(
-                    "~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
+                self.assertTrue(orca["enabled"])
+                self.assertEqual(
                     orca["transcript_globs"],
+                    ["~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl"],
+                )
+                self.assertEqual(orca["worktree_roots"], ["~/orca/workspaces"])
+                self.assertIn(
+                    "~/Library/Application Support/orca/antigravity-accounts/vault",
+                    orca["backup"]["exclude"],
+                )
+                self.assertEqual(
+                    orca["profiler"]["extra_sqlite_dbs"],
+                    ["~/Library/Application Support/orca/agent-session-domain.db"],
                 )
 
             # 1b. attachments_allowlist secret overlap and invalid SQL scrub rules fail closed
@@ -697,6 +707,8 @@ repo-a\t M config.toml;
                 fh.write(b"\x00" * (2 * 1_048_576))
             orca_wal = Path(f"{orca_db}-wal")
             orca_wal.write_bytes(b"\x00" * (2 * 1_048_576))
+            extra_db = orca_dir / "userdata" / "agent-session-domain.db"
+            extra_db.write_bytes(b"\x00" * (2 * 1_048_576))
 
             custom_reg = root / "cockpit-paths.toml"
             custom_reg.write_text(
@@ -711,6 +723,7 @@ repo-a\t M config.toml;
                     "enabled = true",
                     "[cockpits.profiler]",
                     f'sqlite_db = "{orca_db}"',
+                    f'extra_sqlite_dbs = ["{extra_db}"]',
                     "db_warn_mb = 1.0",
                     "db_red_mb = 10.0",
                     "wal_warn_mb = 1.0",
@@ -754,6 +767,7 @@ repo-a\t M config.toml;
             codes = {(a.severity, a.code, a.target, a.owner_board) for a in anoms}
             self.assertIn(("YELLOW", "cockpit_sqlite_bloat", "mac-orca:orca", "dotfiles"), codes)
             self.assertIn(("YELLOW", "cockpit_wal_large", "mac-orca:orca", "dotfiles"), codes)
+            self.assertIn(("YELLOW", "cockpit_sqlite_bloat", "mac-orca:orca:agent-session-domain.db", "dotfiles"), codes)
 
             md = fp.render_markdown({
                 "overall_status": "YELLOW",
@@ -781,6 +795,7 @@ repo-a\t M config.toml;
                     "===FP_abc123_COCKPIT_orca===",
                     "db_bytes\t3145728",
                     "wal_bytes\t2097152",
+                    "extra_db\tagent-session-domain.db\t2097152\t0",
                     "wt_kb\t1048576",
                     "wt_count\t2",
                 ]),
@@ -790,6 +805,8 @@ repo-a\t M config.toml;
             )
             self.assertEqual(parsed["cockpits"]["orca"]["db_mb"], 3.0)
             self.assertEqual(parsed["cockpits"]["orca"]["wal_mb"], 2.0)
+            self.assertEqual(parsed["cockpits"]["orca"]["extra_dbs"][0]["name"], "agent-session-domain.db")
+            self.assertEqual(parsed["cockpits"]["orca"]["extra_dbs"][0]["db_mb"], 2.0)
             self.assertEqual(parsed["cockpits"]["orca"]["worktrees_count"], 2)
 
 

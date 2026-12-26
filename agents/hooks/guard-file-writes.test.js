@@ -216,25 +216,25 @@ describe("guard-file-writes helpers", () => {
       const customBoard = join(tmp, "custom-board");
       mkdirSync(fakeHome, { recursive: true });
 
-      // Default fallback: t3 enabled + core board root; orca disabled
+      // Default fallback: t3 and orca enabled + core board root
       expect(resolveWorktreeRoots({ home: fakeHome, env: {} })).toEqual({
         t3WorktreesRoot: join(fakeHome, ".t3", "worktrees"),
         boardWorktreesRoot: join(fakeHome, ".local", "share", "agent-board", "worktrees"),
-        extraWorktreeRoots: [],
+        extraWorktreeRoots: [join(fakeHome, "orca", "workspaces")],
       });
 
       // T3CODE_HOME and BOARD_HOME env vars
       expect(resolveWorktreeRoots({ home: fakeHome, env: { T3CODE_HOME: customT3, BOARD_HOME: customBoard } })).toEqual({
         t3WorktreesRoot: join(customT3, "worktrees"),
         boardWorktreesRoot: join(customBoard, "worktrees"),
-        extraWorktreeRoots: [],
+        extraWorktreeRoots: [join(fakeHome, "orca", "workspaces")],
       });
 
       // Tilde-prefixed T3CODE_HOME expands against home
       expect(resolveWorktreeRoots({ home: fakeHome, env: { T3CODE_HOME: "~/alt-t3" } })).toEqual({
         t3WorktreesRoot: join(fakeHome, "alt-t3", "worktrees"),
         boardWorktreesRoot: join(fakeHome, ".local", "share", "agent-board", "worktrees"),
-        extraWorktreeRoots: [],
+        extraWorktreeRoots: [join(fakeHome, "orca", "workspaces")],
       });
 
       // Host overlay enabling orca with multiple worktree roots (plus disabling t3) and filtering overly broad roots
@@ -293,15 +293,23 @@ describe("guard-file-writes helpers", () => {
       const inRepoT3 = join(tmp, "repo", ".t3", "userdata", "providers", "antigravity", "h1", "brain", "conv-1", "scratch", ".env");
       const nonScratchBrain = join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-1", "notes", "plan.md");
 
-      // Default (t3 enabled, orca disabled)
+      // Default (t3 and orca both enabled; legacy ~/.orca/userdata is not registered)
       expect(isScratchPath(cliScratch, [], { home: fakeHome, env: {} })).toBe(true);
       expect(isScratchPath(t3Scratch, [], { home: fakeHome, env: {} })).toBe(true);
       expect(isScratchPath(customT3Scratch, [], { home: fakeHome, env: { T3CODE_HOME: customT3 } })).toBe(true);
-      expect(isScratchPath(orcaAgyScratch, [], { home: fakeHome, env: {} })).toBe(false);
+      expect(isScratchPath(orcaAgyScratch, [], { home: fakeHome, env: {} })).toBe(true);
       expect(isScratchPath(orcaUserdataScratch, [], { home: fakeHome, env: {} })).toBe(false);
       expect(isScratchPath(inRepoGemini, [], { home: fakeHome, env: {} })).toBe(false);
       expect(isScratchPath(inRepoT3, [], { home: fakeHome, env: {} })).toBe(false);
       expect(isScratchPath(nonScratchBrain, [], { home: fakeHome, env: {} })).toBe(false);
+
+      // Disable orca via cockpit-paths.local.toml
+      const disableOrcaPath = join(tmp, "orca-off.local.toml");
+      writeFileSync(
+        disableOrcaPath,
+        'schema_version = 1\n[[cockpits]]\nid = "orca"\nenabled = false\n',
+      );
+      expect(isScratchPath(orcaAgyScratch, [], { home: fakeHome, env: { COCKPIT_PATHS_LOCAL: disableOrcaPath } })).toBe(false);
 
       // Enable orca and disable t3 via cockpit-paths.local.toml
       const overlayPath = join(tmp, "orca.local.toml");
@@ -311,7 +319,7 @@ describe("guard-file-writes helpers", () => {
       );
       const orcaEnv = { COCKPIT_PATHS_LOCAL: overlayPath };
       expect(isScratchPath(orcaAgyScratch, [], { home: fakeHome, env: orcaEnv })).toBe(true);
-      expect(isScratchPath(orcaUserdataScratch, [], { home: fakeHome, env: orcaEnv })).toBe(true);
+      expect(isScratchPath(orcaUserdataScratch, [], { home: fakeHome, env: orcaEnv })).toBe(false);
       expect(isScratchPath(cliScratch, [], { home: fakeHome, env: orcaEnv })).toBe(true);
       expect(isScratchPath(t3Scratch, [], { home: fakeHome, env: orcaEnv })).toBe(false);
       expect(isScratchPath(inRepoGemini, [], { home: fakeHome, env: orcaEnv })).toBe(false);
@@ -1144,27 +1152,39 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
       runGitChecked(orcaScratchRepo, "add", ".");
       runGitChecked(orcaScratchRepo, "commit", "-q", "-m", "init");
 
-      // While Orca is disabled (default), Orca scratch repo is NOT exempted from Part B / Part C
+      // When Orca is disabled via cockpit-paths.local.toml, Orca scratch repo is NOT exempted from Part B / Part C
+      const orcaOffOverlay = join(root, "orca-off.local.toml");
+      writeFileSync(
+        orcaOffOverlay,
+        'schema_version = 1\n[[cockpits]]\nid = "orca"\nenabled = false\n',
+      );
+      const orcaOffOpts = opts({ env: { COCKPIT_PATHS_LOCAL: orcaOffOverlay } });
       expect(
         findFileWriteViolation(
           { toolName: "edit_file", filePath: join(orcaScratchRepo, "README.md"), cwd: orcaScratchRepo },
-          opts(),
+          orcaOffOpts,
         ),
       ).toContain("shared main checkout");
       expect(
         findFileWriteViolation(
           { toolName: "write_file", filePath: join(orcaScratchRepo, ".env"), cwd: orcaScratchRepo },
-          opts(),
+          orcaOffOpts,
         ),
       ).toContain("unignored secret-like file");
 
-      // Once Orca is enabled in cockpit-paths.local.toml, Orca conversation scratch IS exempted
+      // By default (Orca enabled) and with Orca-only overlay, Orca conversation scratch IS exempted
       const orcaOverlay = join(root, "orca-scratch.local.toml");
       writeFileSync(
         orcaOverlay,
         'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = false\n[[cockpits]]\nid = "orca"\nenabled = true\n',
       );
       const orcaOpts = opts({ t3WorktreesRoot: undefined, env: { COCKPIT_PATHS_LOCAL: orcaOverlay } });
+      expect(
+        findFileWriteViolation(
+          { toolName: "edit_file", filePath: join(orcaScratchRepo, "README.md"), cwd: orcaScratchRepo },
+          opts(),
+        ),
+      ).toBeUndefined();
       expect(
         findFileWriteViolation(
           { toolName: "edit_file", filePath: join(orcaScratchRepo, "README.md"), cwd: orcaScratchRepo },
@@ -1527,13 +1547,13 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
       expect(inRepoScratchBypass.status).toBe(2);
       expect(inRepoScratchBypass.stderr).toContain("unignored secret-like file");
 
-      // Part A via CLI with enabled Orca overlay in cockpit-paths.local.toml
+      // Part A via CLI with real macOS Orca worktree root (~/orca/workspaces)
       const cliOrcaOverlay = join(root, "cli-orca.local.toml");
       writeFileSync(
         cliOrcaOverlay,
         'schema_version = 1\n[[cockpits]]\nid = "orca"\nenabled = true\n',
       );
-      const cliOrcaContainer = join(home, ".orca", "worktrees", "cli-vps");
+      const cliOrcaContainer = join(home, "orca", "workspaces", "cli-vps");
       mkdirSync(cliOrcaContainer, { recursive: true });
       const cliOrcaWt = join(cliOrcaContainer, "wt-cli-orca");
       runGitChecked(mainRepo, "worktree", "add", "-q", cliOrcaWt, "-b", "cli-orca-a");

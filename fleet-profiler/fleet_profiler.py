@@ -746,6 +746,22 @@ def _probe_local_cockpit(spec: dict[str, Any], runner: Runner, now_utc: dt.datet
             except sqlite3.Error as exc:
                 entry["db_error"] = sanitize_untrusted(str(exc), 120)
 
+    extra_dbs_out: list[dict[str, Any]] = []
+    for raw_extra in spec.get("extra_sqlite_dbs") or []:
+        extra_path = Path(raw_extra).expanduser() if isinstance(raw_extra, str) else raw_extra
+        if not isinstance(extra_path, Path) or not extra_path.exists():
+            continue
+        extra_wal = Path(f"{extra_path}-wal")
+        extra_dbs_out.append(
+            {
+                "name": extra_path.name,
+                "db_mb": round(extra_path.stat().st_size / 1_048_576.0, 1),
+                "wal_mb": round(extra_wal.stat().st_size / 1_048_576.0, 1) if extra_wal.exists() else 0.0,
+            }
+        )
+    if extra_dbs_out:
+        entry["extra_dbs"] = extra_dbs_out
+
     logs_dir = spec.get("trace_logs_dir")
     if isinstance(logs_dir, str):
         logs_dir = Path(logs_dir).expanduser()
@@ -993,6 +1009,20 @@ fi
             db_q = _expand_remote_tilde(db_raw) if db_raw else '""'
             wal_q = _expand_remote_tilde(wal_raw) if wal_raw else '""'
             wt_q = _expand_remote_tilde(wt_raw) if wt_raw else '""'
+            extra_lines: list[str] = []
+            for extra_raw in spec.get("extra_sqlite_dbs_raw") or []:
+                if not isinstance(extra_raw, str) or not extra_raw.strip():
+                    continue
+                edb_q = _expand_remote_tilde(extra_raw)
+                ewal_q = _expand_remote_tilde(f"{extra_raw}-wal")
+                extra_lines.append(
+                    f'EDB={edb_q}; EWAL={ewal_q}; '
+                    f'if [ -n "$EDB" ] && [ -f "$EDB" ]; then '
+                    f'printf \'extra_db\\t%s\\t%s\\t%s\\n\' "$(basename "$EDB")" '
+                    f'"$(stat -f \'%z\' "$EDB" 2>/dev/null || echo 0)" '
+                    f'"$(stat -f \'%z\' "$EWAL" 2>/dev/null || echo 0)"; fi'
+                )
+            extra_sh = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
             cockpit_blocks.append(
                 f"""
 printf '\\n{m}COCKPIT_{cid}===\\n'
@@ -1002,7 +1032,7 @@ CWT={wt_q}
 if [ -n "$CDB" ] && [ -f "$CDB" ]; then
   printf 'db_bytes\\t%s\\n' "$(stat -f '%z' "$CDB" 2>/dev/null || echo 0)"
   printf 'wal_bytes\\t%s\\n' "$(stat -f '%z' "$CWAL" 2>/dev/null || echo 0)"
-fi
+fi{extra_sh}
 if [ -n "$CWT" ] && [ -d "$CWT" ]; then
   printf 'wt_kb\\t%s\\n' "$(du -sk "$CWT" 2>/dev/null | awk '{{print $1}}')"
   printf 'wt_count\\t%s\\n' "$(find "$CWT" -mindepth 2 -maxdepth 2 -type d 2>/dev/null | wc -l | tr -d ' ')"
@@ -1178,6 +1208,16 @@ def parse_peer_mac_output(
                 centry["worktrees_gib"] = round(int(v) / 1_048_576.0, 2)
             elif k == "wt_count" and v.isdigit():
                 centry["worktrees_count"] = int(v)
+            elif k == "extra_db":
+                eparts = v.split("\t")
+                if len(eparts) == 3 and eparts[1].isdigit() and eparts[2].isdigit():
+                    centry.setdefault("extra_dbs", []).append(
+                        {
+                            "name": sanitize_untrusted(eparts[0], 64),
+                            "db_mb": round(int(eparts[1]) / 1_048_576.0, 1),
+                            "wal_mb": round(int(eparts[2]) / 1_048_576.0, 1),
+                        }
+                    )
         cockpits_out[cid] = centry
 
     if cockpits_out:
@@ -1447,6 +1487,23 @@ def evaluate_anomalies(
                 anomalies.append(Anomaly("RED", "t3_wal_stuck" if is_t3 else "cockpit_wal_stuck", target, owner, f"{cid} sqlite WAL is {wal_mb:.1f} MB" if not is_t3 else f"statev2.sqlite-wal is {wal_mb:.1f} MB"))
             elif wal_mb >= wal_warn:
                 anomalies.append(Anomaly("YELLOW", "t3_wal_large" if is_t3 else "cockpit_wal_large", target, owner, f"{cid} sqlite WAL is {wal_mb:.1f} MB" if not is_t3 else f"statev2.sqlite-wal is {wal_mb:.1f} MB"))
+
+            for edb in cdata.get("extra_dbs") or []:
+                if not isinstance(edb, dict):
+                    continue
+                ename = sanitize_untrusted(edb.get("name"), 48) or "extra.db"
+                edb_mb = edb.get("db_mb")
+                ewal_mb = edb.get("wal_mb") or 0.0
+                etarget = f"{target}:{ename}"
+                if edb_mb is not None:
+                    if edb_mb >= db_red:
+                        anomalies.append(Anomaly("RED", "cockpit_sqlite_bloat", etarget, owner, f"{cid} {ename} is {edb_mb:.0f} MB (wal {ewal_mb:.1f} MB)"))
+                    elif edb_mb >= db_warn:
+                        anomalies.append(Anomaly("YELLOW", "cockpit_sqlite_bloat", etarget, owner, f"{cid} {ename} is {edb_mb:.0f} MB (wal {ewal_mb:.1f} MB)"))
+                if ewal_mb >= wal_red:
+                    anomalies.append(Anomaly("RED", "cockpit_wal_stuck", etarget, owner, f"{cid} {ename} WAL is {ewal_mb:.1f} MB"))
+                elif ewal_mb >= wal_warn:
+                    anomalies.append(Anomaly("YELLOW", "cockpit_wal_large", etarget, owner, f"{cid} {ename} WAL is {ewal_mb:.1f} MB"))
 
             auth_tot = cdata.get("auth_sessions_total")
             auth_24 = cdata.get("auth_sessions_24h")
