@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -11,8 +11,38 @@ import { aiAttribution, forcePush, forcePushProblem, gitPushes, isManagedWorker,
 import { boardCheckouts, gitCheckout, gitIgnored, loadReviewScope, locate, realFile, REVIEW_SCOPE_FILE, repoName, reviewMatcher, t3Checkout, t3Projects } from "./review-scope.js";
 
 const cleanup = [];
+const savedEnv = {};
+let isolatedEnvRoot;
+let isolatedT3Home;
+let isolatedBoardHome;
+const setEnv = (values) => {
+  for (const [name, value] of Object.entries(values)) {
+    if (!(name in savedEnv)) savedEnv[name] = process.env[name];
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+};
+
+beforeAll(() => {
+  isolatedEnvRoot = mkdtempSync(join(tmpdir(), "detectors-env-"));
+  isolatedT3Home = join(isolatedEnvRoot, "no-t3");
+  isolatedBoardHome = join(isolatedEnvRoot, "no-board");
+});
+beforeEach(() => {
+  // Isolate host T3CODE_HOME and BOARD_HOME so runDetectors -> defaultReviewContext()
+  // never opens the host's live ~/.t3/userdata/statev2.sqlite or board config.toml.
+  setEnv({ T3CODE_HOME: isolatedT3Home, BOARD_HOME: isolatedBoardHome });
+});
 afterEach(() => {
+  for (const [name, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+    delete savedEnv[name];
+  }
   for (const path of cleanup.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+afterAll(() => {
+  if (isolatedEnvRoot) rmSync(isolatedEnvRoot, { recursive: true, force: true });
 });
 
 let clock = 0;
@@ -844,6 +874,25 @@ describe("review-skipped", () => {
     db.run("INSERT INTO projection_projects VALUES ('p1', '/w/app', NULL)");
     db.close();
     expect(t3Projects({ HOME: fakeHome, T3CODE_HOME: validT3 })).toEqual({ worktrees: join(validT3, "worktrees"), roots: ["/w/app"] });
+  });
+
+  test("default test environment isolates T3CODE_HOME and BOARD_HOME from host statev2.sqlite", () => {
+    const fakeHome = realpathSync(mkdtempSync(join(tmpdir(), "review-t3-isolated-")));
+    cleanup.push(fakeHome);
+    const t3Userdata = join(fakeHome, ".t3", "userdata");
+    mkdirSync(t3Userdata, { recursive: true });
+    const badDb = join(t3Userdata, "statev2.sqlite");
+    writeFileSync(badDb, "not a sqlite database");
+
+    expect(process.env.T3CODE_HOME).toBe(isolatedT3Home);
+    expect(process.env.BOARD_HOME).toBe(isolatedBoardHome);
+    expect(() => t3Projects({ HOME: fakeHome })).toThrow(`T3 Code project list in ${badDb}:`);
+    expect(t3Projects({ HOME: fakeHome, T3CODE_HOME: process.env.T3CODE_HOME })).toEqual({
+      worktrees: realFile(join(isolatedT3Home, "worktrees", "_")).slice(0, -2),
+      roots: [],
+    });
+    expect(t3Projects().roots).toEqual([]);
+    expect(boardCheckouts()).toEqual([]);
   });
 
   test("resolves symbolic links, and asks git which files it ignores", () => {
