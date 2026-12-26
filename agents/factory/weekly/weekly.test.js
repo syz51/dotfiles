@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readJsonl, writeJsonAtomic } from "../lib/state.js";
-import { mergeRemoteScores, parseStoragectlList, remoteSnapshotsDir, SNAPSHOT_VERSION } from "../lib/snapshots.js";
+import { mergeRemoteScores, parseStoragectlList, remoteSnapshotsDir, SNAPSHOT_VERSION, storagectlEnv, syncRemoteSnapshots, uploadSnapshot } from "../lib/snapshots.js";
 import { billingSummary, DEFAULT_CLI, failed, internal, LABEL, needsAttention, plist, run, runWeekly, stepEnv, steps } from "./cli.js";
 
 let scratch;
@@ -11,7 +11,8 @@ const saved = {};
 const setEnv = (values) => {
   for (const [name, value] of Object.entries(values)) {
     if (!(name in saved)) saved[name] = process.env[name];
-    process.env[name] = value;
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
   }
 };
 
@@ -489,6 +490,164 @@ process.exit(1);
     rmSync(join(tools, "agy-run"));
     setEnv({ PATH: `${tools}:/usr/bin:/bin` });
     await expect(run(["install"])).rejects.toThrow("agy-run is not on PATH");
+  }, 20_000);
+
+  test("storagectlEnv, uploadSnapshot, and syncRemoteSnapshots resolve default STORAGE_CATALOG when unset and honor explicit overrides", async () => {
+    const fakeHome = join(scratch, "home-with-catalog");
+    const defaultCatalog = join(fakeHome, "Library", "Application Support", "Sai Storage", "storage.yml");
+    mkdirSync(join(fakeHome, "Library", "Application Support", "Sai Storage"), { recursive: true });
+    writeFileSync(defaultCatalog, "remotes: {}\n");
+    const emptyHome = join(scratch, "home-without-catalog");
+    mkdirSync(emptyHome, { recursive: true });
+
+    // Unit check on storagectlEnv helper.
+    const discovered = storagectlEnv({ HOME: fakeHome, PATH: "/usr/bin:/bin", STORAGE_MACHINE: "pro", STORAGE_CREDENTIAL_DIR: "/creds" });
+    expect(discovered.STORAGE_CATALOG).toBe(defaultCatalog);
+    expect(discovered.STORAGE_MACHINE).toBe("pro");
+    expect(discovered.STORAGE_CREDENTIAL_DIR).toBe("/creds");
+
+    const explicit = storagectlEnv({ HOME: fakeHome, PATH: "/usr/bin:/bin", STORAGE_CATALOG: "/explicit/storage.yml", STORAGE_MACHINE: "air" });
+    expect(explicit.STORAGE_CATALOG).toBe("/explicit/storage.yml");
+    expect(explicit.STORAGE_MACHINE).toBe("air");
+
+    const missing = storagectlEnv({ HOME: emptyHome, PATH: "/usr/bin:/bin" });
+    expect(missing.STORAGE_CATALOG).toBeUndefined();
+
+    // End-to-end check on uploadSnapshot and syncRemoteSnapshots (ls + get).
+    const pool = join(scratch, "catalog-pool");
+    mkdirSync(pool, { recursive: true });
+    const remoteSnap = {
+      version: SNAPSHOT_VERSION,
+      host: "host-pro",
+      generatedAt: "2026-11-09T12:00:00.000Z",
+      window: { since: "2026-10-26T12:00:00.000Z", until: "2026-11-09T12:00:00.000Z", days: 14 },
+      sessions: [],
+      scores: [],
+    };
+    writeJsonAtomic(join(pool, "host-pro.json"), remoteSnap);
+    const localFile = join(scratch, "host-air.json");
+    writeJsonAtomic(localFile, { ...remoteSnap, host: "host-air" });
+
+    const envLog = join(scratch, "storagectl-env.jsonl");
+    const fakeStoragectl = join(scratch, "fake-storagectl-env");
+    writeFileSync(fakeStoragectl, `#!/usr/bin/env bun
+import { appendFileSync, copyFileSync, readdirSync } from "node:fs";
+import { basename, join } from "node:path";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(envLog)}, JSON.stringify({
+  op: args[0],
+  STORAGE_CATALOG: process.env.STORAGE_CATALOG ?? null,
+  STORAGE_MACHINE: process.env.STORAGE_MACHINE ?? null,
+  STORAGE_CREDENTIAL_DIR: process.env.STORAGE_CREDENTIAL_DIR ?? null,
+}) + "\\n");
+const pool = ${JSON.stringify(pool)};
+if (args[0] === "ls") {
+  for (const name of readdirSync(pool).sort()) console.log("2026-11-09 12:00:00  123  " + name);
+  process.exit(0);
+}
+if (args[0] === "get") {
+  copyFileSync(join(pool, basename(args[1])), args[2]);
+  process.exit(0);
+}
+if (args[0] === "put") {
+  copyFileSync(args[1], join(pool, basename(args[2])));
+  process.exit(0);
+}
+process.exit(1);
+`);
+    chmodSync(fakeStoragectl, 0o755);
+
+    const launchdEnv = {
+      HOME: fakeHome,
+      PATH: process.env.PATH,
+      CLAUDE_FACTORY_STATE: join(scratch, "sync-state"),
+      CLAUDE_FACTORY_HOST: "host-air",
+      CLAUDE_FACTORY_STORAGECTL: fakeStoragectl,
+      STORAGE_MACHINE: "air",
+      STORAGE_CREDENTIAL_DIR: "/vault/creds",
+    };
+    await uploadSnapshot(localFile, { host: "host-air", env: launchdEnv });
+    const synced = await syncRemoteSnapshots({ env: launchdEnv });
+    expect(synced.ok).toBe(true);
+    expect(synced.downloaded).toEqual(["host-pro"]);
+
+    const explicitEnv = { ...launchdEnv, STORAGE_CATALOG: "/custom/catalog.yml" };
+    await uploadSnapshot(localFile, { host: "host-air", env: explicitEnv });
+    await syncRemoteSnapshots({ env: explicitEnv });
+
+    expect(readJsonl(envLog)).toEqual([
+      { op: "put", STORAGE_CATALOG: defaultCatalog, STORAGE_MACHINE: "air", STORAGE_CREDENTIAL_DIR: "/vault/creds" },
+      { op: "ls", STORAGE_CATALOG: defaultCatalog, STORAGE_MACHINE: "air", STORAGE_CREDENTIAL_DIR: "/vault/creds" },
+      { op: "get", STORAGE_CATALOG: defaultCatalog, STORAGE_MACHINE: "air", STORAGE_CREDENTIAL_DIR: "/vault/creds" },
+      { op: "put", STORAGE_CATALOG: "/custom/catalog.yml", STORAGE_MACHINE: "air", STORAGE_CREDENTIAL_DIR: "/vault/creds" },
+      { op: "ls", STORAGE_CATALOG: "/custom/catalog.yml", STORAGE_MACHINE: "air", STORAGE_CREDENTIAL_DIR: "/vault/creds" },
+      { op: "get", STORAGE_CATALOG: "/custom/catalog.yml", STORAGE_MACHINE: "air", STORAGE_CREDENTIAL_DIR: "/vault/creds" },
+    ]);
+  }, 20_000);
+
+  test("weekly install forwards STORAGE_* variables when set in process.env and omits them when unset", async () => {
+    const agents = join(scratch, "agents-env");
+    const launchctl = join(scratch, "launchctl-env");
+    writeFileSync(launchctl, "#!/bin/sh\nexit 0\n");
+    chmodSync(launchctl, 0o755);
+    const tools = join(scratch, "tools-env");
+    mkdirSync(tools);
+    for (const tool of ["agy-run", "git", "gh", "uv"]) {
+      writeFileSync(join(tools, tool), "#!/bin/sh\n");
+      chmodSync(join(tools, tool), 0o755);
+    }
+
+    setEnv({
+      CLAUDE_FACTORY_LAUNCH_AGENTS: agents,
+      CLAUDE_FACTORY_LAUNCHCTL: launchctl,
+      PATH: `${tools}:/usr/bin:/bin`,
+      STORAGE_CATALOG: "/Users/test/Library/Application Support/Sai & Storage/storage.yml",
+      STORAGE_MACHINE: "air",
+      STORAGE_CREDENTIAL_DIR: "/Users/test/.config/storage-creds",
+    });
+    expect(await run(["install"])).toBe(0);
+    const file = join(agents, `${LABEL}.plist`);
+    let content = readFileSync(file, "utf8");
+    expect(content).toContain("<key>STORAGE_CATALOG</key>\n\t\t<string>/Users/test/Library/Application Support/Sai &amp; Storage/storage.yml</string>");
+    expect(content).toContain("<key>STORAGE_MACHINE</key>\n\t\t<string>air</string>");
+    expect(content).toContain("<key>STORAGE_CREDENTIAL_DIR</key>\n\t\t<string>/Users/test/.config/storage-creds</string>");
+
+    setEnv({ STORAGE_CATALOG: undefined, STORAGE_MACHINE: undefined, STORAGE_CREDENTIAL_DIR: undefined });
+    expect(await run(["install"])).toBe(0);
+    content = readFileSync(file, "utf8");
+    expect(content).not.toContain("STORAGE_CATALOG");
+    expect(content).not.toContain("STORAGE_MACHINE");
+    expect(content).not.toContain("STORAGE_CREDENTIAL_DIR");
+  }, 20_000);
+
+  test("weekly snapshot catches publishHostSnapshot failures and logs a single concise stderr line without a Bun codeframe", async () => {
+    const failingStoragectl = join(scratch, "failing-storagectl");
+    writeFileSync(failingStoragectl, `#!/bin/sh\necho "storagectl: cannot read catalog infra/environments/production/storage.yml: No such file or directory (os error 2)" >&2\necho "second detail line" >&2\nexit 1\n`);
+    chmodSync(failingStoragectl, 0o755);
+
+    const proc = Bun.spawnSync([process.execPath, DEFAULT_CLI, "weekly", "snapshot", "--no-score"], {
+      env: {
+        HOME: join(scratch, "no-catalog-home"),
+        PATH: process.env.PATH,
+        CLAUDE_FACTORY_STATE: join(scratch, "snap-fail-state"),
+        CLAUDE_FACTORY_HOST: "host-pro",
+        CLAUDE_FACTORY_STORAGECTL: failingStoragectl,
+        CLAUDE_CONFIG_DIR: join(scratch, "empty-c"),
+        CODEX_HOME: join(scratch, "empty-x"),
+        AGY_BRAIN_ROOT: join(scratch, "empty-a"),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(proc.exitCode).toBe(1);
+    const stderr = proc.stderr.toString().trim();
+    const lines = stderr.split("\n").filter(Boolean);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("Snapshot failed:");
+    expect(lines[0]).toContain("storagectl: cannot read catalog infra/environments/production/storage.yml");
+    expect(lines[0]).toContain("second detail line");
+    expect(stderr).not.toMatch(/^\s*\d+\s*\|/m);
+    expect(stderr).not.toContain("throw new Error");
   }, 20_000);
 
   test("usage errors exit 2", async () => {

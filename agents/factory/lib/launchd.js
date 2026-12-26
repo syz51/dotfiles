@@ -16,9 +16,25 @@ function scheduleKeys(schedule) {
   return `\t<key>StartCalendarInterval</key>\n\t<dict>\n${keys.map(([key, value]) => `\t\t<key>${key}</key>\n\t\t<integer>${value}</integer>`).join("\n")}\n\t</dict>`;
 }
 
-// A LaunchAgent plist that runs args with HOME and PATH set, logging to
-// <logs>/<logName>-launchd.log and -launchd-error.log.
-export function plistText({ label, args, schedule, path, home = homedir(), logs, logName }) {
+export const STORAGE_ENV_KEYS = ["STORAGE_CATALOG", "STORAGE_MACHINE", "STORAGE_CREDENTIAL_DIR"];
+
+export function storageLaunchdEnv(source = process.env) {
+  const result = {};
+  for (const key of STORAGE_ENV_KEYS) {
+    const value = source[key];
+    if (typeof value === "string" && value.trim()) result[key] = value;
+  }
+  return result;
+}
+
+// A LaunchAgent plist that runs args with HOME, PATH and any extra EnvironmentVariables
+// set, logging to <logs>/<logName>-launchd.log and -launchd-error.log.
+export function plistText({ label, args, schedule, path, home = homedir(), env = {}, logs, logName }) {
+  const envEntries = [
+    ["HOME", home],
+    ["PATH", path],
+    ...Object.entries(env).filter(([key, value]) => key !== "HOME" && key !== "PATH" && typeof value === "string" && value.trim()),
+  ];
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -31,10 +47,7 @@ ${args.map((item) => `\t\t<string>${xml(item)}</string>`).join("\n")}
 \t</array>
 \t<key>EnvironmentVariables</key>
 \t<dict>
-\t\t<key>HOME</key>
-\t\t<string>${xml(home)}</string>
-\t\t<key>PATH</key>
-\t\t<string>${xml(path)}</string>
+${envEntries.map(([key, value]) => `\t\t<key>${xml(key)}</key>\n\t\t<string>${xml(value)}</string>`).join("\n")}
 \t</dict>
 ${scheduleKeys(schedule)}
 \t<key>ProcessType</key>
