@@ -22,10 +22,12 @@ noise_path_fragments = [
   ".gemini/antigravity-cli",
 ]
 # Always excluded from backups and retention across all core/cockpit entries,
-# and blocked from agent read-file / proposer context (agent-board-1065, dotfiles-1093).
+# and blocked from agent read-file / proposer context (agent-board-1065, dotfiles-1093, dotfiles-1109).
 exclude_paths = [
   "~/.local/state/agent-board/secrets",
   "~/Library/Application Support/orca/antigravity-accounts/vault",
+  "~/Library/Application Support/orca/orca-e2ee-keypair.json",
+  "~/Library/Application Support/orca/agent-session-authority.key",
 ]
 
 [[project_backups]]
@@ -166,6 +168,8 @@ roots = [
 exclude = [
   "~/.local/state/agent-board/secrets",
   "~/Library/Application Support/orca/antigravity-accounts/vault",
+  "~/Library/Application Support/orca/orca-e2ee-keypair.json",
+  "~/Library/Application Support/orca/agent-session-authority.key",
 ]
 
 [cockpits.profiler]
@@ -203,4 +207,6 @@ scrub_columns = [
 exclude = [
   "~/.local/state/agent-board/secrets",
   "~/Library/Application Support/orca/antigravity-accounts/vault",
+  "~/Library/Application Support/orca/orca-e2ee-keypair.json",
+  "~/Library/Application Support/orca/agent-session-authority.key",
 ]

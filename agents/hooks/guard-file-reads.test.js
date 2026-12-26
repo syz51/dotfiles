@@ -61,6 +61,52 @@ describe("guard-file-reads", () => {
     writeFileSync(vaultFile, "ciphertext\n", { mode: 0o600 });
 
     const opts = { home, env: { HOME: home } };
-    expect(findFileReadViolation({ toolName: "read_file", filePath: vaultFile, cwd: root }, opts)).toBeDefined();
+    const reason = findFileReadViolation({ toolName: "read_file", filePath: vaultFile, cwd: root }, opts);
+    expect(reason).toContain("lies inside protected secret path");
+    expect(reason).toContain("Orca vault/keys");
+  });
+
+  test("denies read_file and Read (direct, tilde, .. traversal, symlink) on Orca private key files while allowing sibling metadata", () => {
+    const orcaDir = join(home, "Library", "Application Support", "orca");
+    const subDir = join(orcaDir, "profiles");
+    const e2eeKey = join(orcaDir, "orca-e2ee-keypair.json");
+    const authKey = join(orcaDir, "agent-session-authority.key");
+    const siblingMeta = join(orcaDir, "orca-profile-index.json");
+    const prefixSibling = join(orcaDir, "orca-e2ee-keypair.json.bak");
+    const linkToE2ee = join(root, "link-e2ee.json");
+    const linkToAuth = join(root, "link-auth.key");
+    const linkToOrcaDir = join(root, "link-orca-dir");
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(e2eeKey, "{}\n", { mode: 0o600 });
+    writeFileSync(authKey, "key\n", { mode: 0o600 });
+    writeFileSync(siblingMeta, "{}\n");
+    writeFileSync(prefixSibling, "{}\n");
+    symlinkSync(e2eeKey, linkToE2ee);
+    symlinkSync(authKey, linkToAuth);
+    symlinkSync(orcaDir, linkToOrcaDir);
+
+    const opts = { home, env: { HOME: home } };
+    for (const [toolName, filePath, cwd, expectedReal] of [
+      ["read_file", e2eeKey, root, e2eeKey],
+      ["Read", "~/Library/Application Support/orca/orca-e2ee-keypair.json", root, e2eeKey],
+      ["read_file", "../orca-e2ee-keypair.json", subDir, e2eeKey],
+      ["Read", linkToE2ee, root, e2eeKey],
+      ["read_file", join(linkToOrcaDir, "orca-e2ee-keypair.json"), root, e2eeKey],
+      ["read_file", authKey, root, authKey],
+      ["Read", "~/Library/Application Support/orca/agent-session-authority.key", root, authKey],
+      ["read_file", "../agent-session-authority.key", subDir, authKey],
+      ["Read", linkToAuth, root, authKey],
+      ["read_file", join(linkToOrcaDir, "agent-session-authority.key"), root, authKey],
+    ]) {
+      const reason = findFileReadViolation({ toolName, filePath, cwd }, opts);
+      expect(reason, `${toolName} ${filePath}`).toBeDefined();
+      expect(reason).toContain(expectedReal);
+      expect(reason).toContain("matches protected secret path");
+      expect(reason).toContain("Orca vault/keys");
+      expect(reason).toContain("Never read secret bytes into LLM context");
+    }
+
+    expect(findFileReadViolation({ toolName: "read_file", filePath: siblingMeta, cwd: root }, opts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "Read", filePath: prefixSibling, cwd: root }, opts)).toBeUndefined();
   });
 });

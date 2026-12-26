@@ -630,6 +630,17 @@ repo-a\t M config.toml;
                     "~/Library/Application Support/orca/antigravity-accounts/vault",
                     orca["backup"]["exclude"],
                 )
+                for orca_key in (
+                    "~/Library/Application Support/orca/orca-e2ee-keypair.json",
+                    "~/Library/Application Support/orca/agent-session-authority.key",
+                ):
+                    self.assertIn(orca_key, loaded["core"]["exclude_paths"])
+                    self.assertIn(orca_key, orca["retention"]["exclude"])
+                    self.assertIn(orca_key, orca["backup"]["exclude"])
+                    self.assertIn(
+                        cp.expand_cockpit_path(orca_key, home=root, env={"HOME": str(root)}),
+                        cp.secret_exclude_paths(loaded, home=root, env={"HOME": str(root)}),
+                    )
                 self.assertEqual(
                     orca["profiler"]["extra_sqlite_dbs"],
                     ["~/Library/Application Support/orca/agent-session-domain.db"],
@@ -692,6 +703,61 @@ repo-a\t M config.toml;
             )
             with self.assertRaises(cp.CockpitPathsError):
                 cp.load_cockpit_paths(config_path=bad_traversal, disable_local=True, home=root, env={"HOME": str(root)})
+
+            # 2c. Orca private key files (direct, .. traversal, and enclosing dir) fail closed in backup/retention overlays
+            for secret_candidate in (
+                "~/Library/Application Support/orca/orca-e2ee-keypair.json",
+                "~/Library/Application Support/orca/sub/../orca-e2ee-keypair.json",
+                "~/Library/Application Support/orca/agent-session-authority.key",
+                "~/Library/Application Support/orca/sub/../agent-session-authority.key",
+                "~/Library/Application Support/orca",
+            ):
+                self.assertTrue(
+                    cp._overlaps_secrets(secret_candidate, home="/home/me", env={"HOME": "/home/me"}),
+                    secret_candidate,
+                )
+            for safe_candidate in (
+                "~/Library/Application Support/orca/orca-profile-index.json",
+                "~/Library/Application Support/orca/orca-e2ee-keypair.json.bak",
+            ):
+                self.assertFalse(
+                    cp._overlaps_secrets(safe_candidate, home="/home/me", env={"HOME": "/home/me"}),
+                    safe_candidate,
+                )
+
+            for slug, key_path in (
+                ("e2ee", "~/Library/Application Support/orca/orca-e2ee-keypair.json"),
+                ("authority", "~/Library/Application Support/orca/agent-session-authority.key"),
+                ("enclosing", "~/Library/Application Support/orca"),
+            ):
+                bad_backup_ov = root / f"bad-orca-backup-{slug}.toml"
+                bad_backup_ov.write_text(
+                    'schema_version = 1\n[[cockpits]]\nid = "orca"\n'
+                    f'[cockpits.backup]\nsettings_allowlist = ["{key_path}"]\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(cp.CockpitPathsError):
+                    cp.load_cockpit_paths(
+                        config_path=repo_registry,
+                        local_path=bad_backup_ov,
+                        home=root,
+                        env={"HOME": str(root)},
+                    )
+
+                bad_ret_ov = root / f"bad-orca-retention-{slug}.toml"
+                bad_ret_ov.write_text(
+                    'schema_version = 1\n[[cockpits]]\nid = "orca"\n'
+                    '[cockpits.retention]\nlsof_guard = true\n'
+                    f'roots = [{{ path = "{key_path}", kind = "dir" }}]\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(cp.CockpitPathsError):
+                    cp.load_cockpit_paths(
+                        config_path=repo_registry,
+                        local_path=bad_ret_ov,
+                        home=root,
+                        env={"HOME": str(root)},
+                    )
 
             # 3. Toggle T3 off and Orca on via custom registry; probe Orca SQLite + worktrees generically
             orca_dir = root / ".orca"

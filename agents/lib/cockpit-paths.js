@@ -9,6 +9,8 @@ export const SCHEMA_VERSION = 1;
 export const MANDATORY_SECRET_EXCLUDES = Object.freeze([
   "~/.local/state/agent-board/secrets",
   "~/Library/Application Support/orca/antigravity-accounts/vault",
+  "~/Library/Application Support/orca/orca-e2ee-keypair.json",
+  "~/Library/Application Support/orca/agent-session-authority.key",
 ]);
 
 const CASE_INSENSITIVE = process.platform === "darwin";
@@ -237,7 +239,7 @@ export function expandCockpitPath(rawPath, { home, env = process.env } = {}) {
   return stripTrailingSlashes(normalize(trimmed));
 }
 
-/** Returns all expanded mandatory + configured secret exclusion directories. */
+/** Returns all expanded mandatory + configured secret exclusion paths (files and directories). */
 export function secretExcludePaths(registry = null, { home, env = process.env } = {}) {
   const resolvedHome = resolveHome(home, env);
   const raw = [...MANDATORY_SECRET_EXCLUDES];
@@ -266,6 +268,8 @@ function mandatorySecretDirs({ home, env = process.env } = {}) {
   const dirs = [
     stripTrailingSlashes(join(resolvedHome, ".local", "state", "agent-board", "secrets")),
     stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "antigravity-accounts", "vault")),
+    stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "orca-e2ee-keypair.json")),
+    stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "agent-session-authority.key")),
   ];
   if (typeof env?.XDG_STATE_HOME === "string" && env.XDG_STATE_HOME.trim()) {
     const xdgState = expandCockpitPath(env.XDG_STATE_HOME.trim(), { home: resolvedHome, env });
@@ -376,7 +380,7 @@ function validateRetention(retention, cockpitId, coreExcludes, source, pathOpts)
     }
     if (overlapsSecrets(normalized.path, pathOpts)) {
       throw new CockpitPathsError(
-        `${source}: cockpits[${cockpitId}].retention.roots[${i}] (${normalized.path}) must not target or enclose agent-board secrets`,
+        `${source}: cockpits[${cockpitId}].retention.roots[${i}] (${normalized.path}) must not target or enclose agent-board secrets or Orca vault/keys`,
       );
     }
     roots.push(normalized);
@@ -449,7 +453,7 @@ function validateBackup(backup, cockpitId, coreExcludes, source, pathOpts) {
     }
     if (overlapsSecrets(item, pathOpts)) {
       throw new CockpitPathsError(
-        `${source}: cockpits[${cockpitId}].backup.settings_allowlist (${item}) must not target or enclose agent-board secrets or Orca vault`,
+        `${source}: cockpits[${cockpitId}].backup.settings_allowlist (${item}) must not target or enclose agent-board secrets or Orca vault/keys`,
       );
     }
   }
@@ -466,7 +470,7 @@ function validateBackup(backup, cockpitId, coreExcludes, source, pathOpts) {
     }
     if (overlapsSecrets(item, pathOpts)) {
       throw new CockpitPathsError(
-        `${source}: cockpits[${cockpitId}].backup.attachments_allowlist (${item}) must not target or enclose agent-board secrets or Orca vault`,
+        `${source}: cockpits[${cockpitId}].backup.attachments_allowlist (${item}) must not target or enclose agent-board secrets or Orca vault/keys`,
       );
     }
   }
@@ -483,7 +487,7 @@ function validateBackup(backup, cockpitId, coreExcludes, source, pathOpts) {
     }
     if (overlapsSecrets(sqlite_db, pathOpts)) {
       throw new CockpitPathsError(
-        `${source}: cockpits[${cockpitId}].backup.sqlite_db (${sqlite_db}) must not target or enclose agent-board secrets or Orca vault`,
+        `${source}: cockpits[${cockpitId}].backup.sqlite_db (${sqlite_db}) must not target or enclose agent-board secrets or Orca vault/keys`,
       );
     }
   }
@@ -500,7 +504,7 @@ function validateBackup(backup, cockpitId, coreExcludes, source, pathOpts) {
     }
     if (overlapsSecrets(item, pathOpts)) {
       throw new CockpitPathsError(
-        `${source}: cockpits[${cockpitId}].backup.extra_sqlite_dbs (${item}) must not target or enclose agent-board secrets or Orca vault`,
+        `${source}: cockpits[${cockpitId}].backup.extra_sqlite_dbs (${item}) must not target or enclose agent-board secrets or Orca vault/keys`,
       );
     }
   }
@@ -591,7 +595,7 @@ export function validateCockpitRegistry(raw, { source = "cockpit-paths.toml", ho
       const target = isAbsolute(rel) || rel.startsWith("~/") ? rel : `${stripTrailingSlashes(root)}/${rel}`;
       if (overlapsSecrets(target, pathOpts)) {
         throw new CockpitPathsError(
-          `${source}: project_backups[${id}] allowlist entry "${rel}" must not target or enclose agent-board secrets`,
+          `${source}: project_backups[${id}] allowlist entry "${rel}" must not target or enclose agent-board secrets or Orca vault/keys`,
         );
       }
     }

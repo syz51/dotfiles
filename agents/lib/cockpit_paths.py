@@ -19,6 +19,8 @@ SCHEMA_VERSION = 1
 MANDATORY_SECRET_EXCLUDES: tuple[str, ...] = (
     "~/.local/state/agent-board/secrets",
     "~/Library/Application Support/orca/antigravity-accounts/vault",
+    "~/Library/Application Support/orca/orca-e2ee-keypair.json",
+    "~/Library/Application Support/orca/agent-session-authority.key",
 )
 CASE_INSENSITIVE = sys.platform == "darwin"
 _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -249,6 +251,8 @@ def _mandatory_secret_dirs(
     dirs = [
         resolved_home / ".local" / "state" / "agent-board" / "secrets",
         resolved_home / "Library" / "Application Support" / "orca" / "antigravity-accounts" / "vault",
+        resolved_home / "Library" / "Application Support" / "orca" / "orca-e2ee-keypair.json",
+        resolved_home / "Library" / "Application Support" / "orca" / "agent-session-authority.key",
     ]
     xdg_state = (effective_env.get("XDG_STATE_HOME") or "").strip()
     if xdg_state:
@@ -382,7 +386,7 @@ def _validate_retention(
         if _overlaps_secrets(norm["path"], home=home, env=env):
             raise CockpitPathsError(
                 f"{source}: cockpits[{cockpit_id}].retention.roots[{idx}] ({norm['path']}) "
-                "must not target or enclose agent-board secrets"
+                "must not target or enclose agent-board secrets or Orca vault/keys"
             )
         roots.append(norm)
     return {"lsof_guard": True, "roots": roots, "exclude": exclude}
@@ -448,7 +452,7 @@ def _validate_backup(
         if _overlaps_secrets(item, home=home, env=env):
             raise CockpitPathsError(
                 f"{source}: cockpits[{cockpit_id}].backup.settings_allowlist ({item}) "
-                "must not target or enclose agent-board secrets or Orca vault"
+                "must not target or enclose agent-board secrets or Orca vault/keys"
             )
     attachments_allowlist = _assert_string_list(
         backup.get("attachments_allowlist"), f"cockpits[{cockpit_id}].backup.attachments_allowlist", source
@@ -462,7 +466,7 @@ def _validate_backup(
         if _overlaps_secrets(item, home=home, env=env):
             raise CockpitPathsError(
                 f"{source}: cockpits[{cockpit_id}].backup.attachments_allowlist ({item}) "
-                "must not target or enclose agent-board secrets or Orca vault"
+                "must not target or enclose agent-board secrets or Orca vault/keys"
             )
     scrub_tables = _assert_string_list(
         backup.get("scrub_tables"), f"cockpits[{cockpit_id}].backup.scrub_tables", source
@@ -504,7 +508,7 @@ def _validate_backup(
         if _overlaps_secrets(val.strip(), home=home, env=env):
             raise CockpitPathsError(
                 f"{source}: cockpits[{cockpit_id}].backup.sqlite_db ({val.strip()}) "
-                "must not target or enclose agent-board secrets or Orca vault"
+                "must not target or enclose agent-board secrets or Orca vault/keys"
             )
         out["sqlite_db"] = val.strip()
     extra_sqlite_dbs = _assert_string_list(
@@ -519,7 +523,7 @@ def _validate_backup(
         if _overlaps_secrets(item, home=home, env=env):
             raise CockpitPathsError(
                 f"{source}: cockpits[{cockpit_id}].backup.extra_sqlite_dbs ({item}) "
-                "must not target or enclose agent-board secrets or Orca vault"
+                "must not target or enclose agent-board secrets or Orca vault/keys"
             )
     if extra_sqlite_dbs:
         out["extra_sqlite_dbs"] = extra_sqlite_dbs
@@ -582,7 +586,7 @@ def validate_cockpit_registry(
             if _overlaps_secrets(target, home=home, env=env):
                 raise CockpitPathsError(
                     f"{source}: project_backups[{bid}] allowlist entry {rel!r} "
-                    "must not target or enclose agent-board secrets"
+                    "must not target or enclose agent-board secrets or Orca vault/keys"
                 )
         legacy = entry.get("legacy", False)
         if not isinstance(legacy, bool):
