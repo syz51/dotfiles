@@ -277,6 +277,7 @@ export function t3Projects(env = process.env) {
   if (!existsSync(file)) return { worktrees, roots: [] };
   const db = new Database(file, { readonly: true });
   try {
+    db.run("PRAGMA busy_timeout = 5000");
     return { worktrees, roots: db.query("SELECT workspace_root AS root FROM projection_projects").all().map(({ root }) => root) };
   } catch (error) {
     throw new Error(`T3 Code project list in ${file}: ${error.message}`, { cause: error });
