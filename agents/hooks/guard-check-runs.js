@@ -990,6 +990,40 @@ function checkFindCommand(args, dir, ctx) {
   return undefined;
 }
 
+function hasGitCheckoutBranchCreateFlag(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") break;
+    if (arg === "--orphan" || arg.startsWith("--orphan=")) return true;
+    if (arg === "--conflict" || arg === "--pathspec-from-file") {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--")) continue;
+    if (arg.startsWith("-") && arg.length > 1) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k];
+        if (ch === "b" || ch === "B") return true;
+        if (ch === "U") {
+          if (k === arg.length - 1) i += 1;
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isExplicitPathOperand(op) {
+  return (
+    op === "." ||
+    op === ".." ||
+    op.startsWith("./") ||
+    op.startsWith("../") ||
+    op.startsWith("/")
+  );
+}
+
 function checkGitClean(args, dir, ctx) {
   let dryRun = false;
   let includeIgnored = false;
@@ -1236,9 +1270,10 @@ export function findCheckRunCommandViolation(command, cwd = process.cwd(), optio
           });
           const dashDashIdx = args.indexOf("--");
           const pathspecs = dashDashIdx !== -1 ? args.slice(dashDashIdx + 1) : operands;
+          const creatingBranch = dashDashIdx === -1 && hasGitCheckoutBranchCreateFlag(args);
           for (const op of pathspecs) {
             const hit = checkOperandForRuns(op, d, ctx, {
-              checkHoldsRuns: dashDashIdx !== -1,
+              checkHoldsRuns: dashDashIdx !== -1 || !creatingBranch || isExplicitPathOperand(op),
               expandGlobs: true,
               verbLabel: "git checkout",
             });
