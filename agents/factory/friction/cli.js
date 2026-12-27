@@ -90,6 +90,28 @@ const line = (text, max) => {
   const flat = String(text ?? "").replace(/\s+/g, " ").trim();
   return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
 };
+const ANSI_ESCAPE = /\x1b\[[0-9;]*[a-zA-Z]/g;
+const CODE_FRAME_LINE = /^\s*>?\s*\d+\s*\|/;
+const CODE_FRAME_CARET = /^\s*(?:\|\s*)?\^/;
+const STACK_FRAME_LINE = /^\s+at\s+|^at\s+.*(?::\d+|\()/;
+const BUN_BANNER_LINE = /^\s*Bun v\d+\.\d+/;
+const ERROR_MESSAGE_LINE = /^(?:[A-Z]\w*Error|error|Snapshot failed):/i;
+const ERRNO_MESSAGE_LINE = /^E[A-Z][A-Z0-9_]+:/;
+
+// Extracts the actionable error message from a failed subprocess's output, skipping
+// leading Bun source-code frames, caret markers, stack frames, and version banners so
+// single-line truncation preserves the actual error instead of source context.
+export function subprocessErrorLine(text, max = 200) {
+  const clean = String(text ?? "").replace(ANSI_ESCAPE, "");
+  const candidates = [];
+  for (const raw of clean.split(/\r?\n/)) {
+    if (!raw.trim()) continue;
+    if (CODE_FRAME_LINE.test(raw) || CODE_FRAME_CARET.test(raw) || STACK_FRAME_LINE.test(raw) || BUN_BANNER_LINE.test(raw)) continue;
+    candidates.push(raw.trim());
+  }
+  const preferred = candidates.find((entry) => ERROR_MESSAGE_LINE.test(entry) || ERRNO_MESSAGE_LINE.test(entry));
+  return line(preferred ?? candidates[0] ?? clean, max);
+}
 
 // Sessions the capture leaves alone: automation (temporary folders, historical maintenance
 // sessions, benchmark fixtures) and the factory's own runs, which work in its state
@@ -853,7 +875,7 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
           if (/^CLAUDE_FACTORY_|^BOARD_HOME$|^T3CODE_HOME$|^AGY_BRAIN_ROOT$|^CODEX_HOME$|^CLAUDE_CONFIG_DIR$/.test(name)) snapEnv[name] = process.env[name];
         const snap = await runProcess([process.execPath, process.env.CLAUDE_FACTORY_WEEKLY_CLI || DEFAULT_CLI, "weekly", "snapshot", "--score-sample", "0"], { env: snapEnv, timeout: 180_000 }).catch((error) => ({ code: 1, stderr: error.message, stdout: "" }));
         if (snap.code === 0) lastSnapshotAt = new Date(now).toISOString();
-        else console.error(`Snapshot sync warning (non-fatal): ${line(snap.stderr || snap.stdout, 200)}`);
+        else console.error(`Snapshot sync warning (non-fatal): ${subprocessErrorLine(snap.stderr, 200) || subprocessErrorLine(snap.stdout, 200)}`);
       }
     }
     writeJsonAtomic(stateFile(), {

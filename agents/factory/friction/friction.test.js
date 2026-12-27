@@ -8,7 +8,7 @@ import { readJson, readJsonl } from "../lib/state.js";
 import { Rollout, writeRollouts } from "../lib/testing/codex.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
 import { locate } from "../scoring/review-scope.js";
-import { batchJudgeSchema, batchJudgeSystem, checkBatchFindings, checkFindings, completedTurns, DEFAULT_BATCH_SIZE, DEFAULT_CLI, feedbackText, filedItems, frictionAgent, judgeSchema, judgeSystem, LABEL, liveItems, matchItems, MAX_BATCH_CHARS, parseBatchFindings, planBatches, plist, run, unresolvedItems } from "./cli.js";
+import { batchJudgeSchema, batchJudgeSystem, checkBatchFindings, checkFindings, completedTurns, DEFAULT_BATCH_SIZE, DEFAULT_CLI, feedbackText, filedItems, frictionAgent, judgeSchema, judgeSystem, LABEL, liveItems, matchItems, MAX_BATCH_CHARS, parseBatchFindings, planBatches, plist, run, subprocessErrorLine, unresolvedItems } from "./cli.js";
 import { expectedFindingReason, expectedRefusalReason } from "./filters.js";
 import { claudeTurns, codexTurns, digest, filedFeedback, resolvedFeedback, signals } from "./turns.js";
 
@@ -1739,6 +1739,62 @@ exit 1
     expect(errText).toContain("Snapshot sync warning (non-fatal): Snapshot failed:");
     expect(errText).toContain("storagectl: cannot read catalog infra/environments/production/storage.yml");
     expect(errText).not.toContain("const result = await runProcess");
+  }, FRICTION_TIMEOUT);
+
+  test("extracts the actual exception message instead of leading Bun code-frame lines in snapshot sync warnings", async () => {
+    const bunCodeFrame = [
+      "275 |   const resolved = resolve(file);",
+      "276 |   const dir = dirname(resolved);",
+      "277 |   if (!existsSync(file)) throw new Error('missing catalog');",
+      "             ^",
+      "278 |   const raw = readFileSync(file, 'utf8');",
+      "279 |   return JSON.parse(raw);",
+      "280 | }",
+      'TypeError: The "path" argument must be of type string. Received undefined',
+      "      at locate (/Users/test/.config/agents/factory/scoring/review-scope.js:277:12)",
+      "      at scoreSessions (/Users/test/.config/agents/factory/scoring/score.js:120:9)",
+      "",
+      "Bun v1.4.4 (macOS arm64)",
+    ].join("\n");
+
+    expect(subprocessErrorLine(bunCodeFrame, 200)).toBe('TypeError: The "path" argument must be of type string. Received undefined');
+    expect(subprocessErrorLine(bunCodeFrame, 200)).not.toContain("277 |");
+
+    // Handles SQLiteError with trailing error properties, lower-case Bun `error:`, POSIX errno,
+    // ANSI-colored code frames, preceding non-error warnings, plain non-frame fallbacks, and empty input.
+    const sqliteFrame = [
+      "318 |   const db = new Database(resolvedDest);",
+      "319 |   const rows = db.query('SELECT 1').all();",
+      "320 |   const resolvedDest = resolve(dest);",
+      "        ^",
+      "SQLiteError: unable to open database file",
+      "      errno: 14,",
+      " byteOffset: -1,",
+      '       code: "SQLITE_CANTOPEN"',
+      "",
+      "      at new Database (bun:sqlite:268:28)",
+      "",
+      "Bun v1.4.4 (macOS arm64)",
+    ].join("\n");
+    expect(subprocessErrorLine(sqliteFrame, 200)).toBe("SQLiteError: unable to open database file");
+    expect(subprocessErrorLine("\x1b[2m1 |\x1b[0m throw new Error('boom')\n\x1b[1m\x1b[31m      ^\x1b[0m\n\x1b[1m\x1b[31merror\x1b[0m: boom\n      at /a/b.js:1:1\n", 200)).toBe("error: boom");
+    expect(subprocessErrorLine("1 | readFileSync('/missing')\n    ^\nENOENT: no such file or directory, open '/missing'\n    errno: -2\n", 200)).toBe("ENOENT: no such file or directory, open '/missing'");
+    expect(subprocessErrorLine("Local scoring exited 1; exporting available score records anyway.\nSnapshot failed: storagectl: offline\n", 200)).toBe("Snapshot failed: storagectl: offline");
+    expect(subprocessErrorLine("10 | throw 'disk full';\n     ^\ndisk full\n      at /a/b.js:10:1\n", 200)).toBe("disk full");
+    expect(subprocessErrorLine("", 200)).toBe("");
+
+    // End-to-end: friction run logs the exception message from multi-line Bun code-frame stderr, not source lines.
+    const roots = fixture();
+    const crashingCli = script(join(scratch, "crashing-weekly-cli.js"), `#!/usr/bin/env bun
+process.stderr.write(${JSON.stringify(bunCodeFrame + "\n")});
+process.exit(1);
+`);
+    setEnv({ CLAUDE_FACTORY_SNAPSHOT_SYNC: "1", CLAUDE_FACTORY_STORAGECTL: "/bin/true", CLAUDE_FACTORY_WEEKLY_CLI: crashingCli });
+    expect(await run(["run"], context(roots))).toBe(0);
+    const errText = console.error.mock.calls.flat().join("\n");
+    expect(errText).toContain('Snapshot sync warning (non-fatal): TypeError: The "path" argument must be of type string. Received undefined');
+    expect(errText).not.toContain("277 |");
+    expect(errText).not.toContain("275 |");
   }, FRICTION_TIMEOUT);
 
   test("install loads it, status reports it, uninstall removes it", async () => {
