@@ -3,7 +3,7 @@
 // Transcript roots, worktree roots, noise path fragments, and cockpit entrypoints are
 // driven by ~/.config/agents/cockpit-paths.toml (+ optional cockpit-paths.local.toml)
 // with safe fallback defaults when the registry file is absent.
-import { Database } from "bun:sqlite";
+import { constants, Database } from "bun:sqlite";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -212,9 +212,14 @@ function statKey(path) {
 }
 
 function readWorkspaceDb(dbPath) {
-  const open = (target) => {
-    const db = new Database(target, { readonly: true });
+  const open = (target, { busyTimeout = false, uri = false } = {}) => {
+    // Explicit SQLITE_OPEN_URI is required on Linux where Bun's bundled SQLite is built without SQLITE_USE_URI.
+    const db = new Database(
+      target,
+      uri ? constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI : { readonly: true },
+    );
     try {
+      if (busyTimeout) db.run("PRAGMA busy_timeout = 5000");
       const rows = db.query("SELECT conversation_id, workspace_uris FROM conversation_summaries").all();
       const map = new Map();
       for (const row of rows) {
@@ -228,12 +233,12 @@ function readWorkspaceDb(dbPath) {
     }
   };
   try {
-    return open(dbPath);
+    return { map: open(dbPath, { busyTimeout: true }), ok: true };
   } catch {
     try {
-      return open(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`);
+      return { map: open(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`, { uri: true }), ok: false };
     } catch {
-      return new Map();
+      return { map: new Map(), ok: false };
     }
   }
 }
@@ -244,8 +249,9 @@ export function conversationWorkspaces(brainRoot) {
   const key = `${statKey(dbPath)}|${statKey(`${dbPath}-wal`)}`;
   const cached = workspaceDbCache.get(dbPath);
   if (cached && cached.key === key) return cached.map;
-  const map = readWorkspaceDb(dbPath);
-  workspaceDbCache.set(dbPath, { key, map });
+  const { map, ok } = readWorkspaceDb(dbPath);
+  if (ok) workspaceDbCache.set(dbPath, { key, map });
+  else workspaceDbCache.delete(dbPath);
   return map;
 }
 

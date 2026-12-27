@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,7 +12,7 @@ import { hostId, sanitizeHost } from "./host.js";
 import { fromLitellm, litellmFetchedAt, LITELLM_FILE, LITELLM_URL, MAX_AGE_MS, refreshLitellm } from "./litellm.js";
 import { normalizeUsage, priceSource, requestCost } from "./pricing.js";
 import { appendJsonl, readJsonl, readJson, stateDir, statePath, writeJsonAtomic } from "./state.js";
-import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns, extractAntigravityBranch, extractAntigravityCwd, extractAntigravityEntrypoint, extractAntigravityPrLinks, isAntigravityToolError, loadAntigravitySessions } from "./antigravity.js";
+import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns, conversationWorkspaces, extractAntigravityBranch, extractAntigravityCwd, extractAntigravityEntrypoint, extractAntigravityPrLinks, isAntigravityToolError, loadAntigravitySessions } from "./antigravity.js";
 import { sessionPrs } from "../metrics/prs.js";
 import { Transcript, usage, writeProjects } from "./testing/transcripts.js";
 import * as transcripts from "./transcripts.js";
@@ -1278,6 +1278,129 @@ describe("antigravity brain roots and deduplication", () => {
     expect(extractAntigravityBranch([{ type: "SYSTEM_MESSAGE", content: '<board>\nyou: t3:1 antigravity · github.com/o/r · main · doing none\n</board>' }])).toBe("main");
     expect(isAntigravityToolError({ type: "GENERIC", status: "DONE", exit_code: 1, content: "" })).toBe(true);
     expect(isAntigravityToolError({ type: "GENERIC", status: "DONE", exit_code: 0, content: "ok" })).toBe(false);
+  });
+
+  test("conversationWorkspaces waits out a concurrent write lock and does not cache degraded or failed fallback reads", async () => {
+    // 1. Concurrent exclusive write lock (~250ms in a sibling process): primary open waits via
+    // PRAGMA busy_timeout = 5000 and sees the newly committed row instead of falling back to immutable=1.
+    const lockAppDir = join(scratch, "antigravity-lock");
+    const lockBrain = join(lockAppDir, "brain");
+    mkdirSync(lockBrain, { recursive: true });
+    const lockDbPath = join(lockAppDir, "conversation_summaries.db");
+
+    const seed = new Database(lockDbPath);
+    seed.run("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL)");
+    seed.run("INSERT INTO conversation_summaries VALUES (?, ?)", ["c1", JSON.stringify(["file:///w/initial"])]);
+    seed.close();
+
+    const lockScript = [
+      'import { Database } from "bun:sqlite";',
+      "const db = new Database(process.env.LOCK_DB_PATH);",
+      'db.run("BEGIN EXCLUSIVE");',
+      `db.run("INSERT INTO conversation_summaries VALUES (?, ?)", ["c2", JSON.stringify(["file:///w/locked"])]);`,
+      'process.stdout.write("LOCKED\\n");',
+      "Bun.sleepSync(250);",
+      'db.run("COMMIT");',
+      "db.close();",
+    ].join(" ");
+    const holder = Bun.spawn([process.execPath, "-e", lockScript], {
+      env: { ...process.env, LOCK_DB_PATH: lockDbPath },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      const reader = holder.stdout.getReader();
+      const decoder = new TextDecoder();
+      let ready = "";
+      while (!ready.includes("LOCKED\n")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        ready += decoder.decode(value, { stream: true });
+      }
+      reader.releaseLock();
+      expect(ready).toContain("LOCKED\n");
+
+      const workspaces = conversationWorkspaces(lockBrain);
+      expect([...workspaces.entries()].sort()).toEqual([
+        ["c1", "/w/initial"],
+        ["c2", "/w/locked"],
+      ]);
+      expect(await holder.exited).toBe(0);
+    } finally {
+      if (holder.exitCode === null) {
+        holder.kill();
+        await holder.exited;
+      }
+    }
+
+    // 2. Degraded immutable=1 fallback read (WAL DB in a read-only directory without -shm):
+    // primary open cannot create -shm so it falls back to immutable=1 (ignoring -wal); the degraded
+    // map must not be cached once the directory becomes writable with unchanged db/-wal stat keys.
+    const srcWalDir = join(scratch, "antigravity-wal-src");
+    mkdirSync(srcWalDir, { recursive: true });
+    const srcWalDb = join(srcWalDir, "conversation_summaries.db");
+    const walAppDir = join(scratch, "antigravity-wal-fallback");
+    const walBrain = join(walAppDir, "brain");
+    mkdirSync(walBrain, { recursive: true });
+    const walDbPath = join(walAppDir, "conversation_summaries.db");
+
+    const walWriter = new Database(srcWalDb);
+    try {
+      walWriter.run("PRAGMA journal_mode = WAL");
+      walWriter.run("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL)");
+      walWriter.run("INSERT INTO conversation_summaries VALUES (?, ?)", ["c1", JSON.stringify(["file:///w/checkpointed"])]);
+      walWriter.run("PRAGMA wal_checkpoint(TRUNCATE)");
+      walWriter.run("PRAGMA wal_autocheckpoint = 0");
+      walWriter.run("INSERT INTO conversation_summaries VALUES (?, ?)", ["c2", JSON.stringify(["file:///w/in-wal"])]);
+      copyFileSync(srcWalDb, walDbPath);
+      copyFileSync(`${srcWalDb}-wal`, `${walDbPath}-wal`);
+    } finally {
+      walWriter.close();
+    }
+
+    chmodSync(walAppDir, 0o555);
+    let degraded;
+    try {
+      degraded = conversationWorkspaces(walBrain);
+    } finally {
+      chmodSync(walAppDir, 0o755);
+    }
+    expect([...degraded.entries()]).toEqual([["c1", "/w/checkpointed"]]);
+
+    const recoveredWal = conversationWorkspaces(walBrain);
+    expect([...recoveredWal.entries()].sort()).toEqual([
+      ["c1", "/w/checkpointed"],
+      ["c2", "/w/in-wal"],
+    ]);
+
+    // 3. Complete read failure (both primary and immutable=1 fail -> empty map):
+    // must not poison workspaceDbCache when the DB becomes readable with unchanged stat key.
+    const errAppDir = join(scratch, "antigravity-read-fail");
+    const errBrain = join(errAppDir, "brain");
+    mkdirSync(errBrain, { recursive: true });
+    const errDbPath = join(errAppDir, "conversation_summaries.db");
+    const errSeed = new Database(errDbPath);
+    errSeed.run("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL)");
+    errSeed.run("INSERT INTO conversation_summaries VALUES (?, ?)", ["c1", JSON.stringify(["file:///w/recovered"])]);
+    errSeed.close();
+
+    chmodSync(errDbPath, 0o000);
+    let failed;
+    try {
+      failed = conversationWorkspaces(errBrain);
+    } finally {
+      chmodSync(errDbPath, 0o644);
+    }
+    expect([...failed.entries()]).toEqual([]);
+    expect([...conversationWorkspaces(errBrain).entries()]).toEqual([["c1", "/w/recovered"]]);
+
+    // Healthy primary reads are still cached while the db/-wal stat keys are unchanged.
+    chmodSync(errDbPath, 0o000);
+    try {
+      expect([...conversationWorkspaces(errBrain).entries()]).toEqual([["c1", "/w/recovered"]]);
+    } finally {
+      chmodSync(errDbPath, 0o644);
+    }
   });
 
   test("hydrates truncated USER_INPUT and PLANNER_RESPONSE.tool_calls from sibling transcript_full.jsonl without double-parsing JSON strings", () => {
