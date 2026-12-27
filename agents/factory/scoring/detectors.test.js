@@ -764,6 +764,75 @@ describe("review-skipped", () => {
     expect(() => t3Projects({ T3CODE_HOME: broken })).toThrow(`T3 Code project list in ${join(broken, "userdata", "statev2.sqlite")}: no such table: projection_projects`);
   });
 
+  test("t3Projects waits out a brief concurrent write lock and preserves corrupt/missing-table errors", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "review-t3-lock-")));
+    cleanup.push(dir);
+    const home = join(dir, "t3home");
+    mkdirSync(join(home, "userdata"), { recursive: true });
+    const dbPath = join(home, "userdata", "statev2.sqlite");
+
+    const seed = new Database(dbPath);
+    seed.run("CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, deleted_at TEXT)");
+    seed.run("INSERT INTO projection_projects VALUES ('p1', '/w/initial', NULL)");
+    seed.close();
+
+    // Hold an exclusive write lock in a sibling process for ~250ms and insert a row before commit.
+    // Because t3Projects() is synchronous, a sibling process ensures the lock releases while SQLite
+    // waits via PRAGMA busy_timeout; seeing '/w/locked-project' proves the lock was active before read.
+    const lockScript = [
+      'import { Database } from "bun:sqlite";',
+      "const db = new Database(process.env.LOCK_DB_PATH);",
+      'db.run("BEGIN EXCLUSIVE");',
+      `db.run("INSERT INTO projection_projects VALUES ('p2', '/w/locked-project', NULL)");`,
+      'process.stdout.write("LOCKED\\n");',
+      "Bun.sleepSync(250);",
+      'db.run("COMMIT");',
+      "db.close();",
+    ].join(" ");
+    const holder = Bun.spawn([process.execPath, "-e", lockScript], {
+      env: { ...process.env, LOCK_DB_PATH: dbPath },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      const reader = holder.stdout.getReader();
+      const decoder = new TextDecoder();
+      let ready = "";
+      while (!ready.includes("LOCKED\n")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        ready += decoder.decode(value, { stream: true });
+      }
+      reader.releaseLock();
+      expect(ready).toContain("LOCKED\n");
+
+      const result = t3Projects({ T3CODE_HOME: home });
+      expect({ ...result, roots: result.roots.toSorted() }).toEqual({
+        worktrees: join(home, "worktrees"),
+        roots: ["/w/initial", "/w/locked-project"],
+      });
+      expect(await holder.exited).toBe(0);
+    } finally {
+      if (holder.exitCode === null) {
+        holder.kill();
+        await holder.exited;
+      }
+    }
+
+    // Corrupt and missing-table databases still fail loudly with the wrapped file error.
+    const corruptHome = join(dir, "corrupt");
+    mkdirSync(join(corruptHome, "userdata"), { recursive: true });
+    const corruptDb = join(corruptHome, "userdata", "statev2.sqlite");
+    writeFileSync(corruptDb, "not a sqlite database");
+    expect(() => t3Projects({ T3CODE_HOME: corruptHome })).toThrow(`T3 Code project list in ${corruptDb}:`);
+
+    const emptyHome = join(dir, "empty");
+    mkdirSync(join(emptyHome, "userdata"), { recursive: true });
+    const emptyDb = join(emptyHome, "userdata", "statev2.sqlite");
+    new Database(emptyDb).close();
+    expect(() => t3Projects({ T3CODE_HOME: emptyHome })).toThrow(`T3 Code project list in ${emptyDb}: no such table: projection_projects`);
+  });
+
   test("repoName names a remote as the board does", () => {
     for (const url of ["git@github.com:syz51/papers.git", "https://github.com/syz51/papers.git", "https://x:token@github.com/Syz51/Papers", "ssh://git@github.com/syz51/papers/", "github.com:syz51/papers.git"]) expect(repoName(url), url).toBe("github.com/syz51/papers");
     expect(repoName("/srv/git/app")).toBe("/srv/git/app");
