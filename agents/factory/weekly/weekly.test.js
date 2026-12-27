@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readJsonl, writeJsonAtomic } from "../lib/state.js";
 import { mergeRemoteScores, parseStoragectlList, remoteSnapshotsDir, SNAPSHOT_VERSION, storagectlEnv, syncRemoteSnapshots, uploadSnapshot } from "../lib/snapshots.js";
+import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
 import { billingSummary, DEFAULT_CLI, failed, internal, LABEL, needsAttention, plist, run, runWeekly, stepEnv, steps } from "./cli.js";
 
 let scratch;
@@ -648,6 +649,93 @@ process.exit(1);
     expect(lines[0]).toContain("second detail line");
     expect(stderr).not.toMatch(/^\s*\d+\s*\|/m);
     expect(stderr).not.toContain("throw new Error");
+  }, 20_000);
+
+  test("weekly snapshot catches local scoring exceptions, logs a single-line warning without a Bun codeframe, and still writes and uploads the snapshot", async () => {
+    const state = join(scratch, "score-throw-state");
+    const claudeConfig = join(scratch, "score-throw-claude");
+    const t3Home = join(scratch, "score-throw-t3");
+    const pool = join(scratch, "score-throw-pool");
+    mkdirSync(state, { recursive: true });
+    mkdirSync(join(t3Home, "userdata"), { recursive: true });
+    mkdirSync(pool, { recursive: true });
+
+    // Eligible Claude session (>30m old, within 14d) with a git push so review-skipped calls t3Projects().
+    const start = Date.now() - 2 * 3_600_000;
+    const transcript = new Transcript({ sessionId: "session-push-1", start })
+      .prompt("Push the change")
+      .tool("Bash", { command: "git push origin main" }, "Everything up-to-date");
+    writeProjects([{ transcript }], join(claudeConfig, "projects"));
+
+    // Corrupt T3 SQLite file causes t3Projects() inside runScore() to throw.
+    writeFileSync(join(t3Home, "userdata", "statev2.sqlite"), "not a sqlite database\n");
+
+    // Pre-existing local score record that should still be exported despite scoring throwing.
+    const existingScore = {
+      sessionId: "prev-scored-1",
+      transcriptSha: "sha-prev",
+      rubricVersion: 14,
+      scoredAt: new Date(start).toISOString(),
+      endedAt: new Date(start).toISOString(),
+      detectors: { "package-runner": { verdict: "pass", hits: [] } },
+      model: null,
+      dimensions: null,
+      error: null,
+    };
+    writeFileSync(join(state, "scores.jsonl"), `${JSON.stringify(existingScore)}\n`);
+
+    const storagectlLog = join(scratch, "score-throw-storagectl.log");
+    const fakeStoragectl = join(scratch, "score-throw-storagectl");
+    writeFileSync(fakeStoragectl, `#!/usr/bin/env bun
+import { appendFileSync, copyFileSync } from "node:fs";
+import { basename, join } from "node:path";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(storagectlLog)}, JSON.stringify(args) + "\\n");
+if (args[0] === "put") {
+  copyFileSync(args[1], join(${JSON.stringify(pool)}, basename(args[2])));
+  process.exit(0);
+}
+process.exit(1);
+`);
+    chmodSync(fakeStoragectl, 0o755);
+
+    const proc = Bun.spawnSync([process.execPath, DEFAULT_CLI, "weekly", "snapshot"], {
+      env: {
+        HOME: join(scratch, "score-throw-home"),
+        PATH: process.env.PATH,
+        CLAUDE_FACTORY_STATE: state,
+        CLAUDE_FACTORY_HOST: "host-pro",
+        CLAUDE_FACTORY_STORAGECTL: fakeStoragectl,
+        CLAUDE_CONFIG_DIR: claudeConfig,
+        CODEX_HOME: join(scratch, "empty-x"),
+        AGY_BRAIN_ROOT: join(scratch, "empty-a"),
+        BOARD_HOME: join(scratch, "no-board"),
+        T3CODE_HOME: t3Home,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    expect(proc.exitCode).toBe(0);
+    const stderr = proc.stderr.toString().trim();
+    const lines = stderr.split("\n").filter(Boolean);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^Local scoring failed \(.+\); exporting available score records anyway\.$/);
+    expect(lines[0]).toContain("T3 Code project list in");
+    expect(stderr).not.toMatch(/^\s*\d+\s*\|/m);
+    expect(stderr).not.toContain("throw new Error");
+
+    const localFile = join(state, "snapshots", "host-pro.json");
+    const uploadedFile = join(pool, "host-pro.json");
+    expect(existsSync(localFile)).toBe(true);
+    expect(existsSync(uploadedFile)).toBe(true);
+    expect(readJsonl(storagectlLog)).toEqual([["put", localFile, "sai:factory/snapshots/host-pro.json"]]);
+
+    const snapshot = JSON.parse(readFileSync(uploadedFile, "utf8"));
+    expect(snapshot.host).toBe("host-pro");
+    expect(snapshot.sessions.map((s) => s.id)).toEqual(["session-push-1"]);
+    expect(snapshot.scores.map((s) => s.sessionId)).toEqual(["prev-scored-1"]);
+    expect(proc.stdout.toString()).toContain(`Snapshot for host-pro: 1 sessions, 1 scores -> ${localFile} (uploaded to sai:factory/snapshots/host-pro.json)`);
   }, 20_000);
 
   test("usage errors exit 2", async () => {
