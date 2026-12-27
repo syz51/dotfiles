@@ -288,17 +288,22 @@ async function install({ print }) {
   return code;
 }
 
+const singleLineDetail = (error) => String(error?.message ?? error ?? "").replace(/\s+/g, " ").trim() || "unknown error";
+
 export async function runSnapshot({ days = 14, scoreSample = 0, runScoring = true, dest = snapshotDest(), upload = true, out } = {}) {
   if (runScoring) {
-    const scoreCode = await runScore(["--days", String(days), "--sample", String(scoreSample)]);
-    if (scoreCode !== 0) console.error(`Local scoring exited ${scoreCode}; exporting available score records anyway.`);
+    try {
+      const scoreCode = await runScore(["--days", String(days), "--sample", String(scoreSample)]);
+      if (scoreCode !== 0) console.error(`Local scoring exited ${scoreCode}; exporting available score records anyway.`);
+    } catch (error) {
+      console.error(`Local scoring failed (${singleLineDetail(error)}); exporting available score records anyway.`);
+    }
   }
   let published;
   try {
     published = await publishHostSnapshot({ host: hostId(), days, dest, upload, out });
   } catch (error) {
-    const detail = String(error?.message ?? error).replace(/\s+/g, " ").trim() || "unknown error";
-    console.error(`Snapshot failed: ${detail}`);
+    console.error(`Snapshot failed: ${singleLineDetail(error)}`);
     return 1;
   }
   const { file, target, snapshot } = published;
