@@ -276,6 +276,77 @@ describe("guard-check-runs shell command protection", () => {
     }
   });
 
+  test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch },
+    };
+
+    const deniedCheckoutCommands = [
+      "git checkout .",
+      "git checkout ./",
+      "git checkout ./.research",
+      "git checkout HEAD .",
+      "git checkout HEAD .research",
+      "git checkout HEAD .research/lab",
+      "git checkout .research",
+      "git checkout .research/lab",
+      "git checkout .research research.toml",
+      "git checkout .research/*",
+      "git checkout -f .",
+      "git checkout --ours .research",
+      "git checkout -- .",
+      "git checkout HEAD -- .research",
+      "cd .research && git checkout .",
+      "cd .research && git checkout ..",
+      "cd .research && git checkout lab",
+      "cd .research/lab && git checkout .",
+      "cd .research/lab && git checkout ..",
+      `git checkout "${project}"`,
+    ];
+
+    for (const cmd of deniedCheckoutCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedCheckoutCommands = [
+      "git checkout main",
+      "git checkout -b feat main",
+      "git checkout -B feat main",
+      "git checkout -fb feat main",
+      "git checkout --orphan gh-pages",
+      "git checkout --orphan=gh-pages main",
+      "git checkout -",
+      "git checkout -f main",
+      "git checkout --detach HEAD",
+      "git checkout -- research.toml",
+      "git checkout main -- research.toml",
+      "git checkout HEAD research.toml",
+      `git -C "${scratchCopy}" checkout .`,
+    ];
+
+    for (const cmd of allowedCheckoutCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+
+    // Even if a nested subdir shares a branch name and holds runs, `-b`/`--orphan` start-points
+    // and pre-`--` tree-ish operands stay allowed.
+    createResearchProject(join(project, "main"), { initGit: false });
+    expect(findCheckRunCommandViolation("git checkout -b feat main", project, opts)).toBeUndefined();
+    expect(findCheckRunCommandViolation("git checkout --orphan gh-pages main", project, opts)).toBeUndefined();
+    expect(findCheckRunCommandViolation("git checkout main -- research.toml", project, opts)).toBeUndefined();
+  });
+
   test("allows scratch/$TMPDIR cleanups (git clone, git archive extract, conversation scratch) while refusing symlinks into a project (research-factory-680)", () => {
     const root = makeTempDir();
     const home = join(root, "home");
