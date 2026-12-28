@@ -153,6 +153,29 @@ describe("board ask CLI parsing", () => {
       question: "Reason: design. Merge?",
       kind: "action",
     });
+    expect(parseBoardAskCommand([
+      "board",
+      "ask",
+      "--board",
+      "dotfiles",
+      "--set-reserve-exempt",
+      "true",
+      "Allow? Reason: design",
+    ])).toEqual({
+      question: "Allow? Reason: design",
+      kind: "decision",
+    });
+    expect(parseBoardAskCommand([
+      "board",
+      "ask",
+      "--board",
+      "dotfiles",
+      "--set-reserve-exempt=false",
+      "Allow? Reason: design",
+    ])).toEqual({
+      question: "Allow? Reason: design",
+      kind: "decision",
+    });
   });
 
   test("ignores non-ask commands, board asks, and help invocations", () => {
@@ -174,8 +197,29 @@ describe("board ask CLI parsing", () => {
     expect(findBoardAskViolation(`echo 'ask "No reason"' | xargs board`, "/tmp", POLICY)).toMatch(/xargs supplies arguments to `board`/);
     expect(findBoardAskViolation(`echo '--kind action' | xargs board ask "Reason: design. Merge?"`, "/tmp", POLICY)).toMatch(/xargs supplies arguments to `board ask`/);
     expect(findBoardAskViolation(`echo 'board ask "No reason"' | xargs sh -c`, "/tmp", POLICY)).toMatch(/xargs runs a command the guard cannot inspect/);
-    // xargs with a non-ask board subcommand still passes
+    // Dynamic subcommand via xargs -I{}, shell expansion, brace expansion, or glob cannot bypass the guard
+    expect(findBoardAskViolation(`printf "ask\\n" | xargs -I{} board {} --board dotfiles "No reason"`, "/tmp", POLICY)).toMatch(/fills in the `board` subcommand/);
+    expect(findBoardAskViolation(`printf "ask\\n" | xargs -I{} board --agent a {} --board dotfiles "No reason"`, "/tmp", POLICY)).toMatch(/fills in the `board` subcommand/);
+    expect(findBoardAskViolation(`SUB=ask; board "$SUB" --board dotfiles "No reason"`, "/tmp", POLICY)).toMatch(/fills in the `board` subcommand/);
+    expect(findBoardAskViolation(`board a* --board dotfiles "No reason"`, "/tmp", POLICY)).toMatch(/fills in the `board` subcommand/);
+    expect(findBoardAskViolation(`board [a]sk --board dotfiles "No reason"`, "/tmp", POLICY)).toMatch(/fills in the `board` subcommand/);
+    expect(findBoardAskViolation(`board {ask,ls} --board dotfiles "No reason"`, "/tmp", POLICY)).toMatch(/fills in the `board` subcommand/);
+    expect(findBoardAskViolation(`OPT=agent; board --"$OPT" a ask --board dotfiles "No reason"`, "/tmp", POLICY)).toMatch(/fills in a `board` option/);
+    // Dynamic --kind or option name cannot bypass the action_reasons check
+    expect(findBoardAskViolation(`K=action; board ask --board dotfiles --kind "$K" "Pick. Reason: design"`, "/tmp", POLICY)).toMatch(/fills in `--kind`/);
+    expect(findBoardAskViolation(`K=action; board ask --board dotfiles --kind="$K" "Pick. Reason: design"`, "/tmp", POLICY)).toMatch(/fills in `--kind`/);
+    expect(findBoardAskViolation(`board ask --board dotfiles --kind a* "Pick. Reason: design"`, "/tmp", POLICY)).toMatch(/fills in `--kind`/);
+    expect(findBoardAskViolation(`FLAG=action; board ask --board dotfiles --"$FLAG" "Pick. Reason: design"`, "/tmp", POLICY)).toMatch(/fills in a `board ask` option/);
+    expect(findBoardAskViolation(`OPT=option; board ask --"$OPT" --help "No reason"`, "/tmp", POLICY)).toMatch(/fills in a `board ask` option/);
+    // --set-reserve-exempt value does not leak into question text
+    expect(findBoardAskViolation(`board ask --board dotfiles --set-reserve-exempt "Reason: design" "No reason here"`, "/tmp", POLICY)).toMatch(/names no reason/);
+    expect(findBoardAskViolation(`board ask --board dotfiles --set-reserve-exempt true "Allow? Reason: design"`, "/tmp", POLICY)).toBeUndefined();
+    // Literal non-ask board subcommands with xargs -I{} and variables inside quoted question text stay allowed
     expect(findBoardAskViolation("echo dotfiles-822 | xargs board show", "/tmp", POLICY)).toBeUndefined();
+    expect(findBoardAskViolation("printf 'dotfiles\\n' | xargs -I{} board show --board {}", "/tmp", POLICY)).toBeUndefined();
+    expect(findBoardAskViolation(`board --agent "$AGENT" show dotfiles-822`, "/tmp", POLICY)).toBeUndefined();
+    expect(findBoardAskViolation(`board --agent="$AGENT" show dotfiles-822`, "/tmp", POLICY)).toBeUndefined();
+    expect(findBoardAskViolation(`board ask --board "$B" --kind decision "Pick $OPT? Reason: design"`, "/tmp", POLICY)).toBeUndefined();
     expect(findBoardAskViolation('board ask --kind action "Reason: only-me. Unlock screen"', "/tmp", POLICY)).toBeUndefined();
     expect(findBoardAskViolation("board ask --help", "/tmp", POLICY)).toBeUndefined();
     expect(findBoardAskViolation("board asks --status all", "/tmp", POLICY)).toBeUndefined();

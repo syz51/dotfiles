@@ -8,7 +8,7 @@
 // through, with the error shown as a non-blocking hook error.
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { visitCommands } from "./shell.js";
+import { expands, GLOB, visitCommands } from "./shell.js";
 
 // `Reason: cost`, `**Reason:** cost`, `reason: "only me"`, `Reason: <design>`: the label, then
 // up to two words, with markup and quotes around them ignored.
@@ -28,6 +28,7 @@ const BOARD_ASK_VALUE_OPTIONS = new Set([
   "--set-parallel-tasks",
   "--set-usage-stop-at",
   "--set-temporary",
+  "--set-reserve-exempt",
 ]);
 
 export function loadAskPolicy(policyPath = process.env.ASK_POLICY ?? join(import.meta.dir, "ask-policy.json")) {
@@ -48,9 +49,14 @@ function boardSubcommandIndex(words) {
     if (word === "-h" || word === "--help" || word === "-V" || word === "--version" || word === "--") {
       return -1;
     }
-    if (word.includes("=")) {
+    const eq = word.indexOf("=");
+    const opt = eq === -1 ? word : word.slice(0, eq);
+    if (expands(opt) || GLOB.test(opt)) {
+      return i;
+    }
+    if (eq !== -1) {
       i += 1;
-    } else if (BOARD_GLOBAL_VALUE_OPTIONS.has(word)) {
+    } else if (BOARD_GLOBAL_VALUE_OPTIONS.has(opt)) {
       i += 2;
     } else {
       i += 1;
@@ -90,8 +96,12 @@ export function parseBoardAskCommand(words) {
       const inlineVal = eq === -1 ? undefined : word.slice(eq + 1);
       if (BOARD_ASK_VALUE_OPTIONS.has(opt)) {
         const val = inlineVal !== undefined ? inlineVal : words[++j];
-        if (opt === "--kind" && typeof val === "string") kind = val.toLowerCase();
-        else if (opt === "--question" && typeof val === "string") questionFlag = val;
+        if (opt === "--kind" && typeof val === "string") {
+          if (expands(val) || GLOB.test(val)) kind = val;
+          else if (!expands(kind) && !GLOB.test(kind)) kind = val.toLowerCase();
+        } else if (opt === "--question" && typeof val === "string") {
+          questionFlag = val;
+        }
       }
       continue;
     }
@@ -100,6 +110,19 @@ export function parseBoardAskCommand(words) {
 
   const question = questionFlag !== undefined ? questionFlag : positionals.join(" ");
   return { question, kind };
+}
+
+function findDynamicAskOption(words, subIdx) {
+  for (let j = subIdx + 1; j < words.length; j += 1) {
+    const word = words[j];
+    if (word === "--") break;
+    if (!word.startsWith("-") || word === "-") continue;
+    const eq = word.indexOf("=");
+    const opt = eq === -1 ? word : word.slice(0, eq);
+    if (expands(opt) || GLOB.test(opt)) return opt;
+    if (eq === -1 && BOARD_ASK_VALUE_OPTIONS.has(opt)) j += 1;
+  }
+  return undefined;
 }
 
 /**
@@ -119,11 +142,26 @@ export function findBoardAskViolation(command, cwd, policy) {
     if (appended && subIdx >= words.length) {
       return "xargs supplies arguments to `board` that the guard cannot check; pass the subcommand and arguments directly.";
     }
+    if (subIdx < words.length && (expands(words[subIdx]) || GLOB.test(words[subIdx]))) {
+      if (words[subIdx].startsWith("-")) {
+        return `the shell or xargs fills in a \`board\` option (\`${words[subIdx]}\`), so the guard cannot verify whether it invokes \`board ask\`; pass options literally.`;
+      }
+      return `the shell or xargs fills in the \`board\` subcommand (\`${words[subIdx]}\`), so the guard cannot verify whether it invokes \`board ask\`; pass the subcommand literally.`;
+    }
     if (appended && words[subIdx] === "ask") {
       return "xargs supplies arguments to `board ask` that the guard cannot check; pass the arguments directly.";
     }
+    if (words[subIdx] === "ask") {
+      const dynamicOpt = findDynamicAskOption(words, subIdx);
+      if (dynamicOpt) {
+        return `the shell fills in a \`board ask\` option (\`${dynamicOpt}\`), so the guard cannot verify its flags; pass options literally.`;
+      }
+    }
     const parsed = parseBoardAskCommand(words);
     if (!parsed) return undefined;
+    if (expands(parsed.kind) || GLOB.test(parsed.kind)) {
+      return `the shell fills in \`--kind\` (\`${parsed.kind}\`), so the guard cannot verify whether it is an action ask; pass \`--kind decision\` or \`--kind action\` literally.`;
+    }
     loaded ??= loadAskPolicy();
     return askViolation(parsed, loaded);
   });
