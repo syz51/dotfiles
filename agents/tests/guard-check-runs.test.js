@@ -276,6 +276,79 @@ describe("guard-check-runs shell command protection", () => {
     }
   });
 
+  test("restricts find -type d bypass to pure -delete and blocks destructive -exec, disjunction, negation, and reordering (dotfiles-1136)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch },
+    };
+
+    const deniedFindCommands = [
+      "find . -type d -exec rm -rf {} +",
+      "find . -type d -exec rm -rf {} \\;",
+      "find . -type d -exec /bin/rm -rf {} +",
+      "find . -type d -execdir rm -rf {} \\;",
+      "find . -type d -ok rm -rf {} \\;",
+      "find . -type d -okdir rm -rf {} \\;",
+      "find . -type d -exec mv {} /tmp/elsewhere \\;",
+      "find . -type d -delete -exec rm -rf {} +",
+      "find . -type d -name '.research' -exec rm -rf {} +",
+      "find . -type d -name 'checks' -exec rm -rf {} +",
+      "find . -type d -path '*/.research' -exec rm -rf {} +",
+      "find . -type d -o -name '*.jsonl' -delete",
+      "find . -type d -or -name '*.jsonl' -delete",
+      "find . \\( -type d -o -name '*.jsonl' \\) -delete",
+      "find . -type d -o -delete",
+      "find . -type d , -delete",
+      "find . ! -type d -delete",
+      "find . -not -type d -delete",
+      "find . ! \\( -type d \\) -delete",
+      "find . -type d -o ! -name '*.tmp' -delete",
+      "find . ! -name '*.tmp' -delete",
+      "find . -delete -type d",
+      "find . -exec echo -type d \\; -delete",
+      "find . \\( -type d -o -name '*.tmp' \\) -exec rm -rf {} +",
+      "find . \\( -type f -o -type d \\) -delete",
+      "find . -type d -name 'foo' -o -delete",
+      "find . \\( -type d -exec rm -rf {} +",
+      "find .research -type d -exec rm -rf {} +",
+      "find .research/lab/checks -type d -exec rm -rf {} +",
+      "find -L . -type d -exec rm -rf {} +",
+    ];
+
+    for (const cmd of deniedFindCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedFindCommands = [
+      "find . -type d -delete",
+      "find . -type d -a -delete",
+      "find . -type d -empty -delete",
+      "find . -maxdepth 2 -type d -delete",
+      "find . -type d -name 'dist' -exec rm -rf {} +",
+      "find . -name '*.tmp' -delete",
+      "find . -name '*.tmp' ! -name 'keep.tmp' -delete",
+      "find . \\( -name '*.tmp' -o -name '*.bak' \\) -delete",
+      "find . -type d -print",
+      "find . -type d -exec ls -ld {} +",
+      `find "${scratchCopy}" -type d -exec rm -rf {} +`,
+      `find "${scratchCopy}" -type d -o -name '*.jsonl' -delete`,
+    ];
+
+    for (const cmd of allowedFindCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
+
   test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
     const root = makeTempDir();
     const project = join(root, "proj");
