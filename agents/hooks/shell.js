@@ -167,7 +167,7 @@ function closeQuote(source, start, quote, escapes) {
  * so scripts passed to `sh -c` or `eval` keep their real quotes, and prefixes `$` when any other
  * escape (such as `\x6d` or `\u…`) remains so `expands()` still treats the word as shell-filled.
  */
-function ansiCQuote(source, start) {
+export function ansiCQuote(source, start) {
   let j = start + 2;
   let text = "";
   let unknown = false;
@@ -200,7 +200,7 @@ function pushSub(substitutions, substitutionSpans, body, bodySpan) {
  * closing quote (or source.length when unclosed). When `substitutions` is given, any command
  * substitution inside the string (including inside nested `${…}`) is appended to it.
  */
-function doubleQuote(source, start, substitutions, substitutionSpans) {
+export function doubleQuote(source, start, substitutions, substitutionSpans) {
   let j = start + 1;
   let text = "";
   while (j < source.length && source[j] !== '"') {
@@ -242,7 +242,7 @@ function doubleQuote(source, start, substitutions, substitutionSpans) {
  * (`doubleQuoted`), single quotes are literal as in POSIX and zsh, while nested double quotes
  * still quote `}`.
  */
-function parameterExpansion(source, start, doubleQuoted, substitutions, substitutionSpans) {
+export function parameterExpansion(source, start, doubleQuoted, substitutions, substitutionSpans) {
   let j = start + 2;
   while (j < source.length) {
     const c = source[j];
@@ -417,7 +417,7 @@ function arraySubscript(source, open, substitutions, substitutionSpans) {
  * outside `[…]` subscripts. Inside arithmetic, `<<` and `<<=` are bitwise shifts, not heredocs;
  * any nested command substitutions are appended to `substitutions` when matched.
  */
-function arithmetic(source, open, substitutions, substitutionSpans) {
+export function arithmetic(source, open, substitutions, substitutionSpans) {
   let depth = 1;
   let brackets = 0;
   const found = substitutions ? [] : undefined;
@@ -576,7 +576,7 @@ function arrayAssignment(source, open, substitutions, substitutionSpans, process
  * patterns, and `<<` / `<<-` heredoc bodies so quotes, parens, or backticks inside heredocs do
  * not end or swallow the substitution.
  */
-function substitution(source, start) {
+export function substitution(source, start) {
   if (source[start] === "`") {
     const close = closeQuote(source, start, "`", true);
     return { body: source.slice(start + 1, close), end: close < source.length ? close + 1 : source.length, bodySpan: undefined };

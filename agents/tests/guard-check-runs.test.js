@@ -947,6 +947,100 @@ describe("guard-check-runs shell command protection", () => {
     }
   });
 
+  test("handles backticks, nested double-quoted substitutions, ANSI-C quotes, and backgrounded compound lists in extractOutputRedirects (dotfiles-1153)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch, HOME: join(root, "home") },
+    };
+
+    const deniedCommands = [
+      // Core evidence cases from dotfiles-1153
+      "cd .research/lab/checks && echo `true; cd /tmp; true` && echo x > run-001.jsonl",
+      'cd .research/lab/checks && echo "$(echo "; cd /tmp; ")" && echo x > run-001.jsonl',
+      "cd .research/lab/checks && echo $'\\'; cd /tmp; ' \\' && echo x > run-001.jsonl",
+      '{ cd "$TMPDIR"; } && true & cd .research/lab/checks && echo x > run-001.jsonl',
+      // Backtick variations: inside double quotes, escaped nested backticks, redirects inside/targeting backticks
+      'cd .research/lab/checks && echo "`true; cd /tmp; true`" && echo x > run-001.jsonl',
+      'cd .research/lab/checks && echo "`echo "; cd /tmp; "`" && echo x > run-001.jsonl',
+      "cd .research/lab/checks && echo `echo \\`cd /tmp\\`` && echo x > run-001.jsonl",
+      "cd .research/lab/checks && echo `echo x > run-001.jsonl`",
+      "cd `echo .research/lab/checks` && echo x > run-001.jsonl",
+      "cd .research/lab/checks && echo x > `echo run-001.jsonl`",
+      "cd .research/lab/checks && echo $(echo `true; cd /tmp; true`) && echo x > run-001.jsonl",
+      // Nested double-quoted substitutions, parameter expansions, and arithmetic shifts
+      'cd .research/lab/checks && echo "$(echo "$(echo "; cd /tmp; ")")" && echo x > run-001.jsonl',
+      'cd .research/lab/checks && echo "$(echo ")"; cd /tmp)" && echo x > run-001.jsonl',
+      'cd .research/lab/checks && echo "$(echo "x" > run-001.jsonl)"',
+      'cd .research/lab/checks && echo "${foo:-"; cd /tmp; "}" && echo x > run-001.jsonl',
+      "cd .research/lab/checks && echo ${foo:-; cd /tmp; } && echo x > run-001.jsonl",
+      'cd "$(echo ".research/lab/checks")" && echo x > run-001.jsonl',
+      'cd .research/lab/checks && echo x > "$(echo "run-001.jsonl")"',
+      'cd .research/lab/checks && echo $(echo "$(echo "; cd /tmp; ")") && echo x > run-001.jsonl',
+      "cd .research/lab/checks && echo $((1 << 2))\necho x > run-001.jsonl",
+      "cd .research/lab/checks && echo $(( $(echo x > run-001.jsonl) + 1 ))",
+      // ANSI-C quoting variations
+      "cd .research/lab/checks && echo $'\\\\\\'; cd /tmp; ' \\' && echo x > run-001.jsonl",
+      "cd .research/lab/checks && echo $'\\\\' && echo x > run-001.jsonl",
+      "cd $'.research/lab/checks' && echo x > run-001.jsonl",
+      "echo x > $'.research/lab/checks/run-001.jsonl'",
+      "cd .research/lab/checks && echo $(echo $'\\'; cd /tmp; ' \\') && echo x > run-001.jsonl",
+      // Compound blocks starting backgrounded &&/|| lists
+      '{ cd "$TMPDIR"; } || true & cd .research/lab/checks && echo x > run-001.jsonl',
+      'if true; then cd "$TMPDIR"; fi && true & cd .research/lab/checks && echo x > run-001.jsonl',
+      'for x in 1; do cd "$TMPDIR"; done && true & cd .research/lab/checks && echo x > run-001.jsonl',
+      'while cd "$TMPDIR"; do break; done && true & cd .research/lab/checks && echo x > run-001.jsonl',
+      'case x in x) cd "$TMPDIR";; esac && true & cd .research/lab/checks && echo x > run-001.jsonl',
+      '{ cd "$TMPDIR"; } && true && true & cd .research/lab/checks && echo x > run-001.jsonl',
+      '{ { cd "$TMPDIR"; }; } && true & cd .research/lab/checks && echo x > run-001.jsonl',
+      '{ cd "$TMPDIR"; } > /dev/null && true & cd .research/lab/checks && echo x > run-001.jsonl',
+      '{ cd "$TMPDIR"; } > >(cat) && true & cd .research/lab/checks && echo x > run-001.jsonl',
+      'true | { cd "$TMPDIR"; } && true & cd .research/lab/checks && echo x > run-001.jsonl',
+      'cd .research/lab/checks; { cd "$TMPDIR"; } && true & echo x > run-001.jsonl',
+      `{ pushd "$TMPDIR"; } && true & pushd .research/lab/checks && sh -c 'echo x > run-001.jsonl'`,
+      "{ cd .research/lab/checks; } && echo x > run-001.jsonl &",
+      "{ cd .research/lab/checks; } && true & echo x > run-001.jsonl",
+      "cd .research/lab/checks && echo \"$(cat <<'EOF'\n\"\n)\nEOF\n; cd /tmp)\" && echo x > run-001.jsonl",
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedCommands = [
+      // Benign commands where cd stays scoped to substitution, quote, or safe targets
+      "echo `true; cd .research/lab/checks; true` && echo x > out.log",
+      'echo "$(echo "; cd .research/lab/checks; ")" && echo x > out.log',
+      "echo $'\\'; cd .research/lab/checks; ' \\' && echo x > out.log",
+      '{ cd "$TMPDIR"; } && true & echo x > out.log',
+      "{ cd .research/lab/checks; } && true & echo x > /dev/null",
+      "if true; then cd .research/lab/checks; fi && true & echo x > /dev/null",
+      "cd .research/lab/checks && echo `true` && echo x > /dev/null",
+      'cd .research/lab/checks && echo "$(echo "hi")" && echo x > /dev/null',
+      "cd .research/lab/checks && echo $'\\\\'; cd /tmp; echo x > run-001.jsonl",
+      // Foreground compound list (not backgrounded) actually changes dir to scratch copy
+      '{ cd "$TMPDIR/copy"; } && cd .research/lab/checks && echo x > run-001.jsonl',
+      // Scratch-root commands remain allowed across all four forms
+      'cd "$TMPDIR/copy/.research/lab/checks" && echo `true; cd /var; true` && echo x > run-001.jsonl',
+      'cd "$TMPDIR/copy/.research/lab/checks" && echo "$(echo "; cd /var; ")" && echo x > run-001.jsonl',
+      `cd "$TMPDIR/copy/.research/lab/checks" && echo $'\\'; cd /var; ' \\' && echo x > run-001.jsonl`,
+      `{ cd "${project}"; } && true & cd "$TMPDIR/copy/.research/lab/checks" && echo x > run-001.jsonl`,
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
+
   test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
     const root = makeTempDir();
     const project = join(root, "proj");
