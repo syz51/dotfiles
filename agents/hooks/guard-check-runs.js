@@ -970,11 +970,11 @@ function tokenizeFindExpr(exprArgs) {
 
   for (let i = 0; i < exprArgs.length; i += 1) {
     const arg = exprArgs[i];
-    if (arg === "(" || arg === "\\(") {
+    if (arg === "(") {
       tokens.push({ type: "lparen" });
-    } else if (arg === ")" || arg === "\\)") {
+    } else if (arg === ")") {
       tokens.push({ type: "rparen" });
-    } else if (arg === "!" || arg === "\\!" || arg === "-not") {
+    } else if (arg === "!" || arg === "-not") {
       hasNegation = true;
       tokens.push({ type: "not" });
     } else if (arg === "-a" || arg === "-and") {
@@ -999,7 +999,7 @@ function tokenizeFindExpr(exprArgs) {
       i += 1;
       while (i < exprArgs.length) {
         const cur = exprArgs[i];
-        if (cur === ";" || cur === "\\;") break;
+        if (cur === ";") break;
         if (cur === "+" && i > execStart + 1 && exprArgs[i - 1] === "{}") {
           // BSD find accepts `{} +` on `-ok`/`-okdir` while POSIX/GNU find keeps scanning
           // until `;`; stop here so following destructive actions are still seen, and mark
@@ -1122,6 +1122,103 @@ function parseFindExpr(tokens) {
 }
 
 /**
+ * Whether a `find` `fnmatch(3)` pattern (`-name`/`-iname`/`-path`/`-ipath`/`-wholename`/
+ * `-iwholename`) can match `text`, ignoring case and honoring POSIX/BSD/GNU backslash
+ * escapes both outside and inside `[...]`. Unparseable patterns conservatively match.
+ */
+function findGlobMatches(pattern, text) {
+  const escapeCharClass = (ch) => ch.replace(/[\\\]\-^]/g, "\\$&");
+  const escapeLiteral = (ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  let source = "";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const c = pattern[i];
+    if (c === "\\") {
+      if (i + 1 < pattern.length) {
+        source += escapeLiteral(pattern[i + 1]);
+        i += 1;
+      } else {
+        source += "\\\\";
+      }
+    } else if (c === "*") {
+      source += ".*";
+    } else if (c === "?") {
+      source += ".";
+    } else if (c === "[") {
+      let j = i + 1;
+      let negated = false;
+      if (j < pattern.length && (pattern[j] === "!" || pattern[j] === "^")) {
+        negated = true;
+        j += 1;
+      }
+      const items = [];
+      let hasPosixClass = false;
+      let close = -1;
+      while (j < pattern.length) {
+        if (pattern[j] === "]" && items.length > 0) {
+          close = j;
+          break;
+        }
+        if (
+          pattern[j] === "[" &&
+          j + 1 < pattern.length &&
+          (pattern[j + 1] === ":" || pattern[j + 1] === "=" || pattern[j + 1] === ".")
+        ) {
+          const marker = pattern[j + 1];
+          const endClass = pattern.indexOf(`${marker}]`, j + 2);
+          if (endClass !== -1) {
+            hasPosixClass = true;
+            items.push({ posix: true });
+            j = endClass + 2;
+            continue;
+          }
+        }
+        if (pattern[j] === "\\" && j + 1 < pattern.length) {
+          items.push({ char: pattern[j + 1], escaped: true });
+          j += 2;
+          continue;
+        }
+        items.push({ char: pattern[j], escaped: false });
+        j += 1;
+      }
+      if (close !== -1) {
+        if (hasPosixClass) {
+          source += ".";
+        } else {
+          let cls = negated ? "^" : "";
+          for (let k = 0; k < items.length; k += 1) {
+            const cur = items[k];
+            const next = items[k + 1];
+            const end = items[k + 2];
+            if (next && !next.escaped && next.char === "-" && end) {
+              cls += `${escapeCharClass(cur.char)}-${escapeCharClass(end.char)}`;
+              k += 2;
+            } else {
+              cls += escapeCharClass(cur.char);
+            }
+          }
+          source += `[${cls}]`;
+        }
+        i = close;
+      } else {
+        source += "\\[";
+      }
+    } else {
+      source += escapeLiteral(c);
+    }
+  }
+  try {
+    return new RegExp(`^${source}$`, "is").test(text);
+  } catch {
+    return true;
+  }
+}
+
+function findPatternMatches(pattern, text) {
+  return expands(pattern) || findGlobMatches(pattern, text) || globMatches(pattern, text);
+}
+
+/**
  * Conservatively evaluates a parsed `find` expression against a candidate entry
  * (`{ base, shown, full, isDir }`), tracking whether the expression may evaluate
  * to true/false and whether any destructive action may execute on the entry.
@@ -1134,12 +1231,12 @@ function evalFindExpr(node, entry) {
         : { mayTrue: false, mayFalse: true, mayDestroy: false };
     case "name":
       // Keep `mayFalse: true` even on case-insensitive match so negated `-name` stays conservative.
-      return { mayTrue: globMatches(node.pattern, entry.base), mayFalse: true, mayDestroy: false };
+      return { mayTrue: findPatternMatches(node.pattern, entry.base), mayFalse: true, mayDestroy: false };
     case "path": {
       const matched =
-        (entry.rawShown !== undefined && globMatches(node.pattern, entry.rawShown)) ||
-        globMatches(node.pattern, entry.shown) ||
-        globMatches(node.pattern, entry.full);
+        (entry.rawShown !== undefined && findPatternMatches(node.pattern, entry.rawShown)) ||
+        findPatternMatches(node.pattern, entry.shown) ||
+        findPatternMatches(node.pattern, entry.full);
       return { mayTrue: matched, mayFalse: true, mayDestroy: false };
     }
     case "delete":
@@ -1234,7 +1331,7 @@ function checkFindCommand(args, dir, ctx) {
         continue;
       }
     }
-    if (arg.startsWith("-") || arg === "(" || arg === "!" || arg === "\\(" || arg === "\\!") {
+    if ((arg.length > 1 && arg.startsWith("-")) || arg === "(" || arg === "!") {
       exprStart = i;
       break;
     }
@@ -1314,7 +1411,7 @@ function checkFindCommand(args, dir, ctx) {
           checkedAncestors.add(ancFull);
           const ancRawShown = formatFindRawPath(s, ancRel);
           const ancShown = ancRel ? `${startPrefix}/${ancRel}` : cleanStart;
-          const ancBase = ancRel ? basename(ancRel) : basename(cleanStart);
+          const ancBase = ancRel ? basename(ancRel) : basename(cleanStart) || cleanStart;
           if (
             evalFindExpr(ast, {
               base: ancBase,

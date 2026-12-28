@@ -340,6 +340,29 @@ describe("guard-check-runs shell command protection", () => {
       "find .research// -type d -path '.research//lab' -exec rm -rf {} +",
       "find .research// -path '.research//lab/checks/run-001.jsonl' -delete",
       "find .research/lab/checks/ -type d -path '.research/lab/checks/' -exec rm -rf {} +",
+      // Review 2 finding 1: quoted literal `\;` does not terminate -exec/-execdir/-ok/-okdir
+      "find . -exec echo '\\;' -type d \\; -delete",
+      "find . -execdir echo '\\;' -type d \\; -delete",
+      "find . -exec echo '\\;' -name '*.tmp' \\; -delete",
+      'find . -exec echo "\\;" -type d \\; -delete',
+      "find . -ok echo '\\;' -type d \\; -delete",
+      // Review 2 finding 2: fnmatch(3) backslash escapes in -name/-iname/-path/-ipath/-wholename
+      "find . -type d -name '\\.research' -exec rm -rf {} +",
+      "find . -type d -path './\\.research' -exec rm -rf {} +",
+      "find . -name 'run\\-001\\.jsonl' -delete",
+      "find . -name '*.j\\sonl' -delete",
+      "find . -iname '*\\.JSONL' -delete",
+      "find . -path './\\.research/lab/checks/run-001\\.jsonl' -delete",
+      "find . -ipath './\\.RESEARCH/*' -delete",
+      "find . -type d -wholename './\\.research' -exec rm -rf {} +",
+      "find . -name '[\\r]un-001.jsonl' -delete",
+      "find . -name '[\\]r]un-001.jsonl' -delete",
+      "find . -name '[\\!r]un-001.jsonl' -delete",
+      "find . -name 'run[\\-]001.jsonl' -delete",
+      "find . -name '[\\a-\\z]un-001.jsonl' -delete",
+      "find . -name '[r\\]un-001.jsonl' -delete",
+      'find . -name "$PAT" -delete',
+      'find . -type d -name "$DIR" -exec rm -rf {} +',
     ];
 
     for (const cmd of deniedFindCommands) {
@@ -359,6 +382,11 @@ describe("guard-check-runs shell command protection", () => {
       `find -Lf "${project}" -- -type d -exec rm -rf {} +`,
       `find -f"${scratchCopy}" -f"${project}" -- -delete`,
       `find -Lf"${project}" -- -delete`,
+      // Review 2 finding 1: quoted literal `\(`/`\!` (and bare `-`) are path arguments, not expression starts
+      `find '\\(' "${project}" -delete`,
+      `find '\\!' "${project}" -delete`,
+      `find '\\(' "${project}" -type d -exec rm -rf {} +`,
+      `find - "${project}" -delete`,
     ];
 
     for (const cmd of deniedOutsideFindCommands) {
@@ -380,7 +408,14 @@ describe("guard-check-runs shell command protection", () => {
       "find . -type d -exec ls -ld {} +",
       "find . -exec echo {} + -type d -delete",
       "find . -exec echo + {} + -type d -delete",
+      "find . -exec echo '\\;' \\; -type d -delete",
       "find . -ok echo {} + -print",
+      "find . -name '\\*.tmp' -delete",
+      "find . -name '\\?.tmp' -delete",
+      "find . -name '\\*run-001.jsonl' -delete",
+      "find . -name 'run-001\\.tmp' -delete",
+      "find . -name 'run[\\-]001.tmp' -delete",
+      "find . -type d -name '\\.dist' -exec rm -rf {} +",
       `find "${scratchCopy}" -type d -exec rm -rf {} +`,
       `find "${scratchCopy}" -type d -o -name '*.jsonl' -delete`,
       `find -f "${scratchCopy}" -Lx -- -delete`,
