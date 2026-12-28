@@ -1182,11 +1182,13 @@ function createRedirectDirTracker(initialCwd, ctx) {
       pendingNegated = false;
       lastListSucc = null;
       lastListFail = null;
-    } else if (word === "for" || word === "while" || word === "until") {
+    } else if (word === "for" || word === "while" || word === "until" || word === "select") {
       groupStack.push({
         closeWord: "done",
         kind: "loop",
+        loopKind: word,
         before: snapshot(),
+        condExit: null,
         inPipeline,
         outerListStartSnap: listStartSnap,
         outerAndOr: andOr,
@@ -1195,6 +1197,25 @@ function createRedirectDirTracker(initialCwd, ctx) {
       inPipeline = false;
       listStartSnap = null;
       andOr = null;
+      pendingNegated = false;
+      lastListSucc = null;
+      lastListFail = null;
+    } else if (word === "do") {
+      flushAndOr();
+      const top = groupStack.at(-1);
+      if (top?.kind === "loop") {
+        if (top.loopKind === "while") {
+          top.condExit = lastListFail ?? snapshot();
+          if (lastListSucc) restoreMerged([lastListSucc]);
+        } else if (top.loopKind === "until") {
+          top.condExit = lastListSucc ?? snapshot();
+          if (lastListFail) restoreMerged([lastListFail]);
+        } else {
+          top.condExit = snapshot();
+        }
+      }
+      inPipeline = false;
+      listStartSnap = null;
       pendingNegated = false;
       lastListSucc = null;
       lastListFail = null;
@@ -1239,6 +1260,10 @@ function createRedirectDirTracker(initialCwd, ctx) {
           if (!top.hasWildcard || top.exits.length === 0) top.exits.push(top.before);
           restoreMerged(top.exits);
           failSnap = mergeSnaps([top.before, ...top.failExits]);
+        } else if (top.kind === "loop") {
+          const afterBody = snapshot();
+          restoreMerged([top.before, top.condExit, afterBody]);
+          failSnap = mergeSnaps([top.before, top.condExit, lastListFail, afterBody]);
         } else {
           failSnap = mergeSnaps([top.before, lastListFail]);
         }
@@ -1570,6 +1595,8 @@ const TRACKED_COMPOUND_KEYWORDS = new Set([
   "for",
   "while",
   "until",
+  "select",
+  "do",
   "done",
   "case",
   "esac",

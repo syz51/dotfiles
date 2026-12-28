@@ -1181,6 +1181,117 @@ describe("guard-check-runs shell command protection", () => {
     }
   });
 
+  test("keeps prior candidate dir across if/elif/else branches and zero-iteration while/until/for loops for commands and redirects (dotfiles-1158)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch, HOME: join(root, "home") },
+    };
+
+    const deniedCommands = [
+      // Core evidence cases from dotfiles-1158 (both $TMPDIR and literal scratch path)
+      'if false; then cd "$TMPDIR"; fi; cd .research/lab/checks && rm run-001.jsonl',
+      'if false; then cd "$TMPDIR"; fi; cd .research/lab/checks && echo x > run-001.jsonl',
+      'while false; do cd "$TMPDIR"; done; cd .research/lab/checks && rm run-001.jsonl',
+      'while false; do cd "$TMPDIR"; done; cd .research/lab/checks && echo x > run-001.jsonl',
+      'until true; do cd "$TMPDIR"; done; cd .research/lab/checks && rm run-001.jsonl',
+      'until true; do cd "$TMPDIR"; done; cd .research/lab/checks && echo x > run-001.jsonl',
+      'for x in; do cd "$TMPDIR"; done; cd .research/lab/checks && rm run-001.jsonl',
+      'for x in; do cd "$TMPDIR"; done; cd .research/lab/checks && echo x > run-001.jsonl',
+      `if false; then cd "${scratch}"; fi; cd .research/lab/checks && rm run-001.jsonl`,
+      `if false; then cd "${scratch}"; fi; cd .research/lab/checks && echo x > run-001.jsonl`,
+      `while false; do cd "${scratch}"; done; cd .research/lab/checks && rm run-001.jsonl`,
+      `while false; do cd "${scratch}"; done; cd .research/lab/checks && echo x > run-001.jsonl`,
+      `until true; do cd "${scratch}"; done; cd .research/lab/checks && rm run-001.jsonl`,
+      `until true; do cd "${scratch}"; done; cd .research/lab/checks && echo x > run-001.jsonl`,
+      `for x in; do cd "${scratch}"; done; cd .research/lab/checks && rm run-001.jsonl`,
+      `for x in; do cd "${scratch}"; done; cd .research/lab/checks && echo x > run-001.jsonl`,
+      // && chaining after untaken if or zero-iteration loops (exit status 0 in POSIX shell)
+      'if false; then cd "$TMPDIR"; fi && cd .research/lab/checks && rm run-001.jsonl',
+      'if false; then cd "$TMPDIR"; fi && cd .research/lab/checks && echo x > run-001.jsonl',
+      'while false; do cd "$TMPDIR"; done && cd .research/lab/checks && rm run-001.jsonl',
+      'while false; do cd "$TMPDIR"; done && cd .research/lab/checks && echo x > run-001.jsonl',
+      'until true; do cd "$TMPDIR"; done && cd .research/lab/checks && rm run-001.jsonl',
+      'until true; do cd "$TMPDIR"; done && cd .research/lab/checks && echo x > run-001.jsonl',
+      'for x in; do cd "$TMPDIR"; done && cd .research/lab/checks && rm run-001.jsonl',
+      'for x in; do cd "$TMPDIR"; done && cd .research/lab/checks && echo x > run-001.jsonl',
+      // elif, else isolation, multiline, arithmetic for, select, condition-exit cd, pushd/popd, and failure paths
+      'if false; then cd "$TMPDIR"; elif false; then cd "$TMPDIR"; fi; cd .research/lab/checks && rm run-001.jsonl',
+      'if false; then cd "$TMPDIR"; elif false; then cd "$TMPDIR"; fi; cd .research/lab/checks && echo x > run-001.jsonl',
+      'if false; then cd "$TMPDIR"; elif true; then cd .research/lab/checks && rm run-001.jsonl; fi',
+      'if false; then cd "$TMPDIR"; elif true; then cd .research/lab/checks && echo x > run-001.jsonl; fi',
+      'if false; then cd "$TMPDIR"; else cd .research/lab/checks && rm run-001.jsonl; fi',
+      'if false; then cd "$TMPDIR"; else cd .research/lab/checks && echo x > run-001.jsonl; fi',
+      'if true; then cd "$TMPDIR"; else true; fi; cd .research/lab/checks && rm run-001.jsonl',
+      'if true; then cd "$TMPDIR"; else true; fi; cd .research/lab/checks && echo x > run-001.jsonl',
+      'if false\nthen\n  cd "$TMPDIR"\nfi\ncd .research/lab/checks && rm run-001.jsonl',
+      'if false\nthen\n  cd "$TMPDIR"\nfi\ncd .research/lab/checks && echo x > run-001.jsonl',
+      'while false\ndo\n  cd "$TMPDIR"\ndone\ncd .research/lab/checks && rm run-001.jsonl',
+      'while false\ndo\n  cd "$TMPDIR"\ndone\ncd .research/lab/checks && echo x > run-001.jsonl',
+      'for ((i=0; i<0; i++)); do cd "$TMPDIR"; done; cd .research/lab/checks && rm run-001.jsonl',
+      'for ((i=0; i<0; i++)); do cd "$TMPDIR"; done; cd .research/lab/checks && echo x > run-001.jsonl',
+      'select x in; do cd "$TMPDIR"; done; cd .research/lab/checks && rm run-001.jsonl',
+      'select x in; do cd "$TMPDIR"; done; cd .research/lab/checks && echo x > run-001.jsonl',
+      'if cd .research/lab/checks; false; then cd "$TMPDIR"; fi; rm run-001.jsonl',
+      'if cd .research/lab/checks; false; then cd "$TMPDIR"; fi; echo x > run-001.jsonl',
+      'while cd .research/lab/checks; false; do cd "$TMPDIR"; done; rm run-001.jsonl',
+      'while cd .research/lab/checks; false; do cd "$TMPDIR"; done; echo x > run-001.jsonl',
+      'until cd .research/lab/checks; true; do cd "$TMPDIR"; done; rm run-001.jsonl',
+      'until cd .research/lab/checks; true; do cd "$TMPDIR"; done; echo x > run-001.jsonl',
+      'if ! cd "$TMPDIR/nonexistent"; then rm .research/lab/checks/run-001.jsonl; fi',
+      'if ! cd "$TMPDIR/nonexistent"; then echo x > .research/lab/checks/run-001.jsonl; fi',
+      'if true; then cd "$TMPDIR/nonexistent"; else cd "$TMPDIR/nonexistent"; fi || rm .research/lab/checks/run-001.jsonl',
+      'if true; then cd "$TMPDIR/nonexistent"; else cd "$TMPDIR/nonexistent"; fi || echo x > .research/lab/checks/run-001.jsonl',
+      '! if true; then cd "$TMPDIR/nonexistent"; else cd "$TMPDIR/nonexistent"; fi && rm .research/lab/checks/run-001.jsonl',
+      '! if true; then cd "$TMPDIR/nonexistent"; else cd "$TMPDIR/nonexistent"; fi && echo x > .research/lab/checks/run-001.jsonl',
+      "pushd .research/lab/checks; if false; then popd; fi; rm run-001.jsonl",
+      "pushd .research/lab/checks; if false; then popd; fi; echo x > run-001.jsonl",
+      "pushd .research/lab/checks; while false; do popd; done; rm run-001.jsonl",
+      "pushd .research/lab/checks; while false; do popd; done; echo x > run-001.jsonl",
+      `if false; then cd "$TMPDIR"; fi; cd .research/lab/checks && sh -c 'echo x > run-001.jsonl'`,
+      `while false; do cd "$TMPDIR"; done; cd .research/lab/checks && sh -c 'echo x > run-001.jsonl'`,
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedCommands = [
+      // Exhaustive if/else and if/elif/else moving into scratch copy remain allowed
+      `if true; then cd "${scratchCopy}"; else cd "${scratchCopy}"; fi; rm .research/lab/checks/run-001.jsonl`,
+      'if true; then cd "$TMPDIR/copy"; else cd "$TMPDIR/copy"; fi; echo x > .research/lab/checks/run-001.jsonl',
+      `if true; then cd "${scratchCopy}"; elif false; then cd "${scratchCopy}"; else cd "${scratchCopy}"; fi; rm .research/lab/checks/run-001.jsonl`,
+      'if true; then cd "$TMPDIR/copy"; elif false; then cd "$TMPDIR/copy"; else cd "$TMPDIR/copy"; fi; echo x > .research/lab/checks/run-001.jsonl',
+      // Succeeded condition cd into scratch copy inside then/do remains allowed
+      `if test -d "${scratchCopy}" && cd "${scratchCopy}"; then rm .research/lab/checks/run-001.jsonl; fi`,
+      'if test -d "$TMPDIR/copy" && cd "$TMPDIR/copy"; then echo x > .research/lab/checks/run-001.jsonl; fi',
+      `while test -d "${scratchCopy}" && cd "${scratchCopy}"; do rm .research/lab/checks/run-001.jsonl; break; done`,
+      'while test -d "$TMPDIR/copy" && cd "$TMPDIR/copy"; do echo x > .research/lab/checks/run-001.jsonl; break; done',
+      `for x in a; do cd "${scratchCopy}" && rm .research/lab/checks/run-001.jsonl; done`,
+      'for x in a; do cd "$TMPDIR/copy" && echo x > .research/lab/checks/run-001.jsonl; done',
+      // Benign non-check-run targets after untaken if and zero-iteration loops remain allowed
+      'if false; then cd "$TMPDIR"; fi; echo ok > status.log',
+      'while false; do cd "$TMPDIR"; done; echo ok > status.log',
+      'until true; do cd "$TMPDIR"; done; echo ok > status.log',
+      'for x in; do cd "$TMPDIR"; done; echo ok > status.log',
+      'if false; then cd "$TMPDIR"; fi; rm -f status.log',
+      'while false; do cd "$TMPDIR"; done; rm -f status.log',
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
+
   test("unescapes POSIX backtick substitution bodies to deny escaped double-quote and nested-backtick bypasses (dotfiles-1157)", () => {
     const root = makeTempDir();
     const project = join(root, "proj");
