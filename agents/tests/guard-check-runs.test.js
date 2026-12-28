@@ -1117,6 +1117,27 @@ describe("guard-check-runs shell command protection", () => {
       "pushd .research/lab/checks; case x in a) popd ;; esac; rm run-001.jsonl",
       "pushd .research/lab/checks; case x in a) popd ;; esac; echo x > run-001.jsonl",
       'case x in *) cd "$TMPDIR" ;; esac > .research/lab/checks/run-001.jsonl',
+      // Case subjects starting with unquoted $(...) / =(...) / <(...)
+      "case $(echo x) in a) cd .research/lab/checks\nesac; rm run-001.jsonl",
+      "case $(echo x) in a) cd .research/lab/checks\nesac; echo x > run-001.jsonl",
+      "case $(echo x)y in a) cd .research/lab/checks\nesac; echo x > run-001.jsonl",
+      'case $(echo x) in a) cd "$TMPDIR" ;; esac; cd .research/lab/checks && echo x > run-001.jsonl',
+      "case =(echo x) in a) cd .research/lab/checks\nesac; echo x > run-001.jsonl",
+      "case <(echo x) in a) cd .research/lab/checks\nesac; echo x > run-001.jsonl",
+      // Compound-command failure paths across || and ! && keep pre-compound and pre-cd dirs
+      `{ cd "${scratch}/nonexistent"; } || rm .research/lab/checks/run-001.jsonl`,
+      '{ cd "$TMPDIR/nonexistent"; } || echo x > .research/lab/checks/run-001.jsonl',
+      '{ cd .research/lab/checks; cd "$TMPDIR/nonexistent"; } || rm run-001.jsonl',
+      '{ cd .research/lab/checks; cd "$TMPDIR/nonexistent"; } || echo x > run-001.jsonl',
+      `! { cd "${scratch}/nonexistent"; } && rm .research/lab/checks/run-001.jsonl`,
+      '! { cd "$TMPDIR/nonexistent"; } && echo x > .research/lab/checks/run-001.jsonl',
+      `case x in *) cd "${scratch}/nonexistent" ;; esac || rm .research/lab/checks/run-001.jsonl`,
+      'case x in *) cd "$TMPDIR/nonexistent" ;; esac || echo x > .research/lab/checks/run-001.jsonl',
+      `! case x in *) cd "${scratch}/nonexistent" ;; esac && rm .research/lab/checks/run-001.jsonl`,
+      '! case x in *) cd "$TMPDIR/nonexistent" ;; esac && echo x > .research/lab/checks/run-001.jsonl',
+      'case x in *) cd .research/lab/checks; cd "$TMPDIR/nonexistent" ;; esac || rm run-001.jsonl',
+      'case x in *) cd .research/lab/checks; cd "$TMPDIR/nonexistent" ;; esac || echo x > run-001.jsonl',
+      `{ cd "$TMPDIR/nonexistent"; } || sh -c 'echo x > .research/lab/checks/run-001.jsonl'`,
     ];
 
     for (const cmd of deniedCommands) {
@@ -1134,10 +1155,19 @@ describe("guard-check-runs shell command protection", () => {
       `mkdir -p "${scratchCopy}" && cd "${scratchCopy}" && rm -rf .research/lab/checks`,
       'mkdir -p "$TMPDIR/copy" && cd "$TMPDIR/copy" && echo x > .research/lab/checks/run-001.jsonl',
       'if test -d "$TMPDIR/copy" && cd "$TMPDIR/copy"; then echo x > .research/lab/checks/run-001.jsonl; fi',
-      // Exhaustive wildcard case arms moving into scratch stay allowed
+      `{ cd "${scratchCopy}"; } && rm .research/lab/checks/run-001.jsonl`,
+      '{ cd "$TMPDIR/copy"; } && echo x > .research/lab/checks/run-001.jsonl',
+      // Exhaustive wildcard case arms moving into scratch stay allowed (including $(...)/=(...) subjects)
       `case x in *) cd "${scratchCopy}" ;; esac; cd .research/lab/checks && rm run-001.jsonl`,
       `case x in *) cd "${scratchCopy}" ;; esac; rm -rf .research/lab/checks`,
+      `case x in *) cd "${scratchCopy}" ;; esac && rm .research/lab/checks/run-001.jsonl`,
+      'case x in *) cd "$TMPDIR/copy" ;; esac && echo x > .research/lab/checks/run-001.jsonl',
       'case x in *) cd "$TMPDIR/copy" ;; esac; cd .research/lab/checks && echo x > run-001.jsonl',
+      `case $(echo x) in *) cd "${scratchCopy}" ;; esac; rm .research/lab/checks/run-001.jsonl`,
+      'case $(echo x) in *) cd "$TMPDIR/copy" ;; esac; echo x > .research/lab/checks/run-001.jsonl',
+      'case $(echo x)y in *) cd "$TMPDIR/copy" ;; esac; echo x > .research/lab/checks/run-001.jsonl',
+      'case $(echo x)in in *) cd "$TMPDIR/copy" ;; esac; echo x > .research/lab/checks/run-001.jsonl',
+      'case =(echo x) in *) cd "$TMPDIR/copy" ;; esac; echo x > .research/lab/checks/run-001.jsonl',
       `case "$x" in a) cd "${scratchCopy}" ;; *) cd "${scratchCopy}" ;; esac; rm -rf .research/lab/checks`,
       'case "$x" in a) cd "$TMPDIR/copy" ;; *) cd "$TMPDIR/copy" ;; esac; cd .research/lab/checks && echo x > run-001.jsonl',
       // Non-check-run targets after conditional &&/|| and case arms stay allowed

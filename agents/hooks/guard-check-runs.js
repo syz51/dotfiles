@@ -1092,6 +1092,7 @@ function createRedirectDirTracker(initialCwd, ctx) {
         condAfter: null,
         condFail: null,
         branches: [],
+        branchFails: [],
         hasElse: false,
         inPipeline,
         outerListStartSnap: listStartSnap,
@@ -1122,6 +1123,7 @@ function createRedirectDirTracker(initialCwd, ctx) {
       const top = ifStack.at(-1);
       if (top) {
         top.branches.push(snapshot());
+        if (lastListFail) top.branchFails.push(lastListFail);
         restoreMerged([top.before, top.condFail ?? top.condAfter]);
         top.condAfter = null;
         top.condFail = null;
@@ -1136,6 +1138,7 @@ function createRedirectDirTracker(initialCwd, ctx) {
       const top = ifStack.at(-1);
       if (top) {
         top.branches.push(snapshot());
+        if (lastListFail) top.branchFails.push(lastListFail);
         top.hasElse = true;
         restoreMerged([top.before, top.condFail ?? top.condAfter]);
       }
@@ -1154,8 +1157,9 @@ function createRedirectDirTracker(initialCwd, ctx) {
           if (top.condFail) all.push(top.condFail);
           else if (top.condAfter) all.push(top.condAfter);
         }
+        const failSnap = mergeSnaps([top.before, ...top.branchFails, lastListFail]);
         restoreMerged(all);
-        pendingCompound = { before: top.before, inPipeline: top.inPipeline, negated: top.outerNegated };
+        pendingCompound = { before: top.before, failSnap, inPipeline: top.inPipeline, negated: top.outerNegated };
         listStartSnap = top.outerListStartSnap;
         andOr = top.outerAndOr;
         pendingNegated = false;
@@ -1176,6 +1180,8 @@ function createRedirectDirTracker(initialCwd, ctx) {
       listStartSnap = null;
       andOr = null;
       pendingNegated = false;
+      lastListSucc = null;
+      lastListFail = null;
     } else if (word === "for" || word === "while" || word === "until") {
       groupStack.push({
         closeWord: "done",
@@ -1190,14 +1196,18 @@ function createRedirectDirTracker(initialCwd, ctx) {
       listStartSnap = null;
       andOr = null;
       pendingNegated = false;
+      lastListSucc = null;
+      lastListFail = null;
     } else if (word === "case") {
       groupStack.push({
         closeWord: "esac",
         kind: "case",
         before: snapshot(),
         exits: [],
+        failExits: [],
         fallthroughs: [],
         uncondFallthrough: null,
+        uncondFallthroughFail: null,
         inArm: false,
         hasWildcard: false,
         inPipeline,
@@ -1209,20 +1219,35 @@ function createRedirectDirTracker(initialCwd, ctx) {
       listStartSnap = null;
       andOr = null;
       pendingNegated = false;
+      lastListSucc = null;
+      lastListFail = null;
     } else if (word === "}" || word === "done" || word === "esac") {
       flushAndOr();
       if (groupStack.at(-1)?.closeWord === word) {
         const top = groupStack.pop();
+        let failSnap;
         if (top.kind === "case") {
-          if (top.inArm) top.exits.push(snapshot());
-          if (top.uncondFallthrough) top.exits.push(top.uncondFallthrough);
+          if (top.inArm) {
+            const armSnap = snapshot();
+            top.exits.push(armSnap);
+            top.failExits.push(lastListFail ? mergeSnaps([armSnap, lastListFail]) : armSnap);
+          }
+          if (top.uncondFallthrough) {
+            top.exits.push(top.uncondFallthrough);
+            top.failExits.push(top.uncondFallthroughFail ?? top.uncondFallthrough);
+          }
           if (!top.hasWildcard || top.exits.length === 0) top.exits.push(top.before);
           restoreMerged(top.exits);
+          failSnap = mergeSnaps([top.before, ...top.failExits]);
+        } else {
+          failSnap = mergeSnaps([top.before, lastListFail]);
         }
-        pendingCompound = { before: top.before, inPipeline: top.inPipeline, negated: top.outerNegated };
+        pendingCompound = { before: top.before, failSnap, inPipeline: top.inPipeline, negated: top.outerNegated };
         listStartSnap = top.outerListStartSnap;
         andOr = top.outerAndOr;
         pendingNegated = false;
+        lastListSucc = null;
+        lastListFail = null;
       }
     }
   };
@@ -1235,6 +1260,7 @@ function createRedirectDirTracker(initialCwd, ctx) {
     if (top.uncondFallthrough) {
       entrySnaps.push(top.uncondFallthrough);
       top.uncondFallthrough = null;
+      top.uncondFallthroughFail = null;
     }
     restoreMerged(entrySnaps);
     top.inArm = true;
@@ -1251,12 +1277,16 @@ function createRedirectDirTracker(initialCwd, ctx) {
     const top = groupStack.at(-1);
     if (!top || top.kind !== "case") return;
     const armSnap = snapshot();
+    const armFailSnap = lastListFail ? mergeSnaps([armSnap, lastListFail]) : armSnap;
     if (op === ";;") {
       top.exits.push(armSnap);
+      top.failExits.push(armFailSnap);
     } else if (op === ";&") {
       top.uncondFallthrough = armSnap;
+      top.uncondFallthroughFail = armFailSnap;
     } else {
       top.exits.push(armSnap);
+      top.failExits.push(armFailSnap);
       top.fallthroughs.push(armSnap);
     }
     top.inArm = false;
@@ -1447,7 +1477,8 @@ function createRedirectDirTracker(initialCwd, ctx) {
       }
       if (!isSubshellOp) {
         const after = snapshot();
-        cmdOutcome = { pSucc: after, pCondFail: after, pAnyFail: after };
+        const pAnyFail = mergeSnaps([pendingCompound.before, pendingCompound.failSnap, after]);
+        cmdOutcome = { pSucc: after, pCondFail: after, pAnyFail };
       }
       pendingCompound = null;
     }
@@ -1671,6 +1702,17 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     lastTokenEnd = -1;
   };
 
+  const noteCaseNonReadWord = (tokenStart) => {
+    const caseTop = nesting.at(-1)?.kind === "case" ? nesting.at(-1) : null;
+    if (!caseTop) return;
+    if (caseTop.stage === "word") {
+      caseTop.stage = "in";
+    } else if (caseTop.inPattern) {
+      if (lastTokenEnd !== tokenStart) caseTop.altWords += 1;
+      caseTop.altIsWildcard = false;
+    }
+  };
+
   let pendingHeredocs = [];
   while (i < source.length) {
     const ch = source[i];
@@ -1748,11 +1790,7 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       const skipToken = skipNextSubstToken;
       skipNextSubstToken = false;
       if (!skipToken) {
-        if (nesting.at(-1)?.kind === "case" && nesting.at(-1).inPattern) {
-          const top = nesting.at(-1);
-          if (lastTokenEnd !== i) top.altWords += 1;
-          top.altIsWildcard = false;
-        }
+        noteCaseNonReadWord(i);
         if (lastTokenEnd === i && cmdTokens.length > 0) {
           cmdTokens[cmdTokens.length - 1].word += "$(...)";
         } else {
@@ -1765,7 +1803,9 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       continue;
     }
     if (ch === "=" && source[i + 1] === "(" && lastTokenEnd !== i) {
+      const skipToken = skipNextSubstToken;
       skipNextSubstToken = false;
+      if (!skipToken) noteCaseNonReadWord(i);
       pushSubstFrame(false);
       i += 2;
       continue;
@@ -1824,7 +1864,10 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
           continue;
         }
         while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
-        if ((source[i] === ">" || source[i] === "<" || source[i] === "=") && source[i + 1] === "(") continue;
+        if ((source[i] === ">" || source[i] === "<" || source[i] === "=") && source[i + 1] === "(") {
+          skipNextSubstToken = true;
+          continue;
+        }
         const { word, nextIdx } = readWord(i);
         i = nextIdx;
         if (source[i] === "$" && source[i + 1] === "(") {
@@ -1847,7 +1890,9 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     if (ch === "<") {
       if (source[i + 1] === "(") {
         // Process substitution `<(...)` runs in a subshell without ending the enclosing command.
+        const skipToken = skipNextSubstToken;
         skipNextSubstToken = false;
+        if (!skipToken) noteCaseNonReadWord(i);
         pushSubstFrame(false);
         i += 2;
         continue;
@@ -1856,7 +1901,10 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
         // Here-string `<<< word`: consume operand without adding it to cmdTokens.
         i += 3;
         while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
-        if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") continue;
+        if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") {
+          skipNextSubstToken = true;
+          continue;
+        }
         const { nextIdx } = readWord(i);
         i = nextIdx;
         if (source[i] === "$" && source[i + 1] === "(") skipNextSubstToken = true;
@@ -1873,7 +1921,10 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       if (source[i + 1] === ">") {
         i += 2;
         while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
-        if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") continue;
+        if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") {
+          skipNextSubstToken = true;
+          continue;
+        }
         const { word, nextIdx } = readWord(i);
         i = nextIdx;
         if (source[i] === "$" && source[i + 1] === "(") {
@@ -1892,7 +1943,10 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       // Input redirect `< file` or `< <(cmd)`: consume filename without adding it to cmdTokens.
       i += 1;
       while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
-      if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") continue;
+      if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") {
+        skipNextSubstToken = true;
+        continue;
+      }
       const { nextIdx } = readWord(i);
       i = nextIdx;
       if (source[i] === "$" && source[i + 1] === "(") skipNextSubstToken = true;
@@ -1901,7 +1955,9 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     if (ch === ">") {
       if (source[i + 1] === "(") {
         // Process substitution `>(...)` runs in a subshell without ending the enclosing command.
+        const skipToken = skipNextSubstToken;
         skipNextSubstToken = false;
+        if (!skipToken) noteCaseNonReadWord(i);
         pushSubstFrame(false);
         i += 2;
         continue;
@@ -1915,7 +1971,10 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
         continue;
       }
       while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
-      if ((source[i] === ">" || source[i] === "<" || source[i] === "=") && source[i + 1] === "(") continue;
+      if ((source[i] === ">" || source[i] === "<" || source[i] === "=") && source[i + 1] === "(") {
+        skipNextSubstToken = true;
+        continue;
+      }
       const { word, nextIdx } = readWord(i);
       i = nextIdx;
       if (source[i] === "$" && source[i + 1] === "(") {

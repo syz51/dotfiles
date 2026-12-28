@@ -1291,6 +1291,30 @@ test("conditional &&/|| chains and case arms preserve pre-branch candidate direc
   expect(lastMake("case x in a) cd sub ;;& b) true ;; c) make ;; esac")).toEqual({ dir: undefined, dirs: ["/repo", "/repo/sub"] });
   expect(lastMake("case x in *) false && cd /tmp ;; esac; make")).toEqual({ dir: undefined, dirs: ["/tmp", "/repo"] });
   expect(lastMake("false && case x in *) cd /tmp ;; esac || cd sub && make")).toEqual({ dir: undefined, dirs: ["/tmp", "/repo/sub", "/tmp/sub"] });
+  // Compound-command failure paths preserve pre-compound and pre-cd dirs across || and ! &&
+  expect(lastMake("{ cd /tmp/nonexistent; } || make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp/nonexistent"] });
+  expect(lastMake("! { cd /tmp/nonexistent; } && make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp/nonexistent"] });
+  expect(lastMake("{ cd sub; cd /tmp/nonexistent; } || make")).toEqual({
+    dir: undefined,
+    dirs: ["/repo", "/repo/sub", "/tmp/nonexistent"],
+  });
+  expect(lastMake("case x in *) cd /tmp/nonexistent ;; esac || make")).toEqual({
+    dir: undefined,
+    dirs: ["/repo", "/tmp/nonexistent"],
+  });
+  expect(lastMake("! case x in *) cd /tmp/nonexistent ;; esac && make")).toEqual({
+    dir: undefined,
+    dirs: ["/repo", "/tmp/nonexistent"],
+  });
+  expect(lastMake("case x in *) cd sub; cd /tmp/nonexistent ;; esac || make")).toEqual({
+    dir: undefined,
+    dirs: ["/repo", "/tmp/nonexistent", "/repo/sub"],
+  });
+  expect(lastMake("{ cd /tmp; } && make")).toEqual({ dir: "/tmp", dirs: undefined });
+  expect(lastMake("case x in *) cd /tmp ;; esac && make")).toEqual({ dir: "/tmp", dirs: undefined });
+  // Case subjects starting with $(...) parse arms and wildcards properly
+  expect(lastMake("case $(echo x) in a) cd sub\nesac; make")).toEqual({ dir: undefined, dirs: ["/repo/sub", "/repo"] });
+  expect(lastMake("case $(echo x) in *) cd /tmp ;; esac; make")).toEqual({ dir: "/tmp", dirs: undefined });
   // Exhaustive wildcard arms collapse to the arm targets
   expect(lastMake("case x in *) cd /tmp ;; esac; make")).toEqual({ dir: "/tmp", dirs: undefined });
   expect(lastMake("case x in a) cd /a ;; *) cd /b ;; esac; make")).toEqual({ dir: undefined, dirs: ["/a", "/b"] });

@@ -1954,8 +1954,10 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   // including a failed `cd`/`pushd`/`popd` (`anyFail`).
   let andOr = null;
   let pendingNegated = false;
+  let lastListFail = null;
   const flushAndOr = () => {
     if (!andOr) return;
+    lastListFail = andOr.anyFail;
     restoreDir(mergeDirSnaps([andOr.succ, andOr.condFail]));
     andOr = null;
   };
@@ -1967,8 +1969,9 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       if (nextOp === "&&" || nextOp === "||") {
         andOr = { succ: outSucc, condFail: outCondFail, anyFail: outAnyFail, pendingOp: nextOp };
         restoreDir(nextOp === "&&" ? andOr.succ : andOr.anyFail);
-      } else if (negated) {
-        restoreDir(mergeDirSnaps([outSucc, outCondFail]));
+      } else {
+        lastListFail = outAnyFail;
+        if (negated) restoreDir(mergeDirSnaps([outSucc, outCondFail]));
       }
       return;
     }
@@ -2010,6 +2013,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       restore(closedFrame);
       andOr = closedFrame.outerAndOr;
       pendingNegated = false;
+      lastListFail = null;
       while (braces.length > 0 && braces.at(-1).subshellDepth > subshells.length) braces.pop();
       while (compounds.length > 0 && compounds.at(-1).subshellDepth > subshells.length) compounds.pop();
     }
@@ -2017,11 +2021,13 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   };
   let pipeline = [];
   let pipelineNegated = false;
-  let pipelineClosedCompound = false;
-  let pipelineClosedNegated = false;
+  let cmdClosedCompound = false;
+  let cmdClosedFail = null;
   for (let idx = 0; idx < commands.length; idx += 1) {
     const command = commands[idx];
     const meta = cmdMeta[idx];
+    cmdClosedCompound = false;
+    cmdClosedFail = null;
     if (command.caseEvents) {
       for (const ev of command.caseEvents) {
         const top = compounds.at(-1);
@@ -2032,26 +2038,33 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           if (top.uncondFallthrough) {
             entrySnaps.push(top.uncondFallthrough);
             top.uncondFallthrough = null;
+            top.uncondFallthroughFail = null;
           }
           restoreDir(mergeDirSnaps(entrySnaps));
           top.inArm = true;
           andOr = null;
           pendingNegated = false;
+          lastListFail = null;
         } else if (ev.kind === "armEnd") {
           flushAndOr();
           const armSnap = snapshotDir();
+          const armFailSnap = lastListFail ? mergeDirSnaps([armSnap, lastListFail]) : armSnap;
           if (ev.op === ";;") {
             top.exits.push(armSnap);
+            top.failExits.push(armFailSnap);
           } else if (ev.op === ";&") {
             top.uncondFallthrough = armSnap;
+            top.uncondFallthroughFail = armFailSnap;
           } else {
             top.exits.push(armSnap);
+            top.failExits.push(armFailSnap);
             top.fallthroughs.push(armSnap);
           }
           top.inArm = false;
           restoreDir(top.before);
           andOr = null;
           pendingNegated = false;
+          lastListFail = null;
         }
       }
     }
@@ -2059,6 +2072,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       subshells.push({ ...snapshot(), outerAndOr: andOr, outerNegated: pendingNegated });
       andOr = null;
       pendingNegated = false;
+      lastListFail = null;
     }
     for (let j = 0; j < command.argv.length; j += 1) {
       const word = command.argv[j];
@@ -2069,6 +2083,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         braces.push({ ...snapshot(), subshellDepth: subshells.length, outerAndOr: andOr, outerNegated: pendingNegated });
         andOr = null;
         pendingNegated = false;
+        lastListFail = null;
       } else if (Object.hasOwn(COMPOUND_OPEN, word)) {
         compounds.push({
           close: COMPOUND_OPEN[word],
@@ -2079,21 +2094,22 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           outerNegated: pendingNegated,
           ...(word === "case" && {
             exits: [],
+            failExits: [],
             fallthroughs: [],
             uncondFallthrough: null,
+            uncondFallthroughFail: null,
             inArm: false,
             hasWildcard: false,
           }),
         });
         andOr = null;
         pendingNegated = false;
+        lastListFail = null;
       }
       if (word !== "time" && !SHELL_KEYWORDS.has(word)) break;
     }
     if (pipeline.length === 0) {
       pipelineNegated = pendingNegated;
-      pipelineClosedCompound = false;
-      pipelineClosedNegated = false;
       if (!(command.next === "(" && command.argv.every((w, k) => !command.quoted?.[k] && SHELL_KEYWORDS.has(w)))) {
         pendingNegated = false;
       }
@@ -2101,19 +2117,35 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     if (!command.quoted?.[0] && command.argv[0] === "}" && braces.length > 0 && braces.at(-1).subshellDepth === subshells.length) {
       flushAndOr();
       const before = braces.pop();
+      const failSnap = command.next === "&" ? before : mergeDirSnaps([before, lastListFail]);
       if (["|", "|&", "&"].includes(command.next)) restore(before);
       andOr = before.outerAndOr;
-      pipelineClosedCompound = true;
-      pipelineClosedNegated = before.outerNegated;
+      if (pipeline.length === 0) pipelineNegated = before.outerNegated;
+      if (!["|", "|&"].includes(command.next)) {
+        cmdClosedCompound = true;
+        cmdClosedFail = failSnap;
+      }
+      lastListFail = null;
     } else if (!command.quoted?.[0] && command.argv.length === 1 && COMPOUND_CLOSE.has(command.argv[0])
       && compounds.at(-1)?.close === command.argv[0] && compounds.at(-1).subshellDepth === subshells.length) {
       flushAndOr();
       const entry = compounds.pop();
+      let failSnap;
       if (entry.isCase && !here) {
-        if (entry.inArm) entry.exits.push(snapshotDir());
-        if (entry.uncondFallthrough) entry.exits.push(entry.uncondFallthrough);
+        if (entry.inArm) {
+          const armSnap = snapshotDir();
+          entry.exits.push(armSnap);
+          entry.failExits.push(lastListFail ? mergeDirSnaps([armSnap, lastListFail]) : armSnap);
+        }
+        if (entry.uncondFallthrough) {
+          entry.exits.push(entry.uncondFallthrough);
+          entry.failExits.push(entry.uncondFallthroughFail ?? entry.uncondFallthrough);
+        }
         if (!entry.hasWildcard || entry.exits.length === 0) entry.exits.push(entry.before);
         restoreDir(mergeDirSnaps(entry.exits));
+        failSnap = mergeDirSnaps([entry.before, ...entry.failExits]);
+      } else {
+        failSnap = mergeDirSnaps([entry.before, lastListFail]);
       }
       if (!here && ["|", "|&", "&"].includes(command.next) && state.cdCount > entry.before.cdCount) {
         markUncertain(entry.before, [...state.cdTargets.slice(entry.before.cdLen), ...candidatesOf(state.dir, state.dirs)]);
@@ -2125,8 +2157,12 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         }
       }
       andOr = entry.outerAndOr;
-      pipelineClosedCompound = true;
-      pipelineClosedNegated = entry.outerNegated;
+      if (pipeline.length === 0) pipelineNegated = entry.outerNegated;
+      if (!["|", "|&"].includes(command.next)) {
+        cmdClosedCompound = true;
+        cmdClosedFail = failSnap;
+      }
+      lastListFail = null;
     }
     const run = program(command.argv, state.dir, here, state.dirs, command.quoted, command.spans);
     for (let k = 0; k < command.opens + (!command.quoted?.[0] && command.argv[0] === "{" ? 1 : 0); k += 1) groups.push([]);
@@ -2422,8 +2458,14 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       const afterSnap = snapshotDir();
       if (closedSubshell) {
         applyPipelineOutcome(afterSnap, afterSnap, afterSnap, nextOp, closedSubshell.outerNegated);
-      } else if (pipelineClosedCompound) {
-        applyPipelineOutcome(afterSnap, afterSnap, afterSnap, nextOp, pipelineClosedNegated);
+      } else if (cmdClosedCompound) {
+        applyPipelineOutcome(
+          afterSnap,
+          afterSnap,
+          mergeDirSnaps([cmdClosedFail, afterSnap]),
+          nextOp,
+          pipelineNegated,
+        );
       } else if (simpleDirCmd) {
         applyPipelineOutcome(
           afterSnap,
