@@ -9,6 +9,7 @@ import {
   findCheckRunFileViolation,
   isGitRestoreStagedOnly,
   mightTouchCheckRuns,
+  parseGitCleanArgs,
 } from "../hooks/guard-check-runs.js";
 
 const HOOK_SCRIPT = join(import.meta.dir, "..", "hooks", "guard-check-runs.js");
@@ -647,6 +648,105 @@ describe("guard-check-runs shell command protection", () => {
     expect(extractSedFileOperands(["-i", "", "s/a/b/", "file.txt"])).toEqual(["file.txt"]);
     expect(extractSedFileOperands(["-i", ".bak", "s/a/b/", "file.txt"])).toEqual(["file.txt"]);
     expect(extractSedFileOperands(["-Ei", "", "s/a/b/", "file.txt"])).toEqual(["file.txt"]);
+  });
+
+  test("stops short-flag scan at git clean -e<pattern>, consumes trailing -e patterns, and honors --no-dry-run (dotfiles-1143)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const opts = { tempRoots: [scratch], home: join(root, "home") };
+
+    const deniedCleanCommands = [
+      "git clean -fd -e*.json",
+      "git clean -fde*.json",
+      "git clean -fde '*.tmp'",
+      "git clean -fd --dry-run --no-dry-run",
+      "git clean -fd -n --no-dry-run",
+      "git clean -fd -n --no-dry",
+      "git clean -fd -e -n",
+      "git clean -fde -n",
+      "git clean -fd --exclude -n",
+      "git clean -fd --ex '*.tmp'",
+      "git clean -fd --exclude=*.json",
+      "git clean -fd -- . -n",
+    ];
+
+    for (const cmd of deniedCleanCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedCleanCommands = [
+      "git clean -nd",
+      "git clean -dn",
+      "git clean --dry-run -fdx",
+      "git clean -ne'*.json'",
+      "git clean -fd -e*.json -n",
+      "git clean -fd --no-dry-run -n",
+      "git clean -fd --no-dry-run --dry-run",
+      "git clean -fde '*.tmp' dist",
+      "git clean -fd --exclude '*.tmp' dist",
+      "git clean -fd --exclude=*.json dist",
+    ];
+
+    for (const cmd of allowedCleanCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+
+    // Ignored check runs: -x/-X before -e enables includeIgnored while x/X inside -e<pattern> does not.
+    const ignoredProject = join(root, "ignored-proj");
+    createResearchProject(ignoredProject);
+    writeFileSync(join(ignoredProject, ".gitignore"), ".research/lab/checks/\n");
+    runGitChecked(ignoredProject, ["add", ".gitignore"]);
+    runGitChecked(ignoredProject, ["commit", "-q", "-m", "ignore checks"]);
+
+    expect(findCheckRunCommandViolation("git clean -fdxe*.json", ignoredProject, opts)).toContain("stored check run");
+    expect(findCheckRunCommandViolation("git clean -fdXe*.json", ignoredProject, opts)).toContain("stored check run");
+    expect(findCheckRunCommandViolation("git clean -fd -e*.txt", ignoredProject, opts)).toBeUndefined();
+
+    expect(parseGitCleanArgs(["-fd", "-e*.json"])).toEqual({
+      dryRun: false,
+      includeIgnored: false,
+      pathspecs: [],
+    });
+    expect(parseGitCleanArgs(["-fde*.json"])).toEqual({
+      dryRun: false,
+      includeIgnored: false,
+      pathspecs: [],
+    });
+    expect(parseGitCleanArgs(["-fde", "*.tmp"])).toEqual({
+      dryRun: false,
+      includeIgnored: false,
+      pathspecs: [],
+    });
+    expect(parseGitCleanArgs(["-fde", "*.tmp", "dist"])).toEqual({
+      dryRun: false,
+      includeIgnored: false,
+      pathspecs: ["dist"],
+    });
+    expect(parseGitCleanArgs(["-fd", "--dry-run", "--no-dry-run"])).toEqual({
+      dryRun: false,
+      includeIgnored: false,
+      pathspecs: [],
+    });
+    expect(parseGitCleanArgs(["-fdxe*.json"])).toEqual({
+      dryRun: false,
+      includeIgnored: true,
+      pathspecs: [],
+    });
+    expect(parseGitCleanArgs(["-fd", "-e*.txt"])).toEqual({
+      dryRun: false,
+      includeIgnored: false,
+      pathspecs: [],
+    });
+    expect(parseGitCleanArgs(["-dn"])).toEqual({
+      dryRun: true,
+      includeIgnored: false,
+      pathspecs: [],
+    });
   });
 
   test("allows scratch/$TMPDIR cleanups (git clone, git archive extract, conversation scratch) while refusing symlinks into a project (research-factory-680)", () => {

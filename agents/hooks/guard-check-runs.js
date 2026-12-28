@@ -1578,7 +1578,7 @@ function isExplicitPathOperand(op) {
   );
 }
 
-function checkGitClean(args, dir, ctx) {
+export function parseGitCleanArgs(args) {
   let dryRun = false;
   let includeIgnored = false;
   const pathspecs = [];
@@ -1598,19 +1598,37 @@ function checkGitClean(args, dir, ctx) {
       dryRun = true;
       continue;
     }
-    if (arg === "-e" || arg === "--exclude") {
+    if (arg.length >= 6 && "--no-dry-run".startsWith(arg)) {
+      dryRun = false;
+      continue;
+    }
+    if (arg.length >= 3 && "--exclude".startsWith(arg)) {
       i += 1;
       continue;
     }
-    if (arg.startsWith("--exclude=")) continue;
     if (arg.startsWith("--")) continue;
     if (arg.startsWith("-") && arg.length > 1) {
-      if (arg.includes("n")) dryRun = true;
-      if (arg.includes("x") || arg.includes("X")) includeIgnored = true;
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k];
+        if (ch === "n") {
+          dryRun = true;
+        } else if (ch === "x" || ch === "X") {
+          includeIgnored = true;
+        } else if (ch === "e") {
+          if (k === arg.length - 1) i += 1;
+          break;
+        }
+      }
       continue;
     }
     pathspecs.push(arg);
   }
+
+  return { dryRun, includeIgnored, pathspecs };
+}
+
+function checkGitClean(args, dir, ctx) {
+  const { dryRun, includeIgnored, pathspecs } = parseGitCleanArgs(args);
 
   if (dryRun) return undefined;
 
