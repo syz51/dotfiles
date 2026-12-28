@@ -908,44 +908,467 @@ function checkOperandForRuns(
   return undefined;
 }
 
-function checkFindCommand(args, dir, ctx) {
-  let hasDelete = false;
-  let hasTypeD = false;
-  const starts = [];
-  let seenTest = false;
-  const filters = [];
+const FIND_ONE_ARG_PRIMARIES = new Set([
+  "-maxdepth",
+  "-mindepth",
+  "-xtype",
+  "-lname",
+  "-ilname",
+  "-regextype",
+  "-mtime",
+  "-atime",
+  "-ctime",
+  "-Btime",
+  "-mmin",
+  "-amin",
+  "-cmin",
+  "-Bmin",
+  "-newer",
+  "-anewer",
+  "-cnewer",
+  "-Bnewer",
+  "-mnewer",
+  "-samefile",
+  "-size",
+  "-perm",
+  "-links",
+  "-inum",
+  "-uid",
+  "-gid",
+  "-user",
+  "-group",
+  "-fstype",
+  "-context",
+  "-flags",
+  "-xattrname",
+  "-files0-from",
+  "-printf",
+  "-fls",
+  "-fprint",
+  "-fprint0",
+  "-used",
+]);
+const FIND_F_PRIMARIES = new Set([
+  "-false",
+  "-files0-from",
+  "-flags",
+  "-fls",
+  "-follow",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+  "-fstype",
+]);
+const FIND_MAX_PARSE_DEPTH = 64;
 
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (!seenTest) {
-      if (arg.startsWith("-") || arg === "(" || arg === "!" || arg === "\\(" || arg === "\\!") {
-        seenTest = true;
-      } else {
-        starts.push(arg);
-        continue;
-      }
-    }
-    if (arg === "-delete") {
-      hasDelete = true;
-    } else if (arg === "-type" && args[i + 1] === "d") {
-      hasTypeD = true;
-      i += 1;
+function tokenizeFindExpr(exprArgs) {
+  const tokens = [];
+  let hasDeleteAction = false;
+  let hasDestructiveExec = false;
+  let hasTypeD = false;
+  let hasDeleteBeforeTypeD = false;
+  let hasDisjunction = false;
+  let hasNegation = false;
+  let hasAmbiguousExecTerminator = false;
+
+  for (let i = 0; i < exprArgs.length; i += 1) {
+    const arg = exprArgs[i];
+    if (arg === "(") {
+      tokens.push({ type: "lparen" });
+    } else if (arg === ")") {
+      tokens.push({ type: "rparen" });
+    } else if (arg === "!" || arg === "-not") {
+      hasNegation = true;
+      tokens.push({ type: "not" });
+    } else if (arg === "-a" || arg === "-and") {
+      tokens.push({ type: "and" });
+    } else if (arg === "-o" || arg === "-or") {
+      hasDisjunction = true;
+      tokens.push({ type: "or" });
+    } else if (arg === ",") {
+      hasDisjunction = true;
+      tokens.push({ type: "comma" });
+    } else if (arg === "-delete") {
+      if (!hasTypeD) hasDeleteBeforeTypeD = true;
+      hasDeleteAction = true;
+      tokens.push({ type: "delete" });
     } else if (arg === "-exec" || arg === "-execdir" || arg === "-ok" || arg === "-okdir") {
-      const execCmd = args[i + 1] ? basename(args[i + 1]).toLowerCase() : "";
-      if (FIND_EXEC_DESTRUCTIVE.has(execCmd)) hasDelete = true;
+      const allowsPlusTerminator = arg === "-exec" || arg === "-execdir";
+      const execStart = i;
+      const execCmd = exprArgs[i + 1] ? basename(exprArgs[i + 1]).toLowerCase() : "";
+      const destructive = FIND_EXEC_DESTRUCTIVE.has(execCmd);
+      if (destructive) hasDestructiveExec = true;
+      tokens.push({ type: destructive ? "destructiveExec" : "unknown" });
+      i += 1;
+      while (i < exprArgs.length) {
+        const cur = exprArgs[i];
+        if (cur === ";") break;
+        if (cur === "+" && i > execStart + 1 && exprArgs[i - 1] === "{}") {
+          // BSD find accepts `{} +` on `-ok`/`-okdir` while POSIX/GNU find keeps scanning
+          // until `;`; stop here so following destructive actions are still seen, and mark
+          // the expression ambiguous so filters/bypass cannot be trusted if any follow.
+          if (!allowsPlusTerminator) hasAmbiguousExecTerminator = true;
+          break;
+        }
+        i += 1;
+      }
+    } else if (arg === "-type") {
+      if (exprArgs[i + 1] === "d") {
+        hasTypeD = true;
+        tokens.push({ type: "typeD" });
+      } else {
+        tokens.push({ type: "unknown" });
+      }
+      i += 1;
     } else if (arg === "-name" || arg === "-iname") {
-      if (args[i + 1] !== undefined) filters.push({ kind: "name", pattern: args[i + 1] });
+      const pattern = exprArgs[i + 1];
+      tokens.push(pattern !== undefined ? { type: "name", pattern } : { type: "unknown" });
       i += 1;
     } else if (arg === "-path" || arg === "-ipath" || arg === "-wholename" || arg === "-iwholename") {
-      if (args[i + 1] !== undefined) filters.push({ kind: "path", pattern: args[i + 1] });
+      const pattern = exprArgs[i + 1];
+      tokens.push(pattern !== undefined ? { type: "path", pattern } : { type: "unknown" });
       i += 1;
     } else if (arg === "-regex" || arg === "-iregex") {
-      filters.push({ kind: "regex", pattern: args[i + 1] ?? "" });
+      tokens.push({ type: "unknown" });
       i += 1;
+    } else if (arg === "-fprintf") {
+      tokens.push({ type: "unknown" });
+      i += 2;
+    } else if (FIND_ONE_ARG_PRIMARIES.has(arg) || /^-newer[aBcm][aBcmt]$/.test(arg)) {
+      tokens.push({ type: "unknown" });
+      i += 1;
+    } else {
+      tokens.push({ type: "unknown" });
     }
   }
 
-  if (!hasDelete || hasTypeD) return undefined;
+  return {
+    tokens,
+    hasDeleteAction,
+    hasDestructiveExec,
+    hasTypeD,
+    hasDeleteBeforeTypeD,
+    hasDisjunction,
+    hasNegation,
+    hasAmbiguousExecTerminator,
+  };
+}
+
+function parseFindExpr(tokens) {
+  let pos = 0;
+
+  function parseComma(depth) {
+    let left = parseOr(depth);
+    if (!left) return null;
+    while (pos < tokens.length && tokens[pos].type === "comma") {
+      pos += 1;
+      const right = parseOr(depth);
+      if (!right) return null;
+      left = { type: "comma", left, right };
+    }
+    return left;
+  }
+
+  function parseOr(depth) {
+    let left = parseAnd(depth);
+    if (!left) return null;
+    while (pos < tokens.length && tokens[pos].type === "or") {
+      pos += 1;
+      const right = parseAnd(depth);
+      if (!right) return null;
+      left = { type: "or", left, right };
+    }
+    return left;
+  }
+
+  function parseAnd(depth) {
+    let left = parseNot(depth);
+    if (!left) return null;
+    while (pos < tokens.length) {
+      const next = tokens[pos].type;
+      if (next === "rparen" || next === "or" || next === "comma") break;
+      if (next === "and") pos += 1;
+      const right = parseNot(depth);
+      if (!right) return null;
+      left = { type: "and", left, right };
+    }
+    return left;
+  }
+
+  function parseNot(depth) {
+    if (depth > FIND_MAX_PARSE_DEPTH || pos >= tokens.length) return null;
+    if (tokens[pos].type === "not") {
+      pos += 1;
+      const operand = parseNot(depth + 1);
+      if (!operand) return null;
+      return { type: "not", operand };
+    }
+    if (tokens[pos].type === "lparen") {
+      pos += 1;
+      const inner = parseComma(depth + 1);
+      if (!inner || pos >= tokens.length || tokens[pos].type !== "rparen") return null;
+      pos += 1;
+      return inner;
+    }
+    const tok = tokens[pos];
+    if (tok.type === "rparen" || tok.type === "and" || tok.type === "or" || tok.type === "comma") {
+      return null;
+    }
+    pos += 1;
+    return tok;
+  }
+
+  if (tokens.length === 0) return null;
+  const ast = parseComma(0);
+  if (!ast || pos !== tokens.length) return null;
+  return ast;
+}
+
+/**
+ * Whether a `find` `fnmatch(3)` pattern (`-name`/`-iname`/`-path`/`-ipath`/`-wholename`/
+ * `-iwholename`) can match `text`, ignoring case and honoring POSIX/BSD/GNU backslash
+ * escapes both outside and inside `[...]`. Unparseable patterns conservatively match.
+ */
+function findGlobMatches(pattern, text) {
+  const escapeCharClass = (ch) => ch.replace(/[\\\]\-^]/g, "\\$&");
+  const escapeLiteral = (ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  let source = "";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const c = pattern[i];
+    if (c === "\\") {
+      if (i + 1 < pattern.length) {
+        source += escapeLiteral(pattern[i + 1]);
+        i += 1;
+      } else {
+        source += "\\\\";
+      }
+    } else if (c === "*") {
+      source += ".*";
+    } else if (c === "?") {
+      source += ".";
+    } else if (c === "[") {
+      let j = i + 1;
+      let negated = false;
+      if (j < pattern.length && (pattern[j] === "!" || pattern[j] === "^")) {
+        negated = true;
+        j += 1;
+      }
+      const items = [];
+      let hasPosixClass = false;
+      let close = -1;
+      while (j < pattern.length) {
+        if (pattern[j] === "]" && items.length > 0) {
+          close = j;
+          break;
+        }
+        if (
+          pattern[j] === "[" &&
+          j + 1 < pattern.length &&
+          (pattern[j + 1] === ":" || pattern[j + 1] === "=" || pattern[j + 1] === ".")
+        ) {
+          const marker = pattern[j + 1];
+          const endClass = pattern.indexOf(`${marker}]`, j + 2);
+          if (endClass !== -1) {
+            hasPosixClass = true;
+            items.push({ posix: true });
+            j = endClass + 2;
+            continue;
+          }
+        }
+        if (pattern[j] === "\\" && j + 1 < pattern.length) {
+          items.push({ char: pattern[j + 1], escaped: true });
+          j += 2;
+          continue;
+        }
+        items.push({ char: pattern[j], escaped: false });
+        j += 1;
+      }
+      if (close !== -1) {
+        if (hasPosixClass) {
+          source += ".";
+        } else {
+          let cls = negated ? "^" : "";
+          for (let k = 0; k < items.length; k += 1) {
+            const cur = items[k];
+            const next = items[k + 1];
+            const end = items[k + 2];
+            if (next && !next.escaped && next.char === "-" && end) {
+              cls += `${escapeCharClass(cur.char)}-${escapeCharClass(end.char)}`;
+              k += 2;
+            } else {
+              cls += escapeCharClass(cur.char);
+            }
+          }
+          source += `[${cls}]`;
+        }
+        i = close;
+      } else {
+        source += "\\[";
+      }
+    } else {
+      source += escapeLiteral(c);
+    }
+  }
+  try {
+    return new RegExp(`^${source}$`, "is").test(text);
+  } catch {
+    return true;
+  }
+}
+
+function findPatternMatches(pattern, text) {
+  return expands(pattern) || findGlobMatches(pattern, text) || globMatches(pattern, text);
+}
+
+/**
+ * Conservatively evaluates a parsed `find` expression against a candidate entry
+ * (`{ base, shown, full, isDir }`), tracking whether the expression may evaluate
+ * to true/false and whether any destructive action may execute on the entry.
+ */
+function evalFindExpr(node, entry) {
+  switch (node.type) {
+    case "typeD":
+      return entry.isDir
+        ? { mayTrue: true, mayFalse: false, mayDestroy: false }
+        : { mayTrue: false, mayFalse: true, mayDestroy: false };
+    case "name":
+      // Keep `mayFalse: true` even on case-insensitive match so negated `-name` stays conservative.
+      return { mayTrue: findPatternMatches(node.pattern, entry.base), mayFalse: true, mayDestroy: false };
+    case "path": {
+      const matched =
+        (entry.rawShown !== undefined && findPatternMatches(node.pattern, entry.rawShown)) ||
+        findPatternMatches(node.pattern, entry.shown) ||
+        findPatternMatches(node.pattern, entry.full);
+      return { mayTrue: matched, mayFalse: true, mayDestroy: false };
+    }
+    case "delete":
+      // `-delete` removes files and empty directories; it cannot remove a non-empty
+      // ancestor directory holding stored runs.
+      return { mayTrue: true, mayFalse: true, mayDestroy: !entry.isDir };
+    case "destructiveExec":
+      return { mayTrue: true, mayFalse: true, mayDestroy: true };
+    case "unknown":
+      return { mayTrue: true, mayFalse: true, mayDestroy: false };
+    case "not": {
+      const inner = evalFindExpr(node.operand, entry);
+      return { mayTrue: inner.mayFalse, mayFalse: inner.mayTrue, mayDestroy: inner.mayDestroy };
+    }
+    case "and": {
+      const left = evalFindExpr(node.left, entry);
+      if (!left.mayTrue) {
+        return { mayTrue: false, mayFalse: true, mayDestroy: left.mayDestroy };
+      }
+      const right = evalFindExpr(node.right, entry);
+      return {
+        mayTrue: right.mayTrue,
+        mayFalse: left.mayFalse || right.mayFalse,
+        mayDestroy: left.mayDestroy || right.mayDestroy,
+      };
+    }
+    case "or": {
+      const left = evalFindExpr(node.left, entry);
+      if (!left.mayFalse) {
+        return { mayTrue: true, mayFalse: false, mayDestroy: left.mayDestroy };
+      }
+      const right = evalFindExpr(node.right, entry);
+      return {
+        mayTrue: left.mayTrue || right.mayTrue,
+        mayFalse: right.mayFalse,
+        mayDestroy: left.mayDestroy || right.mayDestroy,
+      };
+    }
+    case "comma": {
+      const left = evalFindExpr(node.left, entry);
+      const right = evalFindExpr(node.right, entry);
+      return {
+        mayTrue: right.mayTrue,
+        mayFalse: right.mayFalse,
+        mayDestroy: left.mayDestroy || right.mayDestroy,
+      };
+    }
+    default:
+      return { mayTrue: true, mayFalse: true, mayDestroy: true };
+  }
+}
+
+function formatFindRawPath(start, rel) {
+  if (!rel) return start;
+  return start.endsWith("/") ? `${start}${rel}` : `${start}/${rel}`;
+}
+
+function checkFindCommand(args, dir, ctx) {
+  const flagStarts = [];
+  const positionalStarts = [];
+  let exprStart = args.length;
+  let afterGlobalOpts = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!afterGlobalOpts && positionalStarts.length === 0) {
+      if (arg === "--") {
+        afterGlobalOpts = true;
+        continue;
+      }
+      if (/^-[HLPEXdsx]*f$/.test(arg) && args[i + 1] !== undefined) {
+        flagStarts.push(args[i + 1]);
+        i += 1;
+        continue;
+      }
+      const attachedF =
+        !FIND_F_PRIMARIES.has(arg) && !arg.startsWith("-files0-from=")
+          ? /^-[HLPEXdsx]*f(.+)$/.exec(arg)
+          : null;
+      if (attachedF) {
+        flagStarts.push(attachedF[1]);
+        continue;
+      }
+      if (arg === "-D" && args[i + 1] !== undefined) {
+        i += 1;
+        continue;
+      }
+      if (/^-D.+$/.test(arg)) {
+        continue;
+      }
+      if (/^-(?:[HLPEXdsx]+|O\d+)$/.test(arg)) {
+        continue;
+      }
+    }
+    if ((arg.length > 1 && arg.startsWith("-")) || arg === "(" || arg === "!") {
+      exprStart = i;
+      break;
+    }
+    positionalStarts.push(arg);
+  }
+  const starts = [...flagStarts, ...positionalStarts];
+
+  const {
+    tokens,
+    hasDeleteAction,
+    hasDestructiveExec,
+    hasTypeD,
+    hasDeleteBeforeTypeD,
+    hasDisjunction,
+    hasNegation,
+    hasAmbiguousExecTerminator,
+  } = tokenizeFindExpr(args.slice(exprStart));
+
+  if (!hasDeleteAction && !hasDestructiveExec) return undefined;
+
+  // Only allow `-type d` to skip `checkFindCommand` when `-delete` is the sole destructive
+  // action, `-type d` precedes `-delete`, and no disjunction (`-o`/`-or`/`,`) or negation
+  // (`!`/`-not`) is present.
+  const isPureTypeDDelete =
+    hasDeleteAction &&
+    !hasDestructiveExec &&
+    hasTypeD &&
+    !hasDeleteBeforeTypeD &&
+    !hasDisjunction &&
+    !hasNegation &&
+    !hasAmbiguousExecTerminator;
+  if (isPureTypeDDelete) return undefined;
+
+  const ast = hasAmbiguousExecTerminator ? null : parseFindExpr(tokens);
   const effectiveStarts = starts.length > 0 ? starts : ["."];
 
   for (const s of effectiveStarts) {
@@ -961,29 +1384,49 @@ function checkFindCommand(args, dir, ctx) {
     const hitsPath = isCheckRunsPath(entryPath) || isCheckRunsPath(realPath);
     if (!held && !hitsPath) continue;
 
-    if (filters.length === 0) {
-      return formatDeny(`find from ${s}, which holds stored runs`);
-    }
-    if (filters.some((f) => f.kind === "regex")) {
+    if (!ast) {
       return formatDeny(`find from ${s}, which holds stored runs`);
     }
 
     const runs = held?.runs ?? [join(realPath, "run.jsonl")];
     const baseForShown = held?.baseDir ?? realPath;
-    const cleanStart = stripTrailingSlashes(s);
+    const cleanStart = stripTrailingSlashes(s) || "/";
+    const startPrefix = cleanStart === "/" ? "" : cleanStart;
+    const checkedAncestors = new Set();
 
     for (const run of runs) {
-      const base = basename(run);
-      const rel = relative(baseForShown, run).split(sep).join("/");
-      const shown = rel ? `${cleanStart}/${rel}` : cleanStart;
-      // If any filter matches this stored run, refuse (conservative when `-o` is used).
-      const matchesAny = filters.some((f) => {
-        if (f.kind === "name") return globMatches(f.pattern, base);
-        if (f.kind === "path") return globMatches(f.pattern, shown) || globMatches(f.pattern, run);
-        return true;
-      });
-      if (matchesAny) {
+      const isDirectFile = run === realPath;
+      const rel = isDirectFile ? "" : relative(baseForShown, run).split(sep).join("/");
+      const rawShown = formatFindRawPath(s, rel);
+      const shown = rel ? `${startPrefix}/${rel}` : cleanStart;
+      const fileEntry = { base: basename(run), rawShown, shown, full: run, isDir: false };
+      if (evalFindExpr(ast, fileEntry).mayDestroy) {
         return formatDeny(`find from ${s}, which holds stored runs`);
+      }
+
+      if (hasDestructiveExec && !isDirectFile) {
+        const relParts = rel ? rel.split("/") : [];
+        // Check the start directory itself and each ancestor directory down to the run's parent.
+        for (let depth = 0; depth < relParts.length; depth += 1) {
+          const ancRel = relParts.slice(0, depth).join("/");
+          const ancFull = ancRel ? join(baseForShown, ancRel) : baseForShown;
+          if (checkedAncestors.has(ancFull)) continue;
+          checkedAncestors.add(ancFull);
+          const ancRawShown = formatFindRawPath(s, ancRel);
+          const ancShown = ancRel ? `${startPrefix}/${ancRel}` : cleanStart;
+          const ancBase = ancRel ? basename(ancRel) : basename(cleanStart) || cleanStart;
+          if (
+            evalFindExpr(ast, {
+              base: ancBase,
+              rawShown: ancRawShown,
+              shown: ancShown,
+              full: ancFull,
+              isDir: true,
+            }).mayDestroy
+          ) {
+            return formatDeny(`find from ${s}, which holds stored runs`);
+          }
+        }
       }
     }
   }
