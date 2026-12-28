@@ -1247,6 +1247,63 @@ describe("guard-check-runs shell command protection", () => {
     }
   });
 
+  test("tracks backgrounded &&/|| list directory state across bash and zsh for commands (dotfiles-1156)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch, HOME: join(root, "home") },
+    };
+
+    const deniedCommands = [
+      // Core evidence cases from dotfiles-1156
+      'cd "$TMPDIR" && true & cd .research/lab/checks && rm run-001.jsonl',
+      '{ cd "$TMPDIR"; } && true & cd .research/lab/checks && rm run-001.jsonl',
+      // Compound blocks (including wildcard case), || lists, nested braces, pipelines, and pushd/popd
+      'cd "$TMPDIR" || true & cd .research/lab/checks && rm run-001.jsonl',
+      '{ cd "$TMPDIR"; } || true & cd .research/lab/checks && rm run-001.jsonl',
+      'if true; then cd "$TMPDIR"; fi && true & cd .research/lab/checks && rm run-001.jsonl',
+      'for x in 1; do cd "$TMPDIR"; done && true & cd .research/lab/checks && rm run-001.jsonl',
+      'while cd "$TMPDIR"; do break; done && true & cd .research/lab/checks && rm run-001.jsonl',
+      'case x in x) cd "$TMPDIR";; esac && true & cd .research/lab/checks && rm run-001.jsonl',
+      'case x in *) cd "$TMPDIR";; esac && true & cd .research/lab/checks && rm run-001.jsonl',
+      '{ { cd "$TMPDIR"; }; } && true & cd .research/lab/checks && rm run-001.jsonl',
+      'true | { cd "$TMPDIR"; } && true & cd .research/lab/checks && rm run-001.jsonl',
+      'cd .research/lab/checks; { cd "$TMPDIR"; } && true & rm run-001.jsonl',
+      'pushd "$TMPDIR" && true & popd && rm .research/lab/checks/run-001.jsonl',
+      // Zsh outcome (earlier cd stays active after final command is backgrounded) remains denied
+      "cd .research/lab/checks && true & rm run-001.jsonl",
+      "{ cd .research/lab/checks; } && true & rm run-001.jsonl",
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedCommands = [
+      // Benign targets after backgrounded &&/|| lists
+      'cd "$TMPDIR" && true & rm out.log',
+      '{ cd "$TMPDIR"; } && true & rm out.log',
+      // Foreground cd into scratch copy actually moves away from the project
+      `cd "${scratchCopy}" && cd .research/lab/checks && rm run-001.jsonl`,
+      `{ cd "${scratchCopy}"; } && cd .research/lab/checks && rm run-001.jsonl`,
+      // Explicit absolute cd into scratch copy after backgrounded list resets candidate dirs
+      `{ cd "${project}"; } && true & cd "${scratchCopy}/.research/lab/checks" && rm run-001.jsonl`,
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
+
   test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
     const root = makeTempDir();
     const project = join(root, "proj");
