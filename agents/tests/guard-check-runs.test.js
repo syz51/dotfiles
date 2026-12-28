@@ -811,6 +811,142 @@ describe("guard-check-runs shell command protection", () => {
     ).toBeUndefined();
   });
 
+  test("unwraps command wrappers (env -C, sudo -D, nice, timeout, etc.) before nested inline shells in extractOutputRedirects (dotfiles-1151)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch, HOME: join(root, "home") },
+    };
+
+    const deniedCommands = [
+      // Core evidence cases from dotfiles-1151
+      "env -C .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "sudo -D .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      // Long/attached/combined chdir flags and multiple -C/-D (last wins from wrapper start dir)
+      "env --chdir .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "env --chdir=.research/lab/checks bash -c 'echo x > run-001.jsonl'",
+      "env -iC .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "env -C.research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "/usr/bin/env -C .research/lab/checks /bin/sh -c 'echo x > run-001.jsonl'",
+      "\\env -C .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "env - /usr/bin/env -C .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "env -C /tmp -C .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "env -C .research/lab/checks -- sh -c 'echo x > run-001.jsonl'",
+      "sudo --chdir .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "sudo --chdir=.research/lab/checks bash -lc 'echo x > run-001.jsonl'",
+      "sudo -nD .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "sudo -D.research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "sudo -C 3 -u root -D /tmp -D .research/lab/checks -- sh -c 'echo x > run-001.jsonl'",
+      "sudo -C 3 sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      // Chained chdir and non-chdir wrappers, assignments, and env -S split-string
+      "env -C .research/lab sudo -D checks sh -c 'echo x > run-001.jsonl'",
+      "env -C .research/lab/checks -u PATH FOO=bar nice -n 10 timeout 30 bash -euo pipefail -c 'echo x > run-001.jsonl'",
+      "FOO=1 env -C .research/lab/checks BAR=2 zsh -c 'echo x > run-001.jsonl'",
+      "env -S 'sh -c \"echo x > .research/lab/checks/run-001.jsonl\"'",
+      "env -iS '-C .research/lab/checks sh -c \"echo x > run-001.jsonl\"'",
+      "env -C .research/lab/checks -S 'sh -c \"echo x > run-001.jsonl\"'",
+      "env -S '-C .research/lab/checks sh -c \"echo x > run-001.jsonl\"'",
+      "env -C /tmp -S '-C .research/lab/checks sh -c \"echo x > run-001.jsonl\"'",
+      "env -C .research/lab -S 'env -C checks sh -c \"echo x > run-001.jsonl\"'",
+      "env -S '-C .research/lab/checks sh -c' 'echo x > run-001.jsonl'",
+      "env -a -C sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "sudo -u -D sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      // Non-chdir wrappers around inline shells and eval
+      "nice -n 10 sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "nice -10 sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "nice --adjustment -5 bash -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "timeout 30 sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "timeout -k 5 -s KILL 30s bash -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "gtimeout 10 sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "genv -C .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "nohup sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "doas -u root sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "stdbuf -o0 sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "arch -arch arm64 sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "arch -arm64e sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "caffeinate -t 5 sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "ionice -c 3 sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "setsid sh -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "busybox env -C .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "coreutils --coreutils-prog=env -C .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "watch 'echo x > .research/lab/checks/run-001.jsonl'",
+      "watch -x env -C .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "su root -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "runuser -u root -- env -C .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "flock /tmp/test.lock -c 'echo x > .research/lab/checks/run-001.jsonl'",
+      "flock /tmp/test.lock env -C .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "env -C .research/lab/checks fish -c 'echo x > run-001.jsonl'",
+      "env -C .research/lab/checks eval 'echo x > run-001.jsonl'",
+      "nice -n 5 eval 'echo x > .research/lab/checks/run-001.jsonl'",
+      // Heredoc and here-string into wrapped shell / sudo -s
+      "env -C .research/lab/checks sh <<'EOF'\necho x > run-001.jsonl\nEOF",
+      "sudo -D .research/lab/checks bash <<< 'echo x > run-001.jsonl'",
+      "sudo -D .research/lab/checks -s <<'EOF'\necho x > run-001.jsonl\nEOF",
+      // Combined with outer dir tracking (pushd/if/for) and dynamic wrapper chdir
+      "pushd .research/lab && env -C checks sh -c 'echo x > run-001.jsonl'",
+      "if cd .research/lab; then sudo -D checks sh -c 'echo x > run-001.jsonl'; fi",
+      "if false; then cd /tmp; else cd .research/lab; fi; env -C checks sh -c 'echo x > run-001.jsonl'",
+      'for d in .research/lab/checks; do env -C "$d" sh -c \'echo x > run-001.jsonl\'; done',
+      'd=.research/lab/checks; sudo -D "$d" sh -c \'echo x > run-001.jsonl\'',
+      'd=checks; env -C .research/lab env -C "$d" sh -c \'echo x > run-001.jsonl\'',
+      "env -C .research/lab bash -c 'sudo -D checks sh -c \"echo x > run-001.jsonl\"'",
+      // xargs and find -exec with chdir wrappers before inline shells
+      "printf '.research/lab/checks\\n' | xargs -I{} env -C {} sh -c 'echo x > run-001.jsonl'",
+      "find . -type d -exec env -C {} sh -c 'echo x > run-001.jsonl' \\;",
+      "find . -type d -exec sudo -D {} sh -c 'echo x > run-001.jsonl' \\;",
+      `find . -type d -exec sh -c 'env -C "$1" sh -c "echo x > run-001.jsonl"' _ {} \\;`,
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedCommands = [
+      // Benign redirects inside wrapped inline shells
+      "env -C .research/lab/checks sh -c 'echo ok > /dev/null'",
+      'env -C .research/lab/checks sh -c \'echo ok > "$TMPDIR/out.txt"\'',
+      "sudo -D .research/lab/checks sh -c 'echo ok > /dev/null'",
+      "env -C .research/lab/checks bash -c 'cd /tmp && echo ok > run-001.jsonl'",
+      "env -C .research/lab/checks bash -c 'env -C /tmp sh -c \"echo ok > run-001.jsonl\"'",
+      // Last -C/-D wins when pointing outside protected checks dir
+      "env -C .research/lab/checks -C /tmp sh -c 'echo ok > run-001.jsonl'",
+      "env -C .research/lab/checks -S '-C /tmp sh -c \"echo ok > run-001.jsonl\"'",
+      "sudo -D .research/lab/checks -D /tmp sh -c 'echo ok > run-001.jsonl'",
+      // Wrapper chdir does not leak to outer redirects or subsequent commands
+      "env -C .research/lab/checks echo ok > status.log",
+      "env -C .research/lab/checks sh -c 'echo ok > /dev/null' && echo ok > status.log",
+      "sudo -D .research/lab/checks sh -c 'echo ok > /dev/null' && echo ok > status.log",
+      "cd .research/lab/checks && env -C ../../.. sh -c 'echo ok > status.log'",
+      'cd .research/lab/checks && env -C "$TMPDIR/copy" sh -c \'echo ok > run-001.jsonl\'',
+      // Lookup-only command -v and remote ssh commands stay allowed
+      "command -v env -C .research/lab/checks sh -c 'echo x > run-001.jsonl'",
+      "env -a -C sh -c 'echo ok > status.log'",
+      "ssh remote-host \"env -C .research/lab/checks sh -c 'echo x > run-001.jsonl'\"",
+      "find . -type d -exec env -C {} sh -c 'echo ok > /dev/null' \\;",
+      // Scratch roots remain allowed for wrapped inline shells
+      `env -C "${scratchCopy}/.research/lab/checks" sh -c 'echo x > run-001.jsonl'`,
+      `sudo -D "${scratchCopy}/.research/lab/checks" sh -c 'echo x > run-001.jsonl'`,
+      'env -C "$TMPDIR/copy/.research/lab/checks" sh -c \'echo x > run-001.jsonl\'',
+      'sudo -D "$TMPDIR/copy/.research/lab/checks" sh -c \'echo x > run-001.jsonl\'',
+      'for d in "$TMPDIR/copy/.research/lab/checks"; do env -C "$d" sh -c \'echo x > run-001.jsonl\'; done',
+      'printf \'%s\\n\' "$TMPDIR/copy/.research/lab/checks" | xargs -I{} env -C {} sh -c \'echo x > run-001.jsonl\'',
+      `find "${scratchCopy}" -type d -exec env -C {} sh -c 'echo x > run-001.jsonl' \\;`,
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
+
   test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
     const root = makeTempDir();
     const project = join(root, "proj");

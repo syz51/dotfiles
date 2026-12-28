@@ -546,6 +546,361 @@ function unwrapCommandTokens(tokens) {
   return { idx, setsCdpath };
 }
 
+const REDIRECT_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\n]*\])?\+?=/;
+const MAX_REDIRECT_WRAPPER_STEPS = 32;
+const REDIRECT_WRAPPERS = {
+  arch: { valueExact: new Set(["-e", "-arch"]) },
+  builtin: {},
+  caffeinate: { valueShort: new Set(["t", "w"]) },
+  doas: { valueShort: new Set(["u", "C"]) },
+  env: {
+    valueShort: new Set(["a", "u", "P", "S", "C"]),
+    valueLong: new Set(["--argv0", "--unset", "--split-string", "--chdir"]),
+    allowSingleDash: true,
+  },
+  exec: { valueShort: new Set(["a"]) },
+  nice: { valueShort: new Set(["n"]), valueLong: new Set(["--adjustment"]) },
+  "no-session-env": {},
+  nocorrect: {},
+  noglob: {},
+  nohup: {},
+  sshpass: { valueShort: new Set(["p", "f", "d", "P"]) },
+  stdbuf: {
+    valueShort: new Set(["i", "o", "e"]),
+    valueLong: new Set(["--input", "--output", "--error"]),
+  },
+  sudo: {
+    valueShort: new Set(["u", "g", "h", "p", "r", "t", "C", "D", "R", "T", "U"]),
+    valueLong: new Set([
+      "--user",
+      "--group",
+      "--host",
+      "--prompt",
+      "--role",
+      "--type",
+      "--close-from",
+      "--chdir",
+      "--chroot",
+      "--command-timeout",
+      "--other-user",
+    ]),
+  },
+  time: {
+    valueShort: new Set(["f", "o"]),
+    valueLong: new Set(["--format", "--output"]),
+  },
+  timeout: {
+    valueShort: new Set(["s", "k"]),
+    valueLong: new Set(["--signal", "--kill-after"]),
+  },
+  xargs: {
+    valueShort: new Set(["a", "d", "E", "I", "J", "L", "n", "P", "R", "S", "s"]),
+    valueLong: new Set(["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars"]),
+  },
+  xcrun: { valueLong: new Set(["--sdk", "--toolchain"]) },
+};
+
+function splitEnvString(value) {
+  const words = [];
+  let word;
+  let quote;
+  const ESCAPES = { n: "\n", t: "\t", r: "\r", f: "\f", v: "\v", _: " " };
+  for (let k = 0; k < value.length; k += 1) {
+    const char = value[k];
+    if (quote === undefined && /\s/.test(char)) {
+      if (word !== undefined) words.push(word);
+      word = undefined;
+    } else if (quote === undefined && char === "#" && word === undefined) {
+      break;
+    } else if (char === quote) {
+      quote = undefined;
+    } else if (quote === undefined && (char === "'" || char === '"')) {
+      quote = char;
+      word ??= "";
+    } else if (char === "\\" && k + 1 < value.length && (quote !== "'" || "\\'".includes(value[k + 1]))) {
+      const next = value[++k];
+      if (next === "c" && quote === undefined) break;
+      if (next === "_" && quote === undefined) {
+        if (word !== undefined) words.push(word);
+        word = undefined;
+      } else {
+        word = (word ?? "") + (ESCAPES[next] ?? next);
+      }
+    } else {
+      word = (word ?? "") + char;
+    }
+  }
+  if (word !== undefined) words.push(word);
+  return words;
+}
+
+function skipWrapperOptions(
+  argv,
+  start,
+  { valueExact = new Set(), valueShort = new Set(), valueLong = new Set(), allowSingleDash = false } = {},
+) {
+  const options = [];
+  let i = start;
+  while (i < argv.length && argv[i].startsWith("-")) {
+    const word = argv[i];
+    if (word === "-") {
+      if (!allowSingleDash) break;
+      i += 1;
+      options.push(["-", undefined, i]);
+      continue;
+    }
+    i += 1;
+    if (word === "--") break;
+    const equals = word.indexOf("=");
+    if (word.startsWith("--") && equals !== -1) {
+      options.push([word.slice(0, equals), word.slice(equals + 1), i]);
+    } else if (valueExact.has(word) || (word.startsWith("--") && valueLong.has(word))) {
+      const val = i < argv.length ? argv[i++] : undefined;
+      options.push([word, val, i]);
+    } else if (word.startsWith("--")) {
+      options.push([word, undefined, i]);
+    } else {
+      for (let k = 1; k < word.length; k += 1) {
+        const ch = word[k];
+        const option = `-${ch}`;
+        if (!valueShort.has(ch)) {
+          options.push([option, undefined, i]);
+          continue;
+        }
+        const val = k + 1 < word.length ? word.slice(k + 1) : (i < argv.length ? argv[i++] : undefined);
+        options.push([option, val, i]);
+        break;
+      }
+    }
+  }
+  return { next: i, options };
+}
+
+/**
+ * Unwraps leading shell keywords, assignments, and command wrappers (including chdir-capable
+ * wrappers like `env -C/--chdir`, `env -S/--split-string`, `sudo -D/--chdir`, `chroot`, as well
+ * as `nice`, `timeout`, `nohup`, `doas`, `stdbuf`, `watch`, `xargs`, `flock`, `su`, `runuser`,
+ * `busybox`, `coreutils`, GNU `g*` wrappers, etc.) to extract any nested inline-shell, `eval`,
+ * wrapper-embedded, or stdin-fed redirect scripts along with their effective working directories.
+ */
+function unwrapRedirectCommand(tokens, initialDirs, initialLastKnown, ctx) {
+  let argv = tokens.map((t) => t.word);
+  let quoted = tokens.map((t) => t.quoted);
+  let dirs = [...initialDirs];
+  let lastKnownDir = initialLastKnown;
+  let envBaseDirs = null;
+  let replace;
+  let inExternalWrapper = false;
+  let allowAssignments = true;
+  let readsInputs = false;
+  const scripts = [];
+
+  const fill = (word) => (replace !== undefined ? word.replaceAll(replace, "${xargs}") : word);
+
+  const updateDirs = (nextDirs) => {
+    dirs = nextDirs;
+    const known = dirs.find((d) => d !== undefined);
+    if (known !== undefined) lastKnownDir = known;
+  };
+
+  const moveDirs = (baseDirs, rawTarget) => {
+    if (rawTarget === undefined) return [undefined];
+    const filled = fill(rawTarget);
+    if (filled === "") return [...baseDirs];
+    const expanded = expandEnvPrefix(filled, ctx);
+    if (expands(expanded) || GLOB.test(expanded) || expanded.startsWith("~")) {
+      return [undefined];
+    }
+    if (isAbsolute(expanded)) return [resolve(expanded)];
+    const moved = baseDirs.map((base) => (base !== undefined ? resolve(base, expanded) : undefined));
+    const unique = [...new Set(moved)];
+    if (unique.length === 0 || unique.length > MAX_REDIRECT_CANDIDATE_DIRS) return [undefined];
+    return unique;
+  };
+
+  let i = 0;
+  let steps = 0;
+  while (i < argv.length && steps < MAX_REDIRECT_WRAPPER_STEPS) {
+    steps += 1;
+    const word = argv[i];
+    if (!inExternalWrapper && !quoted[i] && REDIRECT_SHELL_KEYWORDS.has(word)) {
+      i += 1;
+      continue;
+    }
+    if (allowAssignments && (!quoted[i] || inExternalWrapper) && REDIRECT_ASSIGNMENT_RE.test(word)) {
+      i += 1;
+      continue;
+    }
+    const lower = basename(word).toLowerCase();
+    if (!inExternalWrapper && !quoted[i] && lower === "coproc") {
+      i += argv[i + 2] === "{" ? 2 : 1;
+      continue;
+    }
+    if (lower === "ssh") {
+      return { scripts, dirs, lastKnownDir, readsInputs: false };
+    }
+    if (lower === "command") {
+      let j = i + 1;
+      let lookupOnly = false;
+      while (j < argv.length && argv[j].startsWith("-") && argv[j] !== "--") {
+        if (/[vV]/.test(argv[j])) {
+          lookupOnly = true;
+          break;
+        }
+        j += 1;
+      }
+      if (lookupOnly) return { scripts, dirs, lastKnownDir, readsInputs: false };
+      if (argv[j] === "--") j += 1;
+      i = j;
+      continue;
+    }
+    if (lower === "watch") {
+      const { next, options } = skipWrapperOptions(argv, i + 1, {
+        valueShort: new Set(["n", "q"]),
+        valueLong: new Set(["--interval", "--equexit"]),
+      });
+      const isExec = options.some(([opt]) => opt === "-x" || opt === "--exec");
+      const rest = argv.slice(next);
+      if (rest.length === 0) break;
+      if (isExec) {
+        argv = rest;
+        quoted = argv.map(() => false);
+        i = 0;
+        inExternalWrapper = true;
+        allowAssignments = false;
+        continue;
+      }
+      scripts.push({ script: fill(rest.join(" ")), dirs: [...dirs], lastKnownDir });
+      return { scripts, dirs, lastKnownDir, readsInputs: false };
+    }
+    if (FIND_EXEC_GNU_WRAPPERS.has(lower)) {
+      argv = [lower.slice(1), ...argv.slice(i + 1)];
+      quoted = [false, ...quoted.slice(i + 1)];
+      i = 0;
+      inExternalWrapper = true;
+      continue;
+    }
+    if (Object.hasOwn(REDIRECT_WRAPPERS, lower)) {
+      const { next, options } = skipWrapperOptions(argv, i + 1, REDIRECT_WRAPPERS[lower]);
+      if (lower === "env") {
+        const base = envBaseDirs ?? dirs;
+        const split = options.find(([opt]) => opt === "-S" || opt === "--split-string");
+        for (const entry of options) {
+          const [opt, val] = entry;
+          if (opt === "-C" || opt === "--chdir") {
+            updateDirs(moveDirs(base, val));
+          }
+          if (entry === split) break;
+        }
+        if (split !== undefined) {
+          const [, val = "", end] = split;
+          argv = [argv[i], ...splitEnvString(fill(val)), ...argv.slice(end)];
+          quoted = argv.map(() => false);
+          envBaseDirs = base;
+          i = 0;
+          inExternalWrapper = true;
+          allowAssignments = true;
+          continue;
+        }
+        envBaseDirs = null;
+        i = next;
+        inExternalWrapper = true;
+        allowAssignments = true;
+        continue;
+      }
+      if (lower === "sudo") {
+        const base = dirs;
+        for (const [opt, val] of options) {
+          if (opt === "-D" || opt === "--chdir") {
+            updateDirs(moveDirs(base, val));
+          }
+        }
+        i = next;
+        inExternalWrapper = true;
+        allowAssignments = true;
+        if (
+          i >= argv.length &&
+          options.some(([opt]) => opt === "-s" || opt === "--shell" || opt === "-i" || opt === "--login")
+        ) {
+          readsInputs = true;
+        }
+        continue;
+      }
+      if (lower === "timeout") {
+        i = next + 1;
+        inExternalWrapper = true;
+        allowAssignments = false;
+        continue;
+      }
+      if (lower === "xargs") {
+        for (const [opt, val] of options) {
+          if (opt === "-I" || opt === "-J" || opt === "--replace") replace = val || "{}";
+          else if (opt === "-i") replace = "{}";
+        }
+        i = next;
+        inExternalWrapper = true;
+        allowAssignments = false;
+        continue;
+      }
+      i = next;
+      if (lower !== "builtin" && lower !== "time" && lower !== "nocorrect" && lower !== "noglob") {
+        inExternalWrapper = true;
+      }
+      allowAssignments = !inExternalWrapper || lower === "no-session-env" || lower === "time";
+      continue;
+    }
+    if (lower === "chroot") {
+      const { rest } = skipLeadingOptions(argv.slice(i + 1), {
+        valueLong: new Set(["--userspec", "--groups"]),
+      });
+      if (rest.length < 2) break;
+      updateDirs(moveDirs(dirs, rest[0]));
+      argv = rest.slice(1);
+      quoted = argv.map(() => false);
+      i = 0;
+      inExternalWrapper = true;
+      allowAssignments = false;
+      continue;
+    }
+    const extra = unwrapExtraFindExecWrapper(lower, argv.slice(i + 1));
+    if (extra) {
+      if (extra.script !== undefined) {
+        scripts.push({ script: fill(extra.script), dirs: [...dirs], lastKnownDir });
+        return { scripts, dirs, lastKnownDir, readsInputs: false };
+      }
+      if (extra.argv && extra.argv.length > 0) {
+        argv = extra.argv;
+        quoted = argv.map(() => false);
+        i = 0;
+        inExternalWrapper = true;
+        allowAssignments = false;
+        continue;
+      }
+    }
+    break;
+  }
+
+  if (i < argv.length) {
+    const innerArgv = argv.slice(i).map(fill);
+    const name = basename(innerArgv[0]).toLowerCase();
+    if (FIND_EXEC_SHELLS.has(name)) {
+      readsInputs = true;
+      for (const { script } of extractFindExecShellScripts(innerArgv)) {
+        if (!script) continue;
+        scripts.push({ script, dirs: [...dirs], lastKnownDir });
+      }
+    } else if (name === "eval") {
+      const evalWords =
+        innerArgv[1] === "--" || innerArgv[1] === "-" ? innerArgv.slice(2) : innerArgv.slice(1);
+      if (evalWords.length > 0) {
+        scripts.push({ script: evalWords.join(" "), dirs: [...dirs], lastKnownDir });
+      }
+    }
+  }
+
+  return { scripts, dirs, lastKnownDir, readsInputs };
+}
+
 function createRedirectDirTracker(initialCwd, ctx) {
   let dir = initialCwd;
   let dirs;
@@ -1354,28 +1709,17 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
           appendNested(sub, subDir, parentLastKnown);
         }
       }
-      const { idx } = unwrapCommandTokens(tokens);
-      const argv = cmd.argv;
-      const name = argv[idx] ? basename(argv[idx]).toLowerCase() : "";
-      if (FIND_EXEC_SHELLS.has(name)) {
+      const unwrapped = unwrapRedirectCommand(tokens, subDirs, parentLastKnown, ctx);
+      if (unwrapped.readsInputs) {
         for (const inp of cmd.inputs) {
-          for (const subDir of subDirs) {
-            appendNested(inp, subDir, parentLastKnown);
+          for (const subDir of unwrapped.dirs) {
+            appendNested(inp, subDir, unwrapped.lastKnownDir);
           }
         }
-        for (const { script } of extractFindExecShellScripts(argv.slice(idx))) {
-          if (!script) continue;
-          for (const subDir of subDirs) {
-            appendNested(script, subDir, parentLastKnown);
-          }
-        }
-      } else if (name === "eval") {
-        const evalWords = argv[idx + 1] === "--" || argv[idx + 1] === "-" ? argv.slice(idx + 2) : argv.slice(idx + 1);
-        if (evalWords.length > 0) {
-          const evalScript = evalWords.join(" ");
-          for (const subDir of subDirs) {
-            appendNested(evalScript, subDir, parentLastKnown);
-          }
+      }
+      for (const nested of unwrapped.scripts) {
+        for (const subDir of nested.dirs) {
+          appendNested(nested.script, subDir, nested.lastKnownDir);
         }
       }
       const selfOp = cmd.closes > 0 ? cmd.closeOps?.[0] : cmd.next;
@@ -2084,7 +2428,7 @@ function isDynamicOrProtectedFindExecTarget(target, targetDir, ctx, { treatExpli
   const expanded = expandEnvPrefix(target, ctx);
   if (expands(expanded)) return true;
   if (treatExplicitPathAsDynamic && isExplicitPathOperand(target)) return true;
-  if (targetDir === undefined && !isAbsolute(expanded)) return true;
+  if ((targetDir === undefined || targetDir.includes("{}")) && !isAbsolute(expanded)) return true;
   return Boolean(checkOperandForRuns(target, targetDir, ctx, { verbLabel: "find -exec" }));
 }
 
