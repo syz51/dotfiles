@@ -29,6 +29,7 @@ import {
   evaluateToolCall,
   expandHome,
 } from "./agy-run-policy.js";
+import { SESSION_VARIABLE } from "../../agents/bin/session-env.js";
 import { cockpitReadDenyPaths } from "../../agents/lib/cockpit-paths.js";
 
 const DEFAULT_MODEL = "gemini-4-neon";
@@ -79,6 +80,9 @@ function cleanBaseEnv(env = process.env) {
     "SSH_TTY",
     "AGY_RUN_POLICY_FILE",
     "AGY_RUN_ACTIVE",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "BOARD_RUN_ID",
+    "BOARD_SESSION_ID",
     "ORCA_AGENT_SESSION_ID",
     "ORCA_STRUCTURED_SESSION",
     "ORCA_ENVIRONMENT",
@@ -88,7 +92,9 @@ function cleanBaseEnv(env = process.env) {
   const out = {};
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) continue;
-    if (dropExact.has(k) || dropPrefix.some((p) => k.startsWith(p))) continue;
+    if (SESSION_VARIABLE.test(k) || dropExact.has(k) || dropPrefix.some((p) => k.startsWith(p))) {
+      continue;
+    }
     out[k] = v;
   }
   out.AGENT_BOARD_HOOKS = "off";
