@@ -1041,6 +1041,72 @@ describe("guard-check-runs shell command protection", () => {
     }
   });
 
+  test("unescapes POSIX backtick substitution bodies to deny escaped double-quote and nested-backtick bypasses (dotfiles-1157)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch, HOME: join(root, "home") },
+    };
+
+    const deniedCommands = [
+      // Core evidence cases from dotfiles-1157
+      'cd .research/lab/checks && echo "`echo \\"; cd /tmp; \\" && rm run-001.jsonl`"',
+      'cd .research/lab/checks && echo "`echo \\"; cd /tmp; \\" && echo x > run-001.jsonl`"',
+      // Doubly-nested double-quoted backticks
+      'cd .research/lab/checks && echo "`echo \\"\\`echo \\\\\\"; cd /tmp; \\\\\\" && rm run-001.jsonl\\`\\"`"',
+      'cd .research/lab/checks && echo "`echo \\"\\`echo \\\\\\"; cd /tmp; \\\\\\" && echo x > run-001.jsonl\\`\\"`"',
+      // Escaped nested backticks and escaped $(...) inside backticks
+      "cd .research/lab/checks && echo `echo \\`rm run-001.jsonl\\``",
+      "cd .research/lab/checks && echo `echo \\`echo x > run-001.jsonl\\``",
+      'cd .research/lab/checks && echo "`echo \\`rm run-001.jsonl\\``"',
+      'cd .research/lab/checks && echo "`echo \\`echo x > run-001.jsonl\\``"',
+      "cd .research/lab/checks && echo `echo \\$(rm run-001.jsonl)`",
+      "cd .research/lab/checks && echo `echo \\$(echo x > run-001.jsonl)`",
+      'cd .research/lab/checks && echo "`echo \\$(rm run-001.jsonl)`"',
+      'cd .research/lab/checks && echo "`echo \\$(echo x > run-001.jsonl)`"',
+      // Double-quoted parameter expansion containing escaped-quote backtick (zsh & bash dialects)
+      'cd .research/lab/checks && echo "${UNSET:-`echo \\"; cd /tmp; \\" && rm run-001.jsonl`}"',
+      'cd .research/lab/checks && echo "${UNSET:-`echo \\"; cd /tmp; \\" && echo x > run-001.jsonl`}"',
+      'echo "${UNSET:-`echo \\"; cd .research/lab/checks; \\"; rm run-001.jsonl`}"',
+      'echo "${UNSET:-`echo \\"; cd .research/lab/checks; \\"; echo x > run-001.jsonl`}"',
+      'echo "${UNSET:-"`echo \\"; cd .research/lab/checks; \\"; rm run-001.jsonl`"}"',
+      // Arithmetic expansion keeps \" literal in zsh, bash, and /bin/sh
+      'echo "$(( `echo \\"; cd .research/lab/checks; \\"; rm run-001.jsonl; echo 1` + 0 ))"',
+      'echo "$(( `echo \\"; cd .research/lab/checks; \\"; echo x > run-001.jsonl; echo 1` + 0 ))"',
+      // Unquoted backtick keeps \" literal so inner cd into .research/lab/checks executes
+      'echo `echo \\"; cd .research/lab/checks; \\" && rm run-001.jsonl`',
+      'echo `echo \\"; cd .research/lab/checks; \\" && echo x > run-001.jsonl`',
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedCommands = [
+      // Quoted cd inside double-quoted backtick does not enter .research/lab/checks
+      'echo "`echo \\"; cd .research/lab/checks; \\" && rm out.log`"',
+      'echo "`echo \\"; cd .research/lab/checks; \\" && echo x > out.log`"',
+      // Escaped backslash + escaped quote lets inner cd /tmp run so later redirect stays outside checks
+      'cd .research/lab/checks && echo "`echo \\\\\\"; cd /tmp; \\\\\\" && echo x > run-001.jsonl`"',
+      // Scratch copies remain allowed
+      'cd "$TMPDIR/copy/.research/lab/checks" && echo "`echo \\"; cd /var; \\" && rm run-001.jsonl`"',
+      'cd "$TMPDIR/copy/.research/lab/checks" && echo "`echo \\"; cd /var; \\" && echo x > run-001.jsonl`"',
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
+
   test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
     const root = makeTempDir();
     const project = join(root, "proj");
