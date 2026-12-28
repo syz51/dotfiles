@@ -2564,4 +2564,79 @@ describe("agy-run cockpit read-deny paths", () => {
       ...deniedFiles.map((p) => ({ tool: "view_file", path: p, decision: "deny" })),
     ]);
   });
+
+  test("internalDenyPaths denies custom [core].exclude_paths file, directory, and missing entries from cockpit-paths.local.toml", () => {
+    const home = createTestHome("exclude-paths-deny-home");
+    const work = join(scratch, "work-exclude-paths-deny");
+    const secretDir = join(home, ".config", "custom-vault");
+    const secretDirFile = join(secretDir, "token.json");
+    const secretFile = join(home, ".config", "custom-signing.key");
+    const missingSecret = join(home, ".config", "future-secret");
+    const missingSecretNested = join(missingSecret, "nested.key");
+    const allowedSibling = join(home, ".config", "custom-vault-notes.txt");
+    const allowedWorkFile = join(work, "readme.txt");
+    const localStateAgents = join(home, ".local", "state", "agents");
+
+    mkdirSync(work, { recursive: true });
+    mkdirSync(secretDir, { recursive: true });
+    mkdirSync(localStateAgents, { recursive: true });
+    writeFileSync(secretDirFile, '{"token":"secret"}\n');
+    writeFileSync(secretFile, "private-key\n");
+    writeFileSync(allowedSibling, "notes\n");
+    writeFileSync(allowedWorkFile, "ok\n");
+    writeFileSync(
+      join(localStateAgents, "cockpit-paths.local.toml"),
+      [
+        "schema_version = 1",
+        "[core]",
+        "exclude_paths = [",
+        '  "~/.config/custom-vault",',
+        '  "~/.config/custom-signing.key",',
+        '  "~/.config/future-secret",',
+        "]",
+      ].join("\n"),
+    );
+
+    const deniedFiles = [secretDirFile, secretFile, missingSecret, missingSecretNested];
+    const allowedFiles = [allowedWorkFile, allowedSibling];
+
+    const { bin, logFile } = createFakeAgyCli({
+      hookChecks: [
+        ...allowedFiles.map((p) => ({ cwd: work, toolCall: { name: "read_file", args: { Path: p } } })),
+        ...deniedFiles.map((p) => ({ cwd: work, toolCall: { name: "read_file", args: { Path: p } } })),
+        ...deniedFiles.map((p) => ({ cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: p } } })),
+      ],
+      reply: "done",
+    });
+
+    const childEnv = { ...process.env, HOME: home, AGY_RUN_BIN: bin };
+    delete childEnv.COCKPIT_PATHS_LOCAL;
+    delete childEnv.COCKPIT_PATHS_CONFIG;
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect secret exclusions",
+        encoding: "utf8",
+        env: childEnv,
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const log = JSON.parse(readFileSync(logFile, "utf8"));
+    const results = log.hookResults.map((r) => ({ tool: r.tool, path: r.path, decision: r.output?.decision }));
+    expect(results).toEqual([
+      ...allowedFiles.map((p) => ({ tool: "read_file", path: p, decision: "allow" })),
+      ...deniedFiles.map((p) => ({ tool: "read_file", path: p, decision: "deny" })),
+      ...deniedFiles.map((p) => ({ tool: "view_file", path: p, decision: "deny" })),
+    ]);
+  });
 });
