@@ -3199,7 +3199,12 @@ function dirCouldLeadToCheckRuns(dir, norm, cleanTarget, ctx) {
   return false;
 }
 
-function commandTextMentionsCheckRuns(command, dir, ctx) {
+const RESEARCH_LAB_PATH_RE = /\.research\/lab(?:[\/\s;|&<>()'`"]|$)/i;
+const RESEARCH_LAB_TOKEN_RE = /[^\s;|&<>()'`"]*\.research\/lab[^\s;|&<>()'`"]*/gi;
+const RESEARCH_ROOT_PATH_RE = /\.research(?:[\/\s;|&<>()'`"]|$)/i;
+const RESEARCH_ROOT_TOKEN_RE = /[^\s;|&<>()'`"]*\.research[^\s;|&<>()'`"]*/gi;
+
+function commandTextMentionsCheckRuns(command, dir, ctx, cleanTarget = undefined) {
   if (
     commandMentionsNonScratchPath(
       command,
@@ -3212,43 +3217,29 @@ function commandTextMentionsCheckRuns(command, dir, ctx) {
     return true;
   }
   const norm = normalizePrefilter(command);
-  return dirCouldLeadToCheckRuns(dir, norm, undefined, ctx);
+  if (dirCouldLeadToCheckRuns(dir, norm, cleanTarget, ctx)) return true;
+  const mentionsChecks =
+    (cleanTarget !== undefined && /^checks(?:\/|$)/i.test(cleanTarget)) || MENTIONS_CHECKS_RE.test(norm);
+  if (mentionsChecks && commandMentionsNonScratchPath(command, dir, ctx, RESEARCH_LAB_PATH_RE, RESEARCH_LAB_TOKEN_RE)) {
+    return true;
+  }
+  const mentionsLabChecks =
+    (cleanTarget !== undefined && /^lab\/checks(?:\/|$)/i.test(cleanTarget)) ||
+    MENTIONS_LAB_CHECKS_RE.test(norm) ||
+    (MENTIONS_LAB_RE.test(norm) && mentionsChecks);
+  if (
+    mentionsLabChecks &&
+    commandMentionsNonScratchPath(command, dir, ctx, RESEARCH_ROOT_PATH_RE, RESEARCH_ROOT_TOKEN_RE)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function relativeRedirectWithUnknownDirCouldHitRuns(command, target, resolvedCwd, lastKnownDir, ctx) {
-  const norm = normalizePrefilter(command);
   const cleanTarget = target.replace(/^(?:\.\/)+/, "");
-  if (commandTextMentionsCheckRuns(command, resolvedCwd, ctx)) return true;
-  if (lastKnownDir && commandTextMentionsCheckRuns(command, lastKnownDir, ctx)) return true;
-  if (dirCouldLeadToCheckRuns(resolvedCwd, norm, cleanTarget, ctx)) return true;
-  if (lastKnownDir && dirCouldLeadToCheckRuns(lastKnownDir, norm, cleanTarget, ctx)) return true;
-  const mentionsChecks = /^checks(?:\/|$)/i.test(cleanTarget) || MENTIONS_CHECKS_RE.test(norm);
-  const mentionsLabChecks =
-    /^lab\/checks(?:\/|$)/i.test(cleanTarget) ||
-    MENTIONS_LAB_CHECKS_RE.test(norm) ||
-    (MENTIONS_LAB_RE.test(norm) && mentionsChecks);
-  const mentionsNonScratchLab = () => {
-    const pathRe = /\.research\/lab(?:[\/\s;|&<>()'`"]|$)/i;
-    const tokenRe = /[^\s;|&<>()'`"]*\.research\/lab[^\s;|&<>()'`"]*/gi;
-    return (
-      commandMentionsNonScratchPath(command, resolvedCwd, ctx, pathRe, tokenRe) ||
-      (Boolean(lastKnownDir) && commandMentionsNonScratchPath(command, lastKnownDir, ctx, pathRe, tokenRe))
-    );
-  };
-  const mentionsNonScratchResearch = () => {
-    const pathRe = /\.research(?:[\/\s;|&<>()'`"]|$)/i;
-    const tokenRe = /[^\s;|&<>()'`"]*\.research[^\s;|&<>()'`"]*/gi;
-    return (
-      commandMentionsNonScratchPath(command, resolvedCwd, ctx, pathRe, tokenRe) ||
-      (Boolean(lastKnownDir) && commandMentionsNonScratchPath(command, lastKnownDir, ctx, pathRe, tokenRe))
-    );
-  };
-  if (mentionsChecks && mentionsNonScratchLab()) {
-    return true;
-  }
-  if (mentionsLabChecks && mentionsNonScratchResearch()) {
-    return true;
-  }
+  if (commandTextMentionsCheckRuns(command, resolvedCwd, ctx, cleanTarget)) return true;
+  if (lastKnownDir && commandTextMentionsCheckRuns(command, lastKnownDir, ctx, cleanTarget)) return true;
   return false;
 }
 
@@ -4507,6 +4498,19 @@ export function findCheckRunCommandViolation(command, cwd = process.cwd(), optio
       if (words.length === 0) return undefined;
 
       const candidateDirs = meta.dirs && meta.dirs.length > 0 ? meta.dirs : [dir];
+      const mentionsCheckRuns = (d) =>
+        commandTextMentionsCheckRuns(command, d, ctx) ||
+        (d === undefined && commandTextMentionsCheckRuns(command, resolvedCwd, ctx));
+
+      if (meta.opaque) {
+        for (const d of candidateDirs) {
+          if (mentionsCheckRuns(d)) {
+            return formatDeny(`opaque ${words.join(" ")}`);
+          }
+        }
+        return undefined;
+      }
+
       let verb = basename(words[0]).toLowerCase();
       let args = words.slice(1);
       let effectiveDirs = candidateDirs;
@@ -4534,7 +4538,7 @@ export function findCheckRunCommandViolation(command, cwd = process.cwd(), optio
                 : true;
         if (isInPlaceOrAlways) {
           for (const d of effectiveDirs) {
-            if (commandTextMentionsCheckRuns(command, d, ctx)) {
+            if (mentionsCheckRuns(d)) {
               return formatDeny(`xargs ${verb}`);
             }
           }
