@@ -1728,10 +1728,318 @@ function processSubScript(word, depth = 0) {
   return parts.length > 0 ? parts.join("\n") : undefined;
 }
 
+const MAX_PRINTF_WIDTH = 1024;
+const MAX_PRINTF_OUTPUT = 65536;
+
+/** Decodes one backslash escape in a `printf` format string (or `%b` operand when `isB`). */
+function decodePrintfEscape(text, start, isB) {
+  if (start + 1 >= text.length) return { text: "\\", next: start + 1, stop: false };
+  const c = text[start + 1];
+  if (isB && c === "c") return { text: "", next: text.length, stop: true };
+  if (Object.hasOwn(ANSI_C_ESCAPES, c)) return { text: ANSI_C_ESCAPES[c], next: start + 2, stop: false };
+  if (isB && c === "0") {
+    const digits = text.slice(start + 2).match(/^[0-7]{0,3}/)[0];
+    const code = Number.parseInt(digits || "0", 8) & 0xff;
+    return { text: code === 0 ? "" : String.fromCharCode(code), next: start + 2 + digits.length, stop: false };
+  }
+  if (c >= "0" && c <= "7") {
+    const digits = text.slice(start + 1).match(/^[0-7]{1,3}/)[0];
+    const code = Number.parseInt(digits, 8) & 0xff;
+    return { text: code === 0 ? "" : String.fromCharCode(code), next: start + 1 + digits.length, stop: false };
+  }
+  if (c === "x") {
+    const digits = text.slice(start + 2).match(/^[0-9a-fA-F]{1,2}/)?.[0];
+    if (digits) {
+      const code = Number.parseInt(digits, 16);
+      return { text: code === 0 ? "" : String.fromCharCode(code), next: start + 2 + digits.length, stop: false };
+    }
+  }
+  if (c === "u" || c === "U") {
+    const digits = text.slice(start + 2, start + 2 + (c === "u" ? 4 : 8)).match(/^[0-9a-fA-F]+/)?.[0];
+    if (digits) {
+      const code = Number.parseInt(digits, 16);
+      if (code <= 0x10ffff) {
+        return { text: code === 0 ? "" : String.fromCodePoint(code), next: start + 2 + digits.length, stop: false };
+      }
+    }
+  }
+  return { text: `\\${c}`, next: start + 2, stop: false };
+}
+
+function decodePrintfEscapes(text, isB) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      const { text: decoded, next, stop } = decodePrintfEscape(text, i, isB);
+      out += decoded;
+      i = next;
+      if (stop) return { text: out, stop: true };
+    } else {
+      out += text[i];
+      i += 1;
+    }
+  }
+  return { text: out, stop: false };
+}
+
+function parsePrintfInt(raw) {
+  if (raw === undefined || raw === "") return 0;
+  if ((raw[0] === "'" || raw[0] === '"') && raw.length >= 2) return raw.codePointAt(1);
+  const trimmed = raw.trim();
+  if (/^[+-]?0[xX][0-9a-fA-F]+$/.test(trimmed)) return Number.parseInt(trimmed, 16);
+  if (/^[+-]?0[0-7]+$/.test(trimmed)) return Number.parseInt(trimmed, 8);
+  if (/^[+-]?\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10);
+  return undefined;
+}
+
+function padPrintf(text, width, leftAlign) {
+  const capped = Math.min(width, MAX_PRINTF_WIDTH);
+  if (capped <= text.length) return text;
+  const pad = " ".repeat(capped - text.length);
+  return leftAlign ? text + pad : pad + text;
+}
+
+function formatPrintfInt(raw, spec, flags, width, leftAlign, hasPrecision, precision) {
+  const val = parsePrintfInt(raw);
+  if (val === undefined || !Number.isSafeInteger(val)) return padPrintf(raw ?? "0", width, leftAlign);
+  const unsigned = spec === "u" || spec === "o" || spec === "x" || spec === "X";
+  const sign = unsigned ? "" : val < 0 ? "-" : flags.includes("+") ? "+" : flags.includes(" ") ? " " : "";
+  const radix = spec === "o" ? 8 : spec === "x" || spec === "X" ? 16 : 10;
+  const magnitude = unsigned
+    ? (val < 0 ? BigInt.asUintN(64, BigInt(val)) : BigInt(val))
+    : BigInt(Math.abs(val));
+  let digits = magnitude.toString(radix);
+  if (spec === "X") digits = digits.toUpperCase();
+  let prefix = "";
+  if (flags.includes("#")) {
+    if (spec === "o" && !digits.startsWith("0")) prefix = "0";
+    else if ((spec === "x" || spec === "X") && magnitude !== 0n) prefix = spec === "X" ? "0X" : "0x";
+  }
+  if (hasPrecision) {
+    if (precision === 0 && magnitude === 0n) digits = spec === "o" && flags.includes("#") ? "0" : "";
+    else if (precision > digits.length) digits = "0".repeat(Math.min(precision, MAX_PRINTF_WIDTH) - digits.length) + digits;
+  }
+  if (flags.includes("0") && !leftAlign && !hasPrecision) {
+    const capped = Math.min(width, MAX_PRINTF_WIDTH);
+    const needed = capped - sign.length - prefix.length - digits.length;
+    if (needed > 0) digits = "0".repeat(needed) + digits;
+  }
+  return padPrintf(sign + prefix + digits, width, leftAlign);
+}
+
+function formatPrintfFloat(raw, spec, flags, width, leftAlign, hasPrecision, precision) {
+  let num;
+  if (raw === undefined || raw === "") num = 0;
+  else if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim())) num = Number(raw.trim());
+  else return padPrintf(raw, width, leftAlign);
+  if (!Number.isFinite(num)) return padPrintf(raw ?? "0", width, leftAlign);
+  const prec = hasPrecision ? Math.min(Math.max(precision, 0), 100) : 6;
+  const lower = spec.toLowerCase();
+  const sign = num < 0 || Object.is(num, -0) ? "-" : flags.includes("+") ? "+" : flags.includes(" ") ? " " : "";
+  const abs = Math.abs(num);
+  let body;
+  if (lower === "f") body = abs.toFixed(prec);
+  else if (lower === "e") body = abs.toExponential(prec);
+  else if (lower === "g") body = Number(abs.toPrecision(Math.max(prec, 1))).toString();
+  else body = String(abs);
+  if (spec === "F" || spec === "E" || spec === "G" || spec === "A") body = body.toUpperCase();
+  if (flags.includes("0") && !leftAlign) {
+    const capped = Math.min(width, MAX_PRINTF_WIDTH);
+    const needed = capped - sign.length - body.length;
+    if (needed > 0) body = "0".repeat(needed) + body;
+  }
+  return padPrintf(sign + body, width, leftAlign);
+}
+
+/**
+ * Formats `printf` arguments in-place, supporting `--`, `-v`, backslash escapes, `%%`,
+ * positional (`%n$`), `*` width/precision, `%s`/`%b`/`%q`/`%c`/numeric/`%(…)T` conversions,
+ * and POSIX format-string repetition across extra operands.
+ */
+function formatPrintf(args) {
+  if (args.length === 0) return "";
+  if (args[0] === "-v" && args.length >= 2) return "";
+  const start = args[0] === "--" ? 1 : 0;
+  if (start >= args.length) return "";
+  const format = args[start];
+  const operands = args.slice(start + 1);
+  let out = "";
+  let argIndex = 0;
+
+  do {
+    const baseIdx = argIndex;
+    let maxPos = 0;
+    let i = 0;
+    const nextArg = (pos) => {
+      if (pos !== undefined) {
+        maxPos = Math.max(maxPos, pos);
+        return operands[baseIdx + pos - 1];
+      }
+      const value = operands[argIndex];
+      argIndex += 1;
+      return value;
+    };
+
+    while (i < format.length && out.length < MAX_PRINTF_OUTPUT) {
+      const ch = format[i];
+      if (ch === "\\") {
+        const { text: decoded, next } = decodePrintfEscape(format, i, false);
+        out += decoded;
+        i = next;
+        continue;
+      }
+      if (ch !== "%") {
+        out += ch;
+        i += 1;
+        continue;
+      }
+      if (format[i + 1] === "%") {
+        out += "%";
+        i += 2;
+        continue;
+      }
+
+      let j = i + 1;
+      let argPos;
+      const posMatch = format.slice(j).match(/^(\d+)\$/);
+      if (posMatch) {
+        const parsed = Number.parseInt(posMatch[1], 10);
+        if (parsed === 0) {
+          out += "%";
+          i += 1;
+          continue;
+        }
+        argPos = parsed;
+        j += posMatch[0].length;
+      }
+      let flags = "";
+      while (j < format.length && "-+ #0'".includes(format[j])) {
+        flags += format[j];
+        j += 1;
+      }
+      let width = 0;
+      let widthStar = false;
+      let widthPos;
+      if (format[j] === "*") {
+        const wPosMatch = format.slice(j + 1).match(/^(\d+)\$/);
+        if (wPosMatch && Number.parseInt(wPosMatch[1], 10) > 0) {
+          widthPos = Number.parseInt(wPosMatch[1], 10);
+          j += 1 + wPosMatch[0].length;
+        } else {
+          widthStar = true;
+          j += 1;
+        }
+      } else {
+        const wMatch = format.slice(j).match(/^\d+/);
+        if (wMatch) {
+          width = Number.parseInt(wMatch[0], 10);
+          j += wMatch[0].length;
+        }
+      }
+      let hasPrecision = false;
+      let precision = 0;
+      let precStar = false;
+      let precPos;
+      if (format[j] === ".") {
+        hasPrecision = true;
+        j += 1;
+        if (format[j] === "*") {
+          const pPosMatch = format.slice(j + 1).match(/^(\d+)\$/);
+          if (pPosMatch && Number.parseInt(pPosMatch[1], 10) > 0) {
+            precPos = Number.parseInt(pPosMatch[1], 10);
+            j += 1 + pPosMatch[0].length;
+          } else {
+            precStar = true;
+            j += 1;
+          }
+        } else {
+          const pMatch = format.slice(j).match(/^\d+/);
+          if (pMatch) {
+            precision = Number.parseInt(pMatch[0], 10);
+            j += pMatch[0].length;
+          }
+        }
+      }
+      const lenMatch = format.slice(j).match(/^(?:hh|ll|[hljtzL])/);
+      if (lenMatch) j += lenMatch[0].length;
+
+      let spec;
+      if (format[j] === "(") {
+        const timeMatch = format.slice(j).match(/^\([^)]*\)T/);
+        if (timeMatch) {
+          spec = "T";
+          j += timeMatch[0].length;
+        }
+      } else if (j < format.length && "sbqcdiuoxXfFeEgGaA".includes(format[j])) {
+        spec = format[j];
+        j += 1;
+      }
+
+      if (!spec) {
+        out += "%";
+        i += 1;
+        continue;
+      }
+
+      let leftAlign = flags.includes("-");
+      if (widthStar || widthPos !== undefined) {
+        const wVal = parsePrintfInt(nextArg(widthPos)) ?? 0;
+        if (wVal < 0) {
+          leftAlign = true;
+          width = -wVal;
+        } else {
+          width = wVal;
+        }
+      }
+      if (precStar || precPos !== undefined) {
+        const pVal = parsePrintfInt(nextArg(precPos));
+        if (pVal === undefined || pVal < 0) hasPrecision = false;
+        else precision = pVal;
+      }
+
+      const raw = nextArg(argPos);
+      if (spec === "s") {
+        let str = raw ?? "";
+        if (hasPrecision) str = str.slice(0, precision);
+        out += padPrintf(str, width, leftAlign);
+      } else if (spec === "b") {
+        const decoded = decodePrintfEscapes(raw ?? "", true);
+        let str = decoded.text;
+        if (hasPrecision) str = str.slice(0, precision);
+        out += padPrintf(str, width, leftAlign);
+        if (decoded.stop) return out;
+      } else if (spec === "q") {
+        const val = raw ?? "";
+        const safe = /^[A-Za-z0-9_@%+=:,./-]+$/.test(val);
+        let str = safe ? val : `'${val.replaceAll("'", "'\\''")}'`;
+        if (hasPrecision && safe) str = str.slice(0, precision);
+        out += padPrintf(str, width, leftAlign);
+      } else if (spec === "c") {
+        const str = (raw ?? "")[0] ?? "";
+        out += padPrintf(str, width, leftAlign);
+      } else if (spec === "T") {
+        out += padPrintf("0", width, leftAlign);
+      } else if ("diuoxX".includes(spec)) {
+        out += formatPrintfInt(raw, spec, flags, width, leftAlign, hasPrecision, precision);
+      } else {
+        out += formatPrintfFloat(raw, spec, flags, width, leftAlign, hasPrecision, precision);
+      }
+      i = j;
+    }
+
+    const consumed = Math.max(argIndex - baseIdx, maxPos);
+    if (consumed === 0) break;
+    argIndex = baseIdx + consumed;
+  } while (argIndex < operands.length && out.length < MAX_PRINTF_OUTPUT);
+
+  return out;
+}
+
 /**
  * What `echo` or `printf` prints, roughly, when its output is piped into a shell. A substitution
- * in its words prints what its own echo and printf commands print; printf prints its arguments
- * after its format, without the format's directives.
+ * in its words prints what its own echo and printf commands print; printf substitutes its
+ * conversion specifiers in-place and repeats the format across extra operands.
  */
 function printed(words, depth = 0) {
   const name = basename(words[0]);
@@ -1749,11 +2057,11 @@ function printed(words, depth = 0) {
     }
     return text + word.slice(last);
   });
-  if (name === "echo") while (/^-[neE]+$/.test(args[0] ?? "")) args = args.slice(1);
-  if (name === "printf" && args.length > 1 && args[0].includes("%")) {
-    args = [...args.slice(1), args[0].replace(/%[-#0 +']*\d*(?:\.\d+)?[a-zA-Z%]/g, "")];
+  if (name === "echo") {
+    while (/^-[neE]+$/.test(args[0] ?? "")) args = args.slice(1);
+    return args.join(" ").replaceAll("\\n", "\n");
   }
-  return args.join(" ").replaceAll("\\n", "\n");
+  return formatPrintf(args);
 }
 
 /**
