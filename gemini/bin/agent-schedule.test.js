@@ -657,6 +657,82 @@ minute = 30
       held.release();
     }
   });
+
+  test("releases lock without writing artifacts when post-lock mkdirSync or runBoardCommand throws", async () => {
+    // 1. mkdirSync(runDir) fails because <stateDir>/runs is a regular file.
+    const tmp1 = makeTempDir();
+    const { repo: repo1 } = initGitRepo(join(tmp1, "repo"), { withBareOrigin: true });
+    const stateDir1 = join(tmp1, "state");
+    mkdirSync(stateDir1, { recursive: true });
+    writeFileSync(join(stateDir1, "runs"), "not-a-directory");
+    const config1 = setupConfig(tmp1, repo1);
+    const lockPath1 = join(stateDir1, "locks", "demo-job.lock");
+
+    let spawnCalled1 = false;
+    await expect(
+      runScheduledJob({
+        config: config1,
+        jobId: "demo-job",
+        home: tmp1,
+        stateDir: stateDir1,
+        env: { ...process.env, FACTORY_HOST: "air" },
+        boardBinOverride: null,
+        osascriptBin: null,
+        spawnAgyImpl: async () => {
+          spawnCalled1 = true;
+          return { code: 0, signal: null, timedOut: false, stdout: "{}", stderr: "" };
+        },
+      }),
+    ).rejects.toThrow();
+
+    expect(spawnCalled1).toBe(false);
+    expect(existsSync(lockPath1)).toBe(false);
+    expect(existsSync(join(stateDir1, "events.jsonl"))).toBe(false);
+    expect(existsSync(join(stateDir1, "state.json"))).toBe(false);
+    const reacquired1 = acquireLock(stateDir1, "demo-job", { pid: process.pid });
+    expect(reacquired1.acquired).toBe(true);
+    reacquired1.release();
+
+    // 2. runBoardCommand throws during pre-registration after acquireLock succeeds.
+    const tmp2 = makeTempDir();
+    const { repo: repo2 } = initGitRepo(join(tmp2, "repo"), { withBareOrigin: true });
+    const stateDir2 = join(tmp2, "state");
+    const config2 = setupConfig(tmp2, repo2);
+    const lockPath2 = join(stateDir2, "locks", "demo-job.lock");
+
+    let spawnCalled2 = false;
+    await expect(
+      runScheduledJob({
+        config: config2,
+        jobId: "demo-job",
+        home: tmp2,
+        stateDir: stateDir2,
+        env: { ...process.env, FACTORY_HOST: "air" },
+        boardBinOverride: "/fake/board",
+        osascriptBin: null,
+        execSyncImpl: (cmd, args, opts) => {
+          if (cmd === "/fake/board") {
+            expect(existsSync(lockPath2)).toBe(true);
+            throw new Error("board pre-registration boom");
+          }
+          return spawnSync(cmd, args, { encoding: "utf8", ...opts });
+        },
+        spawnAgyImpl: async () => {
+          spawnCalled2 = true;
+          return { code: 0, signal: null, timedOut: false, stdout: "{}", stderr: "" };
+        },
+      }),
+    ).rejects.toThrow(/board pre-registration boom/);
+
+    expect(spawnCalled2).toBe(false);
+    expect(existsSync(lockPath2)).toBe(false);
+    expect(existsSync(join(stateDir2, "runs", "demo-job", "latest.json"))).toBe(false);
+    expect(existsSync(join(stateDir2, "events.jsonl"))).toBe(false);
+    expect(existsSync(join(stateDir2, "state.json"))).toBe(false);
+    const reacquired2 = acquireLock(stateDir2, "demo-job", { pid: process.pid });
+    expect(reacquired2.acquired).toBe(true);
+    reacquired2.release();
+  });
 });
 
 describe("LaunchAgent install, status, and uninstall", () => {
