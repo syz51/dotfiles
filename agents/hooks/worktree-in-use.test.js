@@ -10,6 +10,7 @@ import {
   defaultBoardDaemonDbPath,
   defaultListBoardActiveWorktrees,
   defaultListT3ActiveWorktrees,
+  defaultT3StateDbPath,
   isAtOrUnder,
   parseLsofCwdOutput,
   parsePsParentsOutput,
@@ -155,13 +156,77 @@ describe("lsof and ps parsers and process tree exclusion", () => {
 });
 
 describe("defaultListBoardActiveWorktrees", () => {
-  test("defaultBoardDaemonDbPath respects BOARD_HOME and defaults to ~/.local/share/agent-board/state/daemon.db", () => {
+  test("defaultBoardDaemonDbPath respects BOARD_HOME (expanding ~ and trimming whitespace) and defaults to ~/.local/share/agent-board/state/daemon.db", () => {
     expect(defaultBoardDaemonDbPath({ home: "/Users/alice", env: {} })).toBe(
+      "/Users/alice/.local/share/agent-board/state/daemon.db",
+    );
+    expect(defaultBoardDaemonDbPath({ home: "/Users/alice", env: { BOARD_HOME: "" } })).toBe(
+      "/Users/alice/.local/share/agent-board/state/daemon.db",
+    );
+    expect(defaultBoardDaemonDbPath({ home: "/Users/alice", env: { BOARD_HOME: "   \t\n  " } })).toBe(
       "/Users/alice/.local/share/agent-board/state/daemon.db",
     );
     expect(defaultBoardDaemonDbPath({ home: "/Users/alice", env: { BOARD_HOME: "/custom/board" } })).toBe(
       "/custom/board/state/daemon.db",
     );
+    expect(defaultBoardDaemonDbPath({ home: "/Users/alice", env: { BOARD_HOME: "  /custom/board  " } })).toBe(
+      "/custom/board/state/daemon.db",
+    );
+    expect(defaultBoardDaemonDbPath({ home: "/Users/alice", env: { BOARD_HOME: "~" } })).toBe(
+      "/Users/alice/state/daemon.db",
+    );
+    expect(defaultBoardDaemonDbPath({ home: "/Users/alice", env: { BOARD_HOME: " ~ " } })).toBe(
+      "/Users/alice/state/daemon.db",
+    );
+    expect(defaultBoardDaemonDbPath({ home: "/Users/alice", env: { BOARD_HOME: "~/custom-board" } })).toBe(
+      "/Users/alice/custom-board/state/daemon.db",
+    );
+    expect(defaultBoardDaemonDbPath({ home: "/Users/alice", env: { BOARD_HOME: "  ~/custom-board  " } })).toBe(
+      "/Users/alice/custom-board/state/daemon.db",
+    );
+  });
+
+  test("discovers daemon.db via tilde-prefixed BOARD_HOME and falls back to default when blank", () => {
+    const fakeHome = join(root, "tilde-board-home");
+    const customStateDir = join(fakeHome, "custom-board", "state");
+    const defaultStateDir = join(fakeHome, ".local", "share", "agent-board", "state");
+    mkdirSync(customStateDir, { recursive: true });
+    mkdirSync(defaultStateDir, { recursive: true });
+
+    const seed = (dbFile, runId, wtPath) => {
+      const db = new Database(dbFile);
+      db.run(`
+        CREATE TABLE local_runs (
+          run_id TEXT PRIMARY KEY,
+          task_id TEXT,
+          kind TEXT,
+          runner TEXT,
+          session_id TEXT,
+          worktree_path TEXT,
+          state TEXT NOT NULL,
+          meta_json TEXT
+        );
+      `);
+      db.query(
+        "INSERT INTO local_runs (run_id, task_id, kind, runner, session_id, worktree_path, state, meta_json) VALUES (?, 'dotfiles-1148', 'worker', 'acp', 's1', ?, 'running', NULL)",
+      ).run(runId, wtPath);
+      db.close();
+    };
+
+    seed(join(customStateDir, "daemon.db"), "run-tilde", "/wt/tilde-board");
+    seed(join(defaultStateDir, "daemon.db"), "run-default", "/wt/default-board");
+
+    const fromTilde = defaultListBoardActiveWorktrees({
+      home: fakeHome,
+      env: { BOARD_HOME: " ~/custom-board " },
+    });
+    expect(fromTilde.map((e) => e.runId)).toEqual(["run-tilde"]);
+
+    const fromBlank = defaultListBoardActiveWorktrees({
+      home: fakeHome,
+      env: { BOARD_HOME: "   " },
+    });
+    expect(fromBlank.map((e) => e.runId)).toEqual(["run-default"]);
   });
 
   test("returns [] cleanly when daemon.db does not exist", () => {
@@ -252,6 +317,81 @@ describe("defaultListBoardActiveWorktrees", () => {
 });
 
 describe("defaultListT3ActiveWorktrees", () => {
+  test("defaultT3StateDbPath respects T3CODE_HOME (expanding ~ and trimming whitespace) and defaults to ~/.t3/userdata/statev2.sqlite", () => {
+    expect(defaultT3StateDbPath({ home: "/Users/alice", env: {} })).toBe(
+      "/Users/alice/.t3/userdata/statev2.sqlite",
+    );
+    expect(defaultT3StateDbPath({ home: "/Users/alice", env: { T3CODE_HOME: "" } })).toBe(
+      "/Users/alice/.t3/userdata/statev2.sqlite",
+    );
+    expect(defaultT3StateDbPath({ home: "/Users/alice", env: { T3CODE_HOME: "   \t\n  " } })).toBe(
+      "/Users/alice/.t3/userdata/statev2.sqlite",
+    );
+    expect(defaultT3StateDbPath({ home: "/Users/alice", env: { T3CODE_HOME: "/custom/t3" } })).toBe(
+      "/custom/t3/userdata/statev2.sqlite",
+    );
+    expect(defaultT3StateDbPath({ home: "/Users/alice", env: { T3CODE_HOME: "  /custom/t3  " } })).toBe(
+      "/custom/t3/userdata/statev2.sqlite",
+    );
+    expect(defaultT3StateDbPath({ home: "/Users/alice", env: { T3CODE_HOME: "~" } })).toBe(
+      "/Users/alice/userdata/statev2.sqlite",
+    );
+    expect(defaultT3StateDbPath({ home: "/Users/alice", env: { T3CODE_HOME: " ~ " } })).toBe(
+      "/Users/alice/userdata/statev2.sqlite",
+    );
+    expect(defaultT3StateDbPath({ home: "/Users/alice", env: { T3CODE_HOME: "~/custom-t3" } })).toBe(
+      "/Users/alice/custom-t3/userdata/statev2.sqlite",
+    );
+    expect(defaultT3StateDbPath({ home: "/Users/alice", env: { T3CODE_HOME: "  ~/custom-t3  " } })).toBe(
+      "/Users/alice/custom-t3/userdata/statev2.sqlite",
+    );
+  });
+
+  test("discovers statev2.sqlite via tilde-prefixed T3CODE_HOME and falls back to default when blank", () => {
+    const fakeHome = join(root, "tilde-t3-home");
+    const customUserdata = join(fakeHome, "custom-t3", "userdata");
+    const defaultUserdata = join(fakeHome, ".t3", "userdata");
+    mkdirSync(customUserdata, { recursive: true });
+    mkdirSync(defaultUserdata, { recursive: true });
+
+    const seed = (dbFile, threadId, wtPath) => {
+      const db = new Database(dbFile);
+      db.run(`
+        CREATE TABLE orchestration_v2_projection_threads (
+          thread_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          deleted_at TEXT,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_runs (
+          run_id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL,
+          status TEXT NOT NULL
+        );
+      `);
+      db.query(
+        "INSERT INTO orchestration_v2_projection_threads (thread_id, title, deleted_at, payload_json) VALUES (?, 'Tilde test', NULL, ?)",
+      ).run(threadId, JSON.stringify({ worktreePath: wtPath }));
+      db.query("INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, status) VALUES ('r1', ?, 'running')").run(threadId);
+      db.close();
+    };
+
+    seed(join(customUserdata, "statev2.sqlite"), "t-tilde", "/wt/tilde-t3");
+    seed(join(defaultUserdata, "statev2.sqlite"), "t-default", "/wt/default-t3");
+
+    const fromTilde = defaultListT3ActiveWorktrees({
+      home: fakeHome,
+      env: { T3CODE_HOME: " ~/custom-t3 " },
+    });
+    expect(fromTilde.map((e) => e.threadId)).toEqual(["t-tilde"]);
+
+    const fromBlank = defaultListT3ActiveWorktrees({
+      home: fakeHome,
+      env: { T3CODE_HOME: "   " },
+    });
+    expect(fromBlank.map((e) => e.threadId)).toEqual(["t-default"]);
+  });
+
   test("returns [] cleanly when statev2.sqlite does not exist", () => {
     expect(defaultListT3ActiveWorktrees({ dbPath: join(root, "does-not-exist.sqlite") })).toEqual([]);
   });
