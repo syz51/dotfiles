@@ -1418,279 +1418,282 @@ export async function runScheduledJob({
     };
   }
 
-  const runDir = join(stateDir, "runs", job.id);
-  mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  const artifactPath = join(runDir, `${runId}.json`);
-  const latestJsonPath = join(runDir, "latest.json");
-  const latestMdPath = join(runDir, "latest.md");
-
-  const boardBin = resolveBin("board", { home, env, explicit: boardBinOverride });
-  const childEnv = cleanRuntimeEnv(env, { home, boardAgent });
-
-  // Pre-register the job's script board agent so board CLI/MCP inside agy-run resolve cleanly.
-  if (boardBin) {
-    runBoardCommand({
-      boardBin,
-      agent: boardAgent,
-      subArgs: ["status"],
-      env: childEnv,
-      execSyncImpl,
-    });
-  }
-
-  let wt = null;
-  let status = "failed";
-  let exitCode = 1;
-  let errorSummary = null;
-  let agyParsed = null;
-  let stderrTail = "";
-  let stdoutText = "";
-
   try {
-    wt = prepareWorktree({ job, runId, stateDir, env: childEnv, execSyncImpl });
+    const runDir = join(stateDir, "runs", job.id);
+    mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    const artifactPath = join(runDir, `${runId}.json`);
+    const latestJsonPath = join(runDir, "latest.json");
+    const latestMdPath = join(runDir, "latest.md");
 
-    const { cmd, prefixArgs } = resolveAgyRunCommand({ home, env, explicit: agyRunOverride });
-    const systemPrompt = buildHeadlessSystemPrompt({ job, boardAgent, workDir: wt.workDir });
-    const agyArgs = [
-      ...prefixArgs,
-      "--model",
-      job.model,
-      "--effort",
-      job.effort,
-      "--full-access",
-      "--output-format",
-      "json",
-      "--timeout",
-      String(job.timeoutMs),
-      "--cwd",
-      wt.workDir,
-      "--system",
-      systemPrompt,
-    ];
+    const boardBin = resolveBin("board", { home, env, explicit: boardBinOverride });
+    const childEnv = cleanRuntimeEnv(env, { home, boardAgent });
 
-    const res = await spawnAgyImpl({
-      cmd,
-      args: agyArgs,
-      cwd: wt.workDir,
-      env: childEnv,
-      promptText,
-      timeoutMs: job.timeoutMs,
-    });
-
-    stderrTail = String(res.stderr || "").trim().slice(-2000);
-    agyParsed = parseAgyJsonOutput(res.stdout);
-
-    if (res.timedOut || res.code === AGY_TIMEOUT_EXIT_CODE) {
-      status = "timeout";
-      exitCode = AGY_TIMEOUT_EXIT_CODE;
-      errorSummary = stderrTail || `agy-run timed out after ${job.timeoutMs}ms`;
-    } else if (res.code !== 0 || !agyParsed || agyParsed.is_error) {
-      status = "failed";
-      exitCode = res.code && res.code !== 0 ? res.code : 1;
-      errorSummary =
-        (agyParsed && typeof agyParsed.error === "string" && agyParsed.error) ||
-        stderrTail ||
-        `agy-run exited ${res.code} without valid success JSON`;
-    } else {
-      status = "ok";
-      exitCode = 0;
-      stdoutText = typeof agyParsed.text === "string" ? agyParsed.text : "";
-    }
-  } catch (err) {
-    status = "failed";
-    exitCode = 1;
-    errorSummary = err?.message || String(err);
-  } finally {
-    if (wt && wt.createdWorktree) {
-      if (status === "ok" || !job.keepWorktreeOnFailure) {
-        wt.cleanup();
-      }
-    }
-    lock.release();
-  }
-
-  const finishedDate = nowFn();
-  const finishedAt = finishedDate.toISOString();
-  const durationMs = Math.max(0, finishedDate.getTime() - startedDate.getTime());
-
-  const state = loadState(stateDir);
-  const prev = state.jobs[job.id] || {};
-  const previousAskId = prev.open_ask_id ?? null;
-
-  let alertAskId = previousAskId;
-  let alertError = null;
-  let notifyError = null;
-  let alertWithdrawn = false;
-  const consecutiveFailures = status === "ok" ? 0 : (prev.consecutive_failures || 0) + 1;
-
-  if (status === "ok") {
-    if (previousAskId && !noAlert && boardBin) {
-      const wd = withdrawBoardAsk({
+    // Pre-register the job's script board agent so board CLI/MCP inside agy-run resolve cleanly.
+    if (boardBin) {
+      runBoardCommand({
         boardBin,
         agent: boardAgent,
-        askId: previousAskId,
+        subArgs: ["status"],
         env: childEnv,
         execSyncImpl,
       });
-      if (wd.ok) {
-        alertAskId = null;
-        alertWithdrawn = true;
-      } else {
-        alertError = wd.error;
-      }
-    } else if (previousAskId) {
-      alertAskId = null;
     }
-  } else if (!noAlert) {
-    const alertRes = deliverFailureAlert({
-      job,
+
+    let wt = null;
+    let status = "failed";
+    let exitCode = 1;
+    let errorSummary = null;
+    let agyParsed = null;
+    let stderrTail = "";
+    let stdoutText = "";
+
+    try {
+      wt = prepareWorktree({ job, runId, stateDir, env: childEnv, execSyncImpl });
+
+      const { cmd, prefixArgs } = resolveAgyRunCommand({ home, env, explicit: agyRunOverride });
+      const systemPrompt = buildHeadlessSystemPrompt({ job, boardAgent, workDir: wt.workDir });
+      const agyArgs = [
+        ...prefixArgs,
+        "--model",
+        job.model,
+        "--effort",
+        job.effort,
+        "--full-access",
+        "--output-format",
+        "json",
+        "--timeout",
+        String(job.timeoutMs),
+        "--cwd",
+        wt.workDir,
+        "--system",
+        systemPrompt,
+      ];
+
+      const res = await spawnAgyImpl({
+        cmd,
+        args: agyArgs,
+        cwd: wt.workDir,
+        env: childEnv,
+        promptText,
+        timeoutMs: job.timeoutMs,
+      });
+
+      stderrTail = String(res.stderr || "").trim().slice(-2000);
+      agyParsed = parseAgyJsonOutput(res.stdout);
+
+      if (res.timedOut || res.code === AGY_TIMEOUT_EXIT_CODE) {
+        status = "timeout";
+        exitCode = AGY_TIMEOUT_EXIT_CODE;
+        errorSummary = stderrTail || `agy-run timed out after ${job.timeoutMs}ms`;
+      } else if (res.code !== 0 || !agyParsed || agyParsed.is_error) {
+        status = "failed";
+        exitCode = res.code && res.code !== 0 ? res.code : 1;
+        errorSummary =
+          (agyParsed && typeof agyParsed.error === "string" && agyParsed.error) ||
+          stderrTail ||
+          `agy-run exited ${res.code} without valid success JSON`;
+      } else {
+        status = "ok";
+        exitCode = 0;
+        stdoutText = typeof agyParsed.text === "string" ? agyParsed.text : "";
+      }
+    } catch (err) {
+      status = "failed";
+      exitCode = 1;
+      errorSummary = err?.message || String(err);
+    } finally {
+      if (wt && wt.createdWorktree) {
+        if (status === "ok" || !job.keepWorktreeOnFailure) {
+          wt.cleanup();
+        }
+      }
+    }
+
+    const finishedDate = nowFn();
+    const finishedAt = finishedDate.toISOString();
+    const durationMs = Math.max(0, finishedDate.getTime() - startedDate.getTime());
+
+    const state = loadState(stateDir);
+    const prev = state.jobs[job.id] || {};
+    const previousAskId = prev.open_ask_id ?? null;
+
+    let alertAskId = previousAskId;
+    let alertError = null;
+    let notifyError = null;
+    let alertWithdrawn = false;
+    const consecutiveFailures = status === "ok" ? 0 : (prev.consecutive_failures || 0) + 1;
+
+    if (status === "ok") {
+      if (previousAskId && !noAlert && boardBin) {
+        const wd = withdrawBoardAsk({
+          boardBin,
+          agent: boardAgent,
+          askId: previousAskId,
+          env: childEnv,
+          execSyncImpl,
+        });
+        if (wd.ok) {
+          alertAskId = null;
+          alertWithdrawn = true;
+        } else {
+          alertError = wd.error;
+        }
+      } else if (previousAskId) {
+        alertAskId = null;
+      }
+    } else if (!noAlert) {
+      const alertRes = deliverFailureAlert({
+        job,
+        host,
+        boardAgent,
+        previousAskId,
+        consecutiveFailures,
+        status,
+        errorSummary,
+        artifactPath,
+        boardBin,
+        osascriptBin,
+        env: childEnv,
+        execSyncImpl,
+      });
+      alertAskId = alertRes.askId;
+      alertError = alertRes.boardError;
+      notifyError = alertRes.notifyError;
+    }
+
+    const stderrConvMatch = /\(conversation_id=([^)\s]+)\)/.exec(stderrTail);
+    const stderrConvId =
+      stderrConvMatch && isSafeConversationId(stderrConvMatch[1]) ? stderrConvMatch[1] : null;
+    const rawConversationId =
+      (typeof agyParsed?.conversation_id === "string" && agyParsed.conversation_id.trim()) ||
+      (typeof agyParsed?.session_id === "string" && agyParsed.session_id.trim()) ||
+      stderrConvId ||
+      null;
+    const conversationId = rawConversationId || null;
+    const transcripts = resolveTranscriptPaths(home, conversationId, agyParsed || {});
+
+    const record = {
+      run_id: runId,
+      job_id: job.id,
+      label: job.label,
+      title: job.title,
       host,
-      boardAgent,
-      previousAskId,
-      consecutiveFailures,
+      board_agent: boardAgent,
+      started_at: startedAt,
+      finished_at: finishedAt,
+      duration_ms: durationMs,
       status,
-      errorSummary,
-      artifactPath,
-      boardBin,
-      osascriptBin,
-      env: childEnv,
-      execSyncImpl,
+      exit_code: exitCode,
+      model: agyParsed?.model ?? job.model,
+      observed_model: agyParsed?.observed_model ?? null,
+      effort: agyParsed?.effort ?? job.effort,
+      efforts: agyParsed?.efforts ?? null,
+      num_turns: agyParsed?.num_turns ?? null,
+      usage: agyParsed?.usage ?? null,
+      session_id: conversationId,
+      conversation_id: conversationId,
+      transcript_path: transcripts.transcriptPath,
+      transcript_full_path: transcripts.transcriptFullPath,
+      transcript_compact_path: transcripts.transcriptCompactPath,
+      repo: job.repo,
+      base_ref: job.baseRef,
+      resolved_commit: wt?.resolvedCommit ?? null,
+      worktree_dir: wt?.workDir ?? null,
+      t3_source_task_id: job.t3SourceTaskId,
+      stdout_text: stdoutText,
+      stderr_tail: stderrTail,
+      error: errorSummary,
+      consecutive_failures: consecutiveFailures,
+      alert_ask_id: alertAskId,
+      alert_withdrawn: alertWithdrawn,
+      alert_error: alertError,
+      notify_error: notifyError,
+    };
+
+    writeFileSync(artifactPath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+    const latestTmp = `${latestJsonPath}.${process.pid}.tmp`;
+    writeFileSync(latestTmp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+    renameSync(latestTmp, latestJsonPath);
+
+    const mdLines = [
+      `# ${job.title} (\`${job.id}\`)`,
+      ``,
+      `- **Status:** \`${status}\` (exit \`${exitCode}\`)`,
+      `- **Started:** \`${startedAt}\` · **Duration:** \`${(durationMs / 1000).toFixed(1)}s\``,
+      `- **Model:** \`${record.model}\` (observed: \`${record.observed_model ?? "n/a"}\`) · **Effort:** \`${record.effort}\` (${record.efforts ? JSON.stringify(record.efforts) : "n/a"})`,
+      `- **Commit:** \`${record.resolved_commit ?? "n/a"}\` · **Board Agent:** \`${boardAgent}\``,
+      `- **Conversation:** \`${record.conversation_id ?? "n/a"}\``,
+      `- **Transcript:** \`${record.transcript_path ?? "n/a"}\``,
+      `- **Artifact:** \`${artifactPath}\``,
+    ];
+    if (errorSummary) mdLines.push(`- **Error:** ${errorSummary}`);
+    if (alertAskId) mdLines.push(`- **Open Alert Ask:** \`#${alertAskId}\``);
+    mdLines.push(``, `## Output`, ``, stdoutText || "_(no output)_", ``);
+    writeFileSync(latestMdPath, mdLines.join("\n"), { mode: 0o600 });
+
+    pruneOldArtifacts(runDir, config.defaults.retentionRuns);
+
+    appendEvent(stateDir, {
+      at: finishedAt,
+      event: status === "ok" ? "run_succeeded" : "run_failed",
+      run_id: runId,
+      job_id: job.id,
+      label: job.label,
+      host,
+      board_agent: boardAgent,
+      status,
+      exit_code: exitCode,
+      duration_ms: durationMs,
+      model: record.model,
+      observed_model: record.observed_model,
+      effort: record.effort,
+      efforts: record.efforts,
+      num_turns: record.num_turns,
+      conversation_id: record.conversation_id,
+      transcript_path: record.transcript_path,
+      transcript_full_path: record.transcript_full_path,
+      transcript_compact_path: record.transcript_compact_path,
+      consecutive_failures: consecutiveFailures,
+      artifact: artifactPath,
+      error: errorSummary ? errorSummary.slice(0, 300) : null,
+      alert_ask_id: alertAskId,
+      alert_withdrawn: alertWithdrawn,
+      alert_error: alertError,
     });
-    alertAskId = alertRes.askId;
-    alertError = alertRes.boardError;
-    notifyError = alertRes.notifyError;
+
+    state.jobs[job.id] = {
+      label: job.label,
+      last_run_id: runId,
+      last_status: status,
+      last_exit_code: exitCode,
+      last_run_at: finishedAt,
+      last_success_at: status === "ok" ? finishedAt : (prev.last_success_at ?? null),
+      last_duration_ms: durationMs,
+      last_model: record.model,
+      last_observed_model: record.observed_model,
+      last_effort: record.effort,
+      last_efforts: record.efforts,
+      last_conversation_id: record.conversation_id,
+      last_transcript_path: record.transcript_path,
+      last_transcript_full_path: record.transcript_full_path,
+      last_transcript_compact_path: record.transcript_compact_path,
+      last_artifact: artifactPath,
+      last_error: errorSummary ? errorSummary.slice(0, 300) : null,
+      consecutive_failures: consecutiveFailures,
+      open_ask_id: alertAskId,
+    };
+    saveState(stateDir, state);
+
+    return {
+      status,
+      exitCode,
+      jobId: job.id,
+      artifactPath,
+      record,
+    };
+  } finally {
+    lock.release();
   }
-
-  const stderrConvMatch = /\(conversation_id=([^)\s]+)\)/.exec(stderrTail);
-  const stderrConvId =
-    stderrConvMatch && isSafeConversationId(stderrConvMatch[1]) ? stderrConvMatch[1] : null;
-  const rawConversationId =
-    (typeof agyParsed?.conversation_id === "string" && agyParsed.conversation_id.trim()) ||
-    (typeof agyParsed?.session_id === "string" && agyParsed.session_id.trim()) ||
-    stderrConvId ||
-    null;
-  const conversationId = rawConversationId || null;
-  const transcripts = resolveTranscriptPaths(home, conversationId, agyParsed || {});
-
-  const record = {
-    run_id: runId,
-    job_id: job.id,
-    label: job.label,
-    title: job.title,
-    host,
-    board_agent: boardAgent,
-    started_at: startedAt,
-    finished_at: finishedAt,
-    duration_ms: durationMs,
-    status,
-    exit_code: exitCode,
-    model: agyParsed?.model ?? job.model,
-    observed_model: agyParsed?.observed_model ?? null,
-    effort: agyParsed?.effort ?? job.effort,
-    efforts: agyParsed?.efforts ?? null,
-    num_turns: agyParsed?.num_turns ?? null,
-    usage: agyParsed?.usage ?? null,
-    session_id: conversationId,
-    conversation_id: conversationId,
-    transcript_path: transcripts.transcriptPath,
-    transcript_full_path: transcripts.transcriptFullPath,
-    transcript_compact_path: transcripts.transcriptCompactPath,
-    repo: job.repo,
-    base_ref: job.baseRef,
-    resolved_commit: wt?.resolvedCommit ?? null,
-    worktree_dir: wt?.workDir ?? null,
-    t3_source_task_id: job.t3SourceTaskId,
-    stdout_text: stdoutText,
-    stderr_tail: stderrTail,
-    error: errorSummary,
-    consecutive_failures: consecutiveFailures,
-    alert_ask_id: alertAskId,
-    alert_withdrawn: alertWithdrawn,
-    alert_error: alertError,
-    notify_error: notifyError,
-  };
-
-  writeFileSync(artifactPath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
-  const latestTmp = `${latestJsonPath}.${process.pid}.tmp`;
-  writeFileSync(latestTmp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
-  renameSync(latestTmp, latestJsonPath);
-
-  const mdLines = [
-    `# ${job.title} (\`${job.id}\`)`,
-    ``,
-    `- **Status:** \`${status}\` (exit \`${exitCode}\`)`,
-    `- **Started:** \`${startedAt}\` · **Duration:** \`${(durationMs / 1000).toFixed(1)}s\``,
-    `- **Model:** \`${record.model}\` (observed: \`${record.observed_model ?? "n/a"}\`) · **Effort:** \`${record.effort}\` (${record.efforts ? JSON.stringify(record.efforts) : "n/a"})`,
-    `- **Commit:** \`${record.resolved_commit ?? "n/a"}\` · **Board Agent:** \`${boardAgent}\``,
-    `- **Conversation:** \`${record.conversation_id ?? "n/a"}\``,
-    `- **Transcript:** \`${record.transcript_path ?? "n/a"}\``,
-    `- **Artifact:** \`${artifactPath}\``,
-  ];
-  if (errorSummary) mdLines.push(`- **Error:** ${errorSummary}`);
-  if (alertAskId) mdLines.push(`- **Open Alert Ask:** \`#${alertAskId}\``);
-  mdLines.push(``, `## Output`, ``, stdoutText || "_(no output)_", ``);
-  writeFileSync(latestMdPath, mdLines.join("\n"), { mode: 0o600 });
-
-  pruneOldArtifacts(runDir, config.defaults.retentionRuns);
-
-  appendEvent(stateDir, {
-    at: finishedAt,
-    event: status === "ok" ? "run_succeeded" : "run_failed",
-    run_id: runId,
-    job_id: job.id,
-    label: job.label,
-    host,
-    board_agent: boardAgent,
-    status,
-    exit_code: exitCode,
-    duration_ms: durationMs,
-    model: record.model,
-    observed_model: record.observed_model,
-    effort: record.effort,
-    efforts: record.efforts,
-    num_turns: record.num_turns,
-    conversation_id: record.conversation_id,
-    transcript_path: record.transcript_path,
-    transcript_full_path: record.transcript_full_path,
-    transcript_compact_path: record.transcript_compact_path,
-    consecutive_failures: consecutiveFailures,
-    artifact: artifactPath,
-    error: errorSummary ? errorSummary.slice(0, 300) : null,
-    alert_ask_id: alertAskId,
-    alert_withdrawn: alertWithdrawn,
-    alert_error: alertError,
-  });
-
-  state.jobs[job.id] = {
-    label: job.label,
-    last_run_id: runId,
-    last_status: status,
-    last_exit_code: exitCode,
-    last_run_at: finishedAt,
-    last_success_at: status === "ok" ? finishedAt : (prev.last_success_at ?? null),
-    last_duration_ms: durationMs,
-    last_model: record.model,
-    last_observed_model: record.observed_model,
-    last_effort: record.effort,
-    last_efforts: record.efforts,
-    last_conversation_id: record.conversation_id,
-    last_transcript_path: record.transcript_path,
-    last_transcript_full_path: record.transcript_full_path,
-    last_transcript_compact_path: record.transcript_compact_path,
-    last_artifact: artifactPath,
-    last_error: errorSummary ? errorSummary.slice(0, 300) : null,
-    consecutive_failures: consecutiveFailures,
-    open_ask_id: alertAskId,
-  };
-  saveState(stateDir, state);
-
-  return {
-    status,
-    exitCode,
-    jobId: job.id,
-    artifactPath,
-    record,
-  };
 }
 
 function launchdDomain() {
