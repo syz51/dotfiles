@@ -51,13 +51,16 @@ const CHECK_RUNS_DIR_RE = CASE_INSENSITIVE
 const CHECK_RUNS_CHILD_RE = CASE_INSENSITIVE
   ? /(?:^|\/)\.research\/lab\/checks\/.+/i
   : /(?:^|\/)\.research\/lab\/checks\/.+/;
+const RESEARCH_DIR_RE = CASE_INSENSITIVE
+  ? /(?:^|\/)\.research(?:\/|$)/i
+  : /(?:^|\/)\.research(?:\/|$)/;
 const RESEARCH_LAB_DIR_RE = CASE_INSENSITIVE
   ? /(?:^|\/)\.research\/lab(?:\/|$)/i
   : /(?:^|\/)\.research\/lab(?:\/|$)/;
 const JSONL_RE = CASE_INSENSITIVE ? /\.jsonl$/i : /\.jsonl$/;
 
 const PREFILTER_RE =
-  /(?:^|[\s;|&<>/(!{`$=])(?:rm|rmdir|unlink|shred|truncate|mv|git|sed|perl|find|cp|install|ln|tee|dd|xargs)(?:[\s;|&<>]|$)|\.research(?:\/|$)/i;
+  /(?:^|[\s;|&<>/(!{`$=])(?:rm|rmdir|unlink|shred|truncate|mv|git|sed|perl|find|cp|install|ln|tee|dd|xargs)(?:[\s;|&<>]|$)|\.research(?:[\/\s;|&<>()]|$)/i;
 const FIND_EXEC_DESTRUCTIVE = new Set(["rm", "unlink", "shred", "mv", "truncate"]);
 const XARGS_DESTRUCTIVE_VERBS = new Set([
   "rm",
@@ -115,7 +118,7 @@ function normalizePrefilter(command) {
 /** Fast check for whether a shell command could possibly touch `.research/lab/checks/`. */
 export function mightTouchCheckRuns(command, cwd = "") {
   if (typeof command !== "string" || !command) return false;
-  if (typeof cwd === "string" && RESEARCH_LAB_DIR_RE.test(cwd)) return true;
+  if (typeof cwd === "string" && RESEARCH_DIR_RE.test(cwd)) return true;
   return PREFILTER_RE.test(normalizePrefilter(command));
 }
 
@@ -464,31 +467,526 @@ export function findCheckRunFileViolation(
   return formatDeny(`${toolName || "file edit"} ${filePath}`);
 }
 
+const REDIRECT_SHELL_KEYWORDS = new Set(["!", "{", "}", "if", "then", "else", "elif", "do", "while", "until"]);
+const MAX_REDIRECT_CANDIDATE_DIRS = 16;
+
+function candidatesOfDirState(dir, dirs) {
+  return dirs !== undefined ? dirs : [dir];
+}
+
+function simplifyDirCandidates(list) {
+  const unique = [...new Set(list)];
+  if (unique.length === 0) return { dir: undefined, dirs: undefined };
+  if (unique.length === 1) return { dir: unique[0], dirs: undefined };
+  if (unique.length > MAX_REDIRECT_CANDIDATE_DIRS) return { dir: undefined, dirs: undefined };
+  return { dir: undefined, dirs: unique };
+}
+
+function parseDirCommandArgs(name, words) {
+  const knownFlags = name === "cd" ? /^-[LPe@qs]+$/ : name === "pushd" ? /^-[LPqs]+$/ : /^-q$/;
+  const args = [];
+  let afterDash = false;
+  for (let i = 1; i < words.length; i += 1) {
+    const word = words[i];
+    if (!afterDash && word === "--") {
+      afterDash = true;
+      continue;
+    }
+    if (!afterDash && word.startsWith("-") && word !== "-" && !/^-\d+$/.test(word)) {
+      if (knownFlags.test(word)) continue;
+      return { unknown: true, args: [] };
+    }
+    args.push({ word, afterDash });
+  }
+  return { unknown: false, args };
+}
+
+function unwrapCommandTokens(tokens) {
+  let idx = 0;
+  let setsCdpath = false;
+  while (idx < tokens.length) {
+    const { word, quoted } = tokens[idx];
+    if (!quoted && REDIRECT_SHELL_KEYWORDS.has(word)) {
+      idx += 1;
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+      if (/^CDPATH=.+/.test(word)) setsCdpath = true;
+      idx += 1;
+      continue;
+    }
+    const lower = basename(word).toLowerCase();
+    if (lower === "builtin") {
+      idx += 1;
+      if (tokens[idx]?.word === "--") idx += 1;
+      continue;
+    }
+    if (lower === "time") {
+      idx += 1;
+      while (idx < tokens.length && tokens[idx].word === "-p") idx += 1;
+      continue;
+    }
+    if (lower === "command") {
+      let j = idx + 1;
+      let lookupOnly = false;
+      while (j < tokens.length && tokens[j].word.startsWith("-") && tokens[j].word !== "--") {
+        if (/[vV]/.test(tokens[j].word)) {
+          lookupOnly = true;
+          break;
+        }
+        j += 1;
+      }
+      if (lookupOnly) break;
+      if (tokens[j]?.word === "--") j += 1;
+      idx = j;
+      continue;
+    }
+    break;
+  }
+  return { idx, setsCdpath };
+}
+
+function createRedirectDirTracker(initialCwd, ctx) {
+  let dir = initialCwd;
+  let dirs;
+  let prevDir;
+  let prevDirs;
+  let dirStack = [];
+  let lastKnownDir = initialCwd;
+  const ifStack = [];
+  const groupStack = [];
+  const subshellStack = [];
+  let inPipeline = false;
+  let listStartSnap = null;
+  let pendingCompound = null;
+
+  const cloneEntry = (entry) => ({ dir: entry.dir, dirs: entry.dirs ? [...entry.dirs] : undefined });
+
+  const snapshot = () => ({
+    dir,
+    dirs: dirs ? [...dirs] : undefined,
+    prevDir,
+    prevDirs: prevDirs ? [...prevDirs] : undefined,
+    dirStack: dirStack.map(cloneEntry),
+    lastKnownDir,
+  });
+
+  const recordLastKnown = () => {
+    const known = candidatesOfDirState(dir, dirs).find((d) => d !== undefined);
+    if (known !== undefined) lastKnownDir = known;
+  };
+
+  const stacksEqual = (a, b) => {
+    if (a.length !== b.length) return false;
+    for (let k = 0; k < a.length; k += 1) {
+      const ca = candidatesOfDirState(a[k].dir, a[k].dirs);
+      const cb = candidatesOfDirState(b[k].dir, b[k].dirs);
+      if (ca.length !== cb.length) return false;
+      for (let m = 0; m < ca.length; m += 1) {
+        if (ca[m] !== cb[m]) return false;
+      }
+    }
+    return true;
+  };
+
+  const restoreMerged = (snaps) => {
+    const valid = snaps.filter(Boolean);
+    if (valid.length === 0) return;
+    if (valid.length === 1) {
+      const s = valid[0];
+      dir = s.dir;
+      dirs = s.dirs ? [...s.dirs] : undefined;
+      prevDir = s.prevDir;
+      prevDirs = s.prevDirs ? [...s.prevDirs] : undefined;
+      dirStack = s.dirStack.map(cloneEntry);
+      if (s.lastKnownDir !== undefined) lastKnownDir = s.lastKnownDir;
+      return;
+    }
+    ({ dir, dirs } = simplifyDirCandidates(valid.flatMap((s) => candidatesOfDirState(s.dir, s.dirs))));
+    ({ dir: prevDir, dirs: prevDirs } = simplifyDirCandidates(
+      valid.flatMap((s) => candidatesOfDirState(s.prevDir, s.prevDirs)),
+    ));
+    if (valid.every((s) => stacksEqual(s.dirStack, valid[0].dirStack))) {
+      dirStack = valid[0].dirStack.map(cloneEntry);
+    } else if (valid.some((s) => s.dirStack.length > 0)) {
+      dirStack = [
+        simplifyDirCandidates([
+          ...valid.flatMap((s) => s.dirStack.flatMap((entry) => candidatesOfDirState(entry.dir, entry.dirs))),
+          undefined,
+        ]),
+      ];
+    } else {
+      dirStack = [];
+    }
+    const known = valid.find((s) => s.lastKnownDir !== undefined)?.lastKnownDir;
+    if (known !== undefined) lastKnownDir = known;
+  };
+
+  const moveDir = (baseDir, baseDirs, rawTarget) => {
+    if (rawTarget === undefined || rawTarget === "~") {
+      return { dir: ctx.home, dirs: undefined };
+    }
+    if (rawTarget === "") {
+      return { dir: baseDir, dirs: baseDirs ? [...baseDirs] : undefined };
+    }
+    const expanded = expandEnvPrefix(rawTarget, ctx);
+    if (expanded === "-" || expands(expanded) || GLOB.test(expanded) || expanded.startsWith("~")) {
+      return { dir: undefined, dirs: undefined };
+    }
+    if (isAbsolute(expanded)) {
+      return { dir: resolve(expanded), dirs: undefined };
+    }
+    return simplifyDirCandidates(
+      candidatesOfDirState(baseDir, baseDirs).map((base) => (base !== undefined ? resolve(base, expanded) : undefined)),
+    );
+  };
+
+  const onKeyword = (word) => {
+    if (word === "if") {
+      ifStack.push({
+        before: snapshot(),
+        condAfter: null,
+        branches: [],
+        hasElse: false,
+        inPipeline,
+        outerListStartSnap: listStartSnap,
+      });
+      inPipeline = false;
+      listStartSnap = null;
+    } else if (word === "then") {
+      const top = ifStack.at(-1);
+      if (top) top.condAfter = snapshot();
+      inPipeline = false;
+      listStartSnap = null;
+    } else if (word === "elif") {
+      const top = ifStack.at(-1);
+      if (top) {
+        top.branches.push(snapshot());
+        restoreMerged([top.before, top.condAfter]);
+        top.condAfter = null;
+      }
+      inPipeline = false;
+      listStartSnap = null;
+    } else if (word === "else") {
+      const top = ifStack.at(-1);
+      if (top) {
+        top.branches.push(snapshot());
+        top.hasElse = true;
+        restoreMerged([top.before, top.condAfter]);
+      }
+      inPipeline = false;
+      listStartSnap = null;
+    } else if (word === "fi") {
+      const top = ifStack.pop();
+      if (top) {
+        const all = [...top.branches, snapshot()];
+        if (!top.hasElse) {
+          all.push(top.before);
+          if (top.condAfter) all.push(top.condAfter);
+        }
+        restoreMerged(all);
+        pendingCompound = { before: top.before, inPipeline: top.inPipeline };
+        listStartSnap = top.outerListStartSnap;
+      }
+    } else if (word === "{") {
+      groupStack.push({ closeWord: "}", before: snapshot(), inPipeline, outerListStartSnap: listStartSnap });
+      inPipeline = false;
+      listStartSnap = null;
+    } else if (word === "for" || word === "while" || word === "until") {
+      groupStack.push({ closeWord: "done", before: snapshot(), inPipeline, outerListStartSnap: listStartSnap });
+      inPipeline = false;
+      listStartSnap = null;
+    } else if (word === "case") {
+      groupStack.push({ closeWord: "esac", before: snapshot(), inPipeline, outerListStartSnap: listStartSnap });
+      inPipeline = false;
+      listStartSnap = null;
+    } else if (word === "}" || word === "done" || word === "esac") {
+      if (groupStack.at(-1)?.closeWord === word) {
+        const top = groupStack.pop();
+        pendingCompound = { before: top.before, inPipeline: top.inPipeline };
+        listStartSnap = top.outerListStartSnap;
+      }
+    }
+  };
+
+  const applyCommand = (tokens) => {
+    if (!tokens || tokens.length === 0) return;
+    const { idx, setsCdpath } = unwrapCommandTokens(tokens);
+    if (idx >= tokens.length) return;
+    const words = tokens.slice(idx).map((t) => t.word);
+    const name = basename(words[0]).toLowerCase();
+
+    if (name === "eval") {
+      const evalText = words.slice(1).join(" ");
+      if (/\b(?:cd|pushd|popd)\b/.test(evalText)) {
+        recordLastKnown();
+        ({ dir, dirs } = simplifyDirCandidates([...candidatesOfDirState(dir, dirs), undefined]));
+        prevDir = undefined;
+        prevDirs = undefined;
+        if (dirStack.length > 0) dirStack = [];
+      }
+      return;
+    }
+
+    if (name !== "cd" && name !== "pushd" && name !== "popd") return;
+
+    recordLastKnown();
+    const currentEntry = { dir, dirs: dirs ? [...dirs] : undefined };
+    const prevEntry = { dir: prevDir, dirs: prevDirs ? [...prevDirs] : undefined };
+    const parsed = parseDirCommandArgs(name, words);
+
+    if (name === "cd") {
+      if (dirStack.length > 0) dirStack = [];
+      if (parsed.unknown || parsed.args.length > 1) {
+        dir = undefined;
+        dirs = undefined;
+      } else if (parsed.args.length === 0) {
+        ({ dir, dirs } = moveDir(currentEntry.dir, currentEntry.dirs, undefined));
+      } else {
+        const { word, afterDash } = parsed.args[0];
+        if (!afterDash && (word === "-" || word === "~-")) {
+          dir = prevEntry.dir;
+          dirs = prevEntry.dirs ? [...prevEntry.dirs] : undefined;
+        } else if (/^[+-]\d+$/.test(word)) {
+          dir = undefined;
+          dirs = undefined;
+        } else if (
+          setsCdpath &&
+          word &&
+          !word.startsWith("/") &&
+          !word.startsWith("./") &&
+          !word.startsWith("../") &&
+          !word.startsWith("~") &&
+          word !== "." &&
+          word !== ".."
+        ) {
+          dir = undefined;
+          dirs = undefined;
+        } else {
+          ({ dir, dirs } = moveDir(currentEntry.dir, currentEntry.dirs, word));
+        }
+      }
+    } else if (name === "pushd") {
+      if (parsed.unknown || parsed.args.length > 1) {
+        dirStack = [];
+        dir = undefined;
+        dirs = undefined;
+      } else if (parsed.args.length === 0) {
+        if (dirStack.length > 0) {
+          const top = dirStack.pop();
+          dirStack.push(currentEntry);
+          dir = top.dir;
+          dirs = top.dirs ? [...top.dirs] : undefined;
+        } else {
+          dir = undefined;
+          dirs = undefined;
+        }
+      } else {
+        const { word, afterDash } = parsed.args[0];
+        if (/^[+-]\d+$/.test(word)) {
+          dirStack = [];
+          dir = undefined;
+          dirs = undefined;
+        } else {
+          if (!afterDash && (word === "-" || word === "~-")) {
+            dir = prevEntry.dir;
+            dirs = prevEntry.dirs ? [...prevEntry.dirs] : undefined;
+          } else {
+            ({ dir, dirs } = moveDir(currentEntry.dir, currentEntry.dirs, word));
+          }
+          const hasUnknown = dir === undefined && (dirs === undefined || dirs.includes(undefined));
+          if (hasUnknown) {
+            dirStack = [
+              simplifyDirCandidates([
+                ...dirStack.flatMap((entry) => candidatesOfDirState(entry.dir, entry.dirs)),
+                ...candidatesOfDirState(currentEntry.dir, currentEntry.dirs),
+                undefined,
+              ]),
+            ];
+          } else {
+            dirStack.push(currentEntry);
+          }
+        }
+      }
+    } else {
+      // popd
+      if (parsed.unknown || parsed.args.length > 0) {
+        dirStack = [];
+        dir = undefined;
+        dirs = undefined;
+      } else if (dirStack.length > 0) {
+        const top = dirStack.pop();
+        dir = top.dir;
+        dirs = top.dirs ? [...top.dirs] : undefined;
+      } else {
+        dir = undefined;
+        dirs = undefined;
+      }
+    }
+
+    const hasUnknown = dir === undefined && (dirs === undefined || dirs.includes(undefined));
+    if (hasUnknown) {
+      ({ dir: prevDir, dirs: prevDirs } = simplifyDirCandidates([
+        ...candidatesOfDirState(currentEntry.dir, currentEntry.dirs),
+        ...candidatesOfDirState(prevEntry.dir, prevEntry.dirs),
+      ]));
+    } else {
+      prevDir = currentEntry.dir;
+      prevDirs = currentEntry.dirs ? [...currentEntry.dirs] : undefined;
+    }
+    recordLastKnown();
+  };
+
+  const finishCommand = (tokens, terminator) => {
+    const isPipe = terminator === "|" || terminator === "|&";
+    const isBg = terminator === "&";
+    const isAndOr = terminator === "&&" || terminator === "||";
+    const isSubshellOp = isPipe || isBg;
+
+    if (!isSubshellOp && tokens && tokens.length > 0) {
+      if (isAndOr && listStartSnap === null) {
+        listStartSnap = snapshot();
+      }
+      if (inPipeline) {
+        // The last stage of a pipeline runs in the current shell in zsh and in a subshell in bash;
+        // merge both outcomes so neither shell can hide a protected target.
+        const before = snapshot();
+        applyCommand(tokens);
+        restoreMerged([before, snapshot()]);
+      } else {
+        applyCommand(tokens);
+      }
+    }
+
+    if (pendingCompound) {
+      if (isSubshellOp) {
+        restoreMerged([pendingCompound.before]);
+      } else if (pendingCompound.inPipeline) {
+        restoreMerged([pendingCompound.before, snapshot()]);
+      }
+      pendingCompound = null;
+    }
+
+    if (isPipe) {
+      inPipeline = true;
+    } else if (isBg) {
+      if (listStartSnap !== null) {
+        restoreMerged([listStartSnap]);
+        listStartSnap = null;
+      }
+      inPipeline = false;
+    } else if (isAndOr) {
+      inPipeline = false;
+    } else {
+      listStartSnap = null;
+      inPipeline = false;
+    }
+  };
+
+  const pushSubshell = () => {
+    subshellStack.push({
+      snap: snapshot(),
+      ifDepth: ifStack.length,
+      groupDepth: groupStack.length,
+      inPipeline,
+      listStartSnap,
+      pendingCompound,
+    });
+    inPipeline = false;
+    listStartSnap = null;
+    pendingCompound = null;
+  };
+
+  const popSubshell = () => {
+    const frame = subshellStack.pop();
+    if (!frame) return;
+    restoreMerged([frame.snap]);
+    ifStack.length = Math.min(ifStack.length, frame.ifDepth);
+    groupStack.length = Math.min(groupStack.length, frame.groupDepth);
+    inPipeline = frame.inPipeline;
+    listStartSnap = frame.listStartSnap;
+    pendingCompound = frame.pendingCompound;
+  };
+
+  return {
+    onKeyword,
+    finishCommand,
+    pushSubshell,
+    popSubshell,
+    currentDirs: () => candidatesOfDirState(dir, dirs),
+    getLastKnownDir: () => lastKnownDir,
+  };
+}
+
+const TRACKED_COMPOUND_KEYWORDS = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "fi",
+  "{",
+  "}",
+  "for",
+  "while",
+  "until",
+  "done",
+  "case",
+  "esac",
+]);
+
 /**
  * Quote-aware scanner extracting output redirection targets (`>`, `>>`, `>|`, `&>`, `&>>`, `<>`,
- * `<fd>>...`) along with the best-effort working directory after simple `cd <dir>` commands.
+ * `<fd>>...`) along with the best-effort working directory after `cd`, `pushd`, and `popd`
+ * commands (including after compound-command keywords such as `if`, `then`, `else`, `elif`,
+ * `do`, `while`, `until`, `{`, and `!`).
  * Ignores redirects inside single/double quotes, heredocs, comments, fd duplications (`>&2`),
  * and process substitutions (`>(...)`).
  */
 function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
   if (depth > MAX_REDIRECT_DEPTH || typeof source !== "string" || !source) return [];
   const results = [];
-  let dir = initialCwd;
-  let cmdWords = [];
+  const tracker = createRedirectDirTracker(initialCwd, ctx);
+  const nesting = [];
+  let cmdTokens = [];
+  let atKeywordPos = true;
+  let lastTokenEnd = -1;
+  let skipNextSubstToken = false;
   let i = 0;
+
+  const pushRedirect = (target) => {
+    if (!target) return;
+    const lastKnownDir = tracker.getLastKnownDir();
+    for (const d of tracker.currentDirs()) {
+      results.push({ target, dir: d, lastKnownDir });
+    }
+  };
 
   const readWord = (startIdx) => {
     let idx = startIdx;
     while (idx < source.length && (source[idx] === " " || source[idx] === "\t")) idx += 1;
     let out = "";
     let started = false;
+    let quoted = false;
     while (idx < source.length) {
       const ch = source[idx];
-      if (ch === " " || ch === "\t" || ch === "\n" || ch === ";" || ch === "|" || ch === "&" || ch === "<" || ch === ">" || ch === "(" || ch === ")") {
+      if (
+        ch === " " ||
+        ch === "\t" ||
+        ch === "\n" ||
+        ch === ";" ||
+        ch === "|" ||
+        ch === "&" ||
+        ch === "<" ||
+        ch === ">" ||
+        ch === "(" ||
+        ch === ")" ||
+        (ch === "$" && source[idx + 1] === "(")
+      ) {
         break;
       }
       started = true;
       if (ch === "'") {
+        quoted = true;
         const close = source.indexOf("'", idx + 1);
         if (close === -1) {
           out += source.slice(idx + 1);
@@ -498,6 +996,7 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
           idx = close + 1;
         }
       } else if (ch === '"') {
+        quoted = true;
         idx += 1;
         while (idx < source.length && source[idx] !== '"') {
           if (source[idx] === "\\" && idx + 1 < source.length) {
@@ -519,6 +1018,7 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
         if (source[idx + 1] === "\n") {
           idx += 2;
         } else {
+          quoted = true;
           out += source[idx + 1];
           idx += 2;
         }
@@ -527,27 +1027,35 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
         idx += 1;
       }
     }
-    return { word: started ? out : "", nextIdx: idx };
+    return { word: started ? out : "", started, quoted, nextIdx: idx };
   };
 
-  const applySimpleCd = () => {
-    if (cmdWords.length >= 2 && cmdWords[0] === "cd") {
-      const target = cmdWords.find((w, idx) => idx > 0 && w !== "--" && !w.startsWith("-"));
-      if (target && !expands(target) && !GLOB.test(target) && target !== "-") {
-        const expanded = expandEnvPrefix(target, ctx);
-        dir = dir ? (isAbsolute(expanded) ? resolve(expanded) : resolve(dir, expanded)) : (isAbsolute(expanded) ? resolve(expanded) : undefined);
-      } else if (target) {
-        dir = undefined;
-      }
-    }
-    cmdWords = [];
+  const finishCommand = (terminator) => {
+    tracker.finishCommand(cmdTokens, terminator);
+    cmdTokens = [];
+    atKeywordPos = true;
+    lastTokenEnd = -1;
+    skipNextSubstToken = false;
+  };
+
+  const pushSubstFrame = (mergeAfter = false) => {
+    nesting.push({
+      kind: "subst",
+      savedCmdTokens: cmdTokens,
+      savedAtKeywordPos: atKeywordPos,
+      mergeAfter,
+    });
+    tracker.pushSubshell();
+    cmdTokens = [];
+    atKeywordPos = true;
+    lastTokenEnd = -1;
   };
 
   let pendingHeredocs = [];
   while (i < source.length) {
     const ch = source[i];
     if (ch === "\n") {
-      applySimpleCd();
+      finishCommand("\n");
       i += 1;
       for (const delim of pendingHeredocs) {
         while (i < source.length) {
@@ -569,27 +1077,139 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       while (i < source.length && source[i] !== "\n") i += 1;
       continue;
     }
-    if (ch === ";" || ch === "|" || ch === "(" || ch === ")") {
-      applySimpleCd();
+    if (ch === ";") {
+      finishCommand(";");
+      if (nesting.at(-1)?.kind === "case" && (source[i + 1] === ";" || source[i + 1] === "&" || source[i + 1] === "|")) {
+        nesting.at(-1).inPattern = true;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      if (nesting.at(-1)?.kind === "case" && nesting.at(-1).inPattern) {
+        cmdTokens = [];
+        lastTokenEnd = -1;
+        i += 1;
+        continue;
+      }
+      if (source[i + 1] === "|") {
+        finishCommand("||");
+        i += 2;
+      } else if (source[i + 1] === "&") {
+        finishCommand("|&");
+        i += 2;
+      } else {
+        finishCommand("|");
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "$" && source[i + 1] === "(") {
+      const skipToken = skipNextSubstToken;
+      skipNextSubstToken = false;
+      if (!skipToken) {
+        if (lastTokenEnd === i && cmdTokens.length > 0) {
+          cmdTokens[cmdTokens.length - 1].word += "$(...)";
+        } else {
+          if (atKeywordPos) atKeywordPos = false;
+          cmdTokens.push({ word: "$(...)", quoted: false });
+        }
+      }
+      pushSubstFrame(!skipToken);
+      i += 2;
+      continue;
+    }
+    if (ch === "=" && source[i + 1] === "(" && lastTokenEnd !== i) {
+      skipNextSubstToken = false;
+      pushSubstFrame(false);
+      i += 2;
+      continue;
+    }
+    if (ch === "(") {
+      if (nesting.at(-1)?.kind === "case" && nesting.at(-1).inPattern) {
+        i += 1;
+        continue;
+      }
+      if (cmdTokens.length > 0) finishCommand("(");
+      nesting.push("(");
+      tracker.pushSubshell();
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (nesting.at(-1)?.kind === "case" && nesting.at(-1).inPattern) {
+        cmdTokens = [];
+        atKeywordPos = true;
+        lastTokenEnd = -1;
+        nesting.at(-1).inPattern = false;
+      } else if (nesting.at(-1)?.kind === "subst") {
+        finishCommand(")");
+        const frame = nesting.pop();
+        tracker.popSubshell();
+        cmdTokens = frame.savedCmdTokens;
+        atKeywordPos = frame.savedAtKeywordPos;
+        lastTokenEnd = frame.mergeAfter ? i + 1 : -1;
+      } else if (nesting.at(-1) === "(") {
+        finishCommand(")");
+        nesting.pop();
+        tracker.popSubshell();
+      } else {
+        finishCommand(")");
+      }
       i += 1;
       continue;
     }
     if (ch === "&") {
       if (source[i + 1] === ">") {
         i += 2;
-        if (source[i] === ">") i += 1;
-        if (source[i] === "&" || source[i] === "(") continue;
+        if (source[i] === ">" && source[i + 1] !== "(") i += 1;
+        if (source[i] === "&") {
+          i += 1;
+          while (i < source.length && /[\d-]/.test(source[i])) i += 1;
+          continue;
+        }
+        while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
+        if ((source[i] === ">" || source[i] === "<" || source[i] === "=") && source[i + 1] === "(") continue;
         const { word, nextIdx } = readWord(i);
         i = nextIdx;
-        if (word) results.push({ target: word, dir });
+        if (source[i] === "$" && source[i + 1] === "(") {
+          skipNextSubstToken = true;
+          pushRedirect(word || "$");
+        } else {
+          pushRedirect(word);
+        }
         continue;
       }
-      applySimpleCd();
-      i += source[i + 1] === "&" ? 2 : 1;
+      if (source[i + 1] === "&") {
+        finishCommand("&&");
+        i += 2;
+      } else {
+        finishCommand("&");
+        i += 1;
+      }
       continue;
     }
     if (ch === "<") {
-      if (source[i + 1] === "<" && source[i + 2] !== "<") {
+      if (source[i + 1] === "(") {
+        // Process substitution `<(...)` runs in a subshell without ending the enclosing command.
+        skipNextSubstToken = false;
+        pushSubstFrame(false);
+        i += 2;
+        continue;
+      }
+      if (source[i + 1] === "<" && source[i + 2] === "<") {
+        // Here-string `<<< word`: consume operand without adding it to cmdTokens.
+        i += 3;
+        while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
+        if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") continue;
+        const { nextIdx } = readWord(i);
+        i = nextIdx;
+        if (source[i] === "$" && source[i + 1] === "(") skipNextSubstToken = true;
+        continue;
+      }
+      if (source[i + 1] === "<") {
         i += 2;
         if (source[i] === "-") i += 1;
         const { word, nextIdx } = readWord(i);
@@ -599,89 +1219,171 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       }
       if (source[i + 1] === ">") {
         i += 2;
+        while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
+        if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") continue;
         const { word, nextIdx } = readWord(i);
         i = nextIdx;
-        if (word) results.push({ target: word, dir });
+        if (source[i] === "$" && source[i + 1] === "(") {
+          skipNextSubstToken = true;
+          pushRedirect(word || "$");
+        } else {
+          pushRedirect(word);
+        }
         continue;
       }
+      if (source[i + 1] === "&") {
+        i += 2;
+        while (i < source.length && /[\d-]/.test(source[i])) i += 1;
+        continue;
+      }
+      // Input redirect `< file` or `< <(cmd)`: consume filename without adding it to cmdTokens.
       i += 1;
+      while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
+      if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") continue;
+      const { nextIdx } = readWord(i);
+      i = nextIdx;
+      if (source[i] === "$" && source[i + 1] === "(") skipNextSubstToken = true;
       continue;
     }
     if (ch === ">") {
       if (source[i + 1] === "(") {
-        // Process substitution `>(...)` — handled recursively via parseScript below.
+        // Process substitution `>(...)` runs in a subshell without ending the enclosing command.
+        skipNextSubstToken = false;
+        pushSubstFrame(false);
         i += 2;
         continue;
       }
       i += 1;
-      if (source[i] === ">" || source[i] === "|") i += 1;
+      if ((source[i] === ">" && source[i + 1] !== "(") || source[i] === "|") i += 1;
       if (source[i] === "&") {
         // Descriptor duplication `>&2` / `>&-`.
         i += 1;
         while (i < source.length && /[\d-]/.test(source[i])) i += 1;
         continue;
       }
+      while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
+      if ((source[i] === ">" || source[i] === "<" || source[i] === "=") && source[i + 1] === "(") continue;
       const { word, nextIdx } = readWord(i);
       i = nextIdx;
-      if (word) results.push({ target: word, dir });
+      if (source[i] === "$" && source[i + 1] === "(") {
+        skipNextSubstToken = true;
+        pushRedirect(word || "$");
+      } else {
+        pushRedirect(word);
+      }
       continue;
     }
-    // Check for fd-prefixed redirect like `1>`, `2>>`, `3>|`, `3<>`.
+    // Check for fd-prefixed redirect like `1>`, `2>>`, `3>|`, `3<>`, `0<`.
     if (/\d/.test(ch)) {
       let j = i;
       while (j < source.length && /\d/.test(source[j])) j += 1;
-      if (source[j] === ">" || (source[j] === "<" && source[j + 1] === ">")) {
+      if ((source[j] === ">" || source[j] === "<") && source[j + 1] !== "(") {
         i = j;
         continue;
       }
     }
-    const { word, nextIdx } = readWord(i);
+    skipNextSubstToken = false;
+    const wordStart = i;
+    const { word, started, quoted, nextIdx } = readWord(i);
     if (nextIdx === i) {
       i += 1;
       continue;
     }
     i = nextIdx;
-    if (word) cmdWords.push(word);
+    if (started) {
+      if (lastTokenEnd === wordStart && cmdTokens.length > 0) {
+        cmdTokens[cmdTokens.length - 1].word += word;
+        if (quoted) cmdTokens[cmdTokens.length - 1].quoted = true;
+        lastTokenEnd = i;
+      } else {
+        if (!quoted && word === "in" && nesting.at(-1)?.kind === "case" && nesting.at(-1).expectIn) {
+          nesting.at(-1).expectIn = false;
+          nesting.at(-1).inPattern = true;
+        }
+        if (atKeywordPos) {
+          if (!quoted && word === "case") {
+            nesting.push({ kind: "case", expectIn: true, inPattern: false });
+            tracker.onKeyword("case");
+            atKeywordPos = false;
+          } else if (!quoted && word === "esac") {
+            if (nesting.at(-1)?.kind === "case") nesting.pop();
+            tracker.onKeyword("esac");
+            atKeywordPos = false;
+          } else if (!quoted && TRACKED_COMPOUND_KEYWORDS.has(word)) {
+            tracker.onKeyword(word);
+            if (!REDIRECT_SHELL_KEYWORDS.has(word)) atKeywordPos = false;
+          } else if (quoted || !REDIRECT_SHELL_KEYWORDS.has(word)) {
+            atKeywordPos = false;
+          }
+        }
+        cmdTokens.push({ word, quoted });
+        lastTokenEnd = i;
+      }
+    }
   }
-  applySimpleCd();
+  finishCommand(undefined);
 
   // Also scan nested substitutions, process substitutions, `sh -c`, and `eval` scripts.
   try {
     const { commands } = parseScript(source);
-    let subDir = initialCwd;
+    const subTracker = createRedirectDirTracker(initialCwd, ctx);
     for (const cmd of commands) {
-      for (const sub of [...cmd.substitutions, ...cmd.processSubs]) {
-        results.push(...extractOutputRedirects(sub, subDir, ctx, depth + 1));
-      }
-      const argv = cmd.argv;
-      let idx = 0;
-      while (idx < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[idx])) idx += 1;
-      const name = argv[idx] ? basename(argv[idx]).toLowerCase() : "";
-      if (name === "cd" && argv[idx + 1] && !argv[idx + 1].startsWith("-") && !expands(argv[idx + 1])) {
-        const expanded = expandEnvPrefix(argv[idx + 1], ctx);
-        subDir = subDir
-          ? (isAbsolute(expanded) ? resolve(expanded) : resolve(subDir, expanded))
-          : (isAbsolute(expanded) ? resolve(expanded) : undefined);
-      } else if (SHELL_NAMES.has(name)) {
-        for (const inp of cmd.inputs) {
-          results.push(...extractOutputRedirects(inp, subDir, ctx, depth + 1));
+      for (let k = 0; k < cmd.opens; k += 1) subTracker.pushSubshell();
+      const tokens = cmd.argv.map((word, k) => ({ word, quoted: Boolean(cmd.quoted?.[k]) }));
+      for (const tok of tokens) {
+        if (!tok.quoted && TRACKED_COMPOUND_KEYWORDS.has(tok.word)) {
+          subTracker.onKeyword(tok.word);
+          if (!REDIRECT_SHELL_KEYWORDS.has(tok.word)) break;
+        } else if (tok.quoted || !REDIRECT_SHELL_KEYWORDS.has(tok.word)) {
+          break;
         }
-        for (let k = idx + 1; k < argv.length; k += 1) {
-          const opt = argv[k];
-          if (opt === "-o" || opt === "+o" || opt === "-O" || opt === "+O" || opt === "--rcfile" || opt === "--init-file") {
-            k += 1;
-          } else if (/^-[A-Za-z]*c[A-Za-z]*$/.test(opt)) {
-            if (argv[k + 1]) results.push(...extractOutputRedirects(argv[k + 1], subDir, ctx, depth + 1));
-            break;
-          } else if (!/^[-+]/.test(opt)) {
-            break;
+      }
+      const appendNested = (nestedScript, subDir, fallbackLastKnown) => {
+        for (const entry of extractOutputRedirects(nestedScript, subDir, ctx, depth + 1)) {
+          results.push(
+            entry.lastKnownDir === undefined && fallbackLastKnown !== undefined
+              ? { ...entry, lastKnownDir: fallbackLastKnown }
+              : entry,
+          );
+        }
+      };
+      const subDirs = subTracker.currentDirs();
+      const parentLastKnown = subTracker.getLastKnownDir();
+      for (const sub of [...cmd.substitutions, ...cmd.processSubs]) {
+        for (const subDir of subDirs) {
+          appendNested(sub, subDir, parentLastKnown);
+        }
+      }
+      const { idx } = unwrapCommandTokens(tokens);
+      const argv = cmd.argv;
+      const name = argv[idx] ? basename(argv[idx]).toLowerCase() : "";
+      if (FIND_EXEC_SHELLS.has(name)) {
+        for (const inp of cmd.inputs) {
+          for (const subDir of subDirs) {
+            appendNested(inp, subDir, parentLastKnown);
+          }
+        }
+        for (const { script } of extractFindExecShellScripts(argv.slice(idx))) {
+          if (!script) continue;
+          for (const subDir of subDirs) {
+            appendNested(script, subDir, parentLastKnown);
           }
         }
       } else if (name === "eval") {
         const evalWords = argv[idx + 1] === "--" || argv[idx + 1] === "-" ? argv.slice(idx + 2) : argv.slice(idx + 1);
         if (evalWords.length > 0) {
-          results.push(...extractOutputRedirects(evalWords.join(" "), subDir, ctx, depth + 1));
+          const evalScript = evalWords.join(" ");
+          for (const subDir of subDirs) {
+            appendNested(evalScript, subDir, parentLastKnown);
+          }
         }
+      }
+      const selfOp = cmd.closes > 0 ? cmd.closeOps?.[0] : cmd.next;
+      subTracker.finishCommand(tokens, selfOp);
+      for (let k = 0; k < cmd.closes; k += 1) {
+        subTracker.popSubshell();
+        const closeOp = k + 1 < cmd.closes ? cmd.closeOps?.[k + 1] : cmd.next;
+        subTracker.finishCommand([], closeOp);
       }
     }
   } catch {
@@ -899,26 +1601,92 @@ function parseCopyDestinations(args) {
   return [];
 }
 
-function commandTextMentionsCheckRuns(command, dir, ctx) {
+function commandMentionsNonScratchPath(command, dir, ctx, pathRe, tokenRe) {
   const norm = normalizePrefilter(command);
-  if (/\.research\/lab\/checks/i.test(norm)) {
-    // Extract tokens mentioning `.research/lab/checks` and verify at least one is not scratch.
-    const matches = norm.match(/[^\s;|&<>()'`"]*\.research\/lab\/checks[^\s;|&<>()'`"]*/gi) ?? [];
-    if (matches.length === 0) return true;
-    for (const token of matches) {
-      const { entryPath, realPath } = resolveTargetPaths(token, dir || "/", ctx);
-      if (!isExemptScratchTarget(entryPath, realPath, ctx)) return true;
-    }
-    return false;
+  if (!pathRe.test(norm)) return false;
+  const matches = norm.match(tokenRe) ?? [];
+  if (matches.length === 0) return true;
+  for (const rawToken of matches) {
+    const token = rawToken.replace(/^[A-Za-z_][A-Za-z0-9_]*\+?=/, "");
+    const { entryPath, realPath } = resolveTargetPaths(token, dir || "/", ctx);
+    if (!isExemptScratchTarget(entryPath, realPath, ctx)) return true;
   }
-  if (dir) {
-    const { entryPath, realPath } = resolveTargetPaths(".", dir, ctx);
-    if (!isExemptScratchTarget(entryPath, realPath, ctx)) {
-      if (isCheckRunsPath(entryPath) || isCheckRunsPath(realPath)) return true;
-      if (RESEARCH_LAB_DIR_RE.test(realPath) && /(?:^|[\s'"=/])checks(?:\/|[\s'"]|$)/i.test(norm)) {
-        return true;
-      }
-    }
+  return false;
+}
+
+const MENTIONS_CHECKS_RE = /(?:^|[\s;|&<>()'"=/])checks(?:[\/\s;|&<>()'"]|$)/i;
+const MENTIONS_LAB_RE = /(?:^|[\s;|&<>()'"=/])lab(?:[\/\s;|&<>()'"]|$)/i;
+const MENTIONS_LAB_CHECKS_RE = /(?:^|[\s;|&<>()'"=/])lab\/checks(?:[\/\s;|&<>()'"]|$)/i;
+
+function dirCouldLeadToCheckRuns(dir, norm, cleanTarget, ctx) {
+  if (!dir) return false;
+  const { entryPath, realPath } = resolveTargetPaths(".", dir, ctx);
+  if (isExemptScratchTarget(entryPath, realPath, ctx)) return false;
+  if (isCheckRunsPath(entryPath) || isCheckRunsPath(realPath)) return true;
+  const mentionsChecks =
+    (cleanTarget !== undefined && /^checks(?:\/|$)/i.test(cleanTarget)) || MENTIONS_CHECKS_RE.test(norm);
+  if ((RESEARCH_LAB_DIR_RE.test(entryPath) || RESEARCH_LAB_DIR_RE.test(realPath)) && mentionsChecks) {
+    return true;
+  }
+  const mentionsLabChecks =
+    (cleanTarget !== undefined && /^lab\/checks(?:\/|$)/i.test(cleanTarget)) ||
+    MENTIONS_LAB_CHECKS_RE.test(norm) ||
+    (MENTIONS_LAB_RE.test(norm) && mentionsChecks);
+  if ((RESEARCH_DIR_RE.test(entryPath) || RESEARCH_DIR_RE.test(realPath)) && mentionsLabChecks) {
+    return true;
+  }
+  return false;
+}
+
+function commandTextMentionsCheckRuns(command, dir, ctx) {
+  if (
+    commandMentionsNonScratchPath(
+      command,
+      dir,
+      ctx,
+      /\.research\/lab\/checks/i,
+      /[^\s;|&<>()'`"]*\.research\/lab\/checks[^\s;|&<>()'`"]*/gi,
+    )
+  ) {
+    return true;
+  }
+  const norm = normalizePrefilter(command);
+  return dirCouldLeadToCheckRuns(dir, norm, undefined, ctx);
+}
+
+function relativeRedirectWithUnknownDirCouldHitRuns(command, target, resolvedCwd, lastKnownDir, ctx) {
+  const norm = normalizePrefilter(command);
+  const cleanTarget = target.replace(/^(?:\.\/)+/, "");
+  if (commandTextMentionsCheckRuns(command, resolvedCwd, ctx)) return true;
+  if (lastKnownDir && commandTextMentionsCheckRuns(command, lastKnownDir, ctx)) return true;
+  if (dirCouldLeadToCheckRuns(resolvedCwd, norm, cleanTarget, ctx)) return true;
+  if (lastKnownDir && dirCouldLeadToCheckRuns(lastKnownDir, norm, cleanTarget, ctx)) return true;
+  const mentionsChecks = /^checks(?:\/|$)/i.test(cleanTarget) || MENTIONS_CHECKS_RE.test(norm);
+  const mentionsLabChecks =
+    /^lab\/checks(?:\/|$)/i.test(cleanTarget) ||
+    MENTIONS_LAB_CHECKS_RE.test(norm) ||
+    (MENTIONS_LAB_RE.test(norm) && mentionsChecks);
+  const mentionsNonScratchLab = () => {
+    const pathRe = /\.research\/lab(?:[\/\s;|&<>()'`"]|$)/i;
+    const tokenRe = /[^\s;|&<>()'`"]*\.research\/lab[^\s;|&<>()'`"]*/gi;
+    return (
+      commandMentionsNonScratchPath(command, resolvedCwd, ctx, pathRe, tokenRe) ||
+      (Boolean(lastKnownDir) && commandMentionsNonScratchPath(command, lastKnownDir, ctx, pathRe, tokenRe))
+    );
+  };
+  const mentionsNonScratchResearch = () => {
+    const pathRe = /\.research(?:[\/\s;|&<>()'`"]|$)/i;
+    const tokenRe = /[^\s;|&<>()'`"]*\.research[^\s;|&<>()'`"]*/gi;
+    return (
+      commandMentionsNonScratchPath(command, resolvedCwd, ctx, pathRe, tokenRe) ||
+      (Boolean(lastKnownDir) && commandMentionsNonScratchPath(command, lastKnownDir, ctx, pathRe, tokenRe))
+    );
+  };
+  if (mentionsChecks && mentionsNonScratchLab()) {
+    return true;
+  }
+  if (mentionsLabChecks && mentionsNonScratchResearch()) {
+    return true;
   }
   return false;
 }
@@ -2157,9 +2925,16 @@ export function findCheckRunCommandViolation(command, cwd = process.cwd(), optio
 
   // 1. Check output redirections (`>`, `>>`, `>|`, `&>`, `&>>`, `<>`) in top-level and nested scripts.
   const redirects = extractOutputRedirects(command, resolvedCwd, ctx);
-  for (const { target, dir } of redirects) {
+  for (const { target, dir, lastKnownDir } of redirects) {
     const hit = checkOperandForRuns(target, dir, ctx, { verbLabel: "redirect into" });
     if (hit) return hit;
+    if (
+      dir === undefined &&
+      !isAbsolute(expandEnvPrefix(target, ctx)) &&
+      relativeRedirectWithUnknownDirCouldHitRuns(command, target, resolvedCwd, lastKnownDir, ctx)
+    ) {
+      return formatDeny(`redirect into ${target}`);
+    }
   }
 
   // 2. Visit every executed command (through wrappers, cd/pushd/popd, sh -c, eval, find -exec, xargs).
