@@ -197,6 +197,82 @@ test("fish runs its --command and --init-command scripts", () => {
   expect(commands("fish --command make <<< 'make g'").map(([words]) => words)).not.toContain("make g");
 });
 
+test("POSIX -c options, combined -[oO] flags, and multiple fish -c scripts are parsed (dotfiles-1144)", () => {
+  const ran = (source) => commands(source).map(([words]) => words);
+
+  // POSIX -c selects the first operand after all options and `--`/`-`.
+  expect(ran("sh -c -- 'make a'")).toContain("make a");
+  expect(ran("sh -c - 'make a'")).toContain("make a");
+  expect(ran("sh -c -e 'make a'")).toContain("make a");
+  expect(ran("sh -c +e 'make a'")).toContain("make a");
+  expect(ran("sh -ce -- 'make a'")).toContain("make a");
+  expect(ran("sh -c -o errexit 'make a'")).toContain("make a");
+  expect(ran("sh -co errexit 'make a'")).toContain("make a");
+  expect(ran("bash -oc errexit 'make a'")).toContain("make a");
+  expect(ran("sh +c 'make a'")).toContain("make a");
+  expect(ran("sh -c -c 'make a'")).toContain("make a");
+  expect(ran("sh -c -- '-e; make a'")).toContain("make a");
+
+  // `--` or `-` before `-c` ends options, so `-c` is a script filename rather than inline command mode.
+  expect(ran("sh -- -c 'make a'")).not.toContain("make a");
+  expect(ran("sh - -c 'make a'")).not.toContain("make a");
+
+  // Combined -[A-Za-z]*[oO] / +[A-Za-z]*[oO] flags consume option values before `-c` or stdin.
+  expect(ran("bash -euo pipefail -c 'make a'")).toContain("make a");
+  expect(ran("bash +euo pipefail -c 'make a'")).toContain("make a");
+  expect(ran("bash -eO extglob -c 'make a'")).toContain("make a");
+  expect(ran("bash -oO pipefail extglob -c 'make a'")).toContain("make a");
+  expect(ran("bash --rcfile /dev/null -c 'make a'")).toContain("make a");
+  expect(ran("bash --init-file /dev/null -c 'make a'")).toContain("make a");
+  expect(ran("bash -euo pipefail <<< 'make a'")).toContain("make a");
+  expect(ran("echo 'make a' | bash -euo pipefail")).toContain("make a");
+  expect(ran("bash -euo pipefail script.sh <<< 'make a'")).not.toContain("make a");
+  expect(ran("bash -- -s <<< 'make a'")).not.toContain("make a");
+  expect(ran("bash - script.sh <<< 'make a'")).not.toContain("make a");
+  expect(ran("bash -- <<< 'make a'")).toContain("make a");
+  expect(ran("bash - <<< 'make a'")).toContain("make a");
+  expect(ran("dash -c -s 'make a' <<< 'make b'")).toEqual(expect.arrayContaining(["make a", "make b"]));
+
+  // zsh/ksh parse `-o` getopt-style (attached `-o<name>` does not consume the next word or trigger `-c`/`-s`),
+  // and `-O` does not consume a separate value in zsh.
+  expect(ran("zsh -oerrexit -c 'make a'")).toContain("make a");
+  expect(ran("zsh +oerrexit -c 'make a'")).toContain("make a");
+  expect(ran("zsh -onoclobber -c 'make a'")).toContain("make a");
+  expect(ran("zsh -eoerrexit -c 'make a'")).toContain("make a");
+  expect(ran("zsh -euo pipefail -c 'make a'")).toContain("make a");
+  expect(ran("zsh -O -c 'make a'")).toContain("make a");
+  expect(ran("zsh -onoclobber script.zsh")).not.toContain("script.zsh");
+  expect(ran("zsh -onoshortloops script.zsh <<< 'make a'")).not.toContain("make a");
+  expect(ran("ksh -oerrexit -c 'make a'")).toContain("make a");
+
+  // fish collects all -c/-C/--command/--init-command scripts, skips value-taking flags, and stops at `--`.
+  expect(ran("fish -c 'echo ok' -c 'make a'")).toEqual(["echo ok", "make a", "fish -c echo ok -c make a"]);
+  expect(ran("fish --command 'make a' --command='make b' -C 'make c' --init-command 'make d'")).toEqual(
+    expect.arrayContaining(["make a", "make b", "make c", "make d"]),
+  );
+  expect(ran("fish -Nc 'make a' -c'make b'")).toEqual(expect.arrayContaining(["make a", "make b"]));
+  expect(ran("fish -d parse -o /tmp/log -p /tmp/prof -f qmark-noglob -c 'make a'")).toContain("make a");
+  expect(ran("fish -c 'make a' -- -c 'make b'")).toContain("make a");
+  expect(ran("fish -c 'make a' -- -c 'make b'")).not.toContain("make b");
+  expect(ran("fish -d parse <<< 'make a'")).toContain("make a");
+  expect(ran("fish - <<< 'make a'")).toContain("make a");
+  expect(ran("fish script.fish -c 'make a'")).not.toContain("make a");
+
+  // Opaque xargs detection still triggers when script argument is missing or filled via -I after options/--.
+  const opaque = (source) => {
+    const seen = [];
+    visitCommands(source, "/repo", (words, _dir, flags) => {
+      if (flags.opaque) seen.push(words.join(" "));
+    });
+    return seen;
+  };
+  for (const wrapper of ["sh -c --", "sh -c -e", "bash -euo pipefail -c", "sh -co errexit", "fish -c", "fish -c 'echo ok' -c"]) {
+    expect(opaque(`echo 'make' | xargs ${wrapper}`), wrapper).toHaveLength(1);
+  }
+  expect(opaque("echo x | xargs -I{} sh -c -- 'make {}'")).toHaveLength(1);
+  expect(opaque("echo x | xargs -I{} fish -c 'echo ok' -c 'make {}'")).toHaveLength(1);
+});
+
 test("text printed into a shell runs, and text printed anywhere else does not", () => {
   expect(commands("echo 'make all' | sh").map(([words]) => words)).toEqual(["make all", "echo make all", "sh"]);
   expect(commands("echo 'make all' | grep make").map(([words]) => words)).toEqual(["echo make all", "grep make"]);

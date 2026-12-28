@@ -123,12 +123,31 @@ export function resolveRealPath(rawPath, baseDir = "/") {
         } catch (baseErr) {
           if (baseErr?.code !== "ENOENT" && baseErr?.code !== "ENOTDIR") throw baseErr;
         }
-        let tailCur = base;
-        for (let j = i; j < segments.length; j++) {
+        const missing = [seg];
+        let resumed = false;
+        for (let j = i + 1; j < segments.length; j++) {
           const tailSeg = segments[j];
           if (!tailSeg || tailSeg === ".") continue;
-          if (tailSeg === "..") tailCur = dirname(tailCur);
-          else tailCur = tailCur === "/" ? `/${tailSeg}` : `${tailCur}/${tailSeg}`;
+          if (tailSeg === "..") {
+            if (missing.length > 0) {
+              missing.pop();
+            } else {
+              base = dirname(base);
+            }
+            if (missing.length === 0 && j + 1 < segments.length) {
+              cur = base;
+              i = j;
+              resumed = true;
+              break;
+            }
+          } else {
+            missing.push(tailSeg);
+          }
+        }
+        if (resumed) continue;
+        let tailCur = base;
+        for (const m of missing) {
+          tailCur = tailCur === "/" ? `/${m}` : `${tailCur}/${m}`;
         }
         return tailCur;
       }
