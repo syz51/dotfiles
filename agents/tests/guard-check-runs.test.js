@@ -363,6 +363,12 @@ describe("guard-check-runs shell command protection", () => {
       "find . -name '[r\\]un-001.jsonl' -delete",
       'find . -name "$PAT" -delete',
       'find . -type d -name "$DIR" -exec rm -rf {} +',
+      // Review 3 fix: BSD/GNU 1-arg primaries (-xattrname, -mnewer, -files0-from) consume their arg
+      "find . -xattrname -exec -o -delete",
+      "find . -xattrname -name -o -delete",
+      "find . -xattrname -type -o -delete",
+      "find . -mnewer -exec -o -delete",
+      "find . -files0-from -exec -o -delete",
     ];
 
     for (const cmd of deniedFindCommands) {
@@ -400,6 +406,7 @@ describe("guard-check-runs shell command protection", () => {
       "find . -type d -a -delete",
       "find . -type d -empty -delete",
       "find . -maxdepth 2 -type d -delete",
+      "find . -xattrname com.apple.quarantine -type d -delete",
       "find . -type d -name 'dist' -exec rm -rf {} +",
       "find . -name '*.tmp' -delete",
       "find . -name '*.tmp' ! -name 'keep.tmp' -delete",
