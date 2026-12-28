@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   findCheckRunCommandViolation,
   findCheckRunFileViolation,
+  isGitRestoreStagedOnly,
   mightTouchCheckRuns,
 } from "../hooks/guard-check-runs.js";
 
@@ -345,6 +346,75 @@ describe("guard-check-runs shell command protection", () => {
     expect(findCheckRunCommandViolation("git checkout -b feat main", project, opts)).toBeUndefined();
     expect(findCheckRunCommandViolation("git checkout --orphan gh-pages main", project, opts)).toBeUndefined();
     expect(findCheckRunCommandViolation("git checkout main -- research.toml", project, opts)).toBeUndefined();
+  });
+
+  test("blocks git restore -s<REF> containing uppercase S across direct and xargs forms while allowing staged-only restores (dotfiles-1135)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const opts = { tempRoots: [scratch], home: join(root, "home") };
+
+    const deniedRestoreCommands = [
+      "git restore -sSTABLE .research/lab/checks/run.jsonl",
+      "git restore -sORIG_HEAD_S .research/lab/checks/run.jsonl",
+      "git restore -qsSTABLE .research/lab/checks/run.jsonl",
+      "git restore -sSTABLE .research/lab/checks/run-001.jsonl",
+      "git restore -sORIG_HEAD_S .research/lab/checks/run-001.jsonl",
+      "git restore -qsSTABLE .research/lab/checks/run-001.jsonl",
+      "git restore -s -S .research/lab/checks/run-001.jsonl",
+      "git restore -qs -S .research/lab/checks/run-001.jsonl",
+      "git restore --source -S .research/lab/checks/run-001.jsonl",
+      "git restore --conflict -S .research/lab/checks/run-001.jsonl",
+      "git restore --pathspec-from-file -S .research/lab/checks/run-001.jsonl",
+      "git restore -SWsSTABLE .research/lab/checks/run-001.jsonl",
+      "git restore -qSW .research/lab/checks/run-001.jsonl",
+      "git restore --staged --no-staged .research/lab/checks/run-001.jsonl",
+      "git restore -- -S .research/lab/checks/run-001.jsonl",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore -sSTABLE",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore -sORIG_HEAD_S",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore -qsSTABLE",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore -s -S",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore --source -S",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore -S -qW",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore -qSW",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore --staged --no-staged",
+    ];
+
+    for (const cmd of deniedRestoreCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedRestoreCommands = [
+      "git restore -S .research/lab/checks/run.jsonl",
+      "git restore --staged .research/lab/checks/run.jsonl",
+      "git restore -qS .research/lab/checks/run.jsonl",
+      "git restore -s HEAD -S .research/lab/checks/run.jsonl",
+      "git restore -sSTABLE -S .research/lab/checks/run-001.jsonl",
+      "git restore -SsSTABLE .research/lab/checks/run-001.jsonl",
+      "git restore --source=STABLE --staged .research/lab/checks/run-001.jsonl",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore -S",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore --staged",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore -qS",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore -s HEAD -S",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore -SsSTABLE",
+    ];
+
+    for (const cmd of allowedRestoreCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+
+    expect(isGitRestoreStagedOnly(["-sSTABLE", "file"])).toBe(false);
+    expect(isGitRestoreStagedOnly(["-qsSTABLE", "file"])).toBe(false);
+    expect(isGitRestoreStagedOnly(["-s", "-S", "file"])).toBe(false);
+    expect(isGitRestoreStagedOnly(["--source", "-S", "file"])).toBe(false);
+    expect(isGitRestoreStagedOnly(["--", "-S", "file"])).toBe(false);
+    expect(isGitRestoreStagedOnly(["-S", "file"])).toBe(true);
+    expect(isGitRestoreStagedOnly(["-qS", "file"])).toBe(true);
+    expect(isGitRestoreStagedOnly(["-s", "HEAD", "-S", "file"])).toBe(true);
   });
 
   test("allows scratch/$TMPDIR cleanups (git clone, git archive extract, conversation scratch) while refusing symlinks into a project (research-factory-680)", () => {

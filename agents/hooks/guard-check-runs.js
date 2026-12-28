@@ -990,6 +990,56 @@ function checkFindCommand(args, dir, ctx) {
   return undefined;
 }
 
+const GIT_RESTORE_VALUE_SHORT = new Set(["s", "U"]);
+const GIT_RESTORE_VALUE_LONG = new Set([
+  "--source",
+  "--conflict",
+  "--unified",
+  "--inter-hunk-context",
+  "--pathspec-from-file",
+]);
+
+export function isGitRestoreStagedOnly(args) {
+  let staged = false;
+  let worktree = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") break;
+    if (arg === "--staged") {
+      staged = true;
+      continue;
+    }
+    if (arg === "--no-staged") {
+      staged = false;
+      continue;
+    }
+    if (arg === "--worktree") {
+      worktree = true;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      const flag = eq === -1 ? arg : arg.slice(0, eq);
+      if (eq === -1 && GIT_RESTORE_VALUE_LONG.has(flag)) i += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k];
+        if (ch === "S") {
+          staged = true;
+        } else if (ch === "W") {
+          worktree = true;
+        } else if (GIT_RESTORE_VALUE_SHORT.has(ch)) {
+          if (k === arg.length - 1) i += 1;
+          break;
+        }
+      }
+    }
+  }
+  return staged && !worktree;
+}
+
 function hasGitCheckoutBranchCreateFlag(args) {
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -1151,7 +1201,7 @@ export function findCheckRunCommandViolation(command, cwd = process.cwd(), optio
             : verb === "perl"
               ? hasPerlInPlaceFlag(args)
               : verb === "git restore"
-                ? !(args.some((a) => a === "--staged" || a === "-S") && !args.some((a) => a === "--worktree" || a === "-W" || /^-[^-]*[SW][^-]*[WS]/.test(a)))
+                ? !isGitRestoreStagedOnly(args)
                 : true;
         if (isInPlaceOrAlways) {
           for (const d of effectiveDirs) {
@@ -1236,21 +1286,10 @@ export function findCheckRunCommandViolation(command, cwd = process.cwd(), optio
         }
 
         if (verb === "git restore") {
-          let staged = false;
-          let worktree = false;
-          for (const a of args) {
-            if (a === "--") break;
-            if (a === "--staged" || a === "-S") staged = true;
-            else if (a === "--worktree" || a === "-W") worktree = true;
-            else if (a.startsWith("-") && !a.startsWith("--")) {
-              if (a.includes("S")) staged = true;
-              if (a.includes("W")) worktree = true;
-            }
-          }
-          if (staged && !worktree) continue;
+          if (isGitRestoreStagedOnly(args)) continue;
           const operands = collectOperands(args, {
-            valueShort: new Set(["s"]),
-            valueLong: new Set(["--source", "--conflict", "--pathspec-from-file"]),
+            valueShort: GIT_RESTORE_VALUE_SHORT,
+            valueLong: GIT_RESTORE_VALUE_LONG,
           });
           for (const op of operands) {
             const hit = checkOperandForRuns(op, d, ctx, {
