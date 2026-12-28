@@ -8,7 +8,11 @@ import { basename, resolve } from "node:path";
 
 const MAX_DEPTH = 8;
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
-const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]);
+const SHELL_LONG_VALUE_OPTIONS = new Set(["--rcfile", "--init-file"]);
+const FISH_VALUE_OPTIONS = new Set([
+  "-c", "-C", "-d", "-o", "-p", "-f",
+  "--command", "--init-command", "--debug", "--debug-output", "--profile", "--profile-startup", "--features",
+]);
 const SHELL_KEYWORDS = new Set(["!", "{", "}", "if", "then", "else", "elif", "do", "while", "until"]);
 const DECLARATION_BUILTINS = new Set(["declare", "export", "local", "readonly", "typeset"]);
 const ASSIGNMENT_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*\+?=$/;
@@ -1272,21 +1276,104 @@ function sourceTarget(words) {
   return words[1] === "--" ? words[2] : words[1];
 }
 
+/**
+ * Parses options of a shell invocation (`sh`, `bash`, `zsh`, `dash`, `ksh`, or `fish`):
+ * returns `{ scripts, readsStdin }`, where `scripts` holds each inline command string (or
+ * `undefined` when a script option has no argument) and `readsStdin` says whether the shell
+ * reads commands from standard input.
+ */
+function parseShellInvocation(words) {
+  if (words.length === 0) return undefined;
+  const name = basename(words[0]);
+  if (!SHELLS.has(name)) return undefined;
+  if (name === "fish") {
+    const scripts = [];
+    let hasCommand = false;
+    let i = 1;
+    while (i < words.length) {
+      const word = words[i];
+      if (word === "--") {
+        i += 1;
+        break;
+      }
+      if (word === "-" || !word.startsWith("-")) break;
+      i += 1;
+      if (word.startsWith("--")) {
+        const equals = word.indexOf("=");
+        const option = equals === -1 ? word : word.slice(0, equals);
+        if (!FISH_VALUE_OPTIONS.has(option)) continue;
+        const value = equals === -1 ? words[i++] : word.slice(equals + 1);
+        if (option === "--command") {
+          hasCommand = true;
+          scripts.push(value);
+        } else if (option === "--init-command") {
+          scripts.push(value);
+        }
+      } else {
+        for (let k = 1; k < word.length; k += 1) {
+          const option = `-${word[k]}`;
+          if (!FISH_VALUE_OPTIONS.has(option)) continue;
+          const value = k + 1 < word.length ? word.slice(k + 1) : words[i++];
+          if (option === "-c") {
+            hasCommand = true;
+            scripts.push(value);
+          } else if (option === "-C") {
+            scripts.push(value);
+          }
+          break;
+        }
+      }
+    }
+    return { scripts, readsStdin: !hasCommand && (i >= words.length || words[i] === "-") };
+  }
+  // POSIX shells (`sh`, `bash`, `zsh`, `dash`, `ksh`): `-c`/`+c` is a flag selecting the first
+  // operand after all options and `--`/`-`; `-s`/`+s` reads commands from standard input.
+  // `zsh`/`ksh` parse `-o` getopt-style (attached `-oerrexit` or next word `-euo pipefail`),
+  // while `sh`/`bash`/`dash` consume a separate word for every `o`/`O` in an option cluster.
+  const getoptO = name === "zsh" || name === "ksh";
+  let hasC = false;
+  let hasS = false;
+  let i = 1;
+  while (i < words.length) {
+    const word = words[i];
+    if (word === "--" || word === "-") {
+      i += 1;
+      break;
+    }
+    if (!word.startsWith("-") && !word.startsWith("+")) break;
+    i += 1;
+    if (word.startsWith("--")) {
+      if (SHELL_LONG_VALUE_OPTIONS.has(word)) i += 1;
+      continue;
+    }
+    if (word.length === 1) continue;
+    for (let k = 1; k < word.length; k += 1) {
+      const ch = word[k];
+      if (getoptO && ch === "o") {
+        if (k + 1 === word.length) i += 1;
+        break;
+      }
+      if (!getoptO && (ch === "o" || ch === "O")) {
+        i += 1;
+      } else if (ch === "c") {
+        hasC = true;
+      } else if (ch === "s") {
+        hasS = true;
+      }
+    }
+  }
+  return {
+    scripts: hasC ? [words[i]] : [],
+    readsStdin: hasS || (!hasC && i >= words.length),
+  };
+}
+
 /** Whether a shell or `source /dev/stdin` invocation reads its commands from standard input. */
 function readsStdin(words) {
   if (words.length === 0) return false;
   const target = sourceTarget(words);
   if (target !== undefined) return STDIN_PATHS.has(target);
-  if (!SHELLS.has(basename(words[0]))) return false;
-  const fish = basename(words[0]) === "fish";
-  for (let i = 1; i < words.length; i += 1) {
-    const word = words[i];
-    if (word === "-" || /^-[A-Za-z]*s[A-Za-z]*$/.test(word)) return true;
-    if (fish && /^--command(?:=|$)/.test(word)) return false;
-    if (SHELL_VALUE_OPTIONS.has(word) || (fish && (word === "-C" || word === "--init-command"))) i += 1;
-    else if (/^-[A-Za-z]*c[A-Za-z]*$/.test(word) || !/^[-+]/.test(word)) return false;
-  }
-  return true;
+  return parseShellInvocation(words)?.readsStdin ?? false;
 }
 
 /**
@@ -1513,20 +1600,9 @@ function program(argv, dir, remote = false, dirs = undefined, quoted = undefined
   return { words, nested: [], dir, dirs, appended, xargsReplaceOnly, bare, fills, repeating, assignments: assignments.map(fill), wrappers, commandSpan, commandQuoted };
 }
 
-/** The scripts of `sh -c <script>` and fish's `--command` and `--init-command`, skipping options that take a value. */
+/** The scripts of `sh -c <script>` and fish's `-c`/`-C`/`--command`/`--init-command`, skipping options that take a value. */
 function shellScripts(words) {
-  const fish = basename(words[0]) === "fish";
-  const scripts = [];
-  for (let i = 1; i < words.length; i += 1) {
-    const word = words[i];
-    const long = fish ? /^--(?:command|init-command)(?:=(.*))?$/s.exec(word) : null;
-    if (long) scripts.push(long[1] ?? words[++i]);
-    else if (fish && word === "-C") scripts.push(words[++i]);
-    else if (SHELL_VALUE_OPTIONS.has(word)) i += 1;
-    else if (/^-[A-Za-z]*c[A-Za-z]*$/.test(word)) return [...scripts, words[i + 1]];
-    else if (!/^[-+]/.test(word)) break;
-  }
-  return scripts;
+  return parseShellInvocation(words)?.scripts ?? [];
 }
 
 /** The commands `find … -exec command … ;` runs, with their directory: `-execdir` and `-okdir` run in each match's own. */
