@@ -617,11 +617,12 @@ test("a cd in eval, source or a non-last piped compound command marks the direct
   expect(lastMake("while read l; do (cd /other); done | cat; make")).toEqual({ dir: "/repo", dirs: undefined });
   // remote piped compound commands stay plain unknown without dirs
   expect(lastMake("ssh host 'while read l; do cd /other; done | cat; make'")).toEqual({ dir: undefined, dirs: undefined });
-  // compound command as whole command or last part of a pipeline stays tracked as today
-  expect(lastMake("while read l; do cd /other; done; make")).toEqual({ dir: "/other", dirs: undefined });
-  expect(lastMake("echo a | while read l; do cd /other; done; make")).toEqual({ dir: "/other", dirs: undefined });
-  expect(lastMake("for x in a; do cd /other; done; make")).toEqual({ dir: "/other", dirs: undefined });
-  expect(lastMake("if true; then cd /other; fi; make")).toEqual({ dir: "/other", dirs: undefined });
+  // exhaustive case/if branches still collapse to the target dir; unmatched case, if without else, and loops keep pre-compound dir (dotfiles-1152, dotfiles-1158)
+  expect(lastMake("while read l; do cd /other; done; make")).toEqual({ dir: undefined, dirs: ["/repo", "/other"] });
+  expect(lastMake("echo a | while read l; do cd /other; done; make")).toEqual({ dir: undefined, dirs: ["/repo", "/other"] });
+  expect(lastMake("for x in a; do cd /other; done; make")).toEqual({ dir: undefined, dirs: ["/repo", "/other"] });
+  expect(lastMake("if true; then cd /other; fi; make")).toEqual({ dir: undefined, dirs: ["/other", "/repo"] });
+  expect(lastMake("if true; then cd /other; else cd /other; fi; make")).toEqual({ dir: "/other", dirs: undefined });
   expect(lastMake("case a in *) cd /other;; esac; make")).toEqual({ dir: "/other", dirs: undefined });
   expect(lastMake("case a in a) cd /other;; esac; make")).toEqual({ dir: undefined, dirs: ["/other", "/repo"] });
   // relative cd and wrappers propagate across candidate dirs; absolute cd and plain cd $X reset
@@ -1441,4 +1442,77 @@ test("backgrounded &&/|| lists merge pre-list and post-cd directory states acros
   expect(lastMake("echo hi && true & make")).toEqual({ dir: "/repo", dirs: undefined });
   expect(lastMake("(cd /tmp && true &); make")).toEqual({ dir: "/repo", dirs: undefined });
   expect(lastMake("ssh host 'cd /tmp && true & make'")).toEqual({ dir: undefined, dirs: undefined });
+});
+
+test("if/elif/else branches and zero-iteration while/until/for loops preserve prior candidate directories (dotfiles-1158)", () => {
+  const lastMake = (source, cwd = "/repo") => {
+    let found;
+    visitCommands(source, cwd, (words, dir, { dirs }) => {
+      if (words[0] === "make") found = { dir, dirs };
+    });
+    return found;
+  };
+
+  // if/elif/else branch tracking: untaken branches keep pre-branch dir, sibling branches stay isolated
+  expect(lastMake("if false; then cd /tmp; fi; cd sub && make")).toEqual({ dir: undefined, dirs: ["/tmp/sub", "/repo/sub"] });
+  expect(lastMake("if false; then cd /tmp; fi && cd sub && make")).toEqual({ dir: undefined, dirs: ["/tmp/sub", "/repo/sub"] });
+  expect(lastMake("if false\nthen\ncd /tmp\nfi\ncd sub && make")).toEqual({ dir: undefined, dirs: ["/tmp/sub", "/repo/sub"] });
+  expect(lastMake("if false; then cd /tmp; elif false; then cd /other; fi; make")).toEqual({
+    dir: undefined,
+    dirs: ["/tmp", "/other", "/repo"],
+  });
+  expect(lastMake("if false; then cd /tmp; else cd sub && make; fi")).toEqual({ dir: "/repo/sub", dirs: undefined });
+  expect(lastMake("if false; then cd /tmp; elif true; then cd sub && make; fi")).toEqual({ dir: "/repo/sub", dirs: undefined });
+  expect(lastMake("if false; then cd /tmp; else true; fi; make")).toEqual({ dir: undefined, dirs: ["/tmp", "/repo"] });
+  expect(lastMake("if true; then cd /a; elif false; then cd /b; else cd /c; fi; make")).toEqual({
+    dir: undefined,
+    dirs: ["/a", "/b", "/c"],
+  });
+  expect(lastMake("if cd sub; false; then cd /tmp; fi; make")).toEqual({
+    dir: undefined,
+    dirs: ["/tmp", "/repo", "/repo/sub"],
+  });
+  expect(lastMake("if ! cd /tmp; then make; fi")).toEqual({ dir: "/repo", dirs: undefined });
+  expect(lastMake("if true; then cd /tmp/missing; else cd /tmp/missing; fi || make")).toEqual({
+    dir: undefined,
+    dirs: ["/repo", "/tmp/missing"],
+  });
+  expect(lastMake("! if true; then cd /tmp/missing; else cd /tmp/missing; fi && make")).toEqual({
+    dir: undefined,
+    dirs: ["/repo", "/tmp/missing"],
+  });
+  expect(lastMake("pushd sub; if false; then popd; fi; make")).toEqual({ dir: undefined, dirs: ["/repo", "/repo/sub"] });
+
+  // Exhaustive if/else and succeeded condition && cd stay single-dir when all paths move to the same target
+  expect(lastMake("if true; then cd /tmp; else cd /tmp; fi; make")).toEqual({ dir: "/tmp", dirs: undefined });
+  expect(lastMake("if true; then cd /tmp; elif false; then cd /tmp; else cd /tmp; fi; make")).toEqual({
+    dir: "/tmp",
+    dirs: undefined,
+  });
+  expect(lastMake("if test -d /tmp && cd /tmp; then make; fi")).toEqual({ dir: "/tmp", dirs: undefined });
+  expect(lastMake("if cd /tmp; then make; fi")).toEqual({ dir: "/tmp", dirs: undefined });
+
+  // Zero-iteration while/until/for/select loops preserve pre-loop and condition-exit candidate dirs
+  expect(lastMake("while false; do cd /tmp; done; cd sub && make")).toEqual({ dir: undefined, dirs: ["/repo/sub", "/tmp/sub"] });
+  expect(lastMake("while false; do cd /tmp; done && cd sub && make")).toEqual({ dir: undefined, dirs: ["/repo/sub", "/tmp/sub"] });
+  expect(lastMake("until true; do cd /tmp; done; cd sub && make")).toEqual({ dir: undefined, dirs: ["/repo/sub", "/tmp/sub"] });
+  expect(lastMake("for x in; do cd /tmp; done; cd sub && make")).toEqual({ dir: undefined, dirs: ["/repo/sub", "/tmp/sub"] });
+  expect(lastMake("for ((i=0; i<0; i++)); do cd /tmp; done; cd sub && make")).toEqual({
+    dir: undefined,
+    dirs: ["/repo/sub", "/tmp/sub"],
+  });
+  expect(lastMake("select x in; do cd /tmp; done; cd sub && make")).toEqual({ dir: undefined, dirs: ["/repo/sub", "/tmp/sub"] });
+  expect(lastMake("while cd sub; false; do cd /tmp; done; make")).toEqual({
+    dir: undefined,
+    dirs: ["/repo", "/repo/sub", "/tmp"],
+  });
+  expect(lastMake("until cd sub; true; do cd /tmp; done; make")).toEqual({
+    dir: undefined,
+    dirs: ["/repo", "/repo/sub", "/tmp"],
+  });
+  expect(lastMake("pushd sub; while false; do popd; done; make")).toEqual({ dir: undefined, dirs: ["/repo/sub", "/repo"] });
+
+  // Inside loop body after succeeded condition cd stays single-dir
+  expect(lastMake("while test -d /tmp && cd /tmp; do make; break; done")).toEqual({ dir: "/tmp", dirs: undefined });
+  expect(lastMake("until ! cd sub; do make; break; done")).toEqual({ dir: "/repo/sub", dirs: undefined });
 });

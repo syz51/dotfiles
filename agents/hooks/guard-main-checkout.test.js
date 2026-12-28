@@ -1308,9 +1308,17 @@ describe("cd in eval, source, or a non-last piped compound command (dotfiles-306
     ["for x in a; do cd /main; done; git reset --hard HEAD~1", "/linked"],
     ["if true; then cd /main; fi; git reset --hard HEAD~1", "/linked"],
     ["case a in a) cd /main;; esac; git reset --hard HEAD~1", "/linked"],
-    // non-wildcard case arm may not match, keeping /main as a candidate (dotfiles-1152)
+    // non-wildcard case arm, if without else, and loops may skip cd, keeping /main as a candidate (dotfiles-1152, dotfiles-1158)
     ["case a in a) cd /linked;; esac; git reset --hard HEAD~1", "/main"],
     ["false && cd /linked || git reset --hard HEAD~1", "/main"],
+    ["while read l; do cd /linked; done; git reset --hard HEAD~1", "/main"],
+    ["echo a | while read l; do cd /linked; done; git reset --hard HEAD~1", "/main"],
+    ["while false; do cd /linked; done; git reset --hard HEAD~1", "/main"],
+    ["until true; do cd /linked; done; git reset --hard HEAD~1", "/main"],
+    ["for x in a; do cd /linked; done; git reset --hard HEAD~1", "/main"],
+    ["for x in; do cd /linked; done; git reset --hard HEAD~1", "/main"],
+    ["if true; then cd /linked; fi; git reset --hard HEAD~1", "/main"],
+    ["if false; then cd /linked; fi; git reset --hard HEAD~1", "/main"],
   ])("blocks %s (from %s)", (...row) => {
     expect(verdict(...row)).toContain("a main checkout other threads share");
   });
@@ -1326,11 +1334,8 @@ describe("cd in eval, source, or a non-last piped compound command (dotfiles-306
     ["for x in a b; do cd /other; done | cat; git reset --hard HEAD~1", "/linked"],
     ["if true; then cd /other; fi | cat; git reset --hard HEAD~1", "/linked"],
     ["case a in a) cd /other;; esac | cat; git reset --hard HEAD~1", "/linked"],
-    // compound command as whole command or last part of a pipeline tracks cd out of main as today
-    ["while read l; do cd /linked; done; git reset --hard HEAD~1", "/main"],
-    ["echo a | while read l; do cd /linked; done; git reset --hard HEAD~1", "/main"],
-    ["for x in a; do cd /linked; done; git reset --hard HEAD~1", "/main"],
-    ["if true; then cd /linked; fi; git reset --hard HEAD~1", "/main"],
+    // exhaustive branches moving out of main still track cd out of main
+    ["if true; then cd /linked; else cd /linked; fi; git reset --hard HEAD~1", "/main"],
     ["case a in *) cd /linked;; esac; git reset --hard HEAD~1", "/main"],
     // eval/source in a subshell or non-last pipeline part cannot move outer commands
     ["(eval cd /main); git reset --hard HEAD~1", "/linked"],
