@@ -774,6 +774,62 @@ const PRINT_SIMPLE_ESCAPES = {
   "\\": "\\",
 };
 
+const SILENT_NO_STDIN_BUILTINS = new Set(["true", "false", ":"]);
+
+function decodePrintEscapeAt(str, i, mode) {
+  const next = str[i + 1];
+  if (next === "c" && mode !== "printf") {
+    return { text: "", next: i + 2, stopped: true };
+  }
+  if (Object.hasOwn(PRINT_SIMPLE_ESCAPES, next)) {
+    return { text: PRINT_SIMPLE_ESCAPES[next], next: i + 2, stopped: false };
+  }
+  if (mode === "printf" && (next === '"' || next === "'")) {
+    return { text: next, next: i + 2, stopped: false };
+  }
+  if (next === "x") {
+    const hex = /^[0-9a-fA-F]{1,2}/.exec(str.slice(i + 2));
+    if (hex) {
+      return {
+        text: String.fromCharCode(parseInt(hex[0], 16)),
+        next: i + 2 + hex[0].length,
+        stopped: false,
+      };
+    }
+  }
+  if (next === "u" || next === "U") {
+    const pattern = next === "u" ? /^[0-9a-fA-F]{1,4}/ : /^[0-9a-fA-F]{1,8}/;
+    const hex = pattern.exec(str.slice(i + 2));
+    if (hex) {
+      const cp = parseInt(hex[0], 16);
+      if (cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+        return {
+          text: String.fromCodePoint(cp),
+          next: i + 2 + hex[0].length,
+          stopped: false,
+        };
+      }
+    }
+  }
+  if (mode === "printf" && /[0-7]/.test(next)) {
+    const oct = /^[0-7]{1,3}/.exec(str.slice(i + 1));
+    return {
+      text: String.fromCharCode(parseInt(oct[0], 8) & 0xff),
+      next: i + 1 + oct[0].length,
+      stopped: false,
+    };
+  }
+  if (mode !== "printf" && next === "0") {
+    const oct = /^[0-7]{0,3}/.exec(str.slice(i + 2));
+    return {
+      text: String.fromCharCode(parseInt(oct[0] || "0", 8) & 0xff),
+      next: i + 2 + oct[0].length,
+      stopped: false,
+    };
+  }
+  return { text: "\\", next: i + 1, stopped: false };
+}
+
 function decodePrintEscapes(str, mode) {
   let out = "";
   let i = 0;
@@ -783,42 +839,12 @@ function decodePrintEscapes(str, mode) {
       i += 1;
       continue;
     }
-    const next = str[i + 1];
-    if (next === "c" && mode !== "printf") {
+    const decoded = decodePrintEscapeAt(str, i, mode);
+    if (decoded.stopped) {
       return { text: out, stopped: true };
     }
-    if (Object.hasOwn(PRINT_SIMPLE_ESCAPES, next)) {
-      out += PRINT_SIMPLE_ESCAPES[next];
-      i += 2;
-      continue;
-    }
-    if (mode === "printf" && (next === '"' || next === "'")) {
-      out += next;
-      i += 2;
-      continue;
-    }
-    if (next === "x") {
-      const hex = /^[0-9a-fA-F]{1,2}/.exec(str.slice(i + 2));
-      if (hex) {
-        out += String.fromCharCode(parseInt(hex[0], 16));
-        i += 2 + hex[0].length;
-        continue;
-      }
-    }
-    if (mode === "printf" && /[0-7]/.test(next)) {
-      const oct = /^[0-7]{1,3}/.exec(str.slice(i + 1));
-      out += String.fromCharCode(parseInt(oct[0], 8) & 0xff);
-      i += 1 + oct[0].length;
-      continue;
-    }
-    if (mode !== "printf" && next === "0") {
-      const oct = /^[0-7]{0,3}/.exec(str.slice(i + 2));
-      out += String.fromCharCode(parseInt(oct[0] || "0", 8) & 0xff);
-      i += 2 + oct[0].length;
-      continue;
-    }
-    out += "\\";
-    i += 1;
+    out += decoded.text;
+    i = decoded.next;
   }
   return { text: out, stopped: false };
 }
@@ -835,30 +861,9 @@ function formatPrintfOutput(format, values) {
     while (j < format.length) {
       const ch = format[j];
       if (ch === "\\" && j + 1 < format.length) {
-        const next = format[j + 1];
-        if (Object.hasOwn(PRINT_SIMPLE_ESCAPES, next)) {
-          out += PRINT_SIMPLE_ESCAPES[next];
-          j += 2;
-        } else if (next === '"' || next === "'") {
-          out += next;
-          j += 2;
-        } else if (next === "x") {
-          const hex = /^[0-9a-fA-F]{1,2}/.exec(format.slice(j + 2));
-          if (hex) {
-            out += String.fromCharCode(parseInt(hex[0], 16));
-            j += 2 + hex[0].length;
-          } else {
-            out += "\\x";
-            j += 2;
-          }
-        } else if (/[0-7]/.test(next)) {
-          const oct = /^[0-7]{1,3}/.exec(format.slice(j + 1));
-          out += String.fromCharCode(parseInt(oct[0], 8) & 0xff);
-          j += 1 + oct[0].length;
-        } else {
-          out += "\\";
-          j += 1;
-        }
+        const decoded = decodePrintEscapeAt(format, j, "printf");
+        out += decoded.text;
+        j = decoded.next;
         continue;
       }
       if (ch === "%") {
@@ -917,20 +922,365 @@ function dedupeCapped(items, limit = MAX_PIPE_VARIANTS) {
   return out;
 }
 
+function shortestPipeVariant(items) {
+  let shortest = items[0];
+  for (const item of items) {
+    if (shortest === undefined || item.length < shortest.length) shortest = item;
+  }
+  return shortest;
+}
+
+function mergePipeVariants(primary, secondary) {
+  const out = [];
+  const seen = new Set();
+  const push = (val) => {
+    if (val === undefined || seen.has(val) || out.length >= MAX_PIPE_VARIANTS) return;
+    seen.add(val);
+    out.push(val);
+  };
+  push(primary[0]);
+  push(shortestPipeVariant(secondary));
+  push(secondary[0]);
+  const maxLen = Math.max(primary.length, secondary.length);
+  for (let k = 1; k < maxLen && out.length < MAX_PIPE_VARIANTS; k += 1) {
+    push(primary[k]);
+    push(secondary[k]);
+  }
+  return out;
+}
+
 function combinePipeOutputs(prefixes, suffixes) {
   if (suffixes.length === 0) return prefixes;
   const combined = [];
   const seen = new Set();
+  const push = (val) => {
+    if (seen.has(val) || combined.length >= MAX_PIPE_VARIANTS) return;
+    seen.add(val);
+    combined.push(val);
+  };
+  if (prefixes.length > 0 && suffixes.length > 0) {
+    push(prefixes[0] + suffixes[0]);
+    const minPre = shortestPipeVariant(prefixes);
+    const minSuf = shortestPipeVariant(suffixes);
+    if (minPre !== undefined && minSuf !== undefined) push(minPre + minSuf);
+  }
   for (const pre of prefixes) {
     for (const suf of suffixes) {
-      const next = pre + suf;
-      if (seen.has(next)) continue;
-      seen.add(next);
-      combined.push(next);
+      push(pre + suf);
       if (combined.length >= MAX_PIPE_VARIANTS) return combined;
     }
   }
   return combined;
+}
+
+function createPipeOutputTracker({ captureRoot = false } = {}) {
+  const makeFrame = (kind, closeWord, inheritedStdin, subshellDepth, capturesStdout) => ({
+    kind,
+    closeWord,
+    subshellDepth,
+    capturesStdout,
+    inheritedStdin,
+    pipeline: [],
+    outputs: [""],
+    andOr: null,
+    branches: [],
+    condOutputs: [""],
+    hasElse: false,
+    hasWildcard: false,
+    inArm: false,
+    uncondFallthrough: null,
+    fallthroughs: [],
+  });
+
+  const stack = [makeFrame("root", null, [], 0, captureRoot)];
+  let subshellDepth = 0;
+
+  const currentStdin = (frame = stack.at(-1)) => {
+    let flowing = frame.inheritedStdin;
+    for (const stage of frame.pipeline) {
+      if (stage.ignoresStdin) {
+        flowing = stage.scripts;
+      } else if (stage.scripts.length > 0) {
+        flowing = dedupeCapped([...flowing, ...stage.scripts]);
+      }
+    }
+    return flowing;
+  };
+
+  const computePipelineStdout = (pipeline, seed = []) => {
+    let out = seed;
+    for (const stage of pipeline) {
+      if (stage.ignoresStdin) {
+        out = stage.scripts;
+      } else if (stage.scripts.length > 0) {
+        out = dedupeCapped([...out, ...stage.scripts]);
+      }
+    }
+    return out;
+  };
+
+  const flushAndOr = (frame = stack.at(-1)) => {
+    if (!frame?.andOr) return;
+    frame.outputs = mergePipeVariants(frame.andOr.succ, frame.andOr.fail);
+    frame.andOr = null;
+  };
+
+  const finishPipeline = (op) => {
+    if (op === "|" || op === "|&") return;
+    const frame = stack.at(-1);
+    const isAndOr = op === "&&" || op === "||";
+    if (frame.capturesStdout) {
+      let nextOutputs = frame.outputs;
+      if (frame.pipeline.length > 0) {
+        const seed = frame.pipeline[0].forwardsStdin ? frame.inheritedStdin : [];
+        const rawOut = computePipelineStdout(frame.pipeline, seed);
+        if (rawOut.some((s) => s.length > 0)) {
+          nextOutputs = combinePipeOutputs(frame.outputs, rawOut);
+        }
+      }
+      if (frame.andOr === null) {
+        if (isAndOr) {
+          frame.andOr = { succ: nextOutputs, fail: nextOutputs, pendingOp: op };
+          frame.outputs = nextOutputs;
+        } else {
+          frame.outputs = nextOutputs;
+        }
+      } else {
+        if (frame.pipeline.length > 0) {
+          if (frame.andOr.pendingOp === "&&") {
+            frame.andOr.succ = nextOutputs;
+            frame.andOr.fail = mergePipeVariants(frame.andOr.fail, nextOutputs);
+          } else {
+            frame.andOr.succ = mergePipeVariants(frame.andOr.succ, nextOutputs);
+            frame.andOr.fail = nextOutputs;
+          }
+        }
+        if (isAndOr) {
+          frame.andOr.pendingOp = op;
+          frame.outputs = op === "&&" ? frame.andOr.succ : frame.andOr.fail;
+        } else {
+          flushAndOr(frame);
+        }
+      }
+    }
+    frame.pipeline = [];
+  };
+
+  const pushBlock = (kind, closeWord) => {
+    const parent = stack.at(-1);
+    const inherited = currentStdin(parent);
+    stack.push(makeFrame(kind, closeWord, inherited, subshellDepth, true));
+  };
+
+  const popBlock = (extraInputs = []) => {
+    if (stack.length <= 1) return;
+    const closed = stack.pop();
+    flushAndOr(closed);
+    let finalOutputs = closed.outputs;
+    if (closed.kind === "if") {
+      const branches = dedupeCapped([...closed.branches, ...closed.outputs]);
+      finalOutputs = closed.hasElse ? branches : mergePipeVariants(branches, closed.condOutputs);
+    } else if (closed.kind === "case") {
+      const all = [...closed.branches];
+      if (closed.inArm) all.push(...closed.outputs);
+      if (closed.uncondFallthrough) all.push(...closed.uncondFallthrough);
+      finalOutputs = !closed.hasWildcard || all.length === 0 ? mergePipeVariants(all, [""]) : dedupeCapped(all);
+    } else if (closed.kind === "loop") {
+      finalOutputs = mergePipeVariants(closed.outputs, [""]);
+    }
+    const hasOutput = finalOutputs.some((s) => s.length > 0);
+    const blockScripts = dedupeCapped([
+      ...(hasOutput ? finalOutputs : []),
+      ...extraInputs.filter((s) => s.length > 0),
+    ]);
+    const parent = stack.at(-1);
+    parent.pipeline.push({
+      scripts: blockScripts,
+      ignoresStdin: blockScripts.some((s) => s.length > 0),
+      readsInputs: false,
+    });
+  };
+
+  const onCaseEvent = (ev) => {
+    const top = stack.at(-1);
+    if (top?.kind !== "case") return;
+    if (ev.kind === "armStart") {
+      if (ev.wildcard) top.hasWildcard = true;
+      const entry = ["", ...top.fallthroughs];
+      if (top.uncondFallthrough) {
+        entry.push(...top.uncondFallthrough);
+        top.uncondFallthrough = null;
+      }
+      top.outputs = dedupeCapped(entry);
+      top.andOr = null;
+      top.inArm = true;
+      top.pipeline = [];
+    } else if (ev.kind === "armEnd") {
+      flushAndOr(top);
+      if (ev.op === ";;") {
+        top.branches.push(...top.outputs);
+      } else if (ev.op === ";&") {
+        top.uncondFallthrough = [...top.outputs];
+      } else {
+        top.branches.push(...top.outputs);
+        top.fallthroughs.push(...top.outputs);
+      }
+      top.outputs = [""];
+      top.andOr = null;
+      top.inArm = false;
+      top.pipeline = [];
+    }
+  };
+
+  const openSubshell = () => {
+    subshellDepth += 1;
+    pushBlock("(", ")");
+  };
+
+  const closeSubshell = () => {
+    while (stack.length > 1 && stack.at(-1).subshellDepth === subshellDepth && stack.at(-1).kind !== "(") {
+      popBlock();
+    }
+    if (stack.length > 1 && stack.at(-1).kind === "(") {
+      popBlock();
+    }
+    subshellDepth = Math.max(0, subshellDepth - 1);
+  };
+
+  const onKeyword = (word, extraInputs = []) => {
+    if (word === "{") {
+      pushBlock("{", "}");
+    } else if (word === "if") {
+      pushBlock("if", "fi");
+    } else if (word === "then") {
+      const top = stack.at(-1);
+      if (top?.kind === "if") {
+        flushAndOr(top);
+        top.condOutputs = [...top.outputs];
+        top.pipeline = [];
+      }
+    } else if (word === "elif") {
+      const top = stack.at(-1);
+      if (top?.kind === "if") {
+        flushAndOr(top);
+        top.branches.push(...top.outputs);
+        top.outputs = [...top.condOutputs];
+        top.pipeline = [];
+      }
+    } else if (word === "else") {
+      const top = stack.at(-1);
+      if (top?.kind === "if") {
+        flushAndOr(top);
+        top.branches.push(...top.outputs);
+        top.outputs = [...top.condOutputs];
+        top.hasElse = true;
+        top.pipeline = [];
+      }
+    } else if (word === "do") {
+      const top = stack.at(-1);
+      if (top?.kind === "loop") {
+        flushAndOr(top);
+        top.pipeline = [];
+      }
+    } else if (word === "for" || word === "while" || word === "until" || word === "select") {
+      pushBlock("loop", "done");
+    } else if (word === "case") {
+      pushBlock("case", "esac");
+    } else if (word === "}" || word === "fi" || word === "done" || word === "esac") {
+      if (
+        stack.length > 1 &&
+        stack.at(-1).closeWord === word &&
+        stack.at(-1).subshellDepth === subshellDepth
+      ) {
+        popBlock(extraInputs);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const pushStage = (stage) => {
+    stack.at(-1).pipeline.push(stage);
+  };
+
+  const finalizeRootOutputs = () => {
+    while (stack.length > 1) popBlock();
+    const root = stack[0];
+    if (root.pipeline.length > 0) finishPipeline(undefined);
+    flushAndOr(root);
+    return root.outputs;
+  };
+
+  return {
+    currentStdin,
+    finishPipeline,
+    onCaseEvent,
+    openSubshell,
+    closeSubshell,
+    onKeyword,
+    pushStage,
+    finalizeRootOutputs,
+  };
+}
+
+function isTrailingSubshellInputCmd(commands, cmdIdx, closeOp, closeIndex, totalCloses) {
+  return (
+    closeOp === ")" &&
+    closeIndex === totalCloses - 1 &&
+    cmdIdx + 1 < commands.length &&
+    commands[cmdIdx + 1].argv.length === 0 &&
+    commands[cmdIdx + 1].inputs.length > 0 &&
+    commands[cmdIdx + 1].opens === 0
+  );
+}
+
+function extractInputRedirectProcessSubs(source, cmd, ctx, depth) {
+  if (!cmd.processSubs?.length || !cmd.processSubSpans?.length) return [];
+  const variants = [];
+  for (let idx = 0; idx < cmd.processSubs.length; idx += 1) {
+    const span = cmd.processSubSpans[idx];
+    if (!span || span.start < 2) continue;
+    const openPos = span.start - 2;
+    if (source[openPos] !== "<" || source[openPos + 1] !== "(") continue;
+    let q = openPos - 1;
+    while (q >= 0 && (source[q] === " " || source[q] === "\t")) q -= 1;
+    if (q >= 0 && source[q] === "<" && source[q - 1] !== "<") {
+      variants.push(...extractScriptPrintedVariants(cmd.processSubs[idx], ctx, depth + 1));
+    }
+  }
+  return dedupeCapped(variants);
+}
+
+function recordPipeStage(pipeTracker, unwrapped, printedVariants, cmdInputs, tokens) {
+  if (printedVariants !== null) {
+    pipeTracker.pushStage({
+      scripts: printedVariants,
+      ignoresStdin: true,
+      readsInputs: false,
+    });
+  } else if (unwrapped.readsInputs) {
+    pipeTracker.pushStage({
+      scripts: [],
+      ignoresStdin: true,
+      readsInputs: true,
+    });
+  } else if (cmdInputs.length > 0 || tokens.length > 0) {
+    const cmdName = unwrapped.words.length > 0 ? basename(unwrapped.words[0]).toLowerCase() : "";
+    if (!unwrapped.inXargs && SILENT_NO_STDIN_BUILTINS.has(cmdName)) {
+      pipeTracker.pushStage({
+        scripts: [],
+        ignoresStdin: true,
+        readsInputs: false,
+      });
+    } else {
+      pipeTracker.pushStage({
+        scripts: cmdInputs,
+        ignoresStdin: false,
+        readsInputs: false,
+        forwardsStdin: !unwrapped.inXargs && REDIRECT_STDIN_FORWARDERS.has(cmdName),
+      });
+    }
+  }
 }
 
 function renderPrintVariants(name, rawArgs) {
@@ -969,22 +1319,49 @@ function renderPrintVariants(name, rawArgs) {
 
 function extractScriptPrintedVariants(script, ctx, depth, { stripTrailingNewlines = false } = {}) {
   if (depth > MAX_REDIRECT_DEPTH || typeof script !== "string" || !script) return [];
-  let outputs = [""];
+  const pipeTracker = createPipeOutputTracker({ captureRoot: true });
   try {
     const { commands } = parseScript(script);
-    for (const cmd of commands) {
+    for (let cmdIdx = 0; cmdIdx < commands.length; cmdIdx += 1) {
+      const cmd = commands[cmdIdx];
+      if (cmd.caseEvents) {
+        for (const ev of cmd.caseEvents) pipeTracker.onCaseEvent(ev);
+      }
+      for (let k = 0; k < cmd.opens; k += 1) pipeTracker.openSubshell();
       const tokens = cmd.argv.map((word, k) => ({ word, quoted: Boolean(cmd.quoted?.[k]) }));
-      const unwrapped = unwrapRedirectCommand(tokens, [undefined], undefined, ctx, depth + 1);
-      if (unwrapped.inXargs || unwrapped.words.length === 0) continue;
-      const variants = extractPrintedVariants(unwrapped.words, ctx, depth + 1);
-      if (variants && variants.length > 0) {
-        outputs = combinePipeOutputs(outputs, variants);
+      const inputProcSubs = extractInputRedirectProcessSubs(script, cmd, ctx, depth);
+      const cmdInputs =
+        inputProcSubs.length > 0 ? [...new Set([...cmd.inputs, ...inputProcSubs])] : cmd.inputs;
+      let closedCompound = false;
+      for (const tok of tokens) {
+        if (!tok.quoted && TRACKED_COMPOUND_KEYWORDS.has(tok.word)) {
+          if (pipeTracker.onKeyword(tok.word, cmdInputs)) closedCompound = true;
+          if (!REDIRECT_SHELL_KEYWORDS.has(tok.word)) break;
+        } else if (tok.quoted || !REDIRECT_SHELL_KEYWORDS.has(tok.word)) {
+          break;
+        }
+      }
+      if (!closedCompound) {
+        const unwrapped = unwrapRedirectCommand(tokens, [undefined], undefined, ctx, depth + 1);
+        const printedVariants = unwrapped.inXargs
+          ? null
+          : extractPrintedVariants(unwrapped.words, ctx, depth + 1);
+        recordPipeStage(pipeTracker, unwrapped, printedVariants, cmdInputs, tokens);
+      }
+      const selfOp = cmd.closes > 0 ? cmd.closeOps?.[0] : cmd.next;
+      pipeTracker.finishPipeline(selfOp);
+      for (let k = 0; k < cmd.closes; k += 1) {
+        pipeTracker.closeSubshell();
+        const closeOp = k + 1 < cmd.closes ? cmd.closeOps?.[k + 1] : cmd.next;
+        if (!isTrailingSubshellInputCmd(commands, cmdIdx, closeOp, k, cmd.closes)) {
+          pipeTracker.finishPipeline(closeOp);
+        }
       }
     }
   } catch {
     return [];
   }
-  const nonEmpty = outputs.filter((s) => s.length > 0);
+  const nonEmpty = pipeTracker.finalizeRootOutputs().filter((s) => s.length > 0);
   if (!stripTrailingNewlines) return nonEmpty;
   return dedupeCapped(nonEmpty.map((s) => s.replace(/\n+$/, "")));
 }
@@ -2561,100 +2938,7 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
   try {
     const { commands } = parseScript(source);
     const subTracker = createRedirectDirTracker(initialCwd, ctx);
-
-    const makePipeFrame = (kind, closeWord, inheritedStdin, subshellDepth) => ({
-      kind,
-      closeWord,
-      subshellDepth,
-      inheritedStdin,
-      pipeline: [],
-      outputs: [""],
-      branches: [],
-      condOutputs: [""],
-      hasElse: false,
-      hasWildcard: false,
-      inArm: false,
-      uncondFallthrough: null,
-      fallthroughs: [],
-    });
-
-    const pipeStack = [makePipeFrame("root", null, [], 0)];
-    let pipeSubshellDepth = 0;
-
-    const currentPipeStdin = (frame) => {
-      let flowing = frame.inheritedStdin;
-      for (const stage of frame.pipeline) {
-        if (stage.ignoresStdin) {
-          flowing = stage.scripts;
-        } else if (stage.scripts.length > 0) {
-          flowing = dedupeCapped([...flowing, ...stage.scripts]);
-        }
-      }
-      return flowing;
-    };
-
-    const computePipelineStdout = (pipeline, seed = []) => {
-      let out = seed;
-      for (const stage of pipeline) {
-        if (stage.ignoresStdin) {
-          out = stage.scripts;
-        } else if (stage.scripts.length > 0) {
-          out = dedupeCapped([...out, ...stage.scripts]);
-        }
-      }
-      return out;
-    };
-
-    const finishPipePipeline = (op) => {
-      if (op === "|" || op === "|&") return;
-      const frame = pipeStack.at(-1);
-      if (frame.kind !== "root" && frame.pipeline.length > 0) {
-        const seed = frame.pipeline[0].forwardsStdin ? frame.inheritedStdin : [];
-        const out = computePipelineStdout(frame.pipeline, seed);
-        if (out.some((s) => s.length > 0)) {
-          frame.outputs = combinePipeOutputs(frame.outputs, out);
-        }
-      }
-      frame.pipeline = [];
-    };
-
-    const pushPipeBlock = (kind, closeWord) => {
-      const parent = pipeStack.at(-1);
-      const inherited = currentPipeStdin(parent);
-      pipeStack.push(makePipeFrame(kind, closeWord, inherited, pipeSubshellDepth));
-    };
-
-    const popPipeBlock = (extraInputs = []) => {
-      if (pipeStack.length <= 1) return;
-      const closed = pipeStack.pop();
-      let finalOutputs = closed.outputs;
-      if (closed.kind === "if") {
-        finalOutputs = dedupeCapped([
-          ...closed.branches,
-          ...closed.outputs,
-          ...(closed.hasElse ? [] : closed.condOutputs),
-        ]);
-      } else if (closed.kind === "case") {
-        const all = [...closed.branches];
-        if (closed.inArm) all.push(...closed.outputs);
-        if (closed.uncondFallthrough) all.push(...closed.uncondFallthrough);
-        if (!closed.hasWildcard || all.length === 0) all.push("");
-        finalOutputs = dedupeCapped(all);
-      } else if (closed.kind === "loop") {
-        finalOutputs = dedupeCapped([...closed.outputs, ""]);
-      }
-      const hasOutput = finalOutputs.some((s) => s.length > 0);
-      const blockScripts = dedupeCapped([
-        ...(hasOutput ? finalOutputs : []),
-        ...extraInputs.filter((s) => s.length > 0),
-      ]);
-      const parent = pipeStack.at(-1);
-      parent.pipeline.push({
-        scripts: blockScripts,
-        ignoresStdin: blockScripts.some((s) => s.length > 0),
-        readsInputs: false,
-      });
-    };
+    const pipeTracker = createPipeOutputTracker({ captureRoot: false });
 
     const appendNested = (nestedScript, subDir, fallbackLastKnown) => {
       for (const entry of extractOutputRedirects(nestedScript, subDir, ctx, depth + 1)) {
@@ -2666,96 +2950,31 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       }
     };
 
-    for (const cmd of commands) {
+    for (let cmdIdx = 0; cmdIdx < commands.length; cmdIdx += 1) {
+      const cmd = commands[cmdIdx];
       if (cmd.caseEvents) {
         for (const ev of cmd.caseEvents) {
           if (ev.kind === "armStart") {
             subTracker.onCaseArmStart(ev.wildcard);
-            const top = pipeStack.at(-1);
-            if (top?.kind === "case") {
-              if (ev.wildcard) top.hasWildcard = true;
-              const entry = ["", ...top.fallthroughs];
-              if (top.uncondFallthrough) {
-                entry.push(...top.uncondFallthrough);
-                top.uncondFallthrough = null;
-              }
-              top.outputs = dedupeCapped(entry);
-              top.inArm = true;
-              top.pipeline = [];
-            }
           } else if (ev.kind === "armEnd") {
             subTracker.onCaseArmEnd(ev.op);
-            const top = pipeStack.at(-1);
-            if (top?.kind === "case") {
-              if (ev.op === ";;") {
-                top.branches.push(...top.outputs);
-              } else if (ev.op === ";&") {
-                top.uncondFallthrough = [...top.outputs];
-              } else {
-                top.branches.push(...top.outputs);
-                top.fallthroughs.push(...top.outputs);
-              }
-              top.outputs = [""];
-              top.inArm = false;
-              top.pipeline = [];
-            }
           }
+          pipeTracker.onCaseEvent(ev);
         }
       }
       for (let k = 0; k < cmd.opens; k += 1) {
         subTracker.pushSubshell();
-        pipeSubshellDepth += 1;
-        pushPipeBlock("(", ")");
+        pipeTracker.openSubshell();
       }
       const tokens = cmd.argv.map((word, k) => ({ word, quoted: Boolean(cmd.quoted?.[k]) }));
+      const inputProcSubs = extractInputRedirectProcessSubs(source, cmd, ctx, depth);
+      const cmdInputs =
+        inputProcSubs.length > 0 ? [...new Set([...cmd.inputs, ...inputProcSubs])] : cmd.inputs;
       let closedCompound = false;
       for (const tok of tokens) {
         if (!tok.quoted && TRACKED_COMPOUND_KEYWORDS.has(tok.word)) {
           subTracker.onKeyword(tok.word);
-          if (tok.word === "{") {
-            pushPipeBlock("{", "}");
-          } else if (tok.word === "if") {
-            pushPipeBlock("if", "fi");
-          } else if (tok.word === "then") {
-            const top = pipeStack.at(-1);
-            if (top?.kind === "if") {
-              top.condOutputs = [...top.outputs];
-              top.pipeline = [];
-            }
-          } else if (tok.word === "elif") {
-            const top = pipeStack.at(-1);
-            if (top?.kind === "if") {
-              top.branches.push(...top.outputs);
-              top.outputs = [...top.condOutputs];
-              top.pipeline = [];
-            }
-          } else if (tok.word === "else") {
-            const top = pipeStack.at(-1);
-            if (top?.kind === "if") {
-              top.branches.push(...top.outputs);
-              top.outputs = [...top.condOutputs];
-              top.hasElse = true;
-              top.pipeline = [];
-            }
-          } else if (
-            tok.word === "for" ||
-            tok.word === "while" ||
-            tok.word === "until" ||
-            tok.word === "select"
-          ) {
-            pushPipeBlock("loop", "done");
-          } else if (tok.word === "case") {
-            pushPipeBlock("case", "esac");
-          } else if (tok.word === "}" || tok.word === "fi" || tok.word === "done" || tok.word === "esac") {
-            if (
-              pipeStack.length > 1 &&
-              pipeStack.at(-1).closeWord === tok.word &&
-              pipeStack.at(-1).subshellDepth === pipeSubshellDepth
-            ) {
-              popPipeBlock(cmd.inputs);
-              closedCompound = true;
-            }
-          }
+          if (pipeTracker.onKeyword(tok.word, cmdInputs)) closedCompound = true;
           if (!REDIRECT_SHELL_KEYWORDS.has(tok.word)) break;
         } else if (tok.quoted || !REDIRECT_SHELL_KEYWORDS.has(tok.word)) {
           break;
@@ -2770,10 +2989,9 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       }
       if (!closedCompound) {
         const unwrapped = unwrapRedirectCommand(tokens, subDirs, parentLastKnown, ctx, depth);
-        const frame = pipeStack.at(-1);
-        const stageStdin = currentPipeStdin(frame);
+        const stageStdin = pipeTracker.currentStdin();
         if (unwrapped.readsInputs) {
-          const stdinScripts = cmd.inputs.length > 0 ? cmd.inputs : stageStdin;
+          const stdinScripts = [...new Set([...cmdInputs, ...stageStdin])];
           for (const inp of stdinScripts) {
             if (!inp) continue;
             for (const subDir of unwrapped.dirs) {
@@ -2789,49 +3007,19 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
         const printedVariants = unwrapped.inXargs
           ? null
           : extractPrintedVariants(unwrapped.words, ctx, depth);
-        if (printedVariants !== null) {
-          frame.pipeline.push({
-            scripts: printedVariants,
-            ignoresStdin: true,
-            readsInputs: false,
-          });
-        } else if (!unwrapped.readsInputs && cmd.inputs.length > 0) {
-          frame.pipeline.push({
-            scripts: cmd.inputs,
-            ignoresStdin: true,
-            readsInputs: false,
-          });
-        } else if (unwrapped.readsInputs) {
-          frame.pipeline.push({
-            scripts: [],
-            ignoresStdin: true,
-            readsInputs: true,
-          });
-        } else if (tokens.length > 0) {
-          const cmdName = unwrapped.words.length > 0 ? basename(unwrapped.words[0]).toLowerCase() : "";
-          frame.pipeline.push({
-            scripts: [],
-            ignoresStdin: false,
-            readsInputs: false,
-            forwardsStdin: !unwrapped.inXargs && REDIRECT_STDIN_FORWARDERS.has(cmdName),
-          });
-        }
+        recordPipeStage(pipeTracker, unwrapped, printedVariants, cmdInputs, tokens);
       }
       const selfOp = cmd.closes > 0 ? cmd.closeOps?.[0] : cmd.next;
       subTracker.finishCommand(tokens, selfOp);
-      finishPipePipeline(selfOp);
+      pipeTracker.finishPipeline(selfOp);
       for (let k = 0; k < cmd.closes; k += 1) {
         subTracker.popSubshell(false);
-        while (pipeStack.length > 1 && pipeStack.at(-1).subshellDepth === pipeSubshellDepth && pipeStack.at(-1).kind !== "(") {
-          popPipeBlock();
-        }
-        if (pipeStack.length > 1 && pipeStack.at(-1).kind === "(") {
-          popPipeBlock();
-        }
-        pipeSubshellDepth = Math.max(0, pipeSubshellDepth - 1);
+        pipeTracker.closeSubshell();
         const closeOp = k + 1 < cmd.closes ? cmd.closeOps?.[k + 1] : cmd.next;
-        subTracker.finishCommand([], closeOp);
-        finishPipePipeline(closeOp);
+        if (!isTrailingSubshellInputCmd(commands, cmdIdx, closeOp, k, cmd.closes)) {
+          subTracker.finishCommand([], closeOp);
+          pipeTracker.finishPipeline(closeOp);
+        }
       }
     }
   } catch {
