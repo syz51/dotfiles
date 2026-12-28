@@ -554,7 +554,11 @@ function createRedirectDirTracker(initialCwd, ctx) {
   let dirStack = [];
   let lastKnownDir = initialCwd;
   const ifStack = [];
+  const groupStack = [];
   const subshellStack = [];
+  let inPipeline = false;
+  let listStartSnap = null;
+  let pendingCompound = null;
 
   const cloneEntry = (entry) => ({ dir: entry.dir, dirs: entry.dirs ? [...entry.dirs] : undefined });
 
@@ -637,12 +641,23 @@ function createRedirectDirTracker(initialCwd, ctx) {
     );
   };
 
-  const onBranchKeyword = (word) => {
+  const onKeyword = (word) => {
     if (word === "if") {
-      ifStack.push({ before: snapshot(), condAfter: null, branches: [], hasElse: false });
+      ifStack.push({
+        before: snapshot(),
+        condAfter: null,
+        branches: [],
+        hasElse: false,
+        inPipeline,
+        outerListStartSnap: listStartSnap,
+      });
+      inPipeline = false;
+      listStartSnap = null;
     } else if (word === "then") {
       const top = ifStack.at(-1);
       if (top) top.condAfter = snapshot();
+      inPipeline = false;
+      listStartSnap = null;
     } else if (word === "elif") {
       const top = ifStack.at(-1);
       if (top) {
@@ -650,6 +665,8 @@ function createRedirectDirTracker(initialCwd, ctx) {
         restoreMerged([top.before, top.condAfter]);
         top.condAfter = null;
       }
+      inPipeline = false;
+      listStartSnap = null;
     } else if (word === "else") {
       const top = ifStack.at(-1);
       if (top) {
@@ -657,6 +674,8 @@ function createRedirectDirTracker(initialCwd, ctx) {
         top.hasElse = true;
         restoreMerged([top.before, top.condAfter]);
       }
+      inPipeline = false;
+      listStartSnap = null;
     } else if (word === "fi") {
       const top = ifStack.pop();
       if (top) {
@@ -666,6 +685,26 @@ function createRedirectDirTracker(initialCwd, ctx) {
           if (top.condAfter) all.push(top.condAfter);
         }
         restoreMerged(all);
+        pendingCompound = { before: top.before, inPipeline: top.inPipeline };
+        listStartSnap = top.outerListStartSnap;
+      }
+    } else if (word === "{") {
+      groupStack.push({ closeWord: "}", before: snapshot(), inPipeline, outerListStartSnap: listStartSnap });
+      inPipeline = false;
+      listStartSnap = null;
+    } else if (word === "for" || word === "while" || word === "until") {
+      groupStack.push({ closeWord: "done", before: snapshot(), inPipeline, outerListStartSnap: listStartSnap });
+      inPipeline = false;
+      listStartSnap = null;
+    } else if (word === "case") {
+      groupStack.push({ closeWord: "esac", before: snapshot(), inPipeline, outerListStartSnap: listStartSnap });
+      inPipeline = false;
+      listStartSnap = null;
+    } else if (word === "}" || word === "done" || word === "esac") {
+      if (groupStack.at(-1)?.closeWord === word) {
+        const top = groupStack.pop();
+        pendingCompound = { before: top.before, inPipeline: top.inPipeline };
+        listStartSnap = top.outerListStartSnap;
       }
     }
   };
@@ -798,8 +837,64 @@ function createRedirectDirTracker(initialCwd, ctx) {
     recordLastKnown();
   };
 
+  const finishCommand = (tokens, terminator) => {
+    const isPipe = terminator === "|" || terminator === "|&";
+    const isBg = terminator === "&";
+    const isAndOr = terminator === "&&" || terminator === "||";
+    const isSubshellOp = isPipe || isBg;
+
+    if (!isSubshellOp && tokens && tokens.length > 0) {
+      if (isAndOr && listStartSnap === null) {
+        listStartSnap = snapshot();
+      }
+      if (inPipeline) {
+        // The last stage of a pipeline runs in the current shell in zsh and in a subshell in bash;
+        // merge both outcomes so neither shell can hide a protected target.
+        const before = snapshot();
+        applyCommand(tokens);
+        restoreMerged([before, snapshot()]);
+      } else {
+        applyCommand(tokens);
+      }
+    }
+
+    if (pendingCompound) {
+      if (isSubshellOp) {
+        restoreMerged([pendingCompound.before]);
+      } else if (pendingCompound.inPipeline) {
+        restoreMerged([pendingCompound.before, snapshot()]);
+      }
+      pendingCompound = null;
+    }
+
+    if (isPipe) {
+      inPipeline = true;
+    } else if (isBg) {
+      if (listStartSnap !== null) {
+        restoreMerged([listStartSnap]);
+        listStartSnap = null;
+      }
+      inPipeline = false;
+    } else if (isAndOr) {
+      inPipeline = false;
+    } else {
+      listStartSnap = null;
+      inPipeline = false;
+    }
+  };
+
   const pushSubshell = () => {
-    subshellStack.push({ snap: snapshot(), ifDepth: ifStack.length });
+    subshellStack.push({
+      snap: snapshot(),
+      ifDepth: ifStack.length,
+      groupDepth: groupStack.length,
+      inPipeline,
+      listStartSnap,
+      pendingCompound,
+    });
+    inPipeline = false;
+    listStartSnap = null;
+    pendingCompound = null;
   };
 
   const popSubshell = () => {
@@ -807,17 +902,37 @@ function createRedirectDirTracker(initialCwd, ctx) {
     if (!frame) return;
     restoreMerged([frame.snap]);
     ifStack.length = Math.min(ifStack.length, frame.ifDepth);
+    groupStack.length = Math.min(groupStack.length, frame.groupDepth);
+    inPipeline = frame.inPipeline;
+    listStartSnap = frame.listStartSnap;
+    pendingCompound = frame.pendingCompound;
   };
 
   return {
-    onBranchKeyword,
-    applyCommand,
+    onKeyword,
+    finishCommand,
     pushSubshell,
     popSubshell,
     currentDirs: () => candidatesOfDirState(dir, dirs),
     getLastKnownDir: () => lastKnownDir,
   };
 }
+
+const TRACKED_COMPOUND_KEYWORDS = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "fi",
+  "{",
+  "}",
+  "for",
+  "while",
+  "until",
+  "done",
+  "case",
+  "esac",
+]);
 
 /**
  * Quote-aware scanner extracting output redirection targets (`>`, `>>`, `>|`, `&>`, `&>>`, `<>`,
@@ -834,6 +949,8 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
   const nesting = [];
   let cmdTokens = [];
   let atKeywordPos = true;
+  let lastTokenEnd = -1;
+  let skipNextSubstToken = false;
   let i = 0;
 
   const pushRedirect = (target) => {
@@ -852,7 +969,19 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     let quoted = false;
     while (idx < source.length) {
       const ch = source[idx];
-      if (ch === " " || ch === "\t" || ch === "\n" || ch === ";" || ch === "|" || ch === "&" || ch === "<" || ch === ">" || ch === "(" || ch === ")") {
+      if (
+        ch === " " ||
+        ch === "\t" ||
+        ch === "\n" ||
+        ch === ";" ||
+        ch === "|" ||
+        ch === "&" ||
+        ch === "<" ||
+        ch === ">" ||
+        ch === "(" ||
+        ch === ")" ||
+        (ch === "$" && source[idx + 1] === "(")
+      ) {
         break;
       }
       started = true;
@@ -901,17 +1030,32 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     return { word: started ? out : "", started, quoted, nextIdx: idx };
   };
 
-  const finishCommand = () => {
-    tracker.applyCommand(cmdTokens);
+  const finishCommand = (terminator) => {
+    tracker.finishCommand(cmdTokens, terminator);
     cmdTokens = [];
     atKeywordPos = true;
+    lastTokenEnd = -1;
+    skipNextSubstToken = false;
+  };
+
+  const pushSubstFrame = (mergeAfter = false) => {
+    nesting.push({
+      kind: "subst",
+      savedCmdTokens: cmdTokens,
+      savedAtKeywordPos: atKeywordPos,
+      mergeAfter,
+    });
+    tracker.pushSubshell();
+    cmdTokens = [];
+    atKeywordPos = true;
+    lastTokenEnd = -1;
   };
 
   let pendingHeredocs = [];
   while (i < source.length) {
     const ch = source[i];
     if (ch === "\n") {
-      finishCommand();
+      finishCommand("\n");
       i += 1;
       for (const delim of pendingHeredocs) {
         while (i < source.length) {
@@ -934,7 +1078,7 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       continue;
     }
     if (ch === ";") {
-      finishCommand();
+      finishCommand(";");
       if (nesting.at(-1)?.kind === "case" && (source[i + 1] === ";" || source[i + 1] === "&" || source[i + 1] === "|")) {
         nesting.at(-1).inPattern = true;
         i += 2;
@@ -944,8 +1088,43 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       continue;
     }
     if (ch === "|") {
-      finishCommand();
-      i += 1;
+      if (nesting.at(-1)?.kind === "case" && nesting.at(-1).inPattern) {
+        cmdTokens = [];
+        lastTokenEnd = -1;
+        i += 1;
+        continue;
+      }
+      if (source[i + 1] === "|") {
+        finishCommand("||");
+        i += 2;
+      } else if (source[i + 1] === "&") {
+        finishCommand("|&");
+        i += 2;
+      } else {
+        finishCommand("|");
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "$" && source[i + 1] === "(") {
+      const skipToken = skipNextSubstToken;
+      skipNextSubstToken = false;
+      if (!skipToken) {
+        if (lastTokenEnd === i && cmdTokens.length > 0) {
+          cmdTokens[cmdTokens.length - 1].word += "$(...)";
+        } else {
+          if (atKeywordPos) atKeywordPos = false;
+          cmdTokens.push({ word: "$(...)", quoted: false });
+        }
+      }
+      pushSubstFrame(!skipToken);
+      i += 2;
+      continue;
+    }
+    if (ch === "=" && source[i + 1] === "(" && lastTokenEnd !== i) {
+      skipNextSubstToken = false;
+      pushSubstFrame(false);
+      i += 2;
       continue;
     }
     if (ch === "(") {
@@ -953,19 +1132,31 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
         i += 1;
         continue;
       }
-      finishCommand();
+      if (cmdTokens.length > 0) finishCommand("(");
       nesting.push("(");
       tracker.pushSubshell();
       i += 1;
       continue;
     }
     if (ch === ")") {
-      finishCommand();
       if (nesting.at(-1)?.kind === "case" && nesting.at(-1).inPattern) {
+        cmdTokens = [];
+        atKeywordPos = true;
+        lastTokenEnd = -1;
         nesting.at(-1).inPattern = false;
+      } else if (nesting.at(-1)?.kind === "subst") {
+        finishCommand(")");
+        const frame = nesting.pop();
+        tracker.popSubshell();
+        cmdTokens = frame.savedCmdTokens;
+        atKeywordPos = frame.savedAtKeywordPos;
+        lastTokenEnd = frame.mergeAfter ? i + 1 : -1;
       } else if (nesting.at(-1) === "(") {
+        finishCommand(")");
         nesting.pop();
         tracker.popSubshell();
+      } else {
+        finishCommand(")");
       }
       i += 1;
       continue;
@@ -973,19 +1164,52 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     if (ch === "&") {
       if (source[i + 1] === ">") {
         i += 2;
-        if (source[i] === ">") i += 1;
-        if (source[i] === "&" || source[i] === "(") continue;
+        if (source[i] === ">" && source[i + 1] !== "(") i += 1;
+        if (source[i] === "&") {
+          i += 1;
+          while (i < source.length && /[\d-]/.test(source[i])) i += 1;
+          continue;
+        }
+        while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
+        if ((source[i] === ">" || source[i] === "<" || source[i] === "=") && source[i + 1] === "(") continue;
         const { word, nextIdx } = readWord(i);
         i = nextIdx;
-        pushRedirect(word);
+        if (source[i] === "$" && source[i + 1] === "(") {
+          skipNextSubstToken = true;
+          pushRedirect(word || "$");
+        } else {
+          pushRedirect(word);
+        }
         continue;
       }
-      finishCommand();
-      i += source[i + 1] === "&" ? 2 : 1;
+      if (source[i + 1] === "&") {
+        finishCommand("&&");
+        i += 2;
+      } else {
+        finishCommand("&");
+        i += 1;
+      }
       continue;
     }
     if (ch === "<") {
-      if (source[i + 1] === "<" && source[i + 2] !== "<") {
+      if (source[i + 1] === "(") {
+        // Process substitution `<(...)` runs in a subshell without ending the enclosing command.
+        skipNextSubstToken = false;
+        pushSubstFrame(false);
+        i += 2;
+        continue;
+      }
+      if (source[i + 1] === "<" && source[i + 2] === "<") {
+        // Here-string `<<< word`: consume operand without adding it to cmdTokens.
+        i += 3;
+        while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
+        if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") continue;
+        const { nextIdx } = readWord(i);
+        i = nextIdx;
+        if (source[i] === "$" && source[i + 1] === "(") skipNextSubstToken = true;
+        continue;
+      }
+      if (source[i + 1] === "<") {
         i += 2;
         if (source[i] === "-") i += 1;
         const { word, nextIdx } = readWord(i);
@@ -995,44 +1219,71 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       }
       if (source[i + 1] === ">") {
         i += 2;
+        while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
+        if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") continue;
         const { word, nextIdx } = readWord(i);
         i = nextIdx;
-        pushRedirect(word);
+        if (source[i] === "$" && source[i + 1] === "(") {
+          skipNextSubstToken = true;
+          pushRedirect(word || "$");
+        } else {
+          pushRedirect(word);
+        }
         continue;
       }
+      if (source[i + 1] === "&") {
+        i += 2;
+        while (i < source.length && /[\d-]/.test(source[i])) i += 1;
+        continue;
+      }
+      // Input redirect `< file` or `< <(cmd)`: consume filename without adding it to cmdTokens.
       i += 1;
+      while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
+      if ((source[i] === "<" || source[i] === ">" || source[i] === "=") && source[i + 1] === "(") continue;
+      const { nextIdx } = readWord(i);
+      i = nextIdx;
+      if (source[i] === "$" && source[i + 1] === "(") skipNextSubstToken = true;
       continue;
     }
     if (ch === ">") {
       if (source[i + 1] === "(") {
-        // Process substitution `>(...)` runs in a subshell (and is also scanned recursively via parseScript below).
-        nesting.push("(");
-        tracker.pushSubshell();
+        // Process substitution `>(...)` runs in a subshell without ending the enclosing command.
+        skipNextSubstToken = false;
+        pushSubstFrame(false);
         i += 2;
         continue;
       }
       i += 1;
-      if (source[i] === ">" || source[i] === "|") i += 1;
+      if ((source[i] === ">" && source[i + 1] !== "(") || source[i] === "|") i += 1;
       if (source[i] === "&") {
         // Descriptor duplication `>&2` / `>&-`.
         i += 1;
         while (i < source.length && /[\d-]/.test(source[i])) i += 1;
         continue;
       }
+      while (i < source.length && (source[i] === " " || source[i] === "\t")) i += 1;
+      if ((source[i] === ">" || source[i] === "<" || source[i] === "=") && source[i + 1] === "(") continue;
       const { word, nextIdx } = readWord(i);
       i = nextIdx;
-      pushRedirect(word);
+      if (source[i] === "$" && source[i + 1] === "(") {
+        skipNextSubstToken = true;
+        pushRedirect(word || "$");
+      } else {
+        pushRedirect(word);
+      }
       continue;
     }
-    // Check for fd-prefixed redirect like `1>`, `2>>`, `3>|`, `3<>`.
+    // Check for fd-prefixed redirect like `1>`, `2>>`, `3>|`, `3<>`, `0<`.
     if (/\d/.test(ch)) {
       let j = i;
       while (j < source.length && /\d/.test(source[j])) j += 1;
-      if (source[j] === ">" || (source[j] === "<" && source[j + 1] === ">")) {
+      if ((source[j] === ">" || source[j] === "<") && source[j + 1] !== "(") {
         i = j;
         continue;
       }
     }
+    skipNextSubstToken = false;
+    const wordStart = i;
     const { word, started, quoted, nextIdx } = readWord(i);
     if (nextIdx === i) {
       i += 1;
@@ -1040,26 +1291,37 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     }
     i = nextIdx;
     if (started) {
-      if (!quoted && word === "in" && nesting.at(-1)?.kind === "case" && nesting.at(-1).expectIn) {
-        nesting.at(-1).expectIn = false;
-        nesting.at(-1).inPattern = true;
-      }
-      if (atKeywordPos) {
-        if (!quoted && word === "case") {
-          nesting.push({ kind: "case", expectIn: true, inPattern: false });
-          atKeywordPos = false;
-        } else if (!quoted && word === "esac" && nesting.at(-1)?.kind === "case") {
-          nesting.pop();
-        } else if (!quoted && (word === "if" || word === "then" || word === "elif" || word === "else" || word === "fi")) {
-          tracker.onBranchKeyword(word);
-        } else if (quoted || !REDIRECT_SHELL_KEYWORDS.has(word)) {
-          atKeywordPos = false;
+      if (lastTokenEnd === wordStart && cmdTokens.length > 0) {
+        cmdTokens[cmdTokens.length - 1].word += word;
+        if (quoted) cmdTokens[cmdTokens.length - 1].quoted = true;
+        lastTokenEnd = i;
+      } else {
+        if (!quoted && word === "in" && nesting.at(-1)?.kind === "case" && nesting.at(-1).expectIn) {
+          nesting.at(-1).expectIn = false;
+          nesting.at(-1).inPattern = true;
         }
+        if (atKeywordPos) {
+          if (!quoted && word === "case") {
+            nesting.push({ kind: "case", expectIn: true, inPattern: false });
+            tracker.onKeyword("case");
+            atKeywordPos = false;
+          } else if (!quoted && word === "esac") {
+            if (nesting.at(-1)?.kind === "case") nesting.pop();
+            tracker.onKeyword("esac");
+            atKeywordPos = false;
+          } else if (!quoted && TRACKED_COMPOUND_KEYWORDS.has(word)) {
+            tracker.onKeyword(word);
+            if (!REDIRECT_SHELL_KEYWORDS.has(word)) atKeywordPos = false;
+          } else if (quoted || !REDIRECT_SHELL_KEYWORDS.has(word)) {
+            atKeywordPos = false;
+          }
+        }
+        cmdTokens.push({ word, quoted });
+        lastTokenEnd = i;
       }
-      cmdTokens.push({ word, quoted });
     }
   }
-  finishCommand();
+  finishCommand(undefined);
 
   // Also scan nested substitutions, process substitutions, `sh -c`, and `eval` scripts.
   try {
@@ -1069,8 +1331,9 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       for (let k = 0; k < cmd.opens; k += 1) subTracker.pushSubshell();
       const tokens = cmd.argv.map((word, k) => ({ word, quoted: Boolean(cmd.quoted?.[k]) }));
       for (const tok of tokens) {
-        if (!tok.quoted && (tok.word === "if" || tok.word === "then" || tok.word === "elif" || tok.word === "else" || tok.word === "fi")) {
-          subTracker.onBranchKeyword(tok.word);
+        if (!tok.quoted && TRACKED_COMPOUND_KEYWORDS.has(tok.word)) {
+          subTracker.onKeyword(tok.word);
+          if (!REDIRECT_SHELL_KEYWORDS.has(tok.word)) break;
         } else if (tok.quoted || !REDIRECT_SHELL_KEYWORDS.has(tok.word)) {
           break;
         }
@@ -1115,8 +1378,13 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
           }
         }
       }
-      subTracker.applyCommand(tokens);
-      for (let k = 0; k < cmd.closes; k += 1) subTracker.popSubshell();
+      const selfOp = cmd.closes > 0 ? cmd.closeOps?.[0] : cmd.next;
+      subTracker.finishCommand(tokens, selfOp);
+      for (let k = 0; k < cmd.closes; k += 1) {
+        subTracker.popSubshell();
+        const closeOp = k + 1 < cmd.closes ? cmd.closeOps?.[k + 1] : cmd.next;
+        subTracker.finishCommand([], closeOp);
+      }
     }
   } catch {
     // Best-effort nested redirect scan.
@@ -1346,60 +1614,78 @@ function commandMentionsNonScratchPath(command, dir, ctx, pathRe, tokenRe) {
   return false;
 }
 
+const MENTIONS_CHECKS_RE = /(?:^|[\s;|&<>()'"=/])checks(?:[\/\s;|&<>()'"]|$)/i;
+const MENTIONS_LAB_RE = /(?:^|[\s;|&<>()'"=/])lab(?:[\/\s;|&<>()'"]|$)/i;
+const MENTIONS_LAB_CHECKS_RE = /(?:^|[\s;|&<>()'"=/])lab\/checks(?:[\/\s;|&<>()'"]|$)/i;
+
+function dirCouldLeadToCheckRuns(dir, norm, cleanTarget, ctx) {
+  if (!dir) return false;
+  const { entryPath, realPath } = resolveTargetPaths(".", dir, ctx);
+  if (isExemptScratchTarget(entryPath, realPath, ctx)) return false;
+  if (isCheckRunsPath(entryPath) || isCheckRunsPath(realPath)) return true;
+  const mentionsChecks =
+    (cleanTarget !== undefined && /^checks(?:\/|$)/i.test(cleanTarget)) || MENTIONS_CHECKS_RE.test(norm);
+  if ((RESEARCH_LAB_DIR_RE.test(entryPath) || RESEARCH_LAB_DIR_RE.test(realPath)) && mentionsChecks) {
+    return true;
+  }
+  const mentionsLabChecks =
+    (cleanTarget !== undefined && /^lab\/checks(?:\/|$)/i.test(cleanTarget)) ||
+    MENTIONS_LAB_CHECKS_RE.test(norm) ||
+    (MENTIONS_LAB_RE.test(norm) && mentionsChecks);
+  if ((RESEARCH_DIR_RE.test(entryPath) || RESEARCH_DIR_RE.test(realPath)) && mentionsLabChecks) {
+    return true;
+  }
+  return false;
+}
+
 function commandTextMentionsCheckRuns(command, dir, ctx) {
-  const norm = normalizePrefilter(command);
-  if (/\.research\/lab\/checks/i.test(norm)) {
-    return commandMentionsNonScratchPath(
+  if (
+    commandMentionsNonScratchPath(
       command,
       dir,
       ctx,
       /\.research\/lab\/checks/i,
       /[^\s;|&<>()'`"]*\.research\/lab\/checks[^\s;|&<>()'`"]*/gi,
-    );
-  }
-  if (dir) {
-    const { entryPath, realPath } = resolveTargetPaths(".", dir, ctx);
-    if (!isExemptScratchTarget(entryPath, realPath, ctx)) {
-      if (isCheckRunsPath(entryPath) || isCheckRunsPath(realPath)) return true;
-      if (RESEARCH_LAB_DIR_RE.test(realPath) && /(?:^|[\s;|&<>()'"=/])checks(?:[\/\s;|&<>()'"]|$)/i.test(norm)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function relativeRedirectWithUnknownDirCouldHitRuns(command, target, resolvedCwd, lastKnownDir, ctx) {
-  if (commandTextMentionsCheckRuns(command, resolvedCwd, ctx)) return true;
-  if (lastKnownDir && commandTextMentionsCheckRuns(command, lastKnownDir, ctx)) return true;
-  const norm = normalizePrefilter(command);
-  const cleanTarget = target.replace(/^(?:\.\/)+/, "");
-  const mentionsNonScratchLab = () =>
-    commandMentionsNonScratchPath(
-      command,
-      resolvedCwd,
-      ctx,
-      /\.research\/lab(?:[\/\s;|&<>()'`"]|$)/i,
-      /[^\s;|&<>()'`"]*\.research\/lab[^\s;|&<>()'`"]*/gi,
-    );
-  const mentionsNonScratchResearch = () =>
-    commandMentionsNonScratchPath(
-      command,
-      resolvedCwd,
-      ctx,
-      /\.research(?:[\/\s;|&<>()'`"]|$)/i,
-      /[^\s;|&<>()'`"]*\.research[^\s;|&<>()'`"]*/gi,
-    );
-  if (
-    (/^checks(?:\/|$)/i.test(cleanTarget) || /(?:^|[\s;|&<>()'"=/])checks(?:[\/\s;|&<>()'"]|$)/i.test(norm)) &&
-    mentionsNonScratchLab()
+    )
   ) {
     return true;
   }
-  if (
-    (/^lab\/checks(?:\/|$)/i.test(cleanTarget) || /(?:^|[\s;|&<>()'"=/])lab\/checks(?:[\/\s;|&<>()'"]|$)/i.test(norm)) &&
-    mentionsNonScratchResearch()
-  ) {
+  const norm = normalizePrefilter(command);
+  return dirCouldLeadToCheckRuns(dir, norm, undefined, ctx);
+}
+
+function relativeRedirectWithUnknownDirCouldHitRuns(command, target, resolvedCwd, lastKnownDir, ctx) {
+  const norm = normalizePrefilter(command);
+  const cleanTarget = target.replace(/^(?:\.\/)+/, "");
+  if (commandTextMentionsCheckRuns(command, resolvedCwd, ctx)) return true;
+  if (lastKnownDir && commandTextMentionsCheckRuns(command, lastKnownDir, ctx)) return true;
+  if (dirCouldLeadToCheckRuns(resolvedCwd, norm, cleanTarget, ctx)) return true;
+  if (lastKnownDir && dirCouldLeadToCheckRuns(lastKnownDir, norm, cleanTarget, ctx)) return true;
+  const mentionsChecks = /^checks(?:\/|$)/i.test(cleanTarget) || MENTIONS_CHECKS_RE.test(norm);
+  const mentionsLabChecks =
+    /^lab\/checks(?:\/|$)/i.test(cleanTarget) ||
+    MENTIONS_LAB_CHECKS_RE.test(norm) ||
+    (MENTIONS_LAB_RE.test(norm) && mentionsChecks);
+  const mentionsNonScratchLab = () => {
+    const pathRe = /\.research\/lab(?:[\/\s;|&<>()'`"]|$)/i;
+    const tokenRe = /[^\s;|&<>()'`"]*\.research\/lab[^\s;|&<>()'`"]*/gi;
+    return (
+      commandMentionsNonScratchPath(command, resolvedCwd, ctx, pathRe, tokenRe) ||
+      (Boolean(lastKnownDir) && commandMentionsNonScratchPath(command, lastKnownDir, ctx, pathRe, tokenRe))
+    );
+  };
+  const mentionsNonScratchResearch = () => {
+    const pathRe = /\.research(?:[\/\s;|&<>()'`"]|$)/i;
+    const tokenRe = /[^\s;|&<>()'`"]*\.research[^\s;|&<>()'`"]*/gi;
+    return (
+      commandMentionsNonScratchPath(command, resolvedCwd, ctx, pathRe, tokenRe) ||
+      (Boolean(lastKnownDir) && commandMentionsNonScratchPath(command, lastKnownDir, ctx, pathRe, tokenRe))
+    );
+  };
+  if (mentionsChecks && mentionsNonScratchLab()) {
+    return true;
+  }
+  if (mentionsLabChecks && mentionsNonScratchResearch()) {
     return true;
   }
   return false;

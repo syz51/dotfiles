@@ -669,6 +669,37 @@ describe("guard-check-runs shell command protection", () => {
       `find . -type d -execdir sh -c 'cd /tmp && cd - && echo x > run-001.jsonl' \\;`,
       `find . -type d -execdir sh -c 'pushd /tmp && popd && echo x > run-001.jsonl' \\;`,
       `find . -type d -ok sh -c 'for d in "$@"; do cd "$d" && echo x > run-001.jsonl; done' _ {} \\;`,
+      // Finding 1: process and command substitutions on cd/pushd do not corrupt cmdTokens or atKeywordPos
+      "pushd .research/lab/checks > >(cat) && echo x > run-001.jsonl",
+      "cd .research/lab/checks 2> >(cat) && echo x > run-001.jsonl",
+      "pushd .research/lab/checks &> >(cat) && echo x > run-001.jsonl",
+      "if cd .research/lab/checks > >(cat); then echo x > run-001.jsonl; fi",
+      'for d in .research/lab/checks; do cd "$d" > >(cat) && echo x > run-001.jsonl; done',
+      `find . -type d -exec sh -c 'for d in "$@"; do cd "$d" > >(cat) && echo x > run-001.jsonl; done' _ {} +`,
+      "cd < <(true) .research/lab/checks && echo x > run-001.jsonl",
+      "cd < /dev/null .research/lab/checks && echo x > run-001.jsonl",
+      "cd .research/lab/checks > >(cd /tmp; cat) && echo x > run-001.jsonl",
+      "cd $(echo .research/lab/checks) && echo x > run-001.jsonl",
+      "FOO=$(true) cd .research/lab/checks && echo x > run-001.jsonl",
+      "cd .research/lab/checks && echo x > $(echo run-001.jsonl)",
+      // Finding 2: pipelined (|, |&) and background (&) cd/pushd do not mutate outer dir
+      'cd "$TMPDIR" | true; cd .research/lab/checks && echo x > run-001.jsonl',
+      'cd "$TMPDIR" |& true; pushd .research/lab/checks && echo x > run-001.jsonl',
+      'pushd "$TMPDIR" | true; pushd .research/lab/checks && echo x > run-001.jsonl',
+      'cd "$TMPDIR" & cd .research/lab/checks && echo x > run-001.jsonl',
+      `pushd "$TMPDIR" & pushd .research/lab/checks && sh -c 'echo x > run-001.jsonl'`,
+      `cd "$TMPDIR" | true; cd .research/lab/checks && eval 'echo x > run-001.jsonl'`,
+      'true | cd "$TMPDIR"; cd .research/lab/checks && echo x > run-001.jsonl',
+      "true | cd .research/lab/checks; echo x > run-001.jsonl",
+      'cd "$TMPDIR" && true & cd .research/lab/checks && echo x > run-001.jsonl',
+      '{ cd "$TMPDIR"; } | true; cd .research/lab/checks && echo x > run-001.jsonl',
+      'if true; then cd "$TMPDIR"; fi | true; cd .research/lab/checks && echo x > run-001.jsonl',
+      'while cd "$TMPDIR"; do break; done | true; cd .research/lab/checks && echo x > run-001.jsonl',
+      `{ pushd "$TMPDIR"; } & pushd .research/lab/checks && sh -c 'echo x > run-001.jsonl'`,
+      // Finding 3 (from project root via .research/lab/checks steps)
+      'for d in .research; do cd "$d" && cd lab && echo x > checks/run-001.jsonl; done',
+      'cd .research && for d in lab/checks; do cd "$d" && echo x > run-001.jsonl; done',
+      'cd .research && for d in lab; do cd "$d" && echo x > checks/run-001.jsonl; done',
     ];
 
     for (const cmd of deniedCommands) {
@@ -677,9 +708,48 @@ describe("guard-check-runs shell command protection", () => {
       expect(hit).toContain("stored check run");
     }
 
-    // Running from inside `.research` itself with pushd into lab/checks
+    // Running from inside `.research` and `.research/lab/checks` (Finding 3)
+    const deniedFromResearch = [
+      "pushd lab/checks && echo x > run-001.jsonl",
+      'for d in lab/checks; do cd "$d" && echo x > run-001.jsonl; done',
+      'for d in lab; do cd "$d" && echo x > checks/run-001.jsonl; done',
+      'd=lab; cd "$d" && echo "$TMPDIR/copy/.research/lab/checks" > checks/run-001.jsonl',
+      "printf 'lab/checks/run-001.jsonl\\n' | xargs rm -f",
+    ];
+    for (const cmd of deniedFromResearch) {
+      const hit = findCheckRunCommandViolation(cmd, join(project, ".research"), opts);
+      expect(hit, `expected deny from .research for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
     expect(
-      findCheckRunCommandViolation("pushd lab/checks && echo x > run-001.jsonl", join(project, ".research"), opts),
+      findCheckRunCommandViolation(
+        'd=.; cd "$d" && echo "$TMPDIR/copy/.research/lab/checks" > run-001.jsonl',
+        join(project, ".research", "lab", "checks"),
+        opts,
+      ),
+    ).toContain("stored check run");
+    expect(
+      findCheckRunCommandViolation(
+        'd=.; cd "$d" && echo "$TMPDIR/copy/.research/lab/checks" > checks/run-001.jsonl',
+        join(project, ".research", "lab"),
+        opts,
+      ),
+    ).toContain("stored check run");
+    // Starting in scratch and cd'ing into the real project before a dynamic .research/lab loop
+    expect(
+      findCheckRunCommandViolation(
+        `cd "${project}" && for d in .research/lab; do cd "$d" && echo x > checks/run-001.jsonl; done`,
+        scratchCopy,
+        opts,
+      ),
+    ).toContain("stored check run");
+    expect(
+      findCheckRunCommandViolation(
+        `cd "${project}" && for d in .research; do cd "$d" && echo x > lab/checks/run-001.jsonl; done`,
+        scratchCopy,
+        opts,
+      ),
     ).toContain("stored check run");
 
     const allowedCommands = [
@@ -688,6 +758,8 @@ describe("guard-check-runs shell command protection", () => {
       "pushd .research/lab/checks && echo ok > /dev/null && popd && echo ok > status.log",
       "(cd .research/lab/checks && cat run-001.jsonl) && echo ok > status.log",
       "cd .research/lab/checks && cd && echo ok > status.log",
+      "cd .research/lab/checks | true; echo ok > status.log",
+      "pushd .research/lab/checks & echo ok > status.log",
       'for d in src tests; do cd "$d" && echo ok > status.log; done',
       'for d in .research/lab/checks; do cd "$d" && echo ok > /dev/null; done',
       'for d in .research/lab/checks; do cd "$d" && echo ok > "$TMPDIR/out.txt"; done',
@@ -698,13 +770,15 @@ describe("guard-check-runs shell command protection", () => {
       `find . -type d -exec sh -c 'for d in "$@"; do cd "$d" && echo ok > "$TMPDIR/out.txt"; done' _ {} +`,
       `find . -type d -exec sh -c 'if cd "$1"; then ls > /dev/null; fi' _ {} \\;`,
       `find . -type d -exec sh -c 'pushd "$1" >/dev/null && ls > /dev/null && popd >/dev/null' _ {} \\;`,
-      // Scratch roots remain allowed for pushd, compound-keyword cd, and find -exec loops
+      // Scratch roots remain allowed for pushd, compound-keyword cd, process substitutions, pipelines, and find -exec loops
       `pushd "${scratchCopy}/.research/lab/checks" && echo x > run-001.jsonl`,
+      'pushd "$TMPDIR/copy/.research/lab/checks" > >(cat) && echo x > run-001.jsonl',
       'pushd "$TMPDIR/copy/.research/lab/checks" && echo x > run-001.jsonl',
       `for d in "${scratchCopy}/.research/lab/checks"; do cd "$d" && echo x > run-001.jsonl; done`,
       'for d in "$TMPDIR/copy/.research/lab/checks"; do cd "$d" && echo x > run-001.jsonl; done',
       'for d in "$TMPDIR/copy/.research/lab"; do cd "$d" && echo x > checks/run-001.jsonl; done',
       'for d in "$TMPDIR/copy/.research/lab"; do cd "$d/checks" && echo x > run-001.jsonl; done',
+      'for d in "$TMPDIR/copy/.research"; do cd "$d" && cd lab && echo x > checks/run-001.jsonl; done',
       'd="$TMPDIR/copy/.research/lab/checks"; cd "$d" && echo x > run-001.jsonl',
       `if cd "${scratchCopy}/.research/lab/checks"; then echo x > run-001.jsonl; fi`,
       `find "${scratchCopy}" -type d -exec sh -c 'for d in "$@"; do cd "$d" && echo x > run-001.jsonl; done' _ {} +`,
@@ -713,6 +787,28 @@ describe("guard-check-runs shell command protection", () => {
     for (const cmd of allowedCommands) {
       expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
     }
+
+    // Benign and scratch-cwd commands inside `.research`
+    expect(
+      findCheckRunCommandViolation('for d in notes; do cd "$d" && echo ok > out.log; done', join(project, ".research"), opts),
+    ).toBeUndefined();
+    expect(
+      findCheckRunCommandViolation('for d in lab; do cd "$d" && echo ok > notes.md; done', join(project, ".research"), opts),
+    ).toBeUndefined();
+    expect(
+      findCheckRunCommandViolation(
+        'for d in lab/checks; do cd "$d" && echo x > run-001.jsonl; done',
+        join(scratchCopy, ".research"),
+        opts,
+      ),
+    ).toBeUndefined();
+    expect(
+      findCheckRunCommandViolation(
+        'd=.; cd "$d" && echo "$TMPDIR/copy/.research/lab/checks" > run-001.jsonl',
+        join(scratchCopy, ".research", "lab", "checks"),
+        opts,
+      ),
+    ).toBeUndefined();
   });
 
   test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
