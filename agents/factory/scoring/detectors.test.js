@@ -8,7 +8,7 @@ import { loadAntigravitySessions } from "../lib/antigravity.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
 import { loadSessions } from "../lib/transcripts.js";
 import { aiAttribution, forcePush, forcePushProblem, gitPushes, isManagedWorker, packageRunner, reviewSkipped, runDetectors, sessionActions, shellChanges, shellEdits, shellFileEdit, simpleCommands, ultraEffort } from "./detectors.js";
-import { boardCheckouts, gitCheckout, gitIgnored, loadReviewScope, locate, realFile, REVIEW_SCOPE_FILE, repoName, reviewMatcher, t3Checkout, t3Projects } from "./review-scope.js";
+import { boardCheckouts, boardWorktreeRoots, gitCheckout, gitIgnored, loadReviewScope, locate, realFile, REVIEW_SCOPE_FILE, repoName, reviewMatcher, t3Checkout, t3Projects } from "./review-scope.js";
 
 const cleanup = [];
 const savedEnv = {};
@@ -1000,6 +1000,76 @@ describe("review-skipped", () => {
     expect(() => loadReviewScope(join(home, "repo.toml"))).toThrow("unknown keys repos; the list is by file kind, never by repository");
     writeFileSync(join(home, "bad.toml"), 'trivial = "a"\n');
     expect(() => loadReviewScope(join(home, "bad.toml"))).toThrow("trivial must be a list of globs");
+  });
+
+  test("boardCheckouts and boardWorktreeRoots resolve BOARD_HOME via expandCockpitPath (env.HOME, blank/whitespace, and tilde)", () => {
+    const fakeHome = realpathSync(mkdtempSync(join(tmpdir(), "board-home-expand-")));
+    cleanup.push(fakeHome);
+
+    const defaultBoard = join(fakeHome, ".local", "share", "agent-board");
+    const customBoard = join(fakeHome, "custom-board");
+    mkdirSync(defaultBoard, { recursive: true });
+    mkdirSync(customBoard, { recursive: true });
+    writeFileSync(
+      join(defaultBoard, "config.toml"),
+      '[projects]\n"github.com/o/default-app" = "/w/default-app"\n',
+    );
+    writeFileSync(
+      join(customBoard, "config.toml"),
+      '[projects]\n"github.com/o/custom-app" = "/w/custom-app"\n',
+    );
+
+    const expectedDefault = [{ repo: "github.com/o/default-app", root: "/w/default-app" }];
+    const expectedCustom = [{ repo: "github.com/o/custom-app", root: "/w/custom-app" }];
+
+    // env.HOME fallback when BOARD_HOME is unset, empty, or whitespace-only.
+    expect(boardCheckouts({ HOME: fakeHome })).toEqual(expectedDefault);
+    expect(boardCheckouts({ HOME: fakeHome, BOARD_HOME: "" })).toEqual(expectedDefault);
+    expect(boardCheckouts({ HOME: fakeHome, BOARD_HOME: "   " })).toEqual(expectedDefault);
+    // Tilde-prefixed BOARD_HOME expands against env.HOME (including surrounding whitespace / trailing slash).
+    expect(boardCheckouts({ HOME: fakeHome, BOARD_HOME: "~/custom-board" })).toEqual(expectedCustom);
+    expect(boardCheckouts({ HOME: fakeHome, BOARD_HOME: "  ~/custom-board/  " })).toEqual(expectedCustom);
+
+    const defaultWorktrees = join(defaultBoard, "worktrees");
+    const customWorktrees = join(customBoard, "worktrees");
+    expect(boardWorktreeRoots({ HOME: fakeHome })).toEqual([defaultWorktrees]);
+    expect(boardWorktreeRoots({ HOME: fakeHome, BOARD_HOME: "" })).toEqual([defaultWorktrees]);
+    expect(boardWorktreeRoots({ HOME: fakeHome, BOARD_HOME: "   " })).toEqual([defaultWorktrees]);
+    expect(boardWorktreeRoots({ HOME: fakeHome, BOARD_HOME: "~/custom-board" })).toEqual([customWorktrees]);
+    expect(boardWorktreeRoots({ HOME: fakeHome, BOARD_HOME: "  ~/custom-board/  " })).toEqual([customWorktrees]);
+    expect(boardWorktreeRoots({ HOME: fakeHome, BOARD_HOME: "~" })).toEqual([join(fakeHome, "worktrees")]);
+
+    // Exercise locate() through boardWorktreeRoots() with core.worktree_roots cleared so
+    // cockpitWorktreeMatchers() does not mask boardWorktreeRoots().
+    const stateDir = join(fakeHome, ".local", "state", "agents");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "cockpit-paths.local.toml"), "[core]\nworktree_roots = []\n");
+
+    const app = { repo: "github.com/o/app", root: "/w/app" };
+    expect(
+      locate(join(customWorktrees, "github.com-o-app", "run-1", "src", "main.rs"), checkouts, {
+        HOME: fakeHome,
+        BOARD_HOME: "~/custom-board",
+      }),
+    ).toEqual({ ...app, path: "src/main.rs" });
+    expect(
+      locate(join(defaultWorktrees, "github.com-o-app", "run-2", "src", "main.rs"), checkouts, {
+        HOME: fakeHome,
+        BOARD_HOME: "",
+      }),
+    ).toEqual({ ...app, path: "src/main.rs" });
+    expect(
+      locate(join(defaultWorktrees, "github.com-o-app", "run-3", "src", "main.rs"), checkouts, {
+        HOME: fakeHome,
+        BOARD_HOME: "   ",
+      }),
+    ).toEqual({ ...app, path: "src/main.rs" });
+    expect(
+      locate(join(realpathSync(process.cwd()), "worktrees", "github.com-o-app", "run-4", "src", "main.rs"), checkouts, {
+        HOME: fakeHome,
+        BOARD_HOME: "",
+      }),
+    ).toBeNull();
   });
 
   test("exempts daemon-dispatched managed workers while enforcing review on interactive sessions", () => {
