@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  extractSedFileOperands,
   findCheckRunCommandViolation,
   findCheckRunFileViolation,
   isGitRestoreStagedOnly,
@@ -578,6 +579,74 @@ describe("guard-check-runs shell command protection", () => {
     expect(isGitRestoreStagedOnly(["-S", "file"])).toBe(true);
     expect(isGitRestoreStagedOnly(["-qS", "file"])).toBe(true);
     expect(isGitRestoreStagedOnly(["-s", "HEAD", "-S", "file"])).toBe(true);
+  });
+
+  test("does not skip leading dot-paths with slashes as BSD sed -i backup suffixes (dotfiles-1137)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    mkdirSync(join(project, "sub"), { recursive: true });
+    const opts = { tempRoots: [scratch], home: join(root, "home") };
+
+    const deniedSedCommands = [
+      "sed -i -e '1d' .research/lab/checks/run-001.jsonl other.txt",
+      "sed -i -e '1d' ./.research/lab/checks/run-001.jsonl other.txt",
+      "cd sub && sed -i -e '1d' ../.research/lab/checks/run-001.jsonl other.txt",
+      "sed -I -e '1d' .research/lab/checks/run-001.jsonl other.txt",
+      "sed -i -f script.sed .research/lab/checks/run-001.jsonl other.txt",
+      "sed -i --expression='1d' .research/lab/checks/run-001.jsonl other.txt",
+      "sed -i --file=script.sed ./.research/lab/checks/run-001.jsonl other.txt",
+      "sed -e '1d' -i .research/lab/checks/run-001.jsonl other.txt",
+      "sed -e '1d' -i ./.research/lab/checks/run-001.jsonl other.txt",
+      "sed -i -e '1d' -- .research/lab/checks/run-001.jsonl other.txt",
+      "sed -e '1d' -i.e .research/lab/checks/run-001.jsonl",
+      "sed -e '1d' -i.f .research/lab/checks/run-001.jsonl",
+      "cd .research/lab/checks && sed -i -e '1d' .run-001.jsonl other.txt",
+      "cd .research/lab/checks && sed -e '1d' -i .run-001.jsonl other.txt",
+    ];
+
+    for (const cmd of deniedSedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedSedCommands = [
+      "sed -i -e '1d' research.toml other.txt",
+      "sed -i '' -e '1d' research.toml",
+      "sed -i .bak -e '1d' research.toml",
+      `sed -i '' 's|${project}/.research/lab/checks/run-001.jsonl|x|' research.toml`,
+      `sed -i .bak 's|${project}/.research/lab/checks/run-001.jsonl|x|' research.toml`,
+      `sed -Ei '' 's|${project}/.research/lab/checks/run-001.jsonl|x|' research.toml`,
+      "sed -e '-i' .research/lab/checks/run-001.jsonl",
+      "cd .research/lab/checks && sed -i '' -e '1d' /tmp/other.txt",
+      "cd .research/lab/checks && sed -i.bak -e '1d' /tmp/other.txt",
+    ];
+
+    for (const cmd of allowedSedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+
+    expect(extractSedFileOperands(["-i", "-e", "1d", ".research/lab/checks/run-001.jsonl", "other.txt"])).toEqual([
+      ".research/lab/checks/run-001.jsonl",
+      "other.txt",
+    ]);
+    expect(extractSedFileOperands(["-i", "-e", "1d", "./.research/lab/checks/run-001.jsonl", "other.txt"])).toEqual([
+      "./.research/lab/checks/run-001.jsonl",
+      "other.txt",
+    ]);
+    expect(extractSedFileOperands(["-e", "1d", "-i", ".research/lab/checks/run-001.jsonl", "other.txt"])).toEqual([
+      ".research/lab/checks/run-001.jsonl",
+      "other.txt",
+    ]);
+    expect(extractSedFileOperands(["-e", "1d", "-i.e", ".research/lab/checks/run-001.jsonl"])).toEqual([
+      ".research/lab/checks/run-001.jsonl",
+    ]);
+    expect(extractSedFileOperands(["-i", "", "s/a/b/", "file.txt"])).toEqual(["file.txt"]);
+    expect(extractSedFileOperands(["-i", ".bak", "s/a/b/", "file.txt"])).toEqual(["file.txt"]);
+    expect(extractSedFileOperands(["-Ei", "", "s/a/b/", "file.txt"])).toEqual(["file.txt"]);
   });
 
   test("allows scratch/$TMPDIR cleanups (git clone, git archive extract, conversation scratch) while refusing symlinks into a project (research-factory-680)", () => {

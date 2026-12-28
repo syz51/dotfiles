@@ -728,13 +728,22 @@ function collectOperands(args, { valueShort = new Set(), valueLong = new Set() }
 }
 
 function hasSedInPlaceFlag(args) {
-  for (const arg of args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
     if (arg === "--") break;
     if (arg === "--in-place" || arg.startsWith("--in-place=")) return true;
-    if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+    if (arg === "--expression" || arg === "--file") {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--")) continue;
+    if (arg.startsWith("-") && arg.length > 1) {
       for (let k = 1; k < arg.length; k += 1) {
         const ch = arg[k];
-        if (ch === "e" || ch === "f") break;
+        if (ch === "e" || ch === "f") {
+          if (k === arg.length - 1) i += 1;
+          break;
+        }
         if (ch === "i" || ch === "I") return true;
       }
     }
@@ -742,29 +751,81 @@ function hasSedInPlaceFlag(args) {
   return false;
 }
 
-function extractSedFileOperands(args) {
-  const hasExplicitScript = args.some(
-    (a) =>
-      a === "-e" ||
-      a === "-f" ||
-      a === "--expression" ||
-      a === "--file" ||
-      a.startsWith("--expression=") ||
-      a.startsWith("--file=") ||
-      (a.startsWith("-") && !a.startsWith("--") && (a.includes("e") || a.includes("f"))),
-  );
-  const hasBareInPlace = args.some((a) => a === "-i" || a === "-I");
-  const operands = collectOperands(args, {
-    valueShort: new Set(["e", "f"]),
-    valueLong: new Set(["--expression", "--file"]),
-  });
-  let start = 0;
-  // On BSD/macOS sed, bare `-i` takes a backup extension operand (often `""` or `.bak`)
-  // before the script/files: e.g. `sed -i '' 's/a/b/' file` or `sed -i '' -e 's/a/b/' file`.
-  if (hasBareInPlace && operands.length >= (hasExplicitScript ? 2 : 3)) {
-    if (operands[0] === "" || operands[0].startsWith(".")) start += 1;
+function isBsdSedBackupSuffix(value) {
+  if (value === "") return true;
+  if (value === "." || value === "..") return false;
+  return value.startsWith(".") && !value.includes("/");
+}
+
+export function extractSedFileOperands(args) {
+  let hasExplicitScript = false;
+  let bsdSuffixOperandIndex = -1;
+  const operands = [];
+  let afterDash = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (afterDash) {
+      operands.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      afterDash = true;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      const flag = eq === -1 ? arg : arg.slice(0, eq);
+      if (flag === "--expression" || flag === "--file") {
+        hasExplicitScript = true;
+        if (eq === -1) i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k];
+        if (ch === "e" || ch === "f") {
+          hasExplicitScript = true;
+          if (k === arg.length - 1) i += 1;
+          break;
+        }
+        if (ch === "i" || ch === "I") {
+          // On BSD/macOS sed, a bare `-i`/`-I` (or combined short flag ending in `i`/`I`,
+          // like `-Ei`) takes the immediately following arg as its backup extension.
+          // Characters after `i`/`I` in the same token (e.g. `-i.bak`, `-i.e`) belong to
+          // the attached suffix, not subsequent short flags.
+          if (
+            k === arg.length - 1 &&
+            bsdSuffixOperandIndex === -1 &&
+            i + 1 < args.length &&
+            isBsdSedBackupSuffix(args[i + 1])
+          ) {
+            bsdSuffixOperandIndex = operands.length;
+          }
+          break;
+        }
+      }
+      continue;
+    }
+    operands.push(arg);
   }
-  if (!hasExplicitScript && operands.length - start >= 2) {
+
+  // With an explicit `-e`/`-f`/`--expression`/`--file` script, GNU vs BSD `-i` parsing can be
+  // ambiguous (e.g. `sed -e '1d' -i .foo other.txt` treats `.foo` as a file operand on GNU sed),
+  // so inspect every non-empty operand.
+  if (hasExplicitScript) {
+    return operands.filter(Boolean);
+  }
+
+  let start = 0;
+  // On BSD/macOS sed without `-e`/`-f`, bare `-i` takes a backup extension (`""` or `.ext`
+  // with no `/`) immediately after `-i` before the inline script and files:
+  // e.g. `sed -i '' 's/a/b/' file` or `sed -i .bak 's/a/b/' file`.
+  if (bsdSuffixOperandIndex === 0 && operands.length >= 3) {
+    start += 1;
+  }
+  if (operands.length - start >= 2) {
     start += 1; // skip the inline sed expression
   }
   return operands.slice(start).filter(Boolean);
