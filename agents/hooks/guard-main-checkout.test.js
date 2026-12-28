@@ -1752,6 +1752,52 @@ describe("Antigravity and T3 conversation scratch/ directory exemption (dotfiles
     expect(check("git checkout -b release/v0.1.4", repoDir, envOpts)).toBeUndefined();
   });
 
+  test("resolves tilde-prefixed, whitespace-padded, and blank T3CODE_HOME via expandCockpitPath when t3 cockpit is disabled (dotfiles-1164)", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "gmc-t3home-"));
+    try {
+      const localDir = join(fakeHome, ".local", "state", "agents");
+      mkdirSync(localDir, { recursive: true });
+      writeFileSync(
+        join(localDir, "cockpit-paths.local.toml"),
+        'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = false\n',
+      );
+
+      const customScratch = join(fakeHome, "custom-t3", "userdata", "providers", "antigravity", "p", "antigravity-acp", "brain", "abc", "scratch", "repo");
+      const homeRootScratch = join(fakeHome, "userdata", "providers", "antigravity", "p", "antigravity-acp", "brain", "abc", "scratch", "repo");
+      const defaultT3Scratch = join(fakeHome, ".t3", "userdata", "providers", "antigravity", "p", "antigravity-acp", "brain", "abc", "scratch", "repo");
+
+      // Tilde-prefixed T3CODE_HOME expands against `home` even when t3 cockpit is disabled.
+      const tildeOpts = { home: fakeHome, env: { HOME: fakeHome, T3CODE_HOME: "~/custom-t3" } };
+      expect(isConversationScratchPath(customScratch, tildeOpts)).toBe(true);
+      expect(check("git checkout -b feat", customScratch, tildeOpts)).toBeUndefined();
+
+      // Surrounding whitespace (and trailing slash) is trimmed for both tilde and absolute paths.
+      const paddedTildeOpts = { home: fakeHome, env: { HOME: fakeHome, T3CODE_HOME: "  ~/custom-t3/  " } };
+      expect(isConversationScratchPath(customScratch, paddedTildeOpts)).toBe(true);
+
+      const paddedAbsOpts = { home: fakeHome, env: { HOME: fakeHome, T3CODE_HOME: ` ${join(fakeHome, "custom-t3")} ` } };
+      expect(isConversationScratchPath(customScratch, paddedAbsOpts)).toBe(true);
+      expect(check("git checkout -b feat", customScratch, paddedAbsOpts)).toBeUndefined();
+
+      // Bare "~" expands to `home`.
+      const bareTildeOpts = { home: fakeHome, env: { HOME: fakeHome, T3CODE_HOME: "~" } };
+      expect(isConversationScratchPath(homeRootScratch, bareTildeOpts)).toBe(true);
+
+      // Blank / whitespace-only T3CODE_HOME is treated as unset (neither custom, disabled default t3,
+      // nor a relative whitespace path is exempted).
+      const blankRelativeScratch = join("/", "   ", "userdata", "providers", "antigravity", "p", "antigravity-acp", "brain", "abc", "scratch", "repo");
+      for (const blank of ["", "   ", "\t\n"]) {
+        const blankOpts = { home: fakeHome, env: { HOME: fakeHome, T3CODE_HOME: blank } };
+        expect(isConversationScratchPath(customScratch, blankOpts)).toBe(false);
+        expect(isConversationScratchPath(defaultT3Scratch, blankOpts)).toBe(false);
+        expect(isConversationScratchPath(blankRelativeScratch, blankOpts)).toBe(false);
+        expect(check("git checkout -b feat", defaultT3Scratch, blankOpts)).toContain("a main checkout other threads share");
+      }
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
   test.each([
     `${home}/Developer/repo`,
     `${home}/.config`,
