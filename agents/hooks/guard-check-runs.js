@@ -38,7 +38,20 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { classifyFileTool, extractFilePathArg, resolveRealPath } from "./guard-file-writes.js";
 import { isConversationScratchPath } from "./guard-main-checkout.js";
-import { expands, gitAlias, gitGlobalOptions, GLOB, globMatches, parseScript, visitCommands } from "./shell.js";
+import {
+  ansiCQuote,
+  arithmetic,
+  doubleQuote,
+  expands,
+  gitAlias,
+  gitGlobalOptions,
+  GLOB,
+  globMatches,
+  parameterExpansion,
+  parseScript,
+  substitution,
+  visitCommands,
+} from "./shell.js";
 
 const CASE_INSENSITIVE = process.platform === "darwin";
 const EXTRA_FILE_TOOLS = new Set(["MultiEdit", "NotebookEdit"]);
@@ -1198,10 +1211,11 @@ function createRedirectDirTracker(initialCwd, ctx) {
     const isAndOr = terminator === "&&" || terminator === "||";
     const isSubshellOp = isPipe || isBg;
 
+    if (isAndOr && listStartSnap === null && (pendingCompound || (tokens && tokens.length > 0))) {
+      listStartSnap = pendingCompound ? pendingCompound.before : snapshot();
+    }
+
     if (!isSubshellOp && tokens && tokens.length > 0) {
-      if (isAndOr && listStartSnap === null) {
-        listStartSnap = snapshot();
-      }
       if (inPipeline) {
         // The last stage of a pipeline runs in the current shell in zsh and in a subshell in bash;
         // merge both outcomes so neither shell can hide a protected target.
@@ -1226,7 +1240,10 @@ function createRedirectDirTracker(initialCwd, ctx) {
       inPipeline = true;
     } else if (isBg) {
       if (listStartSnap !== null) {
-        restoreMerged([listStartSnap]);
+        // Bash/POSIX background the entire &&/|| list (preserving listStartSnap), while zsh runs
+        // earlier list stages in the current shell and backgrounds only the final command; merge
+        // both outcomes so neither shell can hide a protected target.
+        restoreMerged([listStartSnap, snapshot()]);
         listStartSnap = null;
       }
       inPipeline = false;
@@ -1334,13 +1351,37 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
         ch === "<" ||
         ch === ">" ||
         ch === "(" ||
-        ch === ")" ||
-        (ch === "$" && source[idx + 1] === "(")
+        ch === ")"
       ) {
         break;
       }
+      if (ch === "$" && source[idx + 1] === "(") {
+        if (source[idx + 2] === "(") {
+          const arithEnd = arithmetic(source, idx + 1);
+          if (arithEnd !== undefined) {
+            started = true;
+            out += source.slice(idx, arithEnd);
+            idx = arithEnd;
+            continue;
+          }
+        }
+        break;
+      }
       started = true;
-      if (ch === "'") {
+      if (ch === "$" && source[idx + 1] === "'") {
+        quoted = true;
+        const { text, end } = ansiCQuote(source, idx);
+        out += text;
+        idx = end;
+      } else if (ch === "$" && source[idx + 1] === "{") {
+        const { end } = parameterExpansion(source, idx, false);
+        out += source.slice(idx, end);
+        idx = end;
+      } else if (ch === "`") {
+        const { end } = substitution(source, idx);
+        out += source.slice(idx, end);
+        idx = end;
+      } else if (ch === "'") {
         quoted = true;
         const close = source.indexOf("'", idx + 1);
         if (close === -1) {
@@ -1352,23 +1393,9 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
         }
       } else if (ch === '"') {
         quoted = true;
-        idx += 1;
-        while (idx < source.length && source[idx] !== '"') {
-          if (source[idx] === "\\" && idx + 1 < source.length) {
-            const nextCh = source[idx + 1];
-            if (nextCh === "\n") {
-              idx += 2;
-              continue;
-            }
-            if ('"$`\\'.includes(nextCh)) {
-              out += nextCh;
-              idx += 2;
-              continue;
-            }
-          }
-          out += source[idx++];
-        }
-        if (source[idx] === '"') idx += 1;
+        const { text, end } = doubleQuote(source, idx);
+        out += text;
+        idx = end;
       } else if (ch === "\\" && idx + 1 < source.length) {
         if (source[idx + 1] === "\n") {
           idx += 2;
@@ -1461,7 +1488,7 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       }
       continue;
     }
-    if (ch === "$" && source[i + 1] === "(") {
+    if (ch === "$" && source[i + 1] === "(" && !(source[i + 2] === "(" && arithmetic(source, i + 1) !== undefined)) {
       const skipToken = skipNextSubstToken;
       skipNextSubstToken = false;
       if (!skipToken) {
