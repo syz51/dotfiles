@@ -319,10 +319,10 @@ function resolveScratchContext(options = {}) {
   const home = explicitHome
     ? options.home
     : (typeof env?.HOME === "string" && env.HOME.length > 0 ? env.HOME : homedir());
-  const t3Home = typeof env?.T3CODE_HOME === "string" && env.T3CODE_HOME.length > 0
-    ? env.T3CODE_HOME
+  const t3Userdata = typeof env?.T3CODE_HOME === "string" && env.T3CODE_HOME.trim()
+    ? expandCockpitPath("~/.t3/userdata", { home, env })
     : undefined;
-  return { home, env, t3Home };
+  return { home, env, t3Userdata };
 }
 
 const COCKPIT_GLOB_META_RE = /[*?[\]{}]/;
@@ -388,15 +388,15 @@ function cockpitUserdataBases(home, env) {
 export function isConversationScratchPath(targetPath, options = {}) {
   if (typeof targetPath !== "string" || !targetPath) return false;
   const realTarget = canonicalPath(targetPath);
-  const { home, env, t3Home } = resolveScratchContext(options);
+  const { home, env, t3Userdata } = resolveScratchContext(options);
   if (!home) return false;
 
   const nestedBases = [
     canonicalPath(join(home, ".gemini")),
     ...cockpitUserdataBases(home, env).map((base) => canonicalPath(base)),
   ];
-  if (t3Home) {
-    nestedBases.push(canonicalPath(join(t3Home, "userdata")));
+  if (t3Userdata) {
+    nestedBases.push(canonicalPath(t3Userdata));
   }
   const seen = new Set();
   for (const base of nestedBases) {
