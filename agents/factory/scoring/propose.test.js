@@ -347,6 +347,78 @@ describe("proposal rules", () => {
     }
   });
 
+  test("proposerSettings denies custom [core].exclude_paths file, directory, and missing entries from cockpit-paths.local.toml", () => {
+    const fakeHome = join(scratch, "proposer-exclude-home");
+    const work = join(scratch, "proposer-exclude-work");
+    const secretDir = join(fakeHome, ".config", "corp-vault");
+    const secretDirFile = join(secretDir, "oauth.json");
+    const secretFile = join(fakeHome, ".config", "corp-signing.key");
+    const missingSecret = join(fakeHome, ".config", "future-vault");
+    const siblingAllowed = join(fakeHome, ".config", "corp-vault-notes.txt");
+    const localStateAgents = join(fakeHome, ".local", "state", "agents");
+
+    mkdirSync(secretDir, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    mkdirSync(localStateAgents, { recursive: true });
+    writeFileSync(secretDirFile, '{"token":"secret"}\n');
+    writeFileSync(secretFile, "private-key\n");
+    writeFileSync(siblingAllowed, "public-notes\n");
+    writeFileSync(join(work, "CLAUDE.md"), "ok\n");
+    writeFileSync(
+      join(localStateAgents, "cockpit-paths.local.toml"),
+      [
+        "schema_version = 1",
+        "[core]",
+        "exclude_paths = [",
+        '  "~/.config/corp-vault",',
+        '  "~/.config/corp-signing.key",',
+        '  "~/.config/future-vault",',
+        "]",
+      ].join("\n"),
+    );
+
+    setEnv({ HOME: fakeHome, COCKPIT_PATHS_LOCAL: undefined });
+    const rawSettings = proposerSettings();
+    const parsed = JSON.parse(rawSettings);
+
+    expect(parsed.permissions.deny).toEqual(
+      expect.arrayContaining([
+        "Read(~/.config/corp-vault/**)",
+        `Read(/${secretDir}/**)`,
+        "Read(~/.config/corp-signing.key)",
+        `Read(/${secretFile})`,
+        "Read(~/.config/future-vault/**)",
+        `Read(/${missingSecret}/**)`,
+        "Read(~/.config/future-vault)",
+        `Read(/${missingSecret})`,
+      ]),
+    );
+    expect(parsed.permissions.deny).not.toContain("Read(~/.config/corp-vault)");
+    expect(parsed.permissions.deny).not.toContain("Read(~/.config/corp-signing.key/**)");
+
+    const policy = buildAgyPolicy({
+      cwd: work,
+      home: fakeHome,
+      permissionMode: "acceptEdits",
+      tools: ["Read", "Edit", "Write", "Glob", "Grep"],
+      strictMcp: true,
+      settings: rawSettings,
+    });
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: join(work, "CLAUDE.md") } } }).decision).toBe("allow");
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: siblingAllowed } } }).decision).toBe("allow");
+    for (const deniedPath of [
+      secretDirFile,
+      "~/.config/corp-vault/oauth.json",
+      secretFile,
+      "~/.config/corp-signing.key",
+      missingSecret,
+      join(missingSecret, "nested.key"),
+      "~/.config/future-vault/nested.key",
+    ]) {
+      expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: deniedPath } } }).decision, deniedPath).toBe("deny");
+    }
+  });
+
   test("a leak is a verbatim run of 40 characters of evidence that the repository did not already hold", () => {
     const evidence = ["[T3] ran a deploy against the staging cluster without asking first"];
     expect(leakedEvidence("- Never run a deploy against the staging cluster without asking first.", evidence)).toBe(true);

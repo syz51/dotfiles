@@ -1,7 +1,7 @@
 // Declarative Layer-3 cockpit registry loader, validator, overlay merger, and path matchers.
 // Reads ~/.config/agents/cockpit-paths.toml with optional host overlay
 // ~/.local/state/agents/cockpit-paths.local.toml (schema_version = 1).
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
 
@@ -1029,8 +1029,10 @@ function staticRootFromGlob(expandedPath, resolvedHome) {
  * Collects sensitive cockpit read-deny paths across all declared `[[cockpits]]`
  * (both `enabled = true` and `enabled = false`, honoring `T3CODE_HOME` and
  * `cockpit-paths.local.toml`): wildcard-stripped transcript roots, `sqlite_db`
- * (+ `-wal`/`-shm` and optional `sqlite_wal`), plus baseline Orca macOS/XDG state
- * directories (`~/Library/Application Support/orca` and `~/.orca`).
+ * (+ `-wal`/`-shm` and optional `sqlite_wal`), baseline Orca macOS/XDG state
+ * directories (`~/Library/Application Support/orca` and `~/.orca`), and all
+ * `secretExcludePaths()` entries (mandatory secret excludes, `$XDG_STATE_HOME/agent-board/secrets`,
+ * and merged `[core].exclude_paths`).
  *
  * Returns `{ dirs, files }` with deduplicated absolute paths so callers can emit
  * directory globs (`/**`) for `dirs` and exact file rules for `files`.
@@ -1137,6 +1139,25 @@ export function cockpitReadDenyPaths(registry = null, { home, env = process.env 
     const t3Base = stripTrailingSlashes(resolve(expandHomePrefix(env.T3CODE_HOME.trim(), resolvedHome)));
     addDir(join(t3Base, "userdata", "providers", "antigravity"));
     addSqliteDb(join(t3Base, "userdata", "statev2.sqlite"));
+  }
+
+  for (const secretPath of secretExcludePaths(reg, { home: resolvedHome, env })) {
+    const abs = stripTrailingSlashes(resolve(secretPath));
+    if (!abs || abs === "/" || normalizeCmp(abs) === normalizeCmp(resolvedHome)) continue;
+    let st = null;
+    try {
+      st = statSync(abs);
+    } catch {
+      // Missing or unreadable path: cover both exact file and subtree reads.
+    }
+    if (st?.isDirectory()) {
+      addDir(abs);
+    } else if (st) {
+      addFile(abs);
+    } else {
+      addDir(abs);
+      addFile(abs);
+    }
   }
 
   return { dirs, files };

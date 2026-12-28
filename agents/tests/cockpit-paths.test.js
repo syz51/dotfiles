@@ -599,4 +599,68 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
       ]),
     );
   });
+
+  test("cockpitReadDenyPaths includes [core].exclude_paths file, directory, and missing entries (including via cockpit-paths.local.toml overlay)", () => {
+    const fakeHome = join(root, "home-secret-deny");
+    const customVaultDir = join(fakeHome, ".config", "custom-vault");
+    const customSecretFile = join(fakeHome, ".config", "custom-api.key");
+    const customMissingPath = join(fakeHome, ".config", "future-secret");
+    const xdgState = join(root, "xdg-state-secret-deny");
+    const xdgBoardSecrets = join(xdgState, "agent-board", "secrets");
+    const localStateAgents = join(fakeHome, ".local", "state", "agents");
+
+    mkdirSync(customVaultDir, { recursive: true });
+    mkdirSync(xdgBoardSecrets, { recursive: true });
+    mkdirSync(localStateAgents, { recursive: true });
+    writeFileSync(customSecretFile, "secret-token\n");
+    writeFileSync(
+      join(localStateAgents, "cockpit-paths.local.toml"),
+      [
+        "schema_version = 1",
+        "[core]",
+        "exclude_paths = [",
+        '  "~/.config/custom-vault",',
+        '  "~/.config/custom-api.key",',
+        '  "~/.config/future-secret",',
+        '  "/",',
+        '  "~",',
+        "]",
+      ].join("\n"),
+    );
+
+    const denies = cockpitReadDenyPaths(null, {
+      home: fakeHome,
+      env: {
+        HOME: fakeHome,
+        COCKPIT_PATHS_CONFIG: REPO_REGISTRY,
+        XDG_STATE_HOME: xdgState,
+      },
+    });
+
+    expect(denies.dirs).toEqual(
+      expect.arrayContaining([
+        customVaultDir,
+        customMissingPath,
+        xdgBoardSecrets,
+        join(fakeHome, ".local", "state", "agent-board", "secrets"),
+        join(fakeHome, "Library", "Application Support", "orca", "antigravity-accounts", "vault"),
+      ]),
+    );
+    expect(denies.dirs).not.toContain(customSecretFile);
+    expect(denies.dirs).not.toContain(fakeHome);
+    expect(denies.dirs).not.toContain("/");
+
+    expect(denies.files).toEqual(
+      expect.arrayContaining([
+        customSecretFile,
+        customMissingPath,
+        join(fakeHome, "Library", "Application Support", "orca", "orca-e2ee-keypair.json"),
+        join(fakeHome, "Library", "Application Support", "orca", "agent-session-authority.key"),
+      ]),
+    );
+    expect(denies.files).not.toContain(customVaultDir);
+    expect(denies.files).not.toContain(xdgBoardSecrets);
+    expect(denies.files).not.toContain(fakeHome);
+    expect(denies.files).not.toContain("/");
+  });
 });
