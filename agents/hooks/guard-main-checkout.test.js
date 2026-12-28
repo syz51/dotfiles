@@ -1308,6 +1308,9 @@ describe("cd in eval, source, or a non-last piped compound command (dotfiles-306
     ["for x in a; do cd /main; done; git reset --hard HEAD~1", "/linked"],
     ["if true; then cd /main; fi; git reset --hard HEAD~1", "/linked"],
     ["case a in a) cd /main;; esac; git reset --hard HEAD~1", "/linked"],
+    // non-wildcard case arm may not match, keeping /main as a candidate (dotfiles-1152)
+    ["case a in a) cd /linked;; esac; git reset --hard HEAD~1", "/main"],
+    ["false && cd /linked || git reset --hard HEAD~1", "/main"],
   ])("blocks %s (from %s)", (...row) => {
     expect(verdict(...row)).toContain("a main checkout other threads share");
   });
@@ -1328,7 +1331,7 @@ describe("cd in eval, source, or a non-last piped compound command (dotfiles-306
     ["echo a | while read l; do cd /linked; done; git reset --hard HEAD~1", "/main"],
     ["for x in a; do cd /linked; done; git reset --hard HEAD~1", "/main"],
     ["if true; then cd /linked; fi; git reset --hard HEAD~1", "/main"],
-    ["case a in a) cd /linked;; esac; git reset --hard HEAD~1", "/main"],
+    ["case a in *) cd /linked;; esac; git reset --hard HEAD~1", "/main"],
     // eval/source in a subshell or non-last pipeline part cannot move outer commands
     ["(eval cd /main); git reset --hard HEAD~1", "/linked"],
     ["eval cd /main | cat; git reset --hard HEAD~1", "/linked"],
