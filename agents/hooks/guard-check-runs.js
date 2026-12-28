@@ -943,6 +943,18 @@ const FIND_ONE_ARG_PRIMARIES = new Set([
   "-fls",
   "-fprint",
   "-fprint0",
+  "-used",
+]);
+const FIND_F_PRIMARIES = new Set([
+  "-false",
+  "-files0-from",
+  "-flags",
+  "-fls",
+  "-follow",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+  "-fstype",
 ]);
 const FIND_MAX_PARSE_DEPTH = 64;
 
@@ -954,6 +966,7 @@ function tokenizeFindExpr(exprArgs) {
   let hasDeleteBeforeTypeD = false;
   let hasDisjunction = false;
   let hasNegation = false;
+  let hasAmbiguousExecTerminator = false;
 
   for (let i = 0; i < exprArgs.length; i += 1) {
     const arg = exprArgs[i];
@@ -977,12 +990,23 @@ function tokenizeFindExpr(exprArgs) {
       hasDeleteAction = true;
       tokens.push({ type: "delete" });
     } else if (arg === "-exec" || arg === "-execdir" || arg === "-ok" || arg === "-okdir") {
+      const allowsPlusTerminator = arg === "-exec" || arg === "-execdir";
+      const execStart = i;
       const execCmd = exprArgs[i + 1] ? basename(exprArgs[i + 1]).toLowerCase() : "";
       const destructive = FIND_EXEC_DESTRUCTIVE.has(execCmd);
       if (destructive) hasDestructiveExec = true;
       tokens.push({ type: destructive ? "destructiveExec" : "unknown" });
       i += 1;
-      while (i < exprArgs.length && exprArgs[i] !== ";" && exprArgs[i] !== "\\;" && exprArgs[i] !== "+") {
+      while (i < exprArgs.length) {
+        const cur = exprArgs[i];
+        if (cur === ";" || cur === "\\;") break;
+        if (cur === "+" && i > execStart + 1 && exprArgs[i - 1] === "{}") {
+          // BSD find accepts `{} +` on `-ok`/`-okdir` while POSIX/GNU find keeps scanning
+          // until `;`; stop here so following destructive actions are still seen, and mark
+          // the expression ambiguous so filters/bypass cannot be trusted if any follow.
+          if (!allowsPlusTerminator) hasAmbiguousExecTerminator = true;
+          break;
+        }
         i += 1;
       }
     } else if (arg === "-type") {
@@ -1023,6 +1047,7 @@ function tokenizeFindExpr(exprArgs) {
     hasDeleteBeforeTypeD,
     hasDisjunction,
     hasNegation,
+    hasAmbiguousExecTerminator,
   };
 }
 
@@ -1111,7 +1136,10 @@ function evalFindExpr(node, entry) {
       // Keep `mayFalse: true` even on case-insensitive match so negated `-name` stays conservative.
       return { mayTrue: globMatches(node.pattern, entry.base), mayFalse: true, mayDestroy: false };
     case "path": {
-      const matched = globMatches(node.pattern, entry.shown) || globMatches(node.pattern, entry.full);
+      const matched =
+        (entry.rawShown !== undefined && globMatches(node.pattern, entry.rawShown)) ||
+        globMatches(node.pattern, entry.shown) ||
+        globMatches(node.pattern, entry.full);
       return { mayTrue: matched, mayFalse: true, mayDestroy: false };
     }
     case "delete":
@@ -1164,28 +1192,45 @@ function evalFindExpr(node, entry) {
   }
 }
 
+function formatFindRawPath(start, rel) {
+  if (!rel) return start;
+  return start.endsWith("/") ? `${start}${rel}` : `${start}/${rel}`;
+}
+
 function checkFindCommand(args, dir, ctx) {
-  const starts = [];
+  const flagStarts = [];
+  const positionalStarts = [];
   let exprStart = args.length;
   let afterGlobalOpts = false;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (!afterGlobalOpts && starts.length === 0) {
+    if (!afterGlobalOpts && positionalStarts.length === 0) {
       if (arg === "--") {
         afterGlobalOpts = true;
         continue;
       }
-      if (arg === "-f" && args[i + 1] !== undefined) {
-        starts.push(args[i + 1]);
+      if (/^-[HLPEXdsx]*f$/.test(arg) && args[i + 1] !== undefined) {
+        flagStarts.push(args[i + 1]);
         i += 1;
+        continue;
+      }
+      const attachedF =
+        !FIND_F_PRIMARIES.has(arg) && !arg.startsWith("-files0-from=")
+          ? /^-[HLPEXdsx]*f(.+)$/.exec(arg)
+          : null;
+      if (attachedF) {
+        flagStarts.push(attachedF[1]);
         continue;
       }
       if (arg === "-D" && args[i + 1] !== undefined) {
         i += 1;
         continue;
       }
-      if (/^-(?:[HLPEXdsx]|O\d+)$/.test(arg)) {
+      if (/^-D.+$/.test(arg)) {
+        continue;
+      }
+      if (/^-(?:[HLPEXdsx]+|O\d+)$/.test(arg)) {
         continue;
       }
     }
@@ -1193,8 +1238,9 @@ function checkFindCommand(args, dir, ctx) {
       exprStart = i;
       break;
     }
-    starts.push(arg);
+    positionalStarts.push(arg);
   }
+  const starts = [...flagStarts, ...positionalStarts];
 
   const {
     tokens,
@@ -1204,6 +1250,7 @@ function checkFindCommand(args, dir, ctx) {
     hasDeleteBeforeTypeD,
     hasDisjunction,
     hasNegation,
+    hasAmbiguousExecTerminator,
   } = tokenizeFindExpr(args.slice(exprStart));
 
   if (!hasDeleteAction && !hasDestructiveExec) return undefined;
@@ -1217,10 +1264,11 @@ function checkFindCommand(args, dir, ctx) {
     hasTypeD &&
     !hasDeleteBeforeTypeD &&
     !hasDisjunction &&
-    !hasNegation;
+    !hasNegation &&
+    !hasAmbiguousExecTerminator;
   if (isPureTypeDDelete) return undefined;
 
-  const ast = parseFindExpr(tokens);
+  const ast = hasAmbiguousExecTerminator ? null : parseFindExpr(tokens);
   const effectiveStarts = starts.length > 0 ? starts : ["."];
 
   for (const s of effectiveStarts) {
@@ -1242,15 +1290,16 @@ function checkFindCommand(args, dir, ctx) {
 
     const runs = held?.runs ?? [join(realPath, "run.jsonl")];
     const baseForShown = held?.baseDir ?? realPath;
-    const cleanStart = stripTrailingSlashes(s);
+    const cleanStart = stripTrailingSlashes(s) || "/";
     const startPrefix = cleanStart === "/" ? "" : cleanStart;
     const checkedAncestors = new Set();
 
     for (const run of runs) {
       const isDirectFile = run === realPath;
       const rel = isDirectFile ? "" : relative(baseForShown, run).split(sep).join("/");
+      const rawShown = formatFindRawPath(s, rel);
       const shown = rel ? `${startPrefix}/${rel}` : cleanStart;
-      const fileEntry = { base: basename(run), shown, full: run, isDir: false };
+      const fileEntry = { base: basename(run), rawShown, shown, full: run, isDir: false };
       if (evalFindExpr(ast, fileEntry).mayDestroy) {
         return formatDeny(`find from ${s}, which holds stored runs`);
       }
@@ -1263,9 +1312,18 @@ function checkFindCommand(args, dir, ctx) {
           const ancFull = ancRel ? join(baseForShown, ancRel) : baseForShown;
           if (checkedAncestors.has(ancFull)) continue;
           checkedAncestors.add(ancFull);
+          const ancRawShown = formatFindRawPath(s, ancRel);
           const ancShown = ancRel ? `${startPrefix}/${ancRel}` : cleanStart;
           const ancBase = ancRel ? basename(ancRel) : basename(cleanStart);
-          if (evalFindExpr(ast, { base: ancBase, shown: ancShown, full: ancFull, isDir: true }).mayDestroy) {
+          if (
+            evalFindExpr(ast, {
+              base: ancBase,
+              rawShown: ancRawShown,
+              shown: ancShown,
+              full: ancFull,
+              isDir: true,
+            }).mayDestroy
+          ) {
             return formatDeny(`find from ${s}, which holds stored runs`);
           }
         }

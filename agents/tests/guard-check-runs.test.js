@@ -321,11 +321,49 @@ describe("guard-check-runs shell command protection", () => {
       "find .research -type d -exec rm -rf {} +",
       "find .research/lab/checks -type d -exec rm -rf {} +",
       "find -L . -type d -exec rm -rf {} +",
+      // Finding 1: bare `+` not preceded by `{}` does not terminate -exec/-execdir/-ok/-okdir
+      "find . -exec echo + -type d \\; -delete",
+      "find . -exec echo {} x + -type d \\; -delete",
+      "find . -exec echo + -name '*.tmp' \\; -delete",
+      "find . -execdir echo + -type d \\; -delete",
+      "find . -ok echo + -type d \\; -delete",
+      "find . -ok echo {} + -type d \\; -delete",
+      "find . -ok echo {} + -delete",
+      "find . -okdir echo {} + -type d \\; -delete",
+      "find . -okdir echo {} + -delete",
+      // Finding 2: GNU -f* primaries must not be misparsed as BSD -f<path>
+      "find -false -o -delete",
+      "find -follow -delete",
+      // Finding 3: trailing slashes on start paths preserved in -path matching
+      "find ./ -type d -path './' -exec rm -rf {} +",
+      "find .research/ -type d -path '.research/' -exec rm -rf {} +",
+      "find .research// -type d -path '.research//lab' -exec rm -rf {} +",
+      "find .research// -path '.research//lab/checks/run-001.jsonl' -delete",
+      "find .research/lab/checks/ -type d -path '.research/lab/checks/' -exec rm -rf {} +",
     ];
 
     for (const cmd of deniedFindCommands) {
       const hit = findCheckRunCommandViolation(cmd, project, opts);
       expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    // Finding 2: repeated `-f <path>`, combined BSD short flags, and attached `-f<path>` from outside project
+    const outsideDir = join(root, "outside");
+    mkdirSync(outsideDir, { recursive: true });
+    const deniedOutsideFindCommands = [
+      `find -f "${scratchCopy}" -f "${project}" -- -delete`,
+      `find -f "${scratchCopy}" -L -f "${project}" -- -delete`,
+      `find -f "${scratchCopy}" "${project}" -delete`,
+      `find -Lx "${project}" -type d -exec rm -rf {} +`,
+      `find -Lf "${project}" -- -type d -exec rm -rf {} +`,
+      `find -f"${scratchCopy}" -f"${project}" -- -delete`,
+      `find -Lf"${project}" -- -delete`,
+    ];
+
+    for (const cmd of deniedOutsideFindCommands) {
+      const hit = findCheckRunCommandViolation(cmd, outsideDir, opts);
+      expect(hit, `expected deny from outsideDir for: ${cmd}`).toBeDefined();
       expect(hit).toContain("stored check run");
     }
 
@@ -340,13 +378,23 @@ describe("guard-check-runs shell command protection", () => {
       "find . \\( -name '*.tmp' -o -name '*.bak' \\) -delete",
       "find . -type d -print",
       "find . -type d -exec ls -ld {} +",
+      "find . -exec echo {} + -type d -delete",
+      "find . -exec echo + {} + -type d -delete",
+      "find . -ok echo {} + -print",
       `find "${scratchCopy}" -type d -exec rm -rf {} +`,
       `find "${scratchCopy}" -type d -o -name '*.jsonl' -delete`,
+      `find -f "${scratchCopy}" -Lx -- -delete`,
     ];
 
     for (const cmd of allowedFindCommands) {
       expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
     }
+    expect(
+      findCheckRunCommandViolation(`find -Lx "${scratchCopy}" -type d -exec rm -rf {} +`, outsideDir, opts),
+    ).toBeUndefined();
+    expect(
+      findCheckRunCommandViolation(`find -f "${scratchCopy}" -f "${project}" -- -type d -delete`, outsideDir, opts),
+    ).toBeUndefined();
   });
 
   test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
