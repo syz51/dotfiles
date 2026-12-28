@@ -19,6 +19,7 @@ import {
   buildAgyCliSettings,
   buildAgyPolicy,
   evaluateToolCall,
+  resolveRealPath,
   UNRESTRICTED_CLAUDE_TOOLS,
 } from "./agy-run-policy.js";
 import {
@@ -500,17 +501,116 @@ describe("agy-run policy PreToolUse evaluation", () => {
   test("noTools with attachmentReadRoots allows view_file ONLY inside attachment directory", () => {
     const work = join(scratch, "work");
     const attach = join(scratch, "attachments");
+    const secret = join(scratch, "secret");
     mkdirSync(work, { recursive: true });
-    mkdirSync(attach, { recursive: true });
+    mkdirSync(join(attach, "sub"), { recursive: true });
+    mkdirSync(secret, { recursive: true });
     const img = join(attach, "image-1.png");
     const other = join(work, "secret.txt");
+    const secretFile = join(secret, "creds.txt");
     writeFileSync(img, "png");
     writeFileSync(other, "secret");
+    writeFileSync(secretFile, "top-secret");
+    symlinkSync(secret, join(attach, "link"));
 
     const policy = buildAgyPolicy({ cwd: work, noTools: true, attachmentReadRoots: [attach] });
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: img } } }).decision).toBe("allow");
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: other } } }).decision).toBe("deny");
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: join(attach, "link", "creds.txt") } } }).decision).toBe("deny");
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: `${attach}/missing/../link/creds.txt` } } }).decision).toBe("deny");
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: `${attach}/sub/missing/../../link/creds.txt` } } }).decision).toBe("deny");
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: `${attach}/missing/../missing2/../link/creds.txt` } } }).decision).toBe("deny");
     expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "run_command", args: { CommandLine: "ls" } } }).decision).toBe("deny");
+  });
+
+  test("resolveRealPath and evaluateToolCall resume symlink resolution after missing/.. traversals", () => {
+    const home = join(scratch, "home");
+    const sshDir = join(home, ".ssh");
+    const work = join(scratch, "work");
+    const workSub = join(work, "sub");
+    const secret = join(scratch, "secret");
+    const outside = join(scratch, "outside");
+    mkdirSync(sshDir, { recursive: true });
+    mkdirSync(workSub, { recursive: true });
+    mkdirSync(secret, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(sshDir, "id_rsa"), "ssh-key");
+    writeFileSync(join(secret, "creds.txt"), "secret-creds");
+    writeFileSync(join(outside, "target.txt"), "outside-data");
+    writeFileSync(join(work, "regular.txt"), "regular");
+    symlinkSync(secret, join(work, "secret-link"));
+    symlinkSync(sshDir, join(work, "ssh-link"));
+    symlinkSync(outside, join(work, "outside-link"));
+    symlinkSync(join(outside, "dangling.txt"), join(work, "dangling-link"));
+    symlinkSync("missing/../secret-link/creds.txt", join(work, "indirected-link"));
+
+    const realSecret = realpathSync.native(secret);
+    const realOutside = realpathSync.native(outside);
+    const realWork = realpathSync.native(work);
+
+    // Direct missing/.., multi-level missing/../../, existing sub/missing/../../, and chained missing/../missing2/../
+    expect(resolveRealPath(`${work}/missing/../secret-link/creds.txt`, work)).toBe(join(realSecret, "creds.txt"));
+    expect(resolveRealPath(`${work}/missing/deep/../../secret-link/creds.txt`, work)).toBe(join(realSecret, "creds.txt"));
+    expect(resolveRealPath(`${work}/sub/missing/../../secret-link/creds.txt`, work)).toBe(join(realSecret, "creds.txt"));
+    expect(resolveRealPath(`${work}/missing/../missing2/../secret-link/creds.txt`, work)).toBe(join(realSecret, "creds.txt"));
+    expect(resolveRealPath(`${work}/regular.txt/missing/../../secret-link/creds.txt`, work)).toBe(join(realSecret, "creds.txt"));
+    expect(resolveRealPath(join(work, "indirected-link"), work)).toBe(join(realSecret, "creds.txt"));
+    expect(resolveRealPath("missing/../secret-link/new-dir/creds.txt", work)).toBe(join(realSecret, "new-dir", "creds.txt"));
+    expect(resolveRealPath(`${work}/missing/../dangling-link`, work)).toBe(join(realOutside, "dangling.txt"));
+    expect(resolveRealPath(`${work}/missing/..`, work)).toBe(realWork);
+    expect(resolveRealPath(`${work}/missing/../`, work)).toBe(realWork);
+
+    const policy = buildAgyPolicy({
+      cwd: work,
+      home,
+      permissionMode: "acceptEdits",
+      tools: ["Read", "Edit", "Write"],
+      settings: JSON.stringify({
+        permissions: {
+          deny: ["Read(~/.ssh/**)", "Edit(~/.ssh/**)", "Write(~/.ssh/**)"],
+        },
+      }),
+      internalDenyPaths: [secret],
+    });
+
+    const deniedSecretPaths = [
+      `${work}/missing/../secret-link/creds.txt`,
+      `${work}/missing/deep/../../secret-link/creds.txt`,
+      `${work}/sub/missing/../../secret-link/creds.txt`,
+      `${work}/missing/../missing2/../secret-link/creds.txt`,
+      "missing/../secret-link/creds.txt",
+    ];
+    for (const p of deniedSecretPaths) {
+      expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: p } } }).decision, `read ${p}`).toBe("deny");
+      expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: p } } }).decision, `view ${p}`).toBe("deny");
+      expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "write_file", args: { Path: p } } }).decision, `write ${p}`).toBe("deny");
+      expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "edit_file", args: { Path: p } } }).decision, `edit ${p}`).toBe("deny");
+    }
+
+    // permissions.deny rules (Read/Edit/Write) via missing/../symlink
+    for (const p of [
+      `${work}/missing/../ssh-link/id_rsa`,
+      `${work}/sub/missing/../../ssh-link/id_rsa`,
+      `${work}/missing/../missing2/../ssh-link/id_rsa`,
+    ]) {
+      expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "read_file", args: { Path: p } } }).decision, `ssh read ${p}`).toBe("deny");
+      expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "edit_file", args: { Path: p } } }).decision, `ssh edit ${p}`).toBe("deny");
+      expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "write_file", args: { Path: p } } }).decision, `ssh write ${p}`).toBe("deny");
+    }
+
+    // Write confinement outside allowedWriteRoots via missing/../symlink (including dangling symlink)
+    for (const p of [
+      `${work}/missing/../outside-link/target.txt`,
+      `${work}/missing/deep/../../outside-link/new.txt`,
+      `${work}/sub/missing/../../outside-link/new.txt`,
+      `${work}/missing/../missing2/../dangling-link`,
+    ]) {
+      expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "write_file", args: { Path: p } } }).decision, `confine write ${p}`).toBe("deny");
+      expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "edit_file", args: { Path: p } } }).decision, `confine edit ${p}`).toBe("deny");
+    }
+
+    // Legitimate path that returns into cwd without escaping remains allowed
+    expect(evaluateToolCall(policy, { cwd: work, toolCall: { name: "write_file", args: { Path: `${work}/missing/../ok.txt` } } }).decision).toBe("allow");
   });
 
   test("settings.hooks.PreToolUse honors exit-0 JSON deny/block decisions and blocks send_command_input", () => {
