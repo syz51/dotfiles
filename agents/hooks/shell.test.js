@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { homedir } from "node:os";
-import { ghSubcommands, gitAlias, gitGlobalOptions, GLOB, globMatches, parseScript, substitution, visitCommands } from "./shell.js";
+import { formatPrintf, ghSubcommands, gitAlias, gitGlobalOptions, GLOB, globMatches, parseScript, substitution, visitCommands } from "./shell.js";
 
 /** Every command `source` runs, with the directory it runs in. */
 function commands(source, cwd = "/repo") {
@@ -1546,6 +1546,17 @@ test("printf piped into a shell substitutes format specifiers in-place (dotfiles
   // Option terminator `--` and `-v` variable assignment
   expect(ranWords('printf -- "rm %s\\n" target.txt | sh')).toContainEqual(["rm", "target.txt"]);
   expect(ranWords('printf -v cmd "rm %s\\n" target.txt | sh')).not.toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf -vcmd "rm %s\\n" target.txt | sh')).not.toContainEqual(["rm", "target.txt"]);
+  expect(formatPrintf(["-v", "cmd", "rm %s\\n", "target.txt"])).toBe("");
+  expect(formatPrintf(["-vcmd", "rm %s\\n", "target.txt"])).toBe("");
+  expect(formatPrintf(["-v"])).toBe("");
+  expect(formatPrintf(["--", "-v"])).toBe("-v");
+  expect(formatPrintf(["\\ud800\\udfff\\u003e"])).toBe("\\ud800\\udfff>");
+  expect(formatPrintf(["%b", "\\76"])).toBe(">");
+  expect(formatPrintf(["%.0s%s", "cd /tmp", "ok"])).toBe("ok");
+  expect(formatPrintf(["%1$s\\n", "one", "two"])).toBe("one\ntwo\n");
+  expect(formatPrintf(["\\%s\\n", "foo"])).toBe("\\foo\n");
+  expect(formatPrintf(["\\\\\\%s\\n", "> foo"])).toBe("\\\\> foo\n");
 
   // Literal `%%` does not consume an argument
   expect(ranWords('printf "echo 100%%; rm %s\\n" target.txt | sh')).toEqual(
