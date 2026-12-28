@@ -1984,25 +1984,28 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       ...targets,
     ]));
   };
-  // Active `&&`/`||` and-or list state at the current nesting level: tracks the directory state
-  // on the success path (`succ`), on conditional/non-cd failure (`condFail`), and on any failure
-  // including a failed `cd`/`pushd`/`popd` (`anyFail`).
+  // Active `&&`/`||` and-or list state at the current nesting level: tracks the pre-list
+  // directory state (`listStart`, used when `&` backgrounds the whole list under bash/POSIX),
+  // the directory state on the success path (`succ`), on conditional/non-cd failure (`condFail`),
+  // and on any failure including a failed `cd`/`pushd`/`popd` (`anyFail`).
   let andOr = null;
   let pendingNegated = false;
   let lastListFail = null;
-  const flushAndOr = () => {
+  const flushAndOr = (background = false) => {
     if (!andOr) return;
     lastListFail = andOr.anyFail;
-    restoreDir(mergeDirSnaps([andOr.succ, andOr.condFail]));
+    const prevStack = state.dirStack;
+    restoreDir(mergeDirSnaps(background ? [andOr.listStart, andOr.succ, andOr.condFail] : [andOr.succ, andOr.condFail]));
+    if (background && !stacksEqual(prevStack, state.dirStack)) state.stackChanged += 1;
     andOr = null;
   };
-  const applyPipelineOutcome = (pSucc, pCondFail, pAnyFail, nextOp, negated) => {
+  const applyPipelineOutcome = (pSucc, pCondFail, pAnyFail, nextOp, negated, listStart) => {
     const outSucc = negated ? pAnyFail : pSucc;
     const outAnyFail = negated ? pSucc : pAnyFail;
     const outCondFail = negated ? pSucc : pCondFail;
     if (andOr === null) {
       if (nextOp === "&&" || nextOp === "||") {
-        andOr = { succ: outSucc, condFail: outCondFail, anyFail: outAnyFail, pendingOp: nextOp };
+        andOr = { listStart, succ: outSucc, condFail: outCondFail, anyFail: outAnyFail, pendingOp: nextOp };
         restoreDir(nextOp === "&&" ? andOr.succ : andOr.anyFail);
       } else {
         lastListFail = outAnyFail;
@@ -2019,13 +2022,13 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       andOr.condFail = outCondFail ?? outAnyFail;
       andOr.anyFail = outAnyFail;
     } else {
-      andOr = { succ: outSucc, condFail: outCondFail, anyFail: outAnyFail, pendingOp: null };
+      andOr = { listStart, succ: outSucc, condFail: outCondFail, anyFail: outAnyFail, pendingOp: null };
     }
     if (nextOp === "&&" || nextOp === "||") {
       andOr.pendingOp = nextOp;
       restoreDir(nextOp === "&&" ? andOr.succ : andOr.anyFail);
     } else {
-      flushAndOr();
+      flushAndOr(nextOp === "&");
     }
   };
   // Text printed inside each open `{ …; }` group or `( … )` subshell, so a group piped into a
@@ -2056,13 +2059,16 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   };
   let pipeline = [];
   let pipelineNegated = false;
+  let pipelineStartSnap = null;
   let cmdClosedCompound = false;
   let cmdClosedFail = null;
+  let cmdClosedBefore = null;
   for (let idx = 0; idx < commands.length; idx += 1) {
     const command = commands[idx];
     const meta = cmdMeta[idx];
     cmdClosedCompound = false;
     cmdClosedFail = null;
+    cmdClosedBefore = null;
     if (command.caseEvents) {
       for (const ev of command.caseEvents) {
         const top = compounds.at(-1);
@@ -2155,6 +2161,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       const failSnap = command.next === "&" ? before : mergeDirSnaps([before, lastListFail]);
       if (["|", "|&", "&"].includes(command.next)) restore(before);
       andOr = before.outerAndOr;
+      cmdClosedBefore = before;
       if (pipeline.length === 0) pipelineNegated = before.outerNegated;
       if (!["|", "|&"].includes(command.next)) {
         cmdClosedCompound = true;
@@ -2192,6 +2199,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         }
       }
       andOr = entry.outerAndOr;
+      cmdClosedBefore = entry.before;
       if (pipeline.length === 0) pipelineNegated = entry.outerNegated;
       if (!["|", "|&"].includes(command.next)) {
         cmdClosedCompound = true;
@@ -2199,6 +2207,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       }
       lastListFail = null;
     }
+    if (pipeline.length === 0) pipelineStartSnap = cmdClosedBefore ?? snapshotDir();
     const run = program(command.argv, state.dir, here, state.dirs, command.quoted, command.spans);
     for (let k = 0; k < command.opens + (!command.quoted?.[0] && command.argv[0] === "{" ? 1 : 0); k += 1) groups.push([]);
     const text = run.words.length > 0 ? printed(run.words) : undefined;
@@ -2212,6 +2221,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     pipeline.push({ command, meta, run, before: state.dir, beforeDirs: state.dirs ? [...state.dirs] : undefined });
     if (command.next === "|" || command.next === "|&") {
       leave(command.closes);
+      if (command.closes > 0) pipelineStartSnap = snapshotDir();
       continue;
     }
     // A shell or `source /dev/stdin` reading standard input runs the heredocs, here-strings and printed text piped to it.
@@ -2492,7 +2502,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     if (!here && !skipOutcome) {
       const afterSnap = snapshotDir();
       if (closedSubshell) {
-        applyPipelineOutcome(afterSnap, afterSnap, afterSnap, nextOp, closedSubshell.outerNegated);
+        applyPipelineOutcome(afterSnap, afterSnap, afterSnap, nextOp, closedSubshell.outerNegated, afterSnap);
       } else if (cmdClosedCompound) {
         applyPipelineOutcome(
           afterSnap,
@@ -2500,6 +2510,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           mergeDirSnaps([cmdClosedFail, afterSnap]),
           nextOp,
           pipelineNegated,
+          cmdClosedBefore,
         );
       } else if (simpleDirCmd) {
         applyPipelineOutcome(
@@ -2508,12 +2519,14 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           simpleDirBefore,
           nextOp,
           pipelineNegated,
+          pipelineStartSnap,
         );
       } else {
-        applyPipelineOutcome(afterSnap, afterSnap, afterSnap, nextOp, pipelineNegated);
+        applyPipelineOutcome(afterSnap, afterSnap, afterSnap, nextOp, pipelineNegated, pipelineStartSnap);
       }
     }
     pipeline = [];
+    pipelineStartSnap = null;
   }
   return undefined;
 }
@@ -2522,7 +2535,8 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
  * Calls `visit(words, dir, { appended, xargsReplaceOnly, opaque, remote, topLevel, piped, background, repeating, assignments, dirs })` for every command `source` would run,
  * after wrappers, through shells, substitutions, `eval`, `source`, `find -exec` and `ssh`; `dir` is its
  * directory when known (tracking `cd`, `cd -`, `pushd`, and `popd`), and always undefined for a command
- * on another host or when a `cd` inside `eval`, `source` or a non-last piped compound command leaves the
+ * on another host or when a `cd` inside `eval`, `source`, a non-last piped compound command, or a
+ * backgrounded `&&`/`||` list leaves the
  * directory uncertain (in which case `dirs` lists the candidate directories, including `undefined` if an
  * unknown target was reachable), `appended` says that xargs adds arguments the guard cannot see,
  * `xargsReplaceOnly` says that the only xargs wrapping this command uses replace-only single-word

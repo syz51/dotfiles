@@ -409,8 +409,16 @@ test("a { …; } group that a | or & follows runs in a subshell; one at a pipeli
   expect(commands("{ cd x; make; } & ls")).toEqual([["make", "/repo/x"], ["ls", "/repo"]]);
   expect(commands("{ cd x; }; make")).toEqual([["make", "/repo/x"]]);
   expect(commands("cat | { cd x; }; make")).toEqual([["cat", "/repo"], ["make", "/repo/x"]]);
-  // zsh backgrounds only the last pipeline of an and-or list, so this cd stays
-  expect(commands("cd x && true & make")).toEqual([["true", "/repo/x"], ["make", "/repo/x"]]);
+  // bash/POSIX background the entire &&/|| list while zsh backgrounds only the final pipeline,
+  // so later commands see both pre-list and post-cd directory candidates
+  const seen = [];
+  visitCommands("cd x && true & make", "/repo", (words, dir, { dirs }) => {
+    seen.push([words.join(" "), dir, dirs]);
+  });
+  expect(seen).toEqual([
+    ["true", "/repo/x", undefined],
+    ["make", undefined, ["/repo", "/repo/x"]],
+  ]);
 });
 
 test("popd in a background job or an earlier pipeline part leaves the directory known", () => {
@@ -1369,4 +1377,68 @@ test("POSIX backtick substitutions unescape \\$, \\`, \\\\, line continuations, 
   expect(commands('cd sub && echo ${UNSET:-"`echo \\"; cd /tmp; \\"; make`"}')).toContainEqual(["make", "/repo/sub"]);
   expect(commands('cd sub && echo "$(( `echo \\"; cd /tmp; \\"; make` + 1 ))"')).toContainEqual(["make", "/tmp"]);
   expect(parseScript('cat <<EOF\n"`echo \\"a\\"`"\nEOF').commands[0].substitutions).toEqual(['echo \\"a\\"']);
+});
+
+test("backgrounded &&/|| lists merge pre-list and post-cd directory states across bash/POSIX and zsh (dotfiles-1156)", () => {
+  const lastMake = (source, cwd = "/repo") => {
+    let found;
+    visitCommands(source, cwd, (words, dir, { dirs }) => {
+      if (words[0] === "make") found = { dir, dirs };
+    });
+    return found;
+  };
+
+  // Direct cd and unknown-target cd in backgrounded &&/|| lists
+  expect(lastMake("cd /tmp && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake("cd /tmp || true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake('cd "$TMPDIR" && true & make')).toStrictEqual({ dir: undefined, dirs: ["/repo", undefined] });
+  expect(lastMake('cd "$TMPDIR" && true & cd sub && make')).toStrictEqual({
+    dir: undefined,
+    dirs: ["/repo/sub", undefined],
+  });
+  expect(lastMake("cd /a && cd /b && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/b"] });
+  expect(lastMake("cd /a && cd /b & make")).toEqual({ dir: undefined, dirs: ["/repo", "/a"] });
+
+  // Leading brace groups and compound blocks in backgrounded &&/|| lists use pre-compound state
+  expect(lastMake("{ cd /tmp; } && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake("{ cd /tmp; } || true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake('{ cd "$TMPDIR"; } && true & cd sub && make')).toStrictEqual({
+    dir: undefined,
+    dirs: ["/repo/sub", undefined],
+  });
+  expect(lastMake("{ { cd /tmp; }; } && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake("{ cd /tmp; } > /dev/null && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake("time { cd /tmp; } && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake("if true; then cd /tmp; fi && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake("for x in 1; do cd /tmp; done && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake("while cd /tmp; do break; done && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake("case x in x) cd /tmp;; esac && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake("case x in *) cd /tmp;; esac && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+
+  // Pipelines, nested subshells, and trailing compounds inside backgrounded &&/|| lists
+  expect(lastMake("true | cd /tmp && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake("true | { cd /tmp; } && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/tmp"] });
+  expect(lastMake("{ cd /a; } | cd /b && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/b"] });
+  expect(lastMake("(cd /a; cd /b) | cd /c && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/c"] });
+  expect(lastMake("cd /a && { cd /b; true; } && true & make")).toEqual({ dir: undefined, dirs: ["/repo", "/b"] });
+  expect(lastMake("cd /a && { cd /b; } & make")).toEqual({ dir: undefined, dirs: ["/repo", "/a"] });
+  expect(lastMake("cd /a && true | { cd /b; } & make")).toEqual({ dir: undefined, dirs: ["/repo", "/a"] });
+  expect(lastMake("cd /a && (cd /b) & make")).toEqual({ dir: undefined, dirs: ["/repo", "/a"] });
+  expect(lastMake("cd /a && (cd /b) | cat & make")).toEqual({ dir: undefined, dirs: ["/repo", "/a"] });
+  expect(lastMake("cd /a && { cd /b; } | cat & make")).toEqual({ dir: undefined, dirs: ["/repo", "/a"] });
+
+  // OLDPWD (cd -) and pushd/popd dirStack merge both bash and zsh outcomes
+  expect(lastMake("cd /a; cd /b && true & cd -; make")).toEqual({ dir: undefined, dirs: ["/repo", "/a"] });
+  expect(lastMake("pushd /a && true & popd; make")).toStrictEqual({ dir: undefined, dirs: ["/repo", undefined] });
+  expect(lastMake("pushd /a; { pushd /b; } && true & popd; make")).toStrictEqual({
+    dir: undefined,
+    dirs: ["/repo", "/a", undefined],
+  });
+  expect(lastMake("pushd /a; true && true & popd; make")).toEqual({ dir: "/repo", dirs: undefined });
+
+  // Foreground lists, non-cd background lists, subshell isolation, and remote hosts keep exact behavior
+  expect(lastMake("{ cd /tmp; } && true; make")).toEqual({ dir: "/tmp", dirs: undefined });
+  expect(lastMake("echo hi && true & make")).toEqual({ dir: "/repo", dirs: undefined });
+  expect(lastMake("(cd /tmp && true &); make")).toEqual({ dir: "/repo", dirs: undefined });
+  expect(lastMake("ssh host 'cd /tmp && true & make'")).toEqual({ dir: undefined, dirs: undefined });
 });
