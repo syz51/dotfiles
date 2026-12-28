@@ -30,6 +30,7 @@ import {
 import { homedir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { SESSION_VARIABLE } from "../../agents/bin/session-env.js";
 import { hostId } from "../../agents/factory/lib/host.js";
 
 export const DEFAULT_LABEL_PREFIX = "com.syz51.agent-schedule";
@@ -141,12 +142,17 @@ function cleanRuntimeEnv(env = process.env, { home = homedir(), boardAgent = nul
     "AGY_RUN_POLICY_FILE",
     "AGY_RUN_ACTIVE",
     "AGENT_BOARD_HOOKS",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "BOARD_RUN_ID",
+    "BOARD_SESSION_ID",
   ]);
   const dropPrefix = ["CLAUDE_", "T3CODE_", "T3_", "AGY_ACP_"];
   const out = {};
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) continue;
-    if (dropExact.has(k) || dropPrefix.some((p) => k.startsWith(p))) continue;
+    if (SESSION_VARIABLE.test(k) || dropExact.has(k) || dropPrefix.some((p) => k.startsWith(p))) {
+      continue;
+    }
     out[k] = v;
   }
   out.HOME = home;

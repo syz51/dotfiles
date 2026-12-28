@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { detectSession } from "../../agents/bin/session-env.js";
 import {
   acquireLock,
   AGY_TIMEOUT_EXIT_CODE,
@@ -425,14 +426,36 @@ minute = 30
     return loadConfig(configPath, { home: tmp });
   }
 
-  test("success run preserves gemini-4-neon high, writes Trail Rule artifacts, and strips T3 env", async () => {
+  test("success run preserves gemini-4-neon high, writes Trail Rule artifacts, and strips cockpit/board session env", async () => {
     const tmp = makeTempDir();
     const { repo } = initGitRepo(join(tmp, "repo"), { withBareOrigin: true });
     const stateDir = join(tmp, "state");
+    const boardHome = join(tmp, "board-home");
     const config = setupConfig(tmp, repo);
 
     const capturedCalls = [];
     const boardCalls = [];
+    const boardCallEnvs = [];
+
+    const strippedVars = [
+      "T3CODE_THREAD_ID",
+      "T3_CUSTOM_VAR",
+      "CLAUDE_SESSION_ID",
+      "ORCA_AGENT_SESSION_ID",
+      "ORCA_STRUCTURED_SESSION",
+      "ORCA_ENVIRONMENT",
+      "ORCA_PAIRING_CODE",
+      "HERDR_SESSION_ID",
+      "HERDR_THREAD_ID",
+      "ANTIGRAVITY_CONVERSATION_ID",
+      "BOARD_RUN_ID",
+      "BOARD_SESSION_ID",
+      "AGY_RUN_ACTIVE",
+      "AGY_RUN_POLICY_FILE",
+      "AGY_ACP_PORT",
+      "GEMINI_API_KEY",
+      "AGENT_BOARD_HOOKS",
+    ];
 
     const res = await runScheduledJob({
       config,
@@ -442,8 +465,24 @@ minute = 30
       env: {
         ...process.env,
         FACTORY_HOST: "air",
+        BOARD_HOME: boardHome,
         T3CODE_THREAD_ID: "t3-leaked",
+        T3_CUSTOM_VAR: "t3-prefix-leaked",
         CLAUDE_SESSION_ID: "claude-leaked",
+        ORCA_AGENT_SESSION_ID: "orca-sess-leaked",
+        ORCA_STRUCTURED_SESSION: "1",
+        ORCA_ENVIRONMENT: "orca-env-leaked",
+        ORCA_PAIRING_CODE: "orca-pair-leaked",
+        HERDR_SESSION_ID: "herdr-sess-leaked",
+        HERDR_THREAD_ID: "herdr-thread-leaked",
+        ANTIGRAVITY_CONVERSATION_ID: "agy-conv-leaked",
+        BOARD_RUN_ID: "board-run-leaked",
+        BOARD_SESSION_ID: "board-sess-leaked",
+        AGY_RUN_ACTIVE: "1",
+        AGY_RUN_POLICY_FILE: "/tmp/policy.json",
+        AGY_ACP_PORT: "12345",
+        GEMINI_API_KEY: "secret-key",
+        AGENT_BOARD_HOOKS: "1",
       },
       agyRunOverride: "/fake/agy-run",
       boardBinOverride: "/fake/board",
@@ -451,6 +490,7 @@ minute = 30
       execSyncImpl: (cmd, args, opts) => {
         if (cmd === "/fake/board") {
           boardCalls.push(args);
+          boardCallEnvs.push(opts?.env);
           return { status: 0, stdout: "{}", stderr: "" };
         }
         return spawnSync(cmd, args, { encoding: "utf8", ...opts });
@@ -480,14 +520,20 @@ minute = 30
     expect(res.status).toBe("ok");
     expect(res.exitCode).toBe(0);
     expect(capturedCalls).toHaveLength(1);
+    expect(boardCallEnvs.length).toBeGreaterThan(0);
     expect(capturedCalls[0].args).toContain("--model");
     expect(capturedCalls[0].args).toContain("gemini-4-neon");
     expect(capturedCalls[0].args).toContain("--effort");
     expect(capturedCalls[0].args).toContain("high");
     expect(capturedCalls[0].args).toContain("--full-access");
-    expect(capturedCalls[0].env.BOARD_AGENT).toBe("script:sched-demo-job-air");
-    expect(capturedCalls[0].env.T3CODE_THREAD_ID).toBeUndefined();
-    expect(capturedCalls[0].env.CLAUDE_SESSION_ID).toBeUndefined();
+    for (const childEnv of [capturedCalls[0].env, ...boardCallEnvs]) {
+      expect(childEnv.BOARD_AGENT).toBe("script:sched-demo-job-air");
+      expect(childEnv.BOARD_HOME).toBe(boardHome);
+      for (const key of strippedVars) {
+        expect(childEnv[key]).toBeUndefined();
+      }
+      expect(detectSession(childEnv).hasSession).toBe(false);
+    }
     expect(boardCalls.some((a) => a.includes("--register") && a.includes("status"))).toBe(true);
 
     const events = readFileSync(join(stateDir, "events.jsonl"), "utf8")
