@@ -313,8 +313,9 @@ export function buildCallerProcessTree(callerPid, ppidMap) {
 }
 
 export function defaultBoardDaemonDbPath({ home = homedir(), env = process.env } = {}) {
-  const boardHome = typeof env?.BOARD_HOME === "string" && env.BOARD_HOME.trim()
-    ? env.BOARD_HOME.trim()
+  const rawBoardHome = typeof env?.BOARD_HOME === "string" ? env.BOARD_HOME.trim() : "";
+  const boardHome = rawBoardHome
+    ? expandHome(rawBoardHome, home)
     : join(home, ".local", "share", "agent-board");
   return join(boardHome, "state", "daemon.db");
 }
@@ -438,7 +439,10 @@ export function defaultListBoardActiveWorktrees({ dbPath, home = homedir(), env 
 }
 
 export function defaultT3StateDbPath({ home = homedir(), env = process.env } = {}) {
-  const t3Home = env?.T3CODE_HOME || join(home, ".t3");
+  const rawT3Home = typeof env?.T3CODE_HOME === "string" ? env.T3CODE_HOME.trim() : "";
+  const t3Home = rawT3Home
+    ? expandHome(rawT3Home, home)
+    : join(home, ".t3");
   return join(t3Home, "userdata", "statev2.sqlite");
 }
 
