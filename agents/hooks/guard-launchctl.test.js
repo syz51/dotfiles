@@ -297,6 +297,34 @@ describe("guard-launchctl: mismatched nested heredoc delimiters", () => {
     expect(findLaunchctlViolation(deeper, "/tmp")).toContain("mismatched nested heredoc delimiters");
   });
 
+  test("blocks mismatched nested heredoc inside sh -c --, bash -euo pipefail -c, and multiple fish -c scripts", () => {
+    const payload = [
+      "bash -s <<EOF",
+      "cat > /tmp/a <<PLIST",
+      "hello",
+      "EOF",
+      "launchctl bootout gui/501/com.example.foo",
+      "PLIST",
+      "EOF",
+    ].join("\n");
+
+    for (const cmd of [
+      `sh -c -- '${payload}'`,
+      `sh -c -e '${payload}'`,
+      `bash -euo pipefail -c '${payload}'`,
+      `zsh -oerrexit -c '${payload}'`,
+      `fish -c 'echo ok' -c '${payload}'`,
+      `fish -c 'echo ok' --init-command='${payload}'`,
+    ]) {
+      expect(findLaunchctlViolation(cmd, "/tmp"), cmd).toContain("mismatched nested heredoc delimiters");
+    }
+
+    // Arguments after `--` in fish are positional args to the earlier script, not inline scripts.
+    expect(findLaunchctlViolation(`fish -c 'echo ok' -- -c '${payload}'`, "/tmp")).toBeUndefined();
+    // Missing `-c` operand does not throw when shellScripts yields undefined.
+    expect(findLaunchctlViolation("sh -c --; launchctl list", "/tmp")).toBeUndefined();
+  });
+
   test("allows properly matched nested heredocs with safe launchctl bootout", () => {
     const cmd = [
       "ssh deploy@remote-host 'bash -s' <<'EOF'",

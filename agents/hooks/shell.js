@@ -1601,7 +1601,7 @@ function program(argv, dir, remote = false, dirs = undefined, quoted = undefined
 }
 
 /** The scripts of `sh -c <script>` and fish's `-c`/`-C`/`--command`/`--init-command`, skipping options that take a value. */
-function shellScripts(words) {
+export function shellScripts(words) {
   return parseShellInvocation(words)?.scripts ?? [];
 }
 
