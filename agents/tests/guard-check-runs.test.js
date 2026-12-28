@@ -2139,4 +2139,177 @@ describe("guard-check-runs shell command protection", () => {
       expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
     }
   });
+
+  test("blocks opaque xargs shell/eval commands mentioning check runs while allowing benign and scratch commands (dotfiles-1160)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    writeFileSync(join(project, "temp.log"), "ok\n");
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy, { initGit: false });
+    const linkToProj = join(scratch, "link-to-proj");
+    symlinkSync(project, linkToProj);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch, HOME: join(root, "home") },
+    };
+
+    const deniedCommands = [
+      // Core evidence case from dotfiles-1160
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c "{}"',
+      // Inline shell and replace-flag variants
+      'echo "rm -f .research/lab/checks/run-001.jsonl" | xargs -I{} bash -c "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} zsh -c "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} dash -c "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} ksh -c "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} fish -c "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} /bin/sh -c "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c -- "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -euo pipefail -c "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -i sh -c "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs --replace sh -c "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs --replace=CMD sh -c "CMD"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -J{} sh -c "{}"',
+      'echo "rm .research/lab/checks/run-001.jsonl" | xargs sh -c',
+      'echo "rm .research/lab/checks/run-001.jsonl" | xargs bash -c',
+      // Eval and nested eval under opaque xargs
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} eval "{}"',
+      'echo "rm .research/lab/checks/run-001.jsonl" | xargs eval',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'eval "{}"\'',
+      // Other opaque xargs forms: bare wrappers, dynamic verb/env -S, find, watch
+      'echo "rm .research/lab/checks/run-001.jsonl" | xargs sudo',
+      'echo "rm .research/lab/checks/run-001.jsonl" | xargs env',
+      'echo "rm .research/lab/checks/run-001.jsonl" | xargs nice',
+      'echo "rm .research/lab/checks/run-001.jsonl" | xargs timeout 5',
+      'echo "rm .research/lab/checks/run-001.jsonl" | xargs xargs',
+      'echo "rm" | xargs -I{} {} .research/lab/checks/run-001.jsonl',
+      'echo "rm .research/lab/checks/run-001.jsonl" | xargs -I{} env -S "{}"',
+      'echo "-delete" | xargs find .research/lab/checks',
+      'echo "; rm .research/lab/checks/run-001.jsonl" | xargs watch true',
+      // Split path segments and directory-changing wrappers/branches
+      'echo "cd .research/lab && echo x > checks/run-001.jsonl" | xargs -I{} sh -c "{}"',
+      'echo "cd .research && echo x > lab/checks/run-001.jsonl" | xargs -I{} sh -c "{}"',
+      'echo "cd .research && cd lab && rm checks/run-001.jsonl" | xargs -I{} eval "{}"',
+      'cd .research/lab/checks && echo "echo x > run-001.jsonl" | xargs -I{} sh -c "{}"',
+      'cd .research/lab && echo "echo x > checks/run-001.jsonl" | xargs -I{} sh -c "{}"',
+      'cd .research && echo "echo x > lab/checks/run-001.jsonl" | xargs -I{} sh -c "{}"',
+      'echo "echo x > run-001.jsonl" | env -C .research/lab/checks xargs -I{} sh -c "{}"',
+      'echo "echo x > run-001.jsonl" | xargs -I{} env -C .research/lab/checks sh -c "{}"',
+      'echo "echo x > run-001.jsonl" | xargs -I{} sudo -D .research/lab/checks sh -c "{}"',
+      'if false; then cd /tmp; else cd .research/lab/checks; fi; echo "echo x > run-001.jsonl" | xargs -I{} sh -c "{}"',
+      // Symlink under $TMPDIR pointing into real project MUST still be refused
+      `echo "echo x > ${linkToProj}/.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c "{}"`,
+      'echo "echo x > $TMPDIR/link-to-proj/.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c "{}"',
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    // Running from inside .research, .research/lab, and .research/lab/checks
+    expect(
+      findCheckRunCommandViolation(
+        'echo "echo x > run-001.jsonl" | xargs -I{} sh -c "{}"',
+        join(project, ".research", "lab", "checks"),
+        opts,
+      ),
+    ).toContain("stored check run");
+    expect(
+      findCheckRunCommandViolation(
+        'echo "echo x > checks/run-001.jsonl" | xargs -I{} sh -c "{}"',
+        join(project, ".research", "lab"),
+        opts,
+      ),
+    ).toContain("stored check run");
+    expect(
+      findCheckRunCommandViolation(
+        'echo "echo x > lab/checks/run-001.jsonl" | xargs -I{} sh -c "{}"',
+        join(project, ".research"),
+        opts,
+      ),
+    ).toContain("stored check run");
+    // Dynamic cd to unknown dir from inside .research/lab/checks or after cd into real project from scratch
+    expect(
+      findCheckRunCommandViolation(
+        'd=.; cd "$d" && echo "echo x > run-001.jsonl" | xargs -I{} sh -c "{}"',
+        join(project, ".research", "lab", "checks"),
+        opts,
+      ),
+    ).toContain("stored check run");
+    expect(
+      findCheckRunCommandViolation(
+        `cd "${project}" && d=.research/lab/checks; cd "$d" && echo "echo x > run-001.jsonl" | xargs -I{} sh -c "{}"`,
+        scratchCopy,
+        opts,
+      ),
+    ).toContain("stored check run");
+
+    const allowedCommands = [
+      // Non-opaque read-only xargs targeting check runs
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs cat",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs wc -l",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs -I{} cat {}",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs -I{} sh -c 'cat \"$1\"' _ \"{}\"",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs -I{} sh -c 'wc -l \"$1\" > /dev/null' _ \"{}\"",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs git restore --staged",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs sed 's/true/false/'",
+      "printf '.research/lab/checks/run-001.jsonl\\n' | xargs perl -pe 's/true/false/'",
+      // Benign opaque xargs not targeting check runs
+      'echo "echo ok" | xargs -I{} sh -c "{}"',
+      'echo "rm temp.log" | xargs -I{} sh -c "{}"',
+      'echo "echo ok" | xargs -I{} eval "{}"',
+      'echo "ls -la" | xargs sh -c',
+      'echo "echo x > .research/notes.md" | xargs -I{} sh -c "{}"',
+      'echo "cd .research/lab && echo x > notes.md" | xargs -I{} sh -c "{}"',
+      // Scratch / $TMPDIR opaque xargs commands remain allowed
+      'echo "echo x > $TMPDIR/copy/.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c "{}"',
+      'echo \'echo x > "$TMPDIR/copy/.research/lab/checks/run-001.jsonl"\' | xargs -I{} sh -c "{}"',
+      `echo "echo x > ${scratchCopy}/.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c "{}"`,
+      `echo "rm -f ${scratchCopy}/.research/lab/checks/run-001.jsonl" | xargs sh -c`,
+      'echo "rm -f $TMPDIR/copy/.research/lab/checks/run-001.jsonl" | xargs -I{} eval "{}"',
+      'echo "cd $TMPDIR/copy/.research/lab && echo x > checks/run-001.jsonl" | xargs -I{} sh -c "{}"',
+      `cd "${scratchCopy}/.research/lab/checks" && echo "echo x > run-001.jsonl" | xargs -I{} sh -c "{}"`,
+      // Remote ssh commands remain allowed
+      'ssh remote-host "echo \'echo x > .research/lab/checks/run-001.jsonl\' | xargs -I{} sh -c \'{}\'"',
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+
+    // Running inside a scratch copy remains allowed
+    expect(
+      findCheckRunCommandViolation(
+        'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c "{}"',
+        scratchCopy,
+        opts,
+      ),
+    ).toBeUndefined();
+    expect(
+      findCheckRunCommandViolation(
+        'echo "echo x > run-001.jsonl" | xargs -I{} sh -c "{}"',
+        join(scratchCopy, ".research", "lab", "checks"),
+        opts,
+      ),
+    ).toBeUndefined();
+    expect(
+      findCheckRunCommandViolation(
+        'd=.; cd "$d" && echo "echo x > run-001.jsonl" | xargs -I{} sh -c "{}"',
+        join(scratchCopy, ".research", "lab", "checks"),
+        opts,
+      ),
+    ).toBeUndefined();
+    expect(
+      findCheckRunCommandViolation(
+        `cd "${scratchCopy}" && echo "echo x > run-001.jsonl" | xargs -I{} sh -c "{}"`,
+        join(project, ".research", "lab", "checks"),
+        opts,
+      ),
+    ).toBeUndefined();
+  });
 });
