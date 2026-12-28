@@ -1415,6 +1415,172 @@ describe("guard-check-runs shell command protection", () => {
     }
   });
 
+  test("scans echo/printf scripts piped into bare and wrapped shells in extractOutputRedirects (dotfiles-1155)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch, HOME: join(root, "home") },
+    };
+
+    const deniedCommands = [
+      // Core evidence cases from dotfiles-1155
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | sh',
+      'echo "echo x > run-001.jsonl" | env -C .research/lab/checks sh',
+      // Bare shells, flags, /dev/stdin, |&, and source /dev/stdin
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | bash',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | /bin/sh -e',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | bash -euo pipefail',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | zsh -oerrexit',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | dash',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | fish',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | sh -s -- foo',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | sh -',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | sh /dev/stdin',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | bash /dev/fd/0',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" |& sh',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | source /dev/stdin',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | . /dev/stdin',
+      // Wrapped receiving shells (env -C/--chdir/-S, sudo -D/--chdir/-s, nice, timeout, chroot, etc.)
+      'echo "echo x > run-001.jsonl" | env --chdir=.research/lab/checks bash',
+      'echo "echo x > run-001.jsonl" | env -iC .research/lab/checks /bin/sh -e',
+      'echo "echo x > run-001.jsonl" | env -C /tmp -C .research/lab/checks sh',
+      "echo 'echo x > run-001.jsonl' | env -S '-C .research/lab/checks sh'",
+      'echo "echo x > run-001.jsonl" | sudo -D .research/lab/checks sh',
+      'echo "echo x > run-001.jsonl" | sudo --chdir=.research/lab/checks bash -s',
+      'echo "echo x > run-001.jsonl" | sudo -D .research/lab/checks -s',
+      'echo "echo x > run-001.jsonl" | sudo -D /tmp -D .research/lab/checks sh',
+      'echo "echo x > run-001.jsonl" | env -C .research/lab sudo -D checks sh',
+      'echo "echo x > run-001.jsonl" | env -C .research/lab/checks nice -n 10 timeout 30 sh',
+      'echo "echo x > run-001.jsonl" | genv -C .research/lab/checks sh',
+      'echo "echo x > run-001.jsonl" | busybox env -C .research/lab/checks sh',
+      'echo "echo x > run-001.jsonl" | chroot .research/lab/checks sh',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | nice -n 10 sh',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | timeout 10 bash',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | nohup sh',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | exec sh',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | su -',
+      // Wrapped upstream echo/printf and echo options/escapes/dialect handling
+      'env echo "echo x > .research/lab/checks/run-001.jsonl" | sh',
+      '/bin/echo "echo x > .research/lab/checks/run-001.jsonl" | sh',
+      'command echo "echo x > .research/lab/checks/run-001.jsonl" | sh',
+      'builtin echo -n "echo x > run-001.jsonl" | env -C .research/lab/checks sh',
+      "echo -e 'cd .research/lab/checks\\necho x > run-001.jsonl' | sh",
+      "echo 'cd .research/lab/checks\\necho x > run-001.jsonl' | sh",
+      "echo -e 'echo x \\076 .research/lab/checks/run-001.jsonl' | sh",
+      "echo 'echo x \\\\> .research/lab/checks/run-001.jsonl' | sh",
+      "echo -E 'echo x \\\\> .research/lab/checks/run-001.jsonl' | sh",
+      'env -C /tmp echo "echo x > .research/lab/checks/run-001.jsonl" | sh',
+      // printf variants: literal, format specifiers, format reuse, %b, %q, positional, --, escapes
+      "printf 'echo x > .research/lab/checks/run-001.jsonl\\n' | sh",
+      "printf 'echo x > run-001.jsonl\\n' | env -C .research/lab/checks sh",
+      "printf 'echo x > run-001.jsonl\\n' | sudo -D .research/lab/checks bash",
+      "printf '%s\\n' 'echo x > .research/lab/checks/run-001.jsonl' | sh",
+      "printf 'echo x > %s\\n' .research/lab/checks/run-001.jsonl | sh",
+      "printf 'cd %s && echo x > %s\\n' .research/lab/checks run-001.jsonl | sh",
+      "printf '%s\\n' 'cd .research/lab/checks' 'echo x > run-001.jsonl' | sh",
+      "printf 'echo x > %s\\n' out.log .research/lab/checks/run-001.jsonl | sh",
+      "printf -- 'echo x > .research/lab/checks/run-001.jsonl\\n' | sh",
+      "printf 'echo x > %b\\n' '.research/lab/checks/run-001.jsonl' | sh",
+      "printf 'echo x > %q\\n' '.research/lab/checks/run-001.jsonl' | sh",
+      "printf '%2$s > %1$s\\n' .research/lab/checks/run-001.jsonl 'echo x' | sh",
+      "printf 'echo x \\076 .research/lab/checks/run-001.jsonl\\n' | sh",
+      "printf 'echo x \\x3e .research/lab/checks/run-001.jsonl\\n' | sh",
+      "printf 'echo x \\\\\\%s\\n' '> .research/lab/checks/run-001.jsonl' | sh",
+      // Substitutions inside echo/printf arguments (both double-quoted and single-quoted)
+      'echo "$(echo \'echo x > .research/lab/checks/run-001.jsonl\')" | sh',
+      'echo "$(printf \'echo x > %s\\n\' .research/lab/checks/run-001.jsonl)" | sh',
+      'echo "echo x > $(echo .research/lab/checks/run-001.jsonl)" | sh',
+      "echo '$(echo x > .research/lab/checks/run-001.jsonl)' | sh",
+      'echo "`echo \'echo x > .research/lab/checks/run-001.jsonl\'`" | sh',
+      // Pass-through intermediate pipeline stages and heredoc/here-string piped via cat
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | cat | sh',
+      'echo "echo x > run-001.jsonl" | tee /dev/null | env -C .research/lab/checks sh',
+      "cat <<'EOF' | env -C .research/lab/checks sh\necho x > run-001.jsonl\nEOF",
+      "cat <<< 'echo x > run-001.jsonl' | sudo -D .research/lab/checks bash",
+      // Grouped / subshell / compound producers and downstream grouped / subshell shells
+      "{ echo 'cd .research/lab/checks'; echo 'echo x > run-001.jsonl'; } | sh",
+      "( echo 'cd .research/lab/checks'; echo 'echo x > run-001.jsonl' ) | bash",
+      "{ echo -n 'echo x > '; echo '.research/lab/checks/run-001.jsonl'; } | sh",
+      "( printf 'echo x > '; printf 'run-001.jsonl\\n' ) | env -C .research/lab/checks sh",
+      "{ if true; then echo 'cd .research/lab/checks'; else echo 'cd /tmp'; fi; echo 'echo x > run-001.jsonl'; } | sh",
+      "{ if false; then echo 'cd /tmp'; fi; echo 'echo x > run-001.jsonl'; } | env -C .research/lab/checks sh",
+      "{ case x in a) echo 'cd /tmp' ;; esac; echo 'echo x > run-001.jsonl'; } | env -C .research/lab/checks sh",
+      "{ for x in ; do echo 'cd /tmp'; done; echo 'echo x > run-001.jsonl'; } | env -C .research/lab/checks sh",
+      "if true; then echo 'echo x > .research/lab/checks/run-001.jsonl'; fi | sh",
+      "case x in a) echo 'echo x > .research/lab/checks/run-001.jsonl' ;; esac | sh",
+      "case x in a) echo 'cd .research/lab/checks' ;& b) echo 'echo x > run-001.jsonl' ;; esac | sh",
+      "for i in 1; do echo 'echo x > .research/lab/checks/run-001.jsonl'; done | sh",
+      "echo 'echo x > run-001.jsonl' | ( cd .research/lab/checks && sh )",
+      "echo 'echo x > run-001.jsonl' | { cd .research/lab/checks && bash; }",
+      "echo 'cd .research/lab/checks' | { cat; echo 'echo x > run-001.jsonl'; } | sh",
+      // Process substitution script operands on shells and source/.
+      "bash <(printf 'echo x > %s\\n' .research/lab/checks/run-001.jsonl)",
+      "source <(echo 'echo x > .research/lab/checks/run-001.jsonl')",
+      // Outer dir tracking + dynamic wrapper chdir + nested pipes + find -exec
+      'cd .research/lab/checks && echo "echo x > run-001.jsonl" | sh',
+      'pushd .research/lab && printf "echo x > run-001.jsonl\\n" | env -C checks sh',
+      'for d in .research/lab/checks; do echo "echo x > run-001.jsonl" | env -C "$d" sh; done',
+      'd=.research/lab/checks; printf "echo x > run-001.jsonl\\n" | sudo -D "$d" sh',
+      'sh -c \'echo "echo x > run-001.jsonl" | env -C .research/lab/checks sh\'',
+      'echo "echo \'echo x > run-001.jsonl\' | env -C .research/lab/checks sh" | sh',
+      `find . -type d -exec sh -c 'echo "echo x > run-001.jsonl" | env -C "$1" sh' _ {} \\;`,
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedCommands = [
+      // Benign redirects inside piped echo/printf scripts
+      'echo "echo ok > /dev/null" | sh',
+      'echo "echo ok > status.log" | sh',
+      'echo "echo ok > /dev/null" | env -C .research/lab/checks sh',
+      'echo "echo ok > /dev/null" | sudo -D .research/lab/checks bash',
+      'printf "echo ok > %s\\n" "$TMPDIR/out.log" | env -C .research/lab/checks sh',
+      "printf 'echo %s > /dev/null\\n' '.research/lab/checks/run-001.jsonl' | sh",
+      // Last -C/-D moves outside protected checks dir
+      'echo "echo x > run-001.jsonl" | env -C .research/lab/checks -C /tmp sh',
+      'echo "echo x > run-001.jsonl" | sudo -D .research/lab/checks -D /tmp sh',
+      'cd .research/lab/checks && echo "echo x > run-001.jsonl" | env -C /tmp sh',
+      // Not piped into a stdin-reading shell
+      'echo "echo x > .research/lab/checks/run-001.jsonl"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | grep run-001',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | wc -l',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | sh -c \'cat > /dev/null\'',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | bash script.sh',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | command -v sh',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | ssh remote-host sh',
+      'echo "echo x > .research/lab/checks/run-001.jsonl"; sh -c \'echo ok > status.log\'',
+      // Escaped/quoted redirect or printf -v / %q without redirect operator
+      "echo 'echo x \\> .research/lab/checks/run-001.jsonl' | sh",
+      "printf 'echo x \\\\> .research/lab/checks/run-001.jsonl\\n' | sh",
+      "printf '%q\\n' 'echo x > .research/lab/checks/run-001.jsonl' | sh",
+      "printf -v msg 'echo x > .research/lab/checks/run-001.jsonl' | sh",
+      // Scratch copies remain allowed (bare, wrapped, dynamic, and find -exec)
+      `echo "echo x > ${scratchCopy}/.research/lab/checks/run-001.jsonl" | sh`,
+      `echo "echo x > run-001.jsonl" | env -C "${scratchCopy}/.research/lab/checks" sh`,
+      `printf "echo x > run-001.jsonl\\n" | sudo -D "${scratchCopy}/.research/lab/checks" bash`,
+      'echo "echo x > run-001.jsonl" | env -C "$TMPDIR/copy/.research/lab/checks" sh',
+      'printf "echo x > %s\\n" "$TMPDIR/copy/.research/lab/checks/run-001.jsonl" | sh',
+      'for d in "$TMPDIR/copy/.research/lab/checks"; do echo "echo x > run-001.jsonl" | env -C "$d" sh; done',
+      `find "${scratchCopy}" -type d -exec sh -c 'echo "echo x > run-001.jsonl" | env -C "$1" sh' _ {} \\;`,
+      `find . -type d -exec sh -c 'echo "echo ok > /dev/null" | env -C "$1" sh' _ {} \\;`,
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
+
   test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
     const root = makeTempDir();
     const project = join(root, "proj");

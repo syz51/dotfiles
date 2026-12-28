@@ -97,7 +97,51 @@ const XARGS_DESTRUCTIVE_VERBS = new Set([
 const SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
 const MAX_GLOB_MATCHES = 500;
 const MAX_REDIRECT_DEPTH = 8;
+const MAX_PIPE_VARIANTS = 8;
 const TOO_DEEP = Symbol("tooDeep");
+const REDIRECT_STDIN_PATHS = new Set(["/dev/stdin", "/dev/fd/0", "-"]);
+const REDIRECT_STDIN_FORWARDERS = new Set([
+  "cat",
+  "gcat",
+  "tee",
+  "gtee",
+  "head",
+  "ghead",
+  "tail",
+  "gtail",
+  "grep",
+  "ggrep",
+  "egrep",
+  "fgrep",
+  "sed",
+  "gsed",
+  "tr",
+  "gtr",
+  "awk",
+  "gawk",
+  "cut",
+  "gcut",
+  "sort",
+  "gsort",
+  "uniq",
+  "guniq",
+]);
+const REDIRECT_SHELL_LONG_VALUE_OPTIONS = new Set(["--rcfile", "--init-file"]);
+const REDIRECT_FISH_VALUE_OPTIONS = new Set([
+  "-c",
+  "-C",
+  "-d",
+  "-o",
+  "-p",
+  "-f",
+  "--command",
+  "--init-command",
+  "--debug",
+  "--debug-output",
+  "--profile",
+  "--profile-startup",
+  "--features",
+]);
 
 const DENY_GUIDANCE =
   "Stored check runs in .research/lab/checks/ are immutable evidence and must never be deleted or edited " +
@@ -689,6 +733,404 @@ function skipWrapperOptions(
   return { next: i, options };
 }
 
+function findSubstitutionsInText(text) {
+  const found = [];
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      i += 2;
+    } else if (text[i] === "$" && text[i + 1] === "(" && text[i + 2] === "(") {
+      const inner = [];
+      const arithEnd = arithmetic(text, i + 1, inner);
+      if (arithEnd !== undefined) {
+        if (inner.length > 0) found.push({ start: i, end: arithEnd, body: inner.join("\n") });
+        i = arithEnd;
+      } else {
+        const { body, end } = substitution(text, i);
+        found.push({ start: i, end, body });
+        i = end;
+      }
+    } else if ((text[i] === "$" && text[i + 1] === "(") || text[i] === "`") {
+      const { body, end } = substitution(text, i);
+      found.push({ start: i, end, body });
+      i = end;
+    } else {
+      i += 1;
+    }
+  }
+  return found;
+}
+
+const PRINT_SIMPLE_ESCAPES = {
+  a: "\x07",
+  b: "\b",
+  e: "\x1b",
+  E: "\x1b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  "\\": "\\",
+};
+
+function decodePrintEscapes(str, mode) {
+  let out = "";
+  let i = 0;
+  while (i < str.length) {
+    if (str[i] !== "\\" || i + 1 >= str.length) {
+      out += str[i];
+      i += 1;
+      continue;
+    }
+    const next = str[i + 1];
+    if (next === "c" && mode !== "printf") {
+      return { text: out, stopped: true };
+    }
+    if (Object.hasOwn(PRINT_SIMPLE_ESCAPES, next)) {
+      out += PRINT_SIMPLE_ESCAPES[next];
+      i += 2;
+      continue;
+    }
+    if (mode === "printf" && (next === '"' || next === "'")) {
+      out += next;
+      i += 2;
+      continue;
+    }
+    if (next === "x") {
+      const hex = /^[0-9a-fA-F]{1,2}/.exec(str.slice(i + 2));
+      if (hex) {
+        out += String.fromCharCode(parseInt(hex[0], 16));
+        i += 2 + hex[0].length;
+        continue;
+      }
+    }
+    if (mode === "printf" && /[0-7]/.test(next)) {
+      const oct = /^[0-7]{1,3}/.exec(str.slice(i + 1));
+      out += String.fromCharCode(parseInt(oct[0], 8) & 0xff);
+      i += 1 + oct[0].length;
+      continue;
+    }
+    if (mode !== "printf" && next === "0") {
+      const oct = /^[0-7]{0,3}/.exec(str.slice(i + 2));
+      out += String.fromCharCode(parseInt(oct[0] || "0", 8) & 0xff);
+      i += 2 + oct[0].length;
+      continue;
+    }
+    out += "\\";
+    i += 1;
+  }
+  return { text: out, stopped: false };
+}
+
+function formatPrintfOutput(format, values) {
+  let out = "";
+  let argIdx = 0;
+  const maxPasses = Math.max(1, values.length);
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const startArgIdx = argIdx;
+    let usedPositional = false;
+    let stopped = false;
+    let j = 0;
+    while (j < format.length) {
+      const ch = format[j];
+      if (ch === "\\" && j + 1 < format.length) {
+        const next = format[j + 1];
+        if (Object.hasOwn(PRINT_SIMPLE_ESCAPES, next)) {
+          out += PRINT_SIMPLE_ESCAPES[next];
+          j += 2;
+        } else if (next === '"' || next === "'") {
+          out += next;
+          j += 2;
+        } else if (next === "x") {
+          const hex = /^[0-9a-fA-F]{1,2}/.exec(format.slice(j + 2));
+          if (hex) {
+            out += String.fromCharCode(parseInt(hex[0], 16));
+            j += 2 + hex[0].length;
+          } else {
+            out += "\\x";
+            j += 2;
+          }
+        } else if (/[0-7]/.test(next)) {
+          const oct = /^[0-7]{1,3}/.exec(format.slice(j + 1));
+          out += String.fromCharCode(parseInt(oct[0], 8) & 0xff);
+          j += 1 + oct[0].length;
+        } else {
+          out += "\\";
+          j += 1;
+        }
+        continue;
+      }
+      if (ch === "%") {
+        if (format[j + 1] === "%") {
+          out += "%";
+          j += 2;
+          continue;
+        }
+        const match = /^%(?:(\d+)\$)?[-#0 +']*(\*|\d+)?(?:\.(\*|\d+)?)?([a-zA-Z])/.exec(format.slice(j));
+        if (match) {
+          const [, posStr, widthStr, precStr, conv] = match;
+          if (widthStr === "*") argIdx += 1;
+          if (precStr === "*") argIdx += 1;
+          let val;
+          if (posStr !== undefined) {
+            usedPositional = true;
+            val = values[Number(posStr) - 1] ?? "";
+          } else {
+            val = argIdx < values.length ? values[argIdx++] : "";
+          }
+          if (conv === "b") {
+            const decoded = decodePrintEscapes(val, "percentB");
+            out += decoded.text;
+            if (decoded.stopped) {
+              stopped = true;
+              break;
+            }
+          } else if (conv === "q") {
+            out += `'${val.replaceAll("'", "'\\''")}'`;
+          } else if (conv === "c") {
+            out += val.slice(0, 1);
+          } else {
+            out += val;
+          }
+          j += match[0].length;
+          continue;
+        }
+      }
+      out += ch;
+      j += 1;
+    }
+    if (stopped || usedPositional || argIdx >= values.length || argIdx === startArgIdx) break;
+  }
+  return out;
+}
+
+function dedupeCapped(items, limit = MAX_PIPE_VARIANTS) {
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    if (seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function combinePipeOutputs(prefixes, suffixes) {
+  if (suffixes.length === 0) return prefixes;
+  const combined = [];
+  const seen = new Set();
+  for (const pre of prefixes) {
+    for (const suf of suffixes) {
+      const next = pre + suf;
+      if (seen.has(next)) continue;
+      seen.add(next);
+      combined.push(next);
+      if (combined.length >= MAX_PIPE_VARIANTS) return combined;
+    }
+  }
+  return combined;
+}
+
+function renderPrintVariants(name, rawArgs) {
+  if (name === "echo") {
+    let idx = 0;
+    let noNewline = false;
+    let interpretEscapes;
+    while (idx < rawArgs.length && /^-[neE]+$/.test(rawArgs[idx])) {
+      for (const flag of rawArgs[idx].slice(1)) {
+        if (flag === "n") noNewline = true;
+        else if (flag === "e") interpretEscapes = true;
+        else if (flag === "E") interpretEscapes = false;
+      }
+      idx += 1;
+    }
+    const raw = rawArgs.slice(idx).join(" ") + (noNewline ? "" : "\n");
+    if (interpretEscapes === true) {
+      return [decodePrintEscapes(raw, "echo").text];
+    }
+    if (interpretEscapes === false) {
+      return [raw];
+    }
+    const decoded = decodePrintEscapes(raw, "echo").text;
+    return decoded !== raw ? [raw, decoded] : [raw];
+  }
+  // printf
+  let idx = 0;
+  if (rawArgs[idx] === "--") {
+    idx += 1;
+  } else if (rawArgs[idx] === "-v" || (rawArgs[idx]?.startsWith("-v") && rawArgs[idx].length > 2)) {
+    return [];
+  }
+  if (idx >= rawArgs.length) return [];
+  return [formatPrintfOutput(rawArgs[idx], rawArgs.slice(idx + 1))];
+}
+
+function extractScriptPrintedVariants(script, ctx, depth, { stripTrailingNewlines = false } = {}) {
+  if (depth > MAX_REDIRECT_DEPTH || typeof script !== "string" || !script) return [];
+  let outputs = [""];
+  try {
+    const { commands } = parseScript(script);
+    for (const cmd of commands) {
+      const tokens = cmd.argv.map((word, k) => ({ word, quoted: Boolean(cmd.quoted?.[k]) }));
+      const unwrapped = unwrapRedirectCommand(tokens, [undefined], undefined, ctx, depth + 1);
+      if (unwrapped.inXargs || unwrapped.words.length === 0) continue;
+      const variants = extractPrintedVariants(unwrapped.words, ctx, depth + 1);
+      if (variants && variants.length > 0) {
+        outputs = combinePipeOutputs(outputs, variants);
+      }
+    }
+  } catch {
+    return [];
+  }
+  const nonEmpty = outputs.filter((s) => s.length > 0);
+  if (!stripTrailingNewlines) return nonEmpty;
+  return dedupeCapped(nonEmpty.map((s) => s.replace(/\n+$/, "")));
+}
+
+function extractPrintedVariants(words, ctx, depth = 0) {
+  if (!words || words.length === 0 || depth > MAX_REDIRECT_DEPTH) return null;
+  const rawName = basename(words[0]).toLowerCase();
+  const name =
+    rawName === "gecho" ? "echo" : rawName === "gprintf" ? "printf" : rawName;
+  if (name !== "echo" && name !== "printf") return null;
+
+  const rawArgs = words.slice(1);
+  const variants = renderPrintVariants(name, rawArgs);
+
+  const hasSubst = rawArgs.some((w) => findSubstitutionsInText(w).length > 0);
+  if (hasSubst) {
+    let expandedArgLists = [[]];
+    for (const word of rawArgs) {
+      const subs = findSubstitutionsInText(word);
+      if (subs.length === 0) {
+        expandedArgLists = expandedArgLists.map((list) => [...list, word]);
+        continue;
+      }
+      let wordVariants = [""];
+      let last = 0;
+      for (const { start, end, body } of subs) {
+        const prefix = word.slice(last, start);
+        if (prefix) wordVariants = wordVariants.map((v) => v + prefix);
+        const innerVariants = extractScriptPrintedVariants(body, ctx, depth + 1, {
+          stripTrailingNewlines: true,
+        });
+        wordVariants = combinePipeOutputs(wordVariants, innerVariants.length > 0 ? innerVariants : [""]);
+        last = end;
+      }
+      const suffix = word.slice(last);
+      if (suffix) wordVariants = wordVariants.map((v) => v + suffix);
+      const nextLists = [];
+      for (const list of expandedArgLists) {
+        for (const wv of wordVariants) {
+          nextLists.push([...list, wv]);
+          if (nextLists.length >= MAX_PIPE_VARIANTS) break;
+        }
+        if (nextLists.length >= MAX_PIPE_VARIANTS) break;
+      }
+      expandedArgLists = nextLists;
+    }
+    for (const expandedArgs of expandedArgLists) {
+      variants.push(...renderPrintVariants(name, expandedArgs));
+    }
+  }
+
+  return dedupeCapped(variants);
+}
+
+function parseRedirectShellInvocation(words) {
+  const name = basename(words[0]).toLowerCase();
+  if (!FIND_EXEC_SHELLS.has(name)) return null;
+
+  if (name === "fish") {
+    const scripts = [];
+    let hasCommand = false;
+    let i = 1;
+    while (i < words.length) {
+      const word = words[i];
+      if (word === "--") {
+        i += 1;
+        break;
+      }
+      if (word === "-" || !word.startsWith("-")) break;
+      i += 1;
+      if (word.startsWith("--")) {
+        const eq = word.indexOf("=");
+        const opt = eq === -1 ? word : word.slice(0, eq);
+        if (!REDIRECT_FISH_VALUE_OPTIONS.has(opt)) continue;
+        const val = eq === -1 ? words[i++] : word.slice(eq + 1);
+        if (opt === "--command") {
+          hasCommand = true;
+          if (val !== undefined) scripts.push(val);
+        } else if (opt === "--init-command" && val !== undefined) {
+          scripts.push(val);
+        }
+      } else {
+        for (let k = 1; k < word.length; k += 1) {
+          const opt = `-${word[k]}`;
+          if (!REDIRECT_FISH_VALUE_OPTIONS.has(opt)) continue;
+          const val = k + 1 < word.length ? word.slice(k + 1) : words[i++];
+          if (opt === "-c") {
+            hasCommand = true;
+            if (val !== undefined) scripts.push(val);
+          } else if (opt === "-C" && val !== undefined) {
+            scripts.push(val);
+          }
+          break;
+        }
+      }
+    }
+    const operand = i < words.length ? words[i] : undefined;
+    return {
+      scripts,
+      readsStdin: !hasCommand && (operand === undefined || REDIRECT_STDIN_PATHS.has(operand)),
+      scriptOperand: !hasCommand ? operand : undefined,
+    };
+  }
+
+  const getoptO = name === "zsh" || name === "ksh";
+  let hasC = false;
+  let hasS = false;
+  let i = 1;
+  while (i < words.length) {
+    const word = words[i];
+    if (word === "--" || word === "-") {
+      i += 1;
+      break;
+    }
+    if (!word.startsWith("-") && !word.startsWith("+")) break;
+    i += 1;
+    if (word.startsWith("--")) {
+      if (REDIRECT_SHELL_LONG_VALUE_OPTIONS.has(word)) i += 1;
+      continue;
+    }
+    if (word.length === 1) continue;
+    for (let k = 1; k < word.length; k += 1) {
+      const ch = word[k];
+      if (getoptO && ch === "o") {
+        if (k + 1 === word.length) i += 1;
+        break;
+      }
+      if (!getoptO && (ch === "o" || ch === "O")) {
+        i += 1;
+      } else if (ch === "c") {
+        hasC = true;
+      } else if (ch === "s") {
+        hasS = true;
+      }
+    }
+  }
+  const operand = i < words.length ? words[i] : undefined;
+  return {
+    scripts: hasC && operand !== undefined ? [operand] : [],
+    readsStdin:
+      !hasC &&
+      (hasS || operand === undefined || operand === "/dev/stdin" || operand === "/dev/fd/0"),
+    scriptOperand: !hasC && !hasS ? operand : undefined,
+  };
+}
+
 /**
  * Unwraps leading shell keywords, assignments, and command wrappers (including chdir-capable
  * wrappers like `env -C/--chdir`, `env -S/--split-string`, `sudo -D/--chdir`, `chroot`, as well
@@ -696,13 +1138,14 @@ function skipWrapperOptions(
  * `busybox`, `coreutils`, GNU `g*` wrappers, etc.) to extract any nested inline-shell, `eval`,
  * wrapper-embedded, or stdin-fed redirect scripts along with their effective working directories.
  */
-function unwrapRedirectCommand(tokens, initialDirs, initialLastKnown, ctx) {
+function unwrapRedirectCommand(tokens, initialDirs, initialLastKnown, ctx, depth = 0) {
   let argv = tokens.map((t) => t.word);
   let quoted = tokens.map((t) => t.quoted);
   let dirs = [...initialDirs];
   let lastKnownDir = initialLastKnown;
   let envBaseDirs = null;
   let replace;
+  let inXargs = false;
   let inExternalWrapper = false;
   let allowAssignments = true;
   let readsInputs = false;
@@ -750,7 +1193,7 @@ function unwrapRedirectCommand(tokens, initialDirs, initialLastKnown, ctx) {
       continue;
     }
     if (lower === "ssh") {
-      return { scripts, dirs, lastKnownDir, readsInputs: false };
+      return { scripts, dirs, lastKnownDir, readsInputs: false, words: [], inXargs };
     }
     if (lower === "command") {
       let j = i + 1;
@@ -762,7 +1205,7 @@ function unwrapRedirectCommand(tokens, initialDirs, initialLastKnown, ctx) {
         }
         j += 1;
       }
-      if (lookupOnly) return { scripts, dirs, lastKnownDir, readsInputs: false };
+      if (lookupOnly) return { scripts, dirs, lastKnownDir, readsInputs: false, words: [], inXargs };
       if (argv[j] === "--") j += 1;
       i = j;
       continue;
@@ -784,7 +1227,7 @@ function unwrapRedirectCommand(tokens, initialDirs, initialLastKnown, ctx) {
         continue;
       }
       scripts.push({ script: fill(rest.join(" ")), dirs: [...dirs], lastKnownDir });
-      return { scripts, dirs, lastKnownDir, readsInputs: false };
+      return { scripts, dirs, lastKnownDir, readsInputs: false, words: [], inXargs };
     }
     if (FIND_EXEC_GNU_WRAPPERS.has(lower)) {
       argv = [lower.slice(1), ...argv.slice(i + 1)];
@@ -832,6 +1275,7 @@ function unwrapRedirectCommand(tokens, initialDirs, initialLastKnown, ctx) {
         inExternalWrapper = true;
         allowAssignments = true;
         if (
+          !inXargs &&
           i >= argv.length &&
           options.some(([opt]) => opt === "-s" || opt === "--shell" || opt === "-i" || opt === "--login")
         ) {
@@ -846,6 +1290,7 @@ function unwrapRedirectCommand(tokens, initialDirs, initialLastKnown, ctx) {
         continue;
       }
       if (lower === "xargs") {
+        inXargs = true;
         for (const [opt, val] of options) {
           if (opt === "-I" || opt === "-J" || opt === "--replace") replace = val || "{}";
           else if (opt === "-i") replace = "{}";
@@ -879,7 +1324,7 @@ function unwrapRedirectCommand(tokens, initialDirs, initialLastKnown, ctx) {
     if (extra) {
       if (extra.script !== undefined) {
         scripts.push({ script: fill(extra.script), dirs: [...dirs], lastKnownDir });
-        return { scripts, dirs, lastKnownDir, readsInputs: false };
+        return { scripts, dirs, lastKnownDir, readsInputs: false, words: [], inXargs };
       }
       if (extra.argv && extra.argv.length > 0) {
         argv = extra.argv;
@@ -893,15 +1338,36 @@ function unwrapRedirectCommand(tokens, initialDirs, initialLastKnown, ctx) {
     break;
   }
 
+  let words = [];
   if (i < argv.length) {
     const innerArgv = argv.slice(i).map(fill);
+    words = innerArgv;
     const name = basename(innerArgv[0]).toLowerCase();
     if (FIND_EXEC_SHELLS.has(name)) {
-      readsInputs = true;
-      for (const { script } of extractFindExecShellScripts(innerArgv)) {
-        if (!script) continue;
-        scripts.push({ script, dirs: [...dirs], lastKnownDir });
+      const parsed = parseRedirectShellInvocation(innerArgv);
+      if (parsed) {
+        if (!inXargs && parsed.readsStdin) readsInputs = true;
+        for (const script of parsed.scripts) {
+          if (!script) continue;
+          scripts.push({ script, dirs: [...dirs], lastKnownDir });
+        }
+        if (parsed.scriptOperand && /^[<=]\(.*\)$/s.test(parsed.scriptOperand)) {
+          for (const script of extractScriptPrintedVariants(parsed.scriptOperand.slice(2, -1), ctx, depth + 1)) {
+            scripts.push({ script, dirs: [...dirs], lastKnownDir });
+          }
+        }
       }
+    } else if (innerArgv[0] === "source" || innerArgv[0] === ".") {
+      const target = innerArgv[1] === "--" ? innerArgv[2] : innerArgv[1];
+      if (!inXargs && target !== undefined && REDIRECT_STDIN_PATHS.has(target)) {
+        readsInputs = true;
+      } else if (target !== undefined && /^[<=]\(.*\)$/s.test(target)) {
+        for (const script of extractScriptPrintedVariants(target.slice(2, -1), ctx, depth + 1)) {
+          scripts.push({ script, dirs: [...dirs], lastKnownDir });
+        }
+      }
+    } else if (name === "su" || name === "runuser") {
+      if (!inXargs) readsInputs = true;
     } else if (name === "eval") {
       const evalWords =
         innerArgv[1] === "--" || innerArgv[1] === "-" ? innerArgv.slice(2) : innerArgv.slice(1);
@@ -911,7 +1377,7 @@ function unwrapRedirectCommand(tokens, initialDirs, initialLastKnown, ctx) {
     }
   }
 
-  return { scripts, dirs, lastKnownDir, readsInputs };
+  return { scripts, dirs, lastKnownDir, readsInputs, words, inXargs };
 }
 
 function createRedirectDirTracker(initialCwd, ctx) {
@@ -2090,36 +2556,211 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
   }
   finishCommand(undefined);
 
-  // Also scan nested substitutions, process substitutions, `sh -c`, and `eval` scripts.
+  // Also scan nested substitutions, process substitutions, `sh -c`, `eval`, heredocs/here-strings,
+  // and `echo`/`printf` scripts piped into stdin-reading shells.
   try {
     const { commands } = parseScript(source);
     const subTracker = createRedirectDirTracker(initialCwd, ctx);
+
+    const makePipeFrame = (kind, closeWord, inheritedStdin, subshellDepth) => ({
+      kind,
+      closeWord,
+      subshellDepth,
+      inheritedStdin,
+      pipeline: [],
+      outputs: [""],
+      branches: [],
+      condOutputs: [""],
+      hasElse: false,
+      hasWildcard: false,
+      inArm: false,
+      uncondFallthrough: null,
+      fallthroughs: [],
+    });
+
+    const pipeStack = [makePipeFrame("root", null, [], 0)];
+    let pipeSubshellDepth = 0;
+
+    const currentPipeStdin = (frame) => {
+      let flowing = frame.inheritedStdin;
+      for (const stage of frame.pipeline) {
+        if (stage.ignoresStdin) {
+          flowing = stage.scripts;
+        } else if (stage.scripts.length > 0) {
+          flowing = dedupeCapped([...flowing, ...stage.scripts]);
+        }
+      }
+      return flowing;
+    };
+
+    const computePipelineStdout = (pipeline, seed = []) => {
+      let out = seed;
+      for (const stage of pipeline) {
+        if (stage.ignoresStdin) {
+          out = stage.scripts;
+        } else if (stage.scripts.length > 0) {
+          out = dedupeCapped([...out, ...stage.scripts]);
+        }
+      }
+      return out;
+    };
+
+    const finishPipePipeline = (op) => {
+      if (op === "|" || op === "|&") return;
+      const frame = pipeStack.at(-1);
+      if (frame.kind !== "root" && frame.pipeline.length > 0) {
+        const seed = frame.pipeline[0].forwardsStdin ? frame.inheritedStdin : [];
+        const out = computePipelineStdout(frame.pipeline, seed);
+        if (out.some((s) => s.length > 0)) {
+          frame.outputs = combinePipeOutputs(frame.outputs, out);
+        }
+      }
+      frame.pipeline = [];
+    };
+
+    const pushPipeBlock = (kind, closeWord) => {
+      const parent = pipeStack.at(-1);
+      const inherited = currentPipeStdin(parent);
+      pipeStack.push(makePipeFrame(kind, closeWord, inherited, pipeSubshellDepth));
+    };
+
+    const popPipeBlock = (extraInputs = []) => {
+      if (pipeStack.length <= 1) return;
+      const closed = pipeStack.pop();
+      let finalOutputs = closed.outputs;
+      if (closed.kind === "if") {
+        finalOutputs = dedupeCapped([
+          ...closed.branches,
+          ...closed.outputs,
+          ...(closed.hasElse ? [] : closed.condOutputs),
+        ]);
+      } else if (closed.kind === "case") {
+        const all = [...closed.branches];
+        if (closed.inArm) all.push(...closed.outputs);
+        if (closed.uncondFallthrough) all.push(...closed.uncondFallthrough);
+        if (!closed.hasWildcard || all.length === 0) all.push("");
+        finalOutputs = dedupeCapped(all);
+      } else if (closed.kind === "loop") {
+        finalOutputs = dedupeCapped([...closed.outputs, ""]);
+      }
+      const hasOutput = finalOutputs.some((s) => s.length > 0);
+      const blockScripts = dedupeCapped([
+        ...(hasOutput ? finalOutputs : []),
+        ...extraInputs.filter((s) => s.length > 0),
+      ]);
+      const parent = pipeStack.at(-1);
+      parent.pipeline.push({
+        scripts: blockScripts,
+        ignoresStdin: blockScripts.some((s) => s.length > 0),
+        readsInputs: false,
+      });
+    };
+
+    const appendNested = (nestedScript, subDir, fallbackLastKnown) => {
+      for (const entry of extractOutputRedirects(nestedScript, subDir, ctx, depth + 1)) {
+        results.push(
+          entry.lastKnownDir === undefined && fallbackLastKnown !== undefined
+            ? { ...entry, lastKnownDir: fallbackLastKnown }
+            : entry,
+        );
+      }
+    };
+
     for (const cmd of commands) {
       if (cmd.caseEvents) {
         for (const ev of cmd.caseEvents) {
-          if (ev.kind === "armStart") subTracker.onCaseArmStart(ev.wildcard);
-          else if (ev.kind === "armEnd") subTracker.onCaseArmEnd(ev.op);
+          if (ev.kind === "armStart") {
+            subTracker.onCaseArmStart(ev.wildcard);
+            const top = pipeStack.at(-1);
+            if (top?.kind === "case") {
+              if (ev.wildcard) top.hasWildcard = true;
+              const entry = ["", ...top.fallthroughs];
+              if (top.uncondFallthrough) {
+                entry.push(...top.uncondFallthrough);
+                top.uncondFallthrough = null;
+              }
+              top.outputs = dedupeCapped(entry);
+              top.inArm = true;
+              top.pipeline = [];
+            }
+          } else if (ev.kind === "armEnd") {
+            subTracker.onCaseArmEnd(ev.op);
+            const top = pipeStack.at(-1);
+            if (top?.kind === "case") {
+              if (ev.op === ";;") {
+                top.branches.push(...top.outputs);
+              } else if (ev.op === ";&") {
+                top.uncondFallthrough = [...top.outputs];
+              } else {
+                top.branches.push(...top.outputs);
+                top.fallthroughs.push(...top.outputs);
+              }
+              top.outputs = [""];
+              top.inArm = false;
+              top.pipeline = [];
+            }
+          }
         }
       }
-      for (let k = 0; k < cmd.opens; k += 1) subTracker.pushSubshell();
+      for (let k = 0; k < cmd.opens; k += 1) {
+        subTracker.pushSubshell();
+        pipeSubshellDepth += 1;
+        pushPipeBlock("(", ")");
+      }
       const tokens = cmd.argv.map((word, k) => ({ word, quoted: Boolean(cmd.quoted?.[k]) }));
+      let closedCompound = false;
       for (const tok of tokens) {
         if (!tok.quoted && TRACKED_COMPOUND_KEYWORDS.has(tok.word)) {
           subTracker.onKeyword(tok.word);
+          if (tok.word === "{") {
+            pushPipeBlock("{", "}");
+          } else if (tok.word === "if") {
+            pushPipeBlock("if", "fi");
+          } else if (tok.word === "then") {
+            const top = pipeStack.at(-1);
+            if (top?.kind === "if") {
+              top.condOutputs = [...top.outputs];
+              top.pipeline = [];
+            }
+          } else if (tok.word === "elif") {
+            const top = pipeStack.at(-1);
+            if (top?.kind === "if") {
+              top.branches.push(...top.outputs);
+              top.outputs = [...top.condOutputs];
+              top.pipeline = [];
+            }
+          } else if (tok.word === "else") {
+            const top = pipeStack.at(-1);
+            if (top?.kind === "if") {
+              top.branches.push(...top.outputs);
+              top.outputs = [...top.condOutputs];
+              top.hasElse = true;
+              top.pipeline = [];
+            }
+          } else if (
+            tok.word === "for" ||
+            tok.word === "while" ||
+            tok.word === "until" ||
+            tok.word === "select"
+          ) {
+            pushPipeBlock("loop", "done");
+          } else if (tok.word === "case") {
+            pushPipeBlock("case", "esac");
+          } else if (tok.word === "}" || tok.word === "fi" || tok.word === "done" || tok.word === "esac") {
+            if (
+              pipeStack.length > 1 &&
+              pipeStack.at(-1).closeWord === tok.word &&
+              pipeStack.at(-1).subshellDepth === pipeSubshellDepth
+            ) {
+              popPipeBlock(cmd.inputs);
+              closedCompound = true;
+            }
+          }
           if (!REDIRECT_SHELL_KEYWORDS.has(tok.word)) break;
         } else if (tok.quoted || !REDIRECT_SHELL_KEYWORDS.has(tok.word)) {
           break;
         }
       }
-      const appendNested = (nestedScript, subDir, fallbackLastKnown) => {
-        for (const entry of extractOutputRedirects(nestedScript, subDir, ctx, depth + 1)) {
-          results.push(
-            entry.lastKnownDir === undefined && fallbackLastKnown !== undefined
-              ? { ...entry, lastKnownDir: fallbackLastKnown }
-              : entry,
-          );
-        }
-      };
       const subDirs = subTracker.currentDirs();
       const parentLastKnown = subTracker.getLastKnownDir();
       for (const sub of [...cmd.substitutions, ...cmd.processSubs]) {
@@ -2127,25 +2768,70 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
           appendNested(sub, subDir, parentLastKnown);
         }
       }
-      const unwrapped = unwrapRedirectCommand(tokens, subDirs, parentLastKnown, ctx);
-      if (unwrapped.readsInputs) {
-        for (const inp of cmd.inputs) {
-          for (const subDir of unwrapped.dirs) {
-            appendNested(inp, subDir, unwrapped.lastKnownDir);
+      if (!closedCompound) {
+        const unwrapped = unwrapRedirectCommand(tokens, subDirs, parentLastKnown, ctx, depth);
+        const frame = pipeStack.at(-1);
+        const stageStdin = currentPipeStdin(frame);
+        if (unwrapped.readsInputs) {
+          const stdinScripts = cmd.inputs.length > 0 ? cmd.inputs : stageStdin;
+          for (const inp of stdinScripts) {
+            if (!inp) continue;
+            for (const subDir of unwrapped.dirs) {
+              appendNested(inp, subDir, unwrapped.lastKnownDir);
+            }
           }
         }
-      }
-      for (const nested of unwrapped.scripts) {
-        for (const subDir of nested.dirs) {
-          appendNested(nested.script, subDir, nested.lastKnownDir);
+        for (const nested of unwrapped.scripts) {
+          for (const subDir of nested.dirs) {
+            appendNested(nested.script, subDir, nested.lastKnownDir);
+          }
+        }
+        const printedVariants = unwrapped.inXargs
+          ? null
+          : extractPrintedVariants(unwrapped.words, ctx, depth);
+        if (printedVariants !== null) {
+          frame.pipeline.push({
+            scripts: printedVariants,
+            ignoresStdin: true,
+            readsInputs: false,
+          });
+        } else if (!unwrapped.readsInputs && cmd.inputs.length > 0) {
+          frame.pipeline.push({
+            scripts: cmd.inputs,
+            ignoresStdin: true,
+            readsInputs: false,
+          });
+        } else if (unwrapped.readsInputs) {
+          frame.pipeline.push({
+            scripts: [],
+            ignoresStdin: true,
+            readsInputs: true,
+          });
+        } else if (tokens.length > 0) {
+          const cmdName = unwrapped.words.length > 0 ? basename(unwrapped.words[0]).toLowerCase() : "";
+          frame.pipeline.push({
+            scripts: [],
+            ignoresStdin: false,
+            readsInputs: false,
+            forwardsStdin: !unwrapped.inXargs && REDIRECT_STDIN_FORWARDERS.has(cmdName),
+          });
         }
       }
       const selfOp = cmd.closes > 0 ? cmd.closeOps?.[0] : cmd.next;
       subTracker.finishCommand(tokens, selfOp);
+      finishPipePipeline(selfOp);
       for (let k = 0; k < cmd.closes; k += 1) {
         subTracker.popSubshell(false);
+        while (pipeStack.length > 1 && pipeStack.at(-1).subshellDepth === pipeSubshellDepth && pipeStack.at(-1).kind !== "(") {
+          popPipeBlock();
+        }
+        if (pipeStack.length > 1 && pipeStack.at(-1).kind === "(") {
+          popPipeBlock();
+        }
+        pipeSubshellDepth = Math.max(0, pipeSubshellDepth - 1);
         const closeOp = k + 1 < cmd.closes ? cmd.closeOps?.[k + 1] : cmd.next;
         subTracker.finishCommand([], closeOp);
+        finishPipePipeline(closeOp);
       }
     }
   } catch {
