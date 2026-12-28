@@ -442,6 +442,160 @@ describe("guard-check-runs shell command protection", () => {
     ).toBeUndefined();
   });
 
+  test("unwraps command wrappers and inline shells in find -exec/-execdir/-ok/-okdir checks (dotfiles-1141)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch },
+    };
+
+    const deniedCommands = [
+      // Core evidence cases from dotfiles-1141
+      "find . -type d -exec env rm -rf {} +",
+      "find . -type d -exec sudo rm -rf {} +",
+      "find . -type d -exec command rm -rf {} +",
+      "find . -type d -exec sh -c 'rm -rf \"$@\"' _ {} +",
+      // Wrapper options, assignments, split-string, and chained wrappers
+      "find . -type d -exec env -i FOO=bar /bin/rm -rf {} +",
+      "find . -type d -exec env -u PATH -- rm -rf {} +",
+      "find . -type d -exec env -S 'rm -rf' {} +",
+      "find . -type d -exec env --split-string='sh -c \"rm -rf \\$@\" _' {} +",
+      "find . -type d -exec env -a myrm rm -rf {} +",
+      "find . -type d -exec env -ua rm -rf {} +",
+      "find . -type d -exec env -Pa rm -rf {} +",
+      "find . -type d -exec env -Ca rm -rf {} +",
+      "find . -type d -exec env -aa rm -rf {} +",
+      "find . -type d -exec env -a -u rm -rf {} +",
+      "find . -type d -exec env -ia -u rm -rf {} +",
+      "find . -type d -exec env --argv0 -u rm -rf {} +",
+      "find . -type d -exec sudo -u root -- rm -rf {} +",
+      "find . -type d -exec sudo --user root rm -rf {} +",
+      "find . -type d -exec sudo --user root --group wheel -n rm -rf {} +",
+      "find . -type d -exec sudo --prompt -u rm -rf {} +",
+      "find . -type d -exec sudo --user -u rm -rf {} +",
+      "find . -type d -exec command -p -- rm -rf {} +",
+      "find . -type d -exec nice -n 10 rm -rf {} +",
+      "find . -type d -exec nice --adjustment 10 rm -rf {} +",
+      "find . -type d -exec nice --adjustment -n rm -rf {} +",
+      "find . -type d -exec timeout 30 rm -rf {} +",
+      "find . -type d -exec timeout -k 5 -s KILL 30 rm -rf {} +",
+      "find . -type d -exec gtimeout 30 rm -rf {} +",
+      "find . -type d -exec genv rm -rf {} +",
+      "find . -type d -exec nohup rm -rf {} +",
+      "find . -type d -exec doas -u root rm -rf {} +",
+      "find . -type d -exec stdbuf -o0 rm -rf {} +",
+      "find . -type d -exec stdbuf --output 0 rm -rf {} +",
+      "find . -type d -exec stdbuf --output -i rm -rf {} +",
+      "find . -type d -exec time --format '%e' rm -rf {} +",
+      "find . -type d -exec time --format -o rm -rf {} +",
+      "find . -type d -exec coreutils --coreutils-prog=env -u PATH rm -rf {} +",
+      "find . -type d -exec ionice -c 3 rm -rf {} +",
+      "find . -type d -exec setsid -w rm -rf {} +",
+      "find . -type d -exec busybox rm -rf {} +",
+      "find . -type d -exec busybox sh -c 'rm -rf \"$@\"' _ {} +",
+      "find . -type d -exec env -u HOME sudo -u root nice -n 5 timeout 30 command rm -rf {} +",
+      "find . -type d -exec grm -rf {} +",
+      // Inline shells, shell flag variants, eval, pipelines, loops, and redirects
+      "find . -type d -exec /bin/bash -lc 'rm -rf \"$1\"' _ {} \\;",
+      "find . -type d -exec zsh -c 'unlink \"$1/lab/checks/run-001.jsonl\"' _ {} \\;",
+      "find . -type d -exec dash -c 'mv \"$1\" /tmp/gone' _ {} \\;",
+      "find . -type d -exec sh -c -- 'rm -rf \"$@\"' _ {} +",
+      "find . -type d -exec sh -c -e 'rm -rf \"$@\"' _ {} +",
+      "find . -type d -exec bash -euo pipefail -c 'rm -rf \"$@\"' _ {} +",
+      "find . -type d -exec ash -c 'rm -rf \"$@\"' _ {} +",
+      "find . -type d -exec fish -c 'rm -rf $argv' {} +",
+      "find . -type d -exec fish -c 'echo ok' -c 'rm -rf $argv' {} +",
+      "find . -type d -exec su root -c 'rm -rf \"$@\"' -- _ {} +",
+      "find . -type d -exec runuser -u root -- rm -rf {} +",
+      "find . -type d -exec sh -c 'for d in \"$@\"; do env rm -rf \"$d\"; done' _ {} +",
+      "find . -type d -exec sh -c 'eval \"rm -rf \\\"\\$@\\\"\"' _ {} +",
+      "find . -type d -exec sh -c 'printf \"%s\\n\" \"$@\" | xargs rm -rf' _ {} +",
+      "find . -type d -exec sh -c 'echo x > \"$1/run-001.jsonl\"' _ {} \\;",
+      "find . -name '*.jsonl' -exec sh -c ': > \"$1\"' _ {} \\;",
+      "find . -type d -exec sh -c 'cd \"$1\" && echo x > run-001.jsonl' _ {} \\;",
+      "find . -type d -execdir sh -c 'echo x > run-001.jsonl' \\;",
+      // Other destructive verbs under find -exec / wrappers
+      "find . -type d -exec env mv {} /tmp/gone \\;",
+      "find . -name '*.jsonl' -exec sudo truncate -s 0 {} \\;",
+      "find . -name '*.jsonl' -exec nice shred {} \\;",
+      "find . -name '*.jsonl' -exec env sed -i '' 's/true/false/' {} +",
+      "find . -name '*.jsonl' -exec env perl -pi -e 's/true/false/' {} +",
+      "find . -name '*.jsonl' -exec cp /tmp/fake.jsonl {} \\;",
+      "find . -name '*.jsonl' -exec sh -c 'cp /tmp/fake.jsonl \"$1\"' _ {} \\;",
+      "find . -name '*.jsonl' -exec sh -c 'echo x | tee \"$1\"' _ {} \\;",
+      "find . -name '*.jsonl' -exec dd if=/dev/zero of={} count=1 \\;",
+      "find . -type d -exec git -C {} clean -fd \\;",
+      "find . -name '*.jsonl' -exec git rm -f {} +",
+      "find . -name '*.jsonl' -exec git restore {} +",
+      "find . -name '*.jsonl' -exec git checkout -- {} +",
+      "find . -type d -exec find {} -delete \\;",
+      "find . -type d -exec sh -c 'find \"$1\" -delete' _ {} \\;",
+      // All four find exec primaries: -exec, -execdir, -ok, -okdir
+      "find . -type d -execdir env rm -rf {} +",
+      "find . -type d -execdir sh -c 'rm -rf \"$@\"' _ {} +",
+      "find . -type d -ok sudo rm -rf {} \\;",
+      "find . -type d -ok command rm -rf {} \\;",
+      "find . -type d -okdir timeout 10 sh -c 'rm -rf \"$1\"' _ {} \\;",
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedCommands = [
+      // Benign wrapped and inline-shell -exec commands on protected projects
+      "find . -type d -exec env ls -ld {} +",
+      "find . -type d -exec env -ua ls -ld {} +",
+      "find . -type d -exec env -a -u ls -ld {} +",
+      "find . -type d -exec sudo stat {} \\;",
+      "find . -type d -exec sudo --user root ls -ld {} +",
+      "find . -type d -exec sudo --prompt -u ls -ld {} +",
+      "find . -type d -exec command ls -ld {} +",
+      "find . -type d -exec command -v rm \\;",
+      "find . -type d -exec nice -n 10 ls -ld {} +",
+      "find . -type d -exec timeout 10 ls -ld {} +",
+      "find . -type d -exec gtimeout 10 ls -ld {} +",
+      "find . -type d -exec ionice -c 3 ls -ld {} +",
+      "find . -type d -exec busybox ls -ld {} +",
+      "find . -type d -exec sh -c 'echo \"$@\"' _ {} +",
+      "find . -type d -exec bash -euo pipefail -c 'ls -ld \"$1\" > /dev/null' _ {} \\;",
+      "find . -type d -exec sh -c 'wc -l \"$1\" >> \"$TMPDIR/counts.txt\"' _ {} \\;",
+      "find . -type d -exec sh -c 'cd \"$1\" && ls > /dev/null' _ {} \\;",
+      "find . -type d -execdir sh -c 'ls > /dev/null' \\;",
+      "find . -name '*.jsonl' -exec env sed 's/true/false/' {} +",
+      "find . -name '*.jsonl' -exec env perl -ne 'print' {} +",
+      "find . -name '*.jsonl' -exec cp {} /tmp/backup/ \\;",
+      "find . -name '*.jsonl' -exec sh -c 'cp \"$1\" \"$TMPDIR/backup/\"' _ {} \\;",
+      "find . -name '*.jsonl' -exec dd if={} of=/dev/null \\;",
+      "find . -name '*.jsonl' -exec git add {} +",
+      "find . -name '*.jsonl' -exec git restore --staged {} +",
+      "find . -type d -exec git -C {} clean -nd \\;",
+      "find . -type d -exec find {} -print \\;",
+      // Safe non-matching directory filters
+      "find . -type d -name 'dist' -exec env rm -rf {} +",
+      "find . -type d -name 'dist' -exec sh -c 'rm -rf \"$@\"' _ {} +",
+      // Scratch roots remain allowed even for wrapped/shell destructive commands
+      `find "${scratchCopy}" -type d -exec env rm -rf {} +`,
+      `find "${scratchCopy}" -type d -exec sudo rm -rf {} +`,
+      `find "${scratchCopy}" -type d -exec command rm -rf {} +`,
+      `find "${scratchCopy}" -type d -exec sh -c 'rm -rf "$@"' _ {} +`,
+      `find "${scratchCopy}" -type d -execdir sh -c 'rm -rf "$1"' _ {} \\;`,
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
+
   test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
     const root = makeTempDir();
     const project = join(root, "proj");

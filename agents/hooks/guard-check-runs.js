@@ -38,7 +38,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { classifyFileTool, extractFilePathArg, resolveRealPath } from "./guard-file-writes.js";
 import { isConversationScratchPath } from "./guard-main-checkout.js";
-import { expands, gitGlobalOptions, GLOB, globMatches, parseScript, visitCommands } from "./shell.js";
+import { expands, gitAlias, gitGlobalOptions, GLOB, globMatches, parseScript, visitCommands } from "./shell.js";
 
 const CASE_INSENSITIVE = process.platform === "darwin";
 const EXTRA_FILE_TOOLS = new Set(["MultiEdit", "NotebookEdit"]);
@@ -1021,8 +1021,519 @@ const FIND_F_PRIMARIES = new Set([
   "-fstype",
 ]);
 const FIND_MAX_PARSE_DEPTH = 64;
+const FIND_EXEC_MAX_DEPTH = 8;
+const FIND_EXEC_SHELLS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "ash",
+  "mksh",
+  "pdksh",
+  "posh",
+  "csh",
+  "tcsh",
+  "fish",
+]);
+const FIND_EXEC_SHELL_JS_WRAPPERS = new Set([
+  "arch",
+  "builtin",
+  "caffeinate",
+  "command",
+  "coproc",
+  "doas",
+  "env",
+  "exec",
+  "nice",
+  "no-session-env",
+  "nocorrect",
+  "noglob",
+  "nohup",
+  "sshpass",
+  "stdbuf",
+  "sudo",
+  "time",
+  "timeout",
+  "watch",
+  "xargs",
+  "xcrun",
+]);
+const FIND_EXEC_GNU_WRAPPERS = new Set(["genv", "gtimeout", "gnice", "gnohup", "gstdbuf", "gxargs", "gtime"]);
+const FIND_EXEC_GNU_VERBS = new Set([
+  "grm",
+  "gunlink",
+  "gshred",
+  "gmv",
+  "gtruncate",
+  "gsed",
+  "gcp",
+  "ginstall",
+  "gln",
+  "gtee",
+  "gdd",
+  "gfind",
+]);
 
-function tokenizeFindExpr(exprArgs) {
+function singleQuoteWords(words) {
+  return words.map((word) => `'${word.replaceAll("'", "'\\''")}'`).join(" ");
+}
+
+function skipLeadingOptions(args, { valueShort = new Set(), valueLong = new Set() } = {}) {
+  const options = [];
+  let i = 0;
+  while (i < args.length) {
+    const arg = args[i];
+    if (arg === "--") {
+      i += 1;
+      break;
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      const flag = eq === -1 ? arg : arg.slice(0, eq);
+      if (eq !== -1) {
+        options.push([flag, arg.slice(eq + 1)]);
+      } else if (valueLong.has(flag)) {
+        options.push([flag, args[i + 1]]);
+        i += 1;
+      } else {
+        options.push([flag, undefined]);
+      }
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k];
+        if (valueShort.has(ch)) {
+          const val = k + 1 < arg.length ? arg.slice(k + 1) : args[++i];
+          options.push([`-${ch}`, val]);
+          break;
+        }
+        options.push([`-${ch}`, undefined]);
+      }
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return { rest: args.slice(i), options };
+}
+
+function unwrapExtraFindExecWrapper(verb, args) {
+  if (FIND_EXEC_GNU_WRAPPERS.has(verb)) {
+    return { argv: [verb.slice(1), ...args] };
+  }
+  if (verb === "setsid" || verb === "busybox") {
+    const { rest } = skipLeadingOptions(args);
+    return rest.length > 0 ? { argv: rest } : null;
+  }
+  if (verb === "ionice") {
+    const { rest } = skipLeadingOptions(args, {
+      valueShort: new Set(["c", "n", "p", "P", "u"]),
+      valueLong: new Set(["--class", "--classdata", "--pid", "--pgid", "--uid"]),
+    });
+    return rest.length > 0 ? { argv: rest } : null;
+  }
+  if (verb === "chrt") {
+    const { rest, options } = skipLeadingOptions(args, {
+      valueShort: new Set(["p", "T", "P", "D"]),
+      valueLong: new Set(["--pid", "--sched-runtime", "--sched-period", "--sched-deadline"]),
+    });
+    if (!options.some(([f]) => f === "-p" || f === "--pid") && rest.length >= 2) {
+      return { argv: rest.slice(1) };
+    }
+    return null;
+  }
+  if (verb === "taskset") {
+    const { rest, options } = skipLeadingOptions(args, {
+      valueShort: new Set(["p"]),
+      valueLong: new Set(["--pid"]),
+    });
+    if (!options.some(([f]) => f === "-p" || f === "--pid") && rest.length >= 2) {
+      return { argv: rest.slice(1) };
+    }
+    return null;
+  }
+  if (verb === "coreutils") {
+    const first = args[0];
+    if (!first) return null;
+    if (first.startsWith("--coreutils-prog=")) {
+      const prog = first.slice("--coreutils-prog=".length);
+      return prog ? { argv: [prog, ...args.slice(1)] } : null;
+    }
+    if (first === "--coreutils-prog" && args[1]) {
+      return { argv: [args[1], ...args.slice(2)] };
+    }
+    if (first.startsWith("--coreutils-prog-shebang=")) {
+      const prog = first.slice("--coreutils-prog-shebang=".length);
+      return prog ? { argv: [prog, ...args.slice(1)] } : null;
+    }
+    const { rest } = skipLeadingOptions(args);
+    return rest.length > 0 ? { argv: rest } : null;
+  }
+  if (verb === "chroot") {
+    const { rest } = skipLeadingOptions(args, {
+      valueLong: new Set(["--userspec", "--groups"]),
+    });
+    return rest.length >= 2 ? { argv: rest.slice(1) } : null;
+  }
+  if (verb === "flock") {
+    const { rest, options } = skipLeadingOptions(args, {
+      valueShort: new Set(["w", "E", "c"]),
+      valueLong: new Set(["--timeout", "--wait", "--conflict-exit-code", "--command"]),
+    });
+    const optScript = options.find(([f]) => f === "-c" || f === "--command")?.[1];
+    if (optScript !== undefined) return { script: optScript };
+    if (rest.length >= 2) {
+      if ((rest[1] === "-c" || rest[1] === "--command") && rest[2] !== undefined) {
+        return { script: rest[2] };
+      }
+      if (rest[1].startsWith("--command=")) {
+        return { script: rest[1].slice("--command=".length) };
+      }
+      return { argv: rest.slice(1) };
+    }
+    return null;
+  }
+  if (verb === "su" || verb === "runuser") {
+    const suOptSpec = {
+      valueShort: new Set(["c", "s", "g", "G", "u", "w"]),
+      valueLong: new Set([
+        "--command",
+        "--session-command",
+        "--shell",
+        "--group",
+        "--supp-group",
+        "--user",
+        "--whitelist-environment",
+      ]),
+    };
+    const { rest, options } = skipLeadingOptions(args, suOptSpec);
+    const findScript = (opts) =>
+      opts.find(([f]) => f === "-c" || f === "--command" || f === "--session-command")?.[1];
+    const optScript = findScript(options);
+    if (optScript !== undefined) return { script: optScript };
+    if (verb === "runuser" && options.some(([f]) => f === "-u" || f === "--user") && rest.length > 0) {
+      return { argv: rest };
+    }
+    // `su [opts] [-] [user] -c <script>` puts `-` and/or username before `-c`.
+    let idx = 0;
+    if (rest[idx] === "-") idx += 1;
+    if (idx < rest.length && !rest[idx].startsWith("-")) idx += 1;
+    if (idx > 0 && idx < rest.length) {
+      const afterUser = skipLeadingOptions(rest.slice(idx), suOptSpec);
+      const afterScript = findScript(afterUser.options);
+      if (afterScript !== undefined) return { script: afterScript };
+    }
+    return null;
+  }
+  return null;
+}
+
+function extractFindExecShellScripts(words) {
+  const shellName = basename(words[0]);
+  const shell = shellName.toLowerCase();
+  const shellJsRecognized = SHELL_NAMES.has(shellName);
+  const scripts = [];
+
+  if (shell === "fish") {
+    let sawShortC = false;
+    for (let i = 1; i < words.length; i += 1) {
+      const w = words[i];
+      if (w === "--") break;
+      const long = /^--(?:command|init-command)(?:=(.*))?$/s.exec(w);
+      if (long) {
+        const val = long[1] ?? words[++i];
+        if (val !== undefined) scripts.push({ script: val, missedByShellJs: !shellJsRecognized || sawShortC });
+      } else if (w === "-C") {
+        const val = words[++i];
+        if (val !== undefined) scripts.push({ script: val, missedByShellJs: !shellJsRecognized || sawShortC });
+      } else if (w === "-c" || /^-[A-Za-z]*c[A-Za-z]*$/.test(w)) {
+        const val = words[++i];
+        if (val !== undefined) scripts.push({ script: val, missedByShellJs: !shellJsRecognized || sawShortC });
+        sawShortC = true;
+      } else if (!w.startsWith("-")) {
+        break;
+      }
+    }
+    return scripts;
+  }
+
+  let hasC = false;
+  let cIndex = -1;
+  let sawCombinedO = false;
+  let i = 1;
+  while (i < words.length) {
+    const w = words[i];
+    if (w === "--" || w === "-") {
+      i += 1;
+      break;
+    }
+    if (w === "-o" || w === "+o" || w === "-O" || w === "+O" || w === "--rcfile" || w === "--init-file") {
+      i += 2;
+      continue;
+    }
+    if (w.startsWith("--")) {
+      i += 1;
+      continue;
+    }
+    if (/^-[A-Za-z]+$/.test(w)) {
+      if (w.includes("c")) {
+        hasC = true;
+        if (cIndex === -1) cIndex = i;
+      }
+      if (w.includes("o") || w.includes("O")) {
+        sawCombinedO = true;
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    if (/^\+[A-Za-z]+$/.test(w)) {
+      if (w.includes("o") || w.includes("O")) {
+        sawCombinedO = true;
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    break;
+  }
+
+  if (hasC && i < words.length) {
+    const missedByShellJs = !shellJsRecognized || i !== cIndex + 1 || sawCombinedO;
+    scripts.push({ script: words[i], missedByShellJs });
+  }
+  return scripts;
+}
+
+function isDynamicOrProtectedFindExecTarget(target, targetDir, ctx, { treatExplicitPathAsDynamic = false } = {}) {
+  if (typeof target !== "string" || !target) return false;
+  if (target.includes("{}")) return true;
+  const expanded = expandEnvPrefix(target, ctx);
+  if (expands(expanded)) return true;
+  if (treatExplicitPathAsDynamic && isExplicitPathOperand(target)) return true;
+  if (targetDir === undefined && !isAbsolute(expanded)) return true;
+  return Boolean(checkOperandForRuns(target, targetDir, ctx, { verbLabel: "find -exec" }));
+}
+
+function hasDestructiveFindExecRedirect(script, dir, ctx) {
+  if (typeof script !== "string" || !script) return false;
+  const redirects = extractOutputRedirects(script, dir, ctx);
+  return redirects.some(({ target, dir: redirDir }) =>
+    isDynamicOrProtectedFindExecTarget(target, redirDir, ctx),
+  );
+}
+
+function inspectFindExecScript(script, dir, ctx, depth = 0, { checkTopLevelRedirects = true } = {}) {
+  if (depth > FIND_EXEC_MAX_DEPTH) return true;
+  if (typeof script !== "string" || !script) return false;
+  if (checkTopLevelRedirects && hasDestructiveFindExecRedirect(script, dir, ctx)) {
+    return true;
+  }
+
+  const hit = visitCommands(
+    script,
+    dir,
+    (words, cmdDir, meta) => {
+      if (meta.remote) return undefined;
+      if (meta.opaque) return true;
+      if (words.length === 0) return undefined;
+
+      const rawBase = basename(words[0]);
+      const lowerBase = rawBase.toLowerCase();
+      const args = words.slice(1);
+
+      // On case-insensitive filesystems (macOS), normalize uppercase wrapper names (`ENV`, `SUDO`, ...).
+      if (CASE_INSENSITIVE && rawBase !== lowerBase && FIND_EXEC_SHELL_JS_WRAPPERS.has(lowerBase)) {
+        return isDestructiveFindExec([lowerBase, ...args], cmdDir, ctx, depth + 1) ? true : undefined;
+      }
+
+      const unwrapped = unwrapExtraFindExecWrapper(lowerBase, args);
+      if (unwrapped) {
+        if (unwrapped.script !== undefined) {
+          return inspectFindExecScript(unwrapped.script, cmdDir, ctx, depth + 1) ? true : undefined;
+        }
+        if (unwrapped.argv && unwrapped.argv.length > 0) {
+          return isDestructiveFindExec(unwrapped.argv, cmdDir, ctx, depth + 1) ? true : undefined;
+        }
+        return undefined;
+      }
+
+      if (FIND_EXEC_SHELLS.has(lowerBase)) {
+        for (const { script: innerScript, missedByShellJs } of extractFindExecShellScripts(words)) {
+          if (hasDestructiveFindExecRedirect(innerScript, cmdDir, ctx)) return true;
+          if (
+            missedByShellJs &&
+            inspectFindExecScript(innerScript, cmdDir, ctx, depth + 1, { checkTopLevelRedirects: false })
+          ) {
+            return true;
+          }
+        }
+        return undefined;
+      }
+
+      if (lowerBase === "eval") {
+        const evalWords = args[0] === "--" || args[0] === "-" ? args.slice(1) : args;
+        if (evalWords.length > 0 && hasDestructiveFindExecRedirect(evalWords.join(" "), cmdDir, ctx)) {
+          return true;
+        }
+        return undefined;
+      }
+
+      const verb = FIND_EXEC_GNU_VERBS.has(lowerBase) ? lowerBase.slice(1) : lowerBase;
+
+      if (FIND_EXEC_DESTRUCTIVE.has(verb)) return true;
+      if (verb === "sed") return hasSedInPlaceFlag(args) ? true : undefined;
+      if (verb === "perl") return hasPerlInPlaceFlag(args) ? true : undefined;
+
+      if (verb === "git") {
+        const parsed = gitGlobalOptions(words, cmdDir);
+        let sub = words[parsed.index];
+        if (!sub) return undefined;
+        let subArgs = words.slice(parsed.index + 1);
+        const alias = gitAlias(parsed.settings, sub);
+        if (alias?.unknown) return true;
+        if (alias?.words) {
+          sub = alias.words[0];
+          subArgs = [...alias.words.slice(1), ...subArgs];
+        }
+        const subLower = sub.toLowerCase();
+        if (subLower === "rm" || subLower === "mv") return true;
+        if (subLower === "restore") return !isGitRestoreStagedOnly(subArgs) ? true : undefined;
+        if (subLower === "clean") return !parseGitCleanArgs(subArgs).dryRun ? true : undefined;
+        if (subLower === "checkout") {
+          if (meta.appended || meta.xargsReplaceOnly) return true;
+          if (subArgs.includes("--")) return true;
+          const operands = collectOperands(subArgs, {
+            valueShort: new Set(["b", "B", "U"]),
+            valueLong: new Set(["--conflict", "--orphan", "--pathspec-from-file"]),
+          });
+          const creatingBranch = hasGitCheckoutBranchCreateFlag(subArgs);
+          if (
+            operands.some((op) =>
+              isDynamicOrProtectedFindExecTarget(op, parsed.dir, ctx, {
+                treatExplicitPathAsDynamic: !creatingBranch,
+              }),
+            )
+          ) {
+            return true;
+          }
+        }
+        return undefined;
+      }
+
+      if (verb === "cp" || verb === "install" || verb === "ln") {
+        if (meta.appended || meta.xargsReplaceOnly) return true;
+        const dests = parseCopyDestinations(args);
+        if (dests.some((dest) => isDynamicOrProtectedFindExecTarget(dest, cmdDir, ctx))) {
+          return true;
+        }
+        return undefined;
+      }
+
+      if (verb === "tee") {
+        if (meta.appended || meta.xargsReplaceOnly) return true;
+        const operands = collectOperands(args, { valueLong: new Set(["--output-error"]) });
+        if (operands.some((op) => isDynamicOrProtectedFindExecTarget(op, cmdDir, ctx))) {
+          return true;
+        }
+        return undefined;
+      }
+
+      if (verb === "dd") {
+        if (meta.appended || meta.xargsReplaceOnly) return true;
+        for (const arg of args) {
+          if (arg.startsWith("of=")) {
+            const target = arg.slice(3);
+            if (isDynamicOrProtectedFindExecTarget(target, cmdDir, ctx)) return true;
+          }
+        }
+        return undefined;
+      }
+
+      if (verb === "find") {
+        const { exprStart } = splitFindArgs(args);
+        const nested = tokenizeFindExpr(args.slice(exprStart), cmdDir, ctx, depth + 1);
+        if (nested.hasDestructiveExec) return true;
+        if (nested.hasDeleteAction) {
+          const isPureNestedTypeDDelete =
+            nested.hasTypeD &&
+            !nested.hasDeleteBeforeTypeD &&
+            !nested.hasDisjunction &&
+            !nested.hasNegation &&
+            !nested.hasAmbiguousExecTerminator;
+          if (!isPureNestedTypeDDelete) return true;
+        }
+        return undefined;
+      }
+
+      return undefined;
+    },
+    TOO_DEEP,
+  );
+
+  return hit === TOO_DEEP || Boolean(hit);
+}
+
+function isDestructiveFindExec(execArgv, dir, ctx, depth = 0) {
+  if (depth > FIND_EXEC_MAX_DEPTH) return true;
+  if (!execArgv || execArgv.length === 0) return false;
+  return inspectFindExecScript(singleQuoteWords(execArgv), dir, ctx, depth, {
+    checkTopLevelRedirects: false,
+  });
+}
+
+function splitFindArgs(args) {
+  const flagStarts = [];
+  const positionalStarts = [];
+  let exprStart = args.length;
+  let afterGlobalOpts = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!afterGlobalOpts && positionalStarts.length === 0) {
+      if (arg === "--") {
+        afterGlobalOpts = true;
+        continue;
+      }
+      if (/^-[HLPEXdsx]*f$/.test(arg) && args[i + 1] !== undefined) {
+        flagStarts.push(args[i + 1]);
+        i += 1;
+        continue;
+      }
+      const attachedF =
+        !FIND_F_PRIMARIES.has(arg) && !arg.startsWith("-files0-from=")
+          ? /^-[HLPEXdsx]*f(.+)$/.exec(arg)
+          : null;
+      if (attachedF) {
+        flagStarts.push(attachedF[1]);
+        continue;
+      }
+      if (arg === "-D" && args[i + 1] !== undefined) {
+        i += 1;
+        continue;
+      }
+      if (/^-D.+$/.test(arg)) {
+        continue;
+      }
+      if (/^-(?:[HLPEXdsx]+|O\d+)$/.test(arg)) {
+        continue;
+      }
+    }
+    if ((arg.length > 1 && arg.startsWith("-")) || arg === "(" || arg === "!") {
+      exprStart = i;
+      break;
+    }
+    positionalStarts.push(arg);
+  }
+  return { starts: [...flagStarts, ...positionalStarts], exprStart };
+}
+
+function tokenizeFindExpr(exprArgs, dir, ctx, depth = 0) {
   const tokens = [];
   let hasDeleteAction = false;
   let hasDestructiveExec = false;
@@ -1055,24 +1566,26 @@ function tokenizeFindExpr(exprArgs) {
       tokens.push({ type: "delete" });
     } else if (arg === "-exec" || arg === "-execdir" || arg === "-ok" || arg === "-okdir") {
       const allowsPlusTerminator = arg === "-exec" || arg === "-execdir";
+      const execDir = arg.endsWith("dir") ? undefined : dir;
       const execStart = i;
-      const execCmd = exprArgs[i + 1] ? basename(exprArgs[i + 1]).toLowerCase() : "";
-      const destructive = FIND_EXEC_DESTRUCTIVE.has(execCmd);
-      if (destructive) hasDestructiveExec = true;
-      tokens.push({ type: destructive ? "destructiveExec" : "unknown" });
-      i += 1;
-      while (i < exprArgs.length) {
-        const cur = exprArgs[i];
+      let end = i + 1;
+      while (end < exprArgs.length) {
+        const cur = exprArgs[end];
         if (cur === ";") break;
-        if (cur === "+" && i > execStart + 1 && exprArgs[i - 1] === "{}") {
+        if (cur === "+" && end > execStart + 1 && exprArgs[end - 1] === "{}") {
           // BSD find accepts `{} +` on `-ok`/`-okdir` while POSIX/GNU find keeps scanning
           // until `;`; stop here so following destructive actions are still seen, and mark
           // the expression ambiguous so filters/bypass cannot be trusted if any follow.
           if (!allowsPlusTerminator) hasAmbiguousExecTerminator = true;
           break;
         }
-        i += 1;
+        end += 1;
       }
+      const execArgv = exprArgs.slice(execStart + 1, end);
+      const destructive = isDestructiveFindExec(execArgv, execDir, ctx, depth + 1);
+      if (destructive) hasDestructiveExec = true;
+      tokens.push({ type: destructive ? "destructiveExec" : "unknown" });
+      i = end;
     } else if (arg === "-type") {
       if (exprArgs[i + 1] === "d") {
         hasTypeD = true;
@@ -1359,49 +1872,7 @@ function formatFindRawPath(start, rel) {
 }
 
 function checkFindCommand(args, dir, ctx) {
-  const flagStarts = [];
-  const positionalStarts = [];
-  let exprStart = args.length;
-  let afterGlobalOpts = false;
-
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (!afterGlobalOpts && positionalStarts.length === 0) {
-      if (arg === "--") {
-        afterGlobalOpts = true;
-        continue;
-      }
-      if (/^-[HLPEXdsx]*f$/.test(arg) && args[i + 1] !== undefined) {
-        flagStarts.push(args[i + 1]);
-        i += 1;
-        continue;
-      }
-      const attachedF =
-        !FIND_F_PRIMARIES.has(arg) && !arg.startsWith("-files0-from=")
-          ? /^-[HLPEXdsx]*f(.+)$/.exec(arg)
-          : null;
-      if (attachedF) {
-        flagStarts.push(attachedF[1]);
-        continue;
-      }
-      if (arg === "-D" && args[i + 1] !== undefined) {
-        i += 1;
-        continue;
-      }
-      if (/^-D.+$/.test(arg)) {
-        continue;
-      }
-      if (/^-(?:[HLPEXdsx]+|O\d+)$/.test(arg)) {
-        continue;
-      }
-    }
-    if ((arg.length > 1 && arg.startsWith("-")) || arg === "(" || arg === "!") {
-      exprStart = i;
-      break;
-    }
-    positionalStarts.push(arg);
-  }
-  const starts = [...flagStarts, ...positionalStarts];
+  const { starts, exprStart } = splitFindArgs(args);
 
   const {
     tokens,
@@ -1412,7 +1883,7 @@ function checkFindCommand(args, dir, ctx) {
     hasDisjunction,
     hasNegation,
     hasAmbiguousExecTerminator,
-  } = tokenizeFindExpr(args.slice(exprStart));
+  } = tokenizeFindExpr(args.slice(exprStart), dir, ctx);
 
   if (!hasDeleteAction && !hasDestructiveExec) return undefined;
 
