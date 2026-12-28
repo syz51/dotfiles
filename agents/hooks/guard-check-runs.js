@@ -927,6 +927,10 @@ function createRedirectDirTracker(initialCwd, ctx) {
   let inPipeline = false;
   let listStartSnap = null;
   let pendingCompound = null;
+  let andOr = null;
+  let pendingNegated = false;
+  let lastListSucc = null;
+  let lastListFail = null;
 
   const cloneEntry = (entry) => ({ dir: entry.dir, dirs: entry.dirs ? [...entry.dirs] : undefined });
 
@@ -957,37 +961,105 @@ function createRedirectDirTracker(initialCwd, ctx) {
     return true;
   };
 
-  const restoreMerged = (snaps) => {
+  const mergeSnaps = (snaps) => {
     const valid = snaps.filter(Boolean);
-    if (valid.length === 0) return;
+    if (valid.length === 0) return null;
     if (valid.length === 1) {
       const s = valid[0];
-      dir = s.dir;
-      dirs = s.dirs ? [...s.dirs] : undefined;
-      prevDir = s.prevDir;
-      prevDirs = s.prevDirs ? [...s.prevDirs] : undefined;
-      dirStack = s.dirStack.map(cloneEntry);
-      if (s.lastKnownDir !== undefined) lastKnownDir = s.lastKnownDir;
-      return;
+      return {
+        dir: s.dir,
+        dirs: s.dirs ? [...s.dirs] : undefined,
+        prevDir: s.prevDir,
+        prevDirs: s.prevDirs ? [...s.prevDirs] : undefined,
+        dirStack: s.dirStack.map(cloneEntry),
+        lastKnownDir: s.lastKnownDir,
+      };
     }
-    ({ dir, dirs } = simplifyDirCandidates(valid.flatMap((s) => candidatesOfDirState(s.dir, s.dirs))));
-    ({ dir: prevDir, dirs: prevDirs } = simplifyDirCandidates(
+    const { dir: mergedDir, dirs: mergedDirs } = simplifyDirCandidates(
+      valid.flatMap((s) => candidatesOfDirState(s.dir, s.dirs)),
+    );
+    const { dir: mergedPrevDir, dirs: mergedPrevDirs } = simplifyDirCandidates(
       valid.flatMap((s) => candidatesOfDirState(s.prevDir, s.prevDirs)),
-    ));
+    );
+    let mergedStack;
     if (valid.every((s) => stacksEqual(s.dirStack, valid[0].dirStack))) {
-      dirStack = valid[0].dirStack.map(cloneEntry);
+      mergedStack = valid[0].dirStack.map(cloneEntry);
     } else if (valid.some((s) => s.dirStack.length > 0)) {
-      dirStack = [
+      mergedStack = [
         simplifyDirCandidates([
           ...valid.flatMap((s) => s.dirStack.flatMap((entry) => candidatesOfDirState(entry.dir, entry.dirs))),
           undefined,
         ]),
       ];
     } else {
-      dirStack = [];
+      mergedStack = [];
     }
     const known = valid.find((s) => s.lastKnownDir !== undefined)?.lastKnownDir;
-    if (known !== undefined) lastKnownDir = known;
+    return {
+      dir: mergedDir,
+      dirs: mergedDirs,
+      prevDir: mergedPrevDir,
+      prevDirs: mergedPrevDirs,
+      dirStack: mergedStack,
+      lastKnownDir: known,
+    };
+  };
+
+  const restoreMerged = (snaps) => {
+    const merged = mergeSnaps(snaps);
+    if (!merged) return;
+    dir = merged.dir;
+    dirs = merged.dirs ? [...merged.dirs] : undefined;
+    prevDir = merged.prevDir;
+    prevDirs = merged.prevDirs ? [...merged.prevDirs] : undefined;
+    dirStack = merged.dirStack.map(cloneEntry);
+    if (merged.lastKnownDir !== undefined) lastKnownDir = merged.lastKnownDir;
+  };
+
+  const flushAndOr = () => {
+    if (!andOr) return;
+    lastListSucc = andOr.succ;
+    lastListFail = andOr.anyFail;
+    restoreMerged([andOr.succ, andOr.condFail]);
+    andOr = null;
+  };
+
+  const applyListOutcome = (pSucc, pCondFail, pAnyFail, terminator, negated) => {
+    const outSucc = negated ? pAnyFail : pSucc;
+    const outAnyFail = negated ? pSucc : pAnyFail;
+    const outCondFail = negated ? pSucc : pCondFail;
+    const isAndOr = terminator === "&&" || terminator === "||";
+
+    if (andOr === null) {
+      if (isAndOr) {
+        andOr = { succ: outSucc, condFail: outCondFail, anyFail: outAnyFail, pendingOp: terminator };
+        restoreMerged([terminator === "&&" ? andOr.succ : andOr.anyFail]);
+      } else {
+        lastListSucc = outSucc;
+        lastListFail = outAnyFail;
+        if (negated) restoreMerged([outSucc, outCondFail]);
+      }
+      return;
+    }
+
+    if (andOr.pendingOp === "&&") {
+      andOr.succ = outSucc;
+      andOr.condFail = mergeSnaps([andOr.condFail, outCondFail]);
+      andOr.anyFail = mergeSnaps([andOr.anyFail, outAnyFail]);
+    } else if (andOr.pendingOp === "||") {
+      andOr.succ = mergeSnaps([andOr.succ, outSucc]);
+      andOr.condFail = outCondFail ?? outAnyFail;
+      andOr.anyFail = outAnyFail;
+    } else {
+      andOr = { succ: outSucc, condFail: outCondFail, anyFail: outAnyFail, pendingOp: null };
+    }
+
+    if (isAndOr) {
+      andOr.pendingOp = terminator;
+      restoreMerged([terminator === "&&" ? andOr.succ : andOr.anyFail]);
+    } else {
+      flushAndOr();
+    }
   };
 
   const moveDir = (baseDir, baseDirs, rawTarget) => {
@@ -1010,77 +1082,197 @@ function createRedirectDirTracker(initialCwd, ctx) {
   };
 
   const onKeyword = (word) => {
+    if (word === "!") {
+      pendingNegated = !pendingNegated;
+      return;
+    }
     if (word === "if") {
       ifStack.push({
         before: snapshot(),
         condAfter: null,
+        condFail: null,
         branches: [],
         hasElse: false,
         inPipeline,
         outerListStartSnap: listStartSnap,
+        outerAndOr: andOr,
+        outerNegated: pendingNegated,
       });
       inPipeline = false;
       listStartSnap = null;
+      andOr = null;
+      pendingNegated = false;
+      lastListSucc = null;
+      lastListFail = null;
     } else if (word === "then") {
-      const top = ifStack.at(-1);
-      if (top) top.condAfter = snapshot();
-      inPipeline = false;
-      listStartSnap = null;
-    } else if (word === "elif") {
+      flushAndOr();
       const top = ifStack.at(-1);
       if (top) {
-        top.branches.push(snapshot());
-        restoreMerged([top.before, top.condAfter]);
-        top.condAfter = null;
+        if (lastListSucc) restoreMerged([lastListSucc]);
+        top.condAfter = snapshot();
+        top.condFail = lastListFail ?? top.condAfter;
       }
       inPipeline = false;
       listStartSnap = null;
+      pendingNegated = false;
+      lastListSucc = null;
+      lastListFail = null;
+    } else if (word === "elif") {
+      flushAndOr();
+      const top = ifStack.at(-1);
+      if (top) {
+        top.branches.push(snapshot());
+        restoreMerged([top.before, top.condFail ?? top.condAfter]);
+        top.condAfter = null;
+        top.condFail = null;
+      }
+      inPipeline = false;
+      listStartSnap = null;
+      pendingNegated = false;
+      lastListSucc = null;
+      lastListFail = null;
     } else if (word === "else") {
+      flushAndOr();
       const top = ifStack.at(-1);
       if (top) {
         top.branches.push(snapshot());
         top.hasElse = true;
-        restoreMerged([top.before, top.condAfter]);
+        restoreMerged([top.before, top.condFail ?? top.condAfter]);
       }
       inPipeline = false;
       listStartSnap = null;
+      pendingNegated = false;
+      lastListSucc = null;
+      lastListFail = null;
     } else if (word === "fi") {
+      flushAndOr();
       const top = ifStack.pop();
       if (top) {
         const all = [...top.branches, snapshot()];
         if (!top.hasElse) {
           all.push(top.before);
-          if (top.condAfter) all.push(top.condAfter);
+          if (top.condFail) all.push(top.condFail);
+          else if (top.condAfter) all.push(top.condAfter);
         }
         restoreMerged(all);
-        pendingCompound = { before: top.before, inPipeline: top.inPipeline };
+        pendingCompound = { before: top.before, inPipeline: top.inPipeline, negated: top.outerNegated };
         listStartSnap = top.outerListStartSnap;
+        andOr = top.outerAndOr;
+        pendingNegated = false;
       }
+      lastListSucc = null;
+      lastListFail = null;
     } else if (word === "{") {
-      groupStack.push({ closeWord: "}", before: snapshot(), inPipeline, outerListStartSnap: listStartSnap });
+      groupStack.push({
+        closeWord: "}",
+        kind: "brace",
+        before: snapshot(),
+        inPipeline,
+        outerListStartSnap: listStartSnap,
+        outerAndOr: andOr,
+        outerNegated: pendingNegated,
+      });
       inPipeline = false;
       listStartSnap = null;
+      andOr = null;
+      pendingNegated = false;
     } else if (word === "for" || word === "while" || word === "until") {
-      groupStack.push({ closeWord: "done", before: snapshot(), inPipeline, outerListStartSnap: listStartSnap });
+      groupStack.push({
+        closeWord: "done",
+        kind: "loop",
+        before: snapshot(),
+        inPipeline,
+        outerListStartSnap: listStartSnap,
+        outerAndOr: andOr,
+        outerNegated: pendingNegated,
+      });
       inPipeline = false;
       listStartSnap = null;
+      andOr = null;
+      pendingNegated = false;
     } else if (word === "case") {
-      groupStack.push({ closeWord: "esac", before: snapshot(), inPipeline, outerListStartSnap: listStartSnap });
+      groupStack.push({
+        closeWord: "esac",
+        kind: "case",
+        before: snapshot(),
+        exits: [],
+        fallthroughs: [],
+        uncondFallthrough: null,
+        inArm: false,
+        hasWildcard: false,
+        inPipeline,
+        outerListStartSnap: listStartSnap,
+        outerAndOr: andOr,
+        outerNegated: pendingNegated,
+      });
       inPipeline = false;
       listStartSnap = null;
+      andOr = null;
+      pendingNegated = false;
     } else if (word === "}" || word === "done" || word === "esac") {
+      flushAndOr();
       if (groupStack.at(-1)?.closeWord === word) {
         const top = groupStack.pop();
-        pendingCompound = { before: top.before, inPipeline: top.inPipeline };
+        if (top.kind === "case") {
+          if (top.inArm) top.exits.push(snapshot());
+          if (top.uncondFallthrough) top.exits.push(top.uncondFallthrough);
+          if (!top.hasWildcard || top.exits.length === 0) top.exits.push(top.before);
+          restoreMerged(top.exits);
+        }
+        pendingCompound = { before: top.before, inPipeline: top.inPipeline, negated: top.outerNegated };
         listStartSnap = top.outerListStartSnap;
+        andOr = top.outerAndOr;
+        pendingNegated = false;
       }
     }
   };
 
+  const onCaseArmStart = (isWildcard) => {
+    const top = groupStack.at(-1);
+    if (!top || top.kind !== "case") return;
+    if (isWildcard) top.hasWildcard = true;
+    const entrySnaps = [top.before, ...top.fallthroughs];
+    if (top.uncondFallthrough) {
+      entrySnaps.push(top.uncondFallthrough);
+      top.uncondFallthrough = null;
+    }
+    restoreMerged(entrySnaps);
+    top.inArm = true;
+    inPipeline = false;
+    listStartSnap = null;
+    andOr = null;
+    pendingNegated = false;
+    lastListSucc = null;
+    lastListFail = null;
+  };
+
+  const onCaseArmEnd = (op) => {
+    flushAndOr();
+    const top = groupStack.at(-1);
+    if (!top || top.kind !== "case") return;
+    const armSnap = snapshot();
+    if (op === ";;") {
+      top.exits.push(armSnap);
+    } else if (op === ";&") {
+      top.uncondFallthrough = armSnap;
+    } else {
+      top.exits.push(armSnap);
+      top.fallthroughs.push(armSnap);
+    }
+    top.inArm = false;
+    restoreMerged([top.before]);
+    inPipeline = false;
+    listStartSnap = null;
+    andOr = null;
+    pendingNegated = false;
+    lastListSucc = null;
+    lastListFail = null;
+  };
+
   const applyCommand = (tokens) => {
-    if (!tokens || tokens.length === 0) return;
+    if (!tokens || tokens.length === 0) return { isDirCmd: false, hasUnknown: false };
     const { idx, setsCdpath } = unwrapCommandTokens(tokens);
-    if (idx >= tokens.length) return;
+    if (idx >= tokens.length) return { isDirCmd: false, hasUnknown: false };
     const words = tokens.slice(idx).map((t) => t.word);
     const name = basename(words[0]).toLowerCase();
 
@@ -1093,10 +1285,10 @@ function createRedirectDirTracker(initialCwd, ctx) {
         prevDirs = undefined;
         if (dirStack.length > 0) dirStack = [];
       }
-      return;
+      return { isDirCmd: false, hasUnknown: false };
     }
 
-    if (name !== "cd" && name !== "pushd" && name !== "popd") return;
+    if (name !== "cd" && name !== "pushd" && name !== "popd") return { isDirCmd: false, hasUnknown: false };
 
     recordLastKnown();
     const currentEntry = { dir, dirs: dirs ? [...dirs] : undefined };
@@ -1203,6 +1395,7 @@ function createRedirectDirTracker(initialCwd, ctx) {
       prevDirs = currentEntry.dirs ? [...currentEntry.dirs] : undefined;
     }
     recordLastKnown();
+    return { isDirCmd: true, hasUnknown };
   };
 
   const finishCommand = (tokens, terminator) => {
@@ -1210,20 +1403,39 @@ function createRedirectDirTracker(initialCwd, ctx) {
     const isBg = terminator === "&";
     const isAndOr = terminator === "&&" || terminator === "||";
     const isSubshellOp = isPipe || isBg;
+    const isOpenParenOnly =
+      terminator === "(" &&
+      tokens &&
+      tokens.length > 0 &&
+      tokens.every((t) => !t.quoted && REDIRECT_SHELL_KEYWORDS.has(t.word));
+    if (isOpenParenOnly) return;
+
+    const negated = pendingCompound ? Boolean(pendingCompound.negated) : pendingNegated;
+    pendingNegated = false;
 
     if (isAndOr && listStartSnap === null && (pendingCompound || (tokens && tokens.length > 0))) {
       listStartSnap = pendingCompound ? pendingCompound.before : snapshot();
     }
 
-    if (!isSubshellOp && tokens && tokens.length > 0) {
+    let cmdOutcome = null;
+    if (!isSubshellOp && tokens && tokens.length > 0 && !pendingCompound) {
+      const before = snapshot();
       if (inPipeline) {
         // The last stage of a pipeline runs in the current shell in zsh and in a subshell in bash;
         // merge both outcomes so neither shell can hide a protected target.
-        const before = snapshot();
-        applyCommand(tokens);
-        restoreMerged([before, snapshot()]);
+        const applied = applyCommand(tokens);
+        const after = snapshot();
+        restoreMerged([before, after]);
+        const mergedAfter = snapshot();
+        cmdOutcome = applied.isDirCmd
+          ? { pSucc: mergedAfter, pCondFail: applied.hasUnknown ? before : mergedAfter, pAnyFail: before }
+          : { pSucc: mergedAfter, pCondFail: mergedAfter, pAnyFail: mergedAfter };
       } else {
-        applyCommand(tokens);
+        const applied = applyCommand(tokens);
+        const after = snapshot();
+        cmdOutcome = applied.isDirCmd
+          ? { pSucc: after, pCondFail: applied.hasUnknown ? before : null, pAnyFail: before }
+          : { pSucc: after, pCondFail: after, pAnyFail: after };
       }
     }
 
@@ -1232,6 +1444,10 @@ function createRedirectDirTracker(initialCwd, ctx) {
         restoreMerged([pendingCompound.before]);
       } else if (pendingCompound.inPipeline) {
         restoreMerged([pendingCompound.before, snapshot()]);
+      }
+      if (!isSubshellOp) {
+        const after = snapshot();
+        cmdOutcome = { pSucc: after, pCondFail: after, pAnyFail: after };
       }
       pendingCompound = null;
     }
@@ -1243,13 +1459,21 @@ function createRedirectDirTracker(initialCwd, ctx) {
         // Bash/POSIX background the entire &&/|| list (preserving listStartSnap), while zsh runs
         // earlier list stages in the current shell and backgrounds only the final command; merge
         // both outcomes so neither shell can hide a protected target.
-        restoreMerged([listStartSnap, snapshot()]);
+        restoreMerged([listStartSnap, snapshot(), andOr?.succ, andOr?.condFail]);
         listStartSnap = null;
       }
+      andOr = null;
+      inPipeline = false;
+    } else if (cmdOutcome) {
+      applyListOutcome(cmdOutcome.pSucc, cmdOutcome.pCondFail, cmdOutcome.pAnyFail, terminator, negated);
+      if (!isAndOr) listStartSnap = null;
       inPipeline = false;
     } else if (isAndOr) {
+      const snap = snapshot();
+      applyListOutcome(snap, snap, snap, terminator, negated);
       inPipeline = false;
     } else {
+      flushAndOr();
       listStartSnap = null;
       inPipeline = false;
     }
@@ -1263,13 +1487,17 @@ function createRedirectDirTracker(initialCwd, ctx) {
       inPipeline,
       listStartSnap,
       pendingCompound,
+      andOr,
+      outerNegated: pendingNegated,
     });
     inPipeline = false;
     listStartSnap = null;
     pendingCompound = null;
+    andOr = null;
+    pendingNegated = false;
   };
 
-  const popSubshell = () => {
+  const popSubshell = (isSubst = false) => {
     const frame = subshellStack.pop();
     if (!frame) return;
     restoreMerged([frame.snap]);
@@ -1277,20 +1505,30 @@ function createRedirectDirTracker(initialCwd, ctx) {
     groupStack.length = Math.min(groupStack.length, frame.groupDepth);
     inPipeline = frame.inPipeline;
     listStartSnap = frame.listStartSnap;
-    pendingCompound = frame.pendingCompound;
+    andOr = frame.andOr;
+    pendingNegated = false;
+    pendingCompound = isSubst
+      ? frame.pendingCompound
+      : { before: frame.snap, inPipeline: frame.inPipeline, negated: frame.outerNegated };
   };
 
   return {
     onKeyword,
+    onCaseArmStart,
+    onCaseArmEnd,
     finishCommand,
     pushSubshell,
     popSubshell,
-    currentDirs: () => candidatesOfDirState(dir, dirs),
+    currentDirs: () =>
+      pendingCompound
+        ? candidatesOfDirState(pendingCompound.before.dir, pendingCompound.before.dirs)
+        : candidatesOfDirState(dir, dirs),
     getLastKnownDir: () => lastKnownDir,
   };
 }
 
 const TRACKED_COMPOUND_KEYWORDS = new Set([
+  "!",
   "if",
   "then",
   "elif",
@@ -1460,17 +1698,35 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       continue;
     }
     if (ch === ";") {
-      finishCommand(";");
-      if (nesting.at(-1)?.kind === "case" && (source[i + 1] === ";" || source[i + 1] === "&" || source[i + 1] === "|")) {
-        nesting.at(-1).inPattern = true;
-        i += 2;
+      if (
+        nesting.at(-1)?.kind === "case" &&
+        !nesting.at(-1).inPattern &&
+        (source[i + 1] === ";" || source[i + 1] === "&" || source[i + 1] === "|")
+      ) {
+        const op = source[i + 1] === ";" && source[i + 2] === "&" ? ";;&" : source.slice(i, i + 2);
+        finishCommand(";");
+        tracker.onCaseArmEnd(op);
+        const top = nesting.at(-1);
+        top.inPattern = true;
+        top.altWords = 0;
+        top.altIsWildcard = false;
+        top.patternHasWildcard = false;
+        top.sawPipe = false;
+        top.sawParen = false;
+        i += op.length;
         continue;
       }
+      finishCommand(";");
       i += 1;
       continue;
     }
     if (ch === "|") {
       if (nesting.at(-1)?.kind === "case" && nesting.at(-1).inPattern) {
+        const top = nesting.at(-1);
+        if (top.altIsWildcard) top.patternHasWildcard = true;
+        top.altWords = 0;
+        top.altIsWildcard = false;
+        top.sawPipe = true;
         cmdTokens = [];
         lastTokenEnd = -1;
         i += 1;
@@ -1492,6 +1748,11 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       const skipToken = skipNextSubstToken;
       skipNextSubstToken = false;
       if (!skipToken) {
+        if (nesting.at(-1)?.kind === "case" && nesting.at(-1).inPattern) {
+          const top = nesting.at(-1);
+          if (lastTokenEnd !== i) top.altWords += 1;
+          top.altIsWildcard = false;
+        }
         if (lastTokenEnd === i && cmdTokens.length > 0) {
           cmdTokens[cmdTokens.length - 1].word += "$(...)";
         } else {
@@ -1511,6 +1772,7 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     }
     if (ch === "(") {
       if (nesting.at(-1)?.kind === "case" && nesting.at(-1).inPattern) {
+        nesting.at(-1).sawParen = true;
         i += 1;
         continue;
       }
@@ -1522,21 +1784,30 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     }
     if (ch === ")") {
       if (nesting.at(-1)?.kind === "case" && nesting.at(-1).inPattern) {
+        const top = nesting.at(-1);
+        if (top.altIsWildcard) top.patternHasWildcard = true;
+        const isWildcard = top.patternHasWildcard;
+        top.inPattern = false;
+        top.altWords = 0;
+        top.altIsWildcard = false;
+        top.patternHasWildcard = false;
+        top.sawPipe = false;
+        top.sawParen = false;
         cmdTokens = [];
         atKeywordPos = true;
         lastTokenEnd = -1;
-        nesting.at(-1).inPattern = false;
+        tracker.onCaseArmStart(isWildcard);
       } else if (nesting.at(-1)?.kind === "subst") {
         finishCommand(")");
         const frame = nesting.pop();
-        tracker.popSubshell();
+        tracker.popSubshell(true);
         cmdTokens = frame.savedCmdTokens;
         atKeywordPos = frame.savedAtKeywordPos;
         lastTokenEnd = frame.mergeAfter ? i + 1 : -1;
       } else if (nesting.at(-1) === "(") {
         finishCommand(")");
         nesting.pop();
-        tracker.popSubshell();
+        tracker.popSubshell(false);
       } else {
         finishCommand(")");
       }
@@ -1673,18 +1944,46 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     }
     i = nextIdx;
     if (started) {
+      const caseTop = nesting.at(-1)?.kind === "case" ? nesting.at(-1) : null;
       if (lastTokenEnd === wordStart && cmdTokens.length > 0) {
         cmdTokens[cmdTokens.length - 1].word += word;
         if (quoted) cmdTokens[cmdTokens.length - 1].quoted = true;
+        if (caseTop?.inPattern) caseTop.altIsWildcard = false;
         lastTokenEnd = i;
       } else {
-        if (!quoted && word === "in" && nesting.at(-1)?.kind === "case" && nesting.at(-1).expectIn) {
-          nesting.at(-1).expectIn = false;
-          nesting.at(-1).inPattern = true;
-        }
-        if (atKeywordPos) {
+        if (caseTop?.stage === "word") {
+          caseTop.stage = "in";
+        } else if (!quoted && word === "in" && caseTop?.stage === "in") {
+          caseTop.stage = "pattern";
+          caseTop.inPattern = true;
+          caseTop.altWords = 0;
+          caseTop.altIsWildcard = false;
+          caseTop.patternHasWildcard = false;
+          caseTop.sawPipe = false;
+          caseTop.sawParen = false;
+        } else if (caseTop?.inPattern) {
+          const isClosingEsac =
+            !quoted && word === "esac" && caseTop.altWords === 0 && !caseTop.sawPipe && !caseTop.sawParen;
+          if (isClosingEsac) {
+            nesting.pop();
+            tracker.onKeyword("esac");
+            atKeywordPos = false;
+          } else {
+            caseTop.altWords += 1;
+            caseTop.altIsWildcard = caseTop.altWords === 1 && !quoted && word === "*";
+          }
+        } else if (atKeywordPos) {
           if (!quoted && word === "case") {
-            nesting.push({ kind: "case", expectIn: true, inPattern: false });
+            nesting.push({
+              kind: "case",
+              stage: "word",
+              inPattern: false,
+              altWords: 0,
+              altIsWildcard: false,
+              patternHasWildcard: false,
+              sawPipe: false,
+              sawParen: false,
+            });
             tracker.onKeyword("case");
             atKeywordPos = false;
           } else if (!quoted && word === "esac") {
@@ -1710,6 +2009,12 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     const { commands } = parseScript(source);
     const subTracker = createRedirectDirTracker(initialCwd, ctx);
     for (const cmd of commands) {
+      if (cmd.caseEvents) {
+        for (const ev of cmd.caseEvents) {
+          if (ev.kind === "armStart") subTracker.onCaseArmStart(ev.wildcard);
+          else if (ev.kind === "armEnd") subTracker.onCaseArmEnd(ev.op);
+        }
+      }
       for (let k = 0; k < cmd.opens; k += 1) subTracker.pushSubshell();
       const tokens = cmd.argv.map((word, k) => ({ word, quoted: Boolean(cmd.quoted?.[k]) }));
       for (const tok of tokens) {
@@ -1752,7 +2057,7 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
       const selfOp = cmd.closes > 0 ? cmd.closeOps?.[0] : cmd.next;
       subTracker.finishCommand(tokens, selfOp);
       for (let k = 0; k < cmd.closes; k += 1) {
-        subTracker.popSubshell();
+        subTracker.popSubshell(false);
         const closeOp = k + 1 < cmd.closes ? cmd.closeOps?.[k + 1] : cmd.next;
         subTracker.finishCommand([], closeOp);
       }

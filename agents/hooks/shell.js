@@ -784,14 +784,30 @@ export function parseScript(source) {
   // current command's pattern starts while one is expected, after `in` or `;;`.
   const nesting = [];
   let pattern;
+  let expectCaseIn = false;
+  let pendingCaseEvents = [];
+  let patternAltWords = 0;
+  let patternAltIsWildcard = false;
+  let patternHasWildcard = false;
+  let patternSawPipe = false;
+  let patternSawParen = false;
+  const resetPatternState = () => {
+    patternAltWords = 0;
+    patternAltIsWildcard = false;
+    patternHasWildcard = false;
+    patternSawPipe = false;
+    patternSawParen = false;
+  };
   const firstWord = (argv) => argv.find((arg) => !SHELL_KEYWORDS.has(arg));
-  // Whether a case pattern is being read; a pending unquoted `esac` word ends the case instead.
+  // Whether a case pattern is being read; a pending unquoted `esac` word at the start of a pattern ends the case instead.
   const inPattern = () => nesting.at(-1) === "case" && pattern !== undefined
-    && !(!wordQuoted && word === "esac" && destination === "argv" && firstWord(current.argv) === undefined);
+    && !(!wordQuoted && word === "esac" && destination === "argv" && firstWord(current.argv) === undefined
+      && patternAltWords === 0 && !patternSawPipe && !patternSawParen);
 
   const endWord = () => {
     if (word === undefined) return;
     if (destination === "argv") {
+      const wasInPattern = inPattern();
       const span = { start: wordStart, end: wordEnd };
       current.argv.push(word);
       current.quoted.push(wordQuoted);
@@ -805,12 +821,23 @@ export function parseScript(source) {
         current.argv.splice(start, Infinity, "{");
         current.quoted.splice(start, Infinity, false);
         current.spans.splice(start, Infinity, span);
-      } else if (!wordQuoted && word === "in" && first === "case" && current.argv.length === current.argv.indexOf("case") + 3) {
+        expectCaseIn = false;
+      } else if (!wordQuoted && word === "in" && ((first === "case" && current.argv.length === current.argv.indexOf("case") + 3)
+        || (expectCaseIn && current.argv.length === 1))) {
+        expectCaseIn = false;
         nesting.push("case");
         pattern = current.argv.length;
-      } else if (!wordQuoted && word === "esac" && first === "esac" && nesting.at(-1) === "case") {
+        resetPatternState();
+      } else if (!wordQuoted && word === "esac" && first === "esac" && nesting.at(-1) === "case" && !wasInPattern) {
+        expectCaseIn = false;
         nesting.pop();
         pattern = undefined;
+        resetPatternState();
+      } else if (wasInPattern) {
+        patternAltWords += 1;
+        patternAltIsWildcard = patternAltWords === 1 && !wordQuoted && word === "*";
+      } else {
+        expectCaseIn = false;
       }
     } else if (destination === "input") current.inputs.push(word);
     else if (destination === "stdin") {
@@ -823,12 +850,26 @@ export function parseScript(source) {
     wordStart = undefined;
     wordEnd = undefined;
   };
+  const pushWithCaseEvents = (cmd, next) => {
+    if (pendingCaseEvents.length > 0) {
+      cmd.caseEvents = pendingCaseEvents;
+      pendingCaseEvents = [];
+    }
+    commands.push({ ...cmd, next });
+  };
   const endCommand = (next) => {
     endWord();
     destination = "argv";
     if (pattern !== undefined) pattern = 0; // the pattern continues in the next command
+    const caseIdx = current.argv.indexOf("case");
+    if (next === "\n" && caseIdx !== -1 && firstWord(current.argv) === "case"
+      && !current.quoted[caseIdx] && current.argv.length === caseIdx + 2) {
+      expectCaseIn = true;
+    } else if (current.argv.length > 0) {
+      expectCaseIn = false;
+    }
     if (current.argv.length > 0 || current.inputs.length > 0) {
-      commands.push({ ...current, next });
+      pushWithCaseEvents(current, next);
       current = fresh();
     } else if (commands.at(-1)?.next === ")") {
       // Words after `)`, such as a redirection target, belong to the subshell it closed.
@@ -842,7 +883,7 @@ export function parseScript(source) {
       current.processSubSpans = [];
       commands.at(-1).next = next;
     } else if (current.substitutions.length > 0 || current.processSubs.length > 0) {
-      commands.push({ ...current, next });
+      pushWithCaseEvents(current, next);
       current = fresh();
     } else if (next !== "\n" && next !== "(" && next !== ")") {
       delete current.funcBody;
@@ -941,6 +982,10 @@ export function parseScript(source) {
       wordEnd = end;
     } else if (c === "|" && inPattern()) {
       endWord(); // separates alternatives in a case pattern
+      if (patternAltIsWildcard) patternHasWildcard = true;
+      patternAltWords = 0;
+      patternAltIsWildcard = false;
+      patternSawPipe = true;
       i += 1;
     } else if (c === "|") {
       const operator = source[i + 1] === "|" || source[i + 1] === "&" ? c + source[i + 1] : c;
@@ -954,6 +999,7 @@ export function parseScript(source) {
       endCommand(operator);
       i += operator.length;
     } else if (c === "(" && nesting.at(-1) === "case" && word === undefined && current.argv.length === pattern) {
+      patternSawParen = true;
       i += 1; // the optional `(` before a case pattern
     } else if (c === "(" && source[i + 1] === "(" && nesting.at(-1) !== "case"
       && (word === undefined || (!wordQuoted && (word === "{" || word === "!")))) {
@@ -996,11 +1042,14 @@ export function parseScript(source) {
     } else if (c === ")" && inPattern()) {
       // The end of a case pattern: drop the pattern's words, and run what follows as a command.
       endWord();
+      const wildcard = patternHasWildcard || patternAltIsWildcard;
       current.argv.length = Math.min(current.argv.length, pattern);
       current.quoted.length = current.argv.length;
       current.spans.length = current.argv.length;
       endCommand(";");
+      pendingCaseEvents.push({ kind: "armStart", wildcard });
       pattern = undefined;
+      resetPatternState();
       i += 1;
     } else if (c === ")") {
       endCommand(c);
@@ -1017,9 +1066,12 @@ export function parseScript(source) {
       }
       i += 1;
     } else if (c === ";" && nesting.at(-1) === "case" && ";&|".includes(source[i + 1] ?? "")) {
-      endCommand(";"); // `;;`, `;&`, or zsh's `;|` ends a case item; a pattern comes next
+      const op = source[i + 1] === ";" && source[i + 2] === "&" ? ";;&" : source.slice(i, i + 2);
+      endCommand(";"); // `;;`, `;&`, `;;&`, or zsh's `;|` ends a case item; a pattern comes next
+      pendingCaseEvents.push({ kind: "armEnd", op });
       pattern = 0;
-      i += 2;
+      resetPatternState();
+      i += op.length;
     } else if (c === ";") {
       endCommand(c);
       i += 1;
@@ -1826,31 +1878,117 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   const { commands } = parseScript(source);
   const cmdMeta = analyzeCommands(commands, state.piped, state.background);
   const cloneEntry = (entry) => ({ dir: entry.dir, dirs: entry.dirs ? [...entry.dirs] : undefined });
-  const snapshot = () => ({
+  const snapshotDir = () => ({
     dir: state.dir,
     dirs: state.dirs ? [...state.dirs] : undefined,
     prevDir: state.prevDir,
     prevDirs: state.prevDirs ? [...state.prevDirs] : undefined,
     dirStack: state.dirStack.map(cloneEntry),
+  });
+  const snapshot = () => ({
+    ...snapshotDir(),
     cdCount: state.cdCount,
     cdLen: state.cdTargets.length,
     stackChanged: state.stackChanged,
   });
-  const restore = (snap) => {
+  const restoreDir = (snap) => {
+    if (!snap) return;
     state.dir = snap.dir;
     state.dirs = snap.dirs ? [...snap.dirs] : undefined;
     state.prevDir = snap.prevDir;
     state.prevDirs = snap.prevDirs ? [...snap.prevDirs] : undefined;
     state.dirStack = snap.dirStack.map(cloneEntry);
+  };
+  const restore = (snap) => {
+    restoreDir(snap);
     state.cdCount = snap.cdCount;
     state.cdTargets.length = snap.cdLen;
     state.stackChanged = snap.stackChanged;
+  };
+  const stacksEqual = (a, b) => {
+    if (a.length !== b.length) return false;
+    for (let k = 0; k < a.length; k += 1) {
+      const ca = candidatesOf(a[k].dir, a[k].dirs);
+      const cb = candidatesOf(b[k].dir, b[k].dirs);
+      if (ca.length !== cb.length) return false;
+      for (let m = 0; m < ca.length; m += 1) if (ca[m] !== cb[m]) return false;
+    }
+    return true;
+  };
+  const mergeDirSnaps = (snaps) => {
+    const valid = snaps.filter(Boolean);
+    if (valid.length === 0) return null;
+    if (valid.length === 1) {
+      const s = valid[0];
+      return {
+        dir: s.dir,
+        dirs: s.dirs ? [...s.dirs] : undefined,
+        prevDir: s.prevDir,
+        prevDirs: s.prevDirs ? [...s.prevDirs] : undefined,
+        dirStack: s.dirStack.map(cloneEntry),
+      };
+    }
+    const { dir, dirs } = simplifyCandidates(valid.flatMap((s) => candidatesOf(s.dir, s.dirs)));
+    const { dir: prevDir, dirs: prevDirs } = simplifyCandidates(valid.flatMap((s) => candidatesOf(s.prevDir, s.prevDirs)));
+    let dirStack;
+    if (valid.every((s) => stacksEqual(s.dirStack, valid[0].dirStack))) {
+      dirStack = valid[0].dirStack.map(cloneEntry);
+    } else if (valid.some((s) => s.dirStack.length > 0)) {
+      dirStack = [simplifyCandidates([
+        ...valid.flatMap((s) => s.dirStack.flatMap((entry) => candidatesOf(entry.dir, entry.dirs))),
+        undefined,
+      ])];
+    } else {
+      dirStack = [];
+    }
+    return { dir, dirs, prevDir, prevDirs, dirStack };
   };
   const markUncertain = (beforeSnap, targets) => {
     ({ dir: state.dir, dirs: state.dirs } = simplifyCandidates([
       ...candidatesOf(beforeSnap.dir, beforeSnap.dirs),
       ...targets,
     ]));
+  };
+  // Active `&&`/`||` and-or list state at the current nesting level: tracks the directory state
+  // on the success path (`succ`), on conditional/non-cd failure (`condFail`), and on any failure
+  // including a failed `cd`/`pushd`/`popd` (`anyFail`).
+  let andOr = null;
+  let pendingNegated = false;
+  const flushAndOr = () => {
+    if (!andOr) return;
+    restoreDir(mergeDirSnaps([andOr.succ, andOr.condFail]));
+    andOr = null;
+  };
+  const applyPipelineOutcome = (pSucc, pCondFail, pAnyFail, nextOp, negated) => {
+    const outSucc = negated ? pAnyFail : pSucc;
+    const outAnyFail = negated ? pSucc : pAnyFail;
+    const outCondFail = negated ? pSucc : pCondFail;
+    if (andOr === null) {
+      if (nextOp === "&&" || nextOp === "||") {
+        andOr = { succ: outSucc, condFail: outCondFail, anyFail: outAnyFail, pendingOp: nextOp };
+        restoreDir(nextOp === "&&" ? andOr.succ : andOr.anyFail);
+      } else if (negated) {
+        restoreDir(mergeDirSnaps([outSucc, outCondFail]));
+      }
+      return;
+    }
+    if (andOr.pendingOp === "&&") {
+      andOr.succ = outSucc;
+      andOr.condFail = mergeDirSnaps([andOr.condFail, outCondFail]);
+      andOr.anyFail = mergeDirSnaps([andOr.anyFail, outAnyFail]);
+    } else if (andOr.pendingOp === "||") {
+      andOr.succ = mergeDirSnaps([andOr.succ, outSucc]);
+      andOr.condFail = outCondFail ?? outAnyFail;
+      andOr.anyFail = outAnyFail;
+    } else {
+      andOr = { succ: outSucc, condFail: outCondFail, anyFail: outAnyFail, pendingOp: null };
+    }
+    if (nextOp === "&&" || nextOp === "||") {
+      andOr.pendingOp = nextOp;
+      restoreDir(nextOp === "&&" ? andOr.succ : andOr.anyFail);
+    } else {
+      flushAndOr();
+    }
   };
   // Text printed inside each open `{ …; }` group or `( … )` subshell, so a group piped into a
   // shell feeds it everything its commands print.
@@ -1862,35 +2000,121 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   const braces = [];
   // Open compound commands (`while`, `until`, `for`, `if`, `case`): when a `|` or `&` follows
   // the closing keyword and a `cd` ran inside, the directory becomes uncertain with both the
-  // pre-compound directory and the `cd` targets as candidates.
+  // pre-compound directory and the `cd` targets as candidates. `case` frames also track per-arm
+  // directory outcomes so skipped or unmatched arms preserve the pre-case directory.
   const compounds = [];
   const leave = (count) => {
+    let closedFrame = null;
     for (let k = 0; k < count && subshells.length > 0; k += 1) {
-      restore(subshells.pop());
+      closedFrame = subshells.pop();
+      restore(closedFrame);
+      andOr = closedFrame.outerAndOr;
+      pendingNegated = false;
       while (braces.length > 0 && braces.at(-1).subshellDepth > subshells.length) braces.pop();
       while (compounds.length > 0 && compounds.at(-1).subshellDepth > subshells.length) compounds.pop();
     }
+    return closedFrame;
   };
   let pipeline = [];
+  let pipelineNegated = false;
+  let pipelineClosedCompound = false;
+  let pipelineClosedNegated = false;
   for (let idx = 0; idx < commands.length; idx += 1) {
     const command = commands[idx];
     const meta = cmdMeta[idx];
-    for (let k = 0; k < command.opens; k += 1) subshells.push(snapshot());
+    if (command.caseEvents) {
+      for (const ev of command.caseEvents) {
+        const top = compounds.at(-1);
+        if (!top?.isCase || top.subshellDepth !== subshells.length) continue;
+        if (ev.kind === "armStart") {
+          if (ev.wildcard) top.hasWildcard = true;
+          const entrySnaps = [top.before, ...top.fallthroughs];
+          if (top.uncondFallthrough) {
+            entrySnaps.push(top.uncondFallthrough);
+            top.uncondFallthrough = null;
+          }
+          restoreDir(mergeDirSnaps(entrySnaps));
+          top.inArm = true;
+          andOr = null;
+          pendingNegated = false;
+        } else if (ev.kind === "armEnd") {
+          flushAndOr();
+          const armSnap = snapshotDir();
+          if (ev.op === ";;") {
+            top.exits.push(armSnap);
+          } else if (ev.op === ";&") {
+            top.uncondFallthrough = armSnap;
+          } else {
+            top.exits.push(armSnap);
+            top.fallthroughs.push(armSnap);
+          }
+          top.inArm = false;
+          restoreDir(top.before);
+          andOr = null;
+          pendingNegated = false;
+        }
+      }
+    }
+    for (let k = 0; k < command.opens; k += 1) {
+      subshells.push({ ...snapshot(), outerAndOr: andOr, outerNegated: pendingNegated });
+      andOr = null;
+      pendingNegated = false;
+    }
     for (let j = 0; j < command.argv.length; j += 1) {
       const word = command.argv[j];
       if (command.quoted?.[j]) break;
-      if (word === "{") braces.push({ ...snapshot(), subshellDepth: subshells.length });
-      else if (Object.hasOwn(COMPOUND_OPEN, word)) {
-        compounds.push({ close: COMPOUND_OPEN[word], before: snapshot(), subshellDepth: subshells.length });
+      if (word === "!") {
+        pendingNegated = !pendingNegated;
+      } else if (word === "{") {
+        braces.push({ ...snapshot(), subshellDepth: subshells.length, outerAndOr: andOr, outerNegated: pendingNegated });
+        andOr = null;
+        pendingNegated = false;
+      } else if (Object.hasOwn(COMPOUND_OPEN, word)) {
+        compounds.push({
+          close: COMPOUND_OPEN[word],
+          isCase: word === "case",
+          before: snapshot(),
+          subshellDepth: subshells.length,
+          outerAndOr: andOr,
+          outerNegated: pendingNegated,
+          ...(word === "case" && {
+            exits: [],
+            fallthroughs: [],
+            uncondFallthrough: null,
+            inArm: false,
+            hasWildcard: false,
+          }),
+        });
+        andOr = null;
+        pendingNegated = false;
       }
       if (word !== "time" && !SHELL_KEYWORDS.has(word)) break;
     }
+    if (pipeline.length === 0) {
+      pipelineNegated = pendingNegated;
+      pipelineClosedCompound = false;
+      pipelineClosedNegated = false;
+      if (!(command.next === "(" && command.argv.every((w, k) => !command.quoted?.[k] && SHELL_KEYWORDS.has(w)))) {
+        pendingNegated = false;
+      }
+    }
     if (!command.quoted?.[0] && command.argv[0] === "}" && braces.length > 0 && braces.at(-1).subshellDepth === subshells.length) {
+      flushAndOr();
       const before = braces.pop();
       if (["|", "|&", "&"].includes(command.next)) restore(before);
+      andOr = before.outerAndOr;
+      pipelineClosedCompound = true;
+      pipelineClosedNegated = before.outerNegated;
     } else if (!command.quoted?.[0] && command.argv.length === 1 && COMPOUND_CLOSE.has(command.argv[0])
       && compounds.at(-1)?.close === command.argv[0] && compounds.at(-1).subshellDepth === subshells.length) {
+      flushAndOr();
       const entry = compounds.pop();
+      if (entry.isCase && !here) {
+        if (entry.inArm) entry.exits.push(snapshotDir());
+        if (entry.uncondFallthrough) entry.exits.push(entry.uncondFallthrough);
+        if (!entry.hasWildcard || entry.exits.length === 0) entry.exits.push(entry.before);
+        restoreDir(mergeDirSnaps(entry.exits));
+      }
       if (!here && ["|", "|&", "&"].includes(command.next) && state.cdCount > entry.before.cdCount) {
         markUncertain(entry.before, [...state.cdTargets.slice(entry.before.cdLen), ...candidatesOf(state.dir, state.dirs)]);
         state.prevDir = undefined;
@@ -1900,6 +2124,9 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           state.stackChanged += 1;
         }
       }
+      andOr = entry.outerAndOr;
+      pipelineClosedCompound = true;
+      pipelineClosedNegated = entry.outerNegated;
     }
     const run = program(command.argv, state.dir, here, state.dirs, command.quoted, command.spans);
     for (let k = 0; k < command.opens + (!command.quoted?.[0] && command.argv[0] === "{" ? 1 : 0); k += 1) groups.push([]);
@@ -1925,6 +2152,9 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     const background = pipeline.at(-1).command.next === "&";
     const readerInShell = reader !== -1 && !background && reader === pipeline.length - 1 && !here
       && sourceTarget(pipeline[reader].run.words) !== undefined;
+    let simpleDirCmd = false;
+    let simpleDirBefore = null;
+    let simpleDirHasUnknown = false;
     for (const [index, { command: { argv, inputs, substitutions, substitutionSpans, processSubs, processSubSpans }, meta: { grouped, piped, background: inBackground }, run: { words, nested, local, dir, dirs, remote, printed: text, appended, xargsReplaceOnly, reparses, bare, fills, repeating, assignments = [], wrappers = [], commandSpan, commandQuoted }, before, beforeDirs }] of pipeline.entries()) {
       const name = words.length > 0 ? basename(words[0]) : "";
       const lastInShell = !background && index === pipeline.length - 1 && !here;
@@ -2049,6 +2279,14 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         } else {
           const currentEntry = { dir: before, dirs: beforeDirs };
           const prevEntry = { dir: state.prevDir, dirs: state.prevDirs ? [...state.prevDirs] : undefined };
+          simpleDirCmd = true;
+          simpleDirBefore = {
+            dir: before,
+            dirs: beforeDirs ? [...beforeDirs] : undefined,
+            prevDir: prevEntry.dir,
+            prevDirs: prevEntry.dirs ? [...prevEntry.dirs] : undefined,
+            dirStack: state.dirStack.map(cloneEntry),
+          };
           const parsed = parseDirCommand(name, words);
           state.cdCount += 1;
           if (name === "cd") {
@@ -2139,6 +2377,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           // When any target directory branch is unknown, the cd/pushd/popd may also fail at runtime
           // and leave OLDPWD unchanged, so keep both current and prior OLDPWD as candidates.
           const hasUnknown = state.dir === undefined && (state.dirs === undefined || state.dirs.includes(undefined));
+          simpleDirHasUnknown = hasUnknown;
           if (hasUnknown) {
             ({ dir: state.prevDir, dirs: state.prevDirs } = simplifyCandidates([
               ...candidatesOf(currentEntry.dir, currentEntry.dirs),
@@ -2174,7 +2413,29 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         if (violation) return violation;
       }
     }
-    leave(pipeline.at(-1).command.closes);
+    const lastCmd = pipeline.at(-1).command;
+    const closedSubshell = leave(lastCmd.closes);
+    const nextOp = lastCmd.next;
+    const skipOutcome = nextOp === "(" && lastCmd.closes === 0
+      && lastCmd.argv.every((w, k) => !lastCmd.quoted?.[k] && SHELL_KEYWORDS.has(w));
+    if (!here && !skipOutcome) {
+      const afterSnap = snapshotDir();
+      if (closedSubshell) {
+        applyPipelineOutcome(afterSnap, afterSnap, afterSnap, nextOp, closedSubshell.outerNegated);
+      } else if (pipelineClosedCompound) {
+        applyPipelineOutcome(afterSnap, afterSnap, afterSnap, nextOp, pipelineClosedNegated);
+      } else if (simpleDirCmd) {
+        applyPipelineOutcome(
+          afterSnap,
+          simpleDirHasUnknown ? simpleDirBefore : null,
+          simpleDirBefore,
+          nextOp,
+          pipelineNegated,
+        );
+      } else {
+        applyPipelineOutcome(afterSnap, afterSnap, afterSnap, nextOp, pipelineNegated);
+      }
+    }
     pipeline = [];
   }
   return undefined;

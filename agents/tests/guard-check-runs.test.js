@@ -1041,6 +1041,116 @@ describe("guard-check-runs shell command protection", () => {
     }
   });
 
+  test("keeps prior candidate dir across conditional &&/|| and case branches for commands and redirects (dotfiles-1152)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch, HOME: join(root, "home") },
+    };
+
+    const deniedCommands = [
+      // Core evidence cases from dotfiles-1152 (both $TMPDIR and literal scratch path)
+      'false && cd "$TMPDIR" || cd .research/lab/checks && rm run-001.jsonl',
+      'false && cd "$TMPDIR" || cd .research/lab/checks && echo x > run-001.jsonl',
+      'case x in a) cd "$TMPDIR" ;; esac; cd .research/lab/checks && rm run-001.jsonl',
+      'case x in a) cd "$TMPDIR" ;; esac; cd .research/lab/checks && echo x > run-001.jsonl',
+      `false && cd "${scratch}" || cd .research/lab/checks && rm run-001.jsonl`,
+      `false && cd "${scratch}" || cd .research/lab/checks && echo x > run-001.jsonl`,
+      `case x in a) cd "${scratch}" ;; esac; cd .research/lab/checks && rm run-001.jsonl`,
+      `case x in a) cd "${scratch}" ;; esac; cd .research/lab/checks && echo x > run-001.jsonl`,
+      // Conditional &&/|| chains across rm, redirects, pushd/popd, negation, brace groups, and nested shells
+      'false && cd "$TMPDIR"; cd .research/lab/checks && rm run-001.jsonl',
+      'false && cd "$TMPDIR"; cd .research/lab/checks && echo x > run-001.jsonl',
+      'true || cd "$TMPDIR"; cd .research/lab/checks && rm run-001.jsonl',
+      'true || cd "$TMPDIR"; cd .research/lab/checks && echo x > run-001.jsonl',
+      'true || cd "$TMPDIR" && cd .research/lab/checks && rm run-001.jsonl',
+      'true || cd "$TMPDIR" && cd .research/lab/checks && echo x > run-001.jsonl',
+      'false && pushd "$TMPDIR" || pushd .research/lab/checks && rm run-001.jsonl',
+      'false && pushd "$TMPDIR" || pushd .research/lab/checks && echo x > run-001.jsonl',
+      "pushd .research/lab/checks && false && popd || rm run-001.jsonl",
+      "pushd .research/lab/checks && false && popd || echo x > run-001.jsonl",
+      "pushd .research/lab/checks && false && popd; rm run-001.jsonl",
+      "pushd .research/lab/checks && false && popd; echo x > run-001.jsonl",
+      'cd "$TMPDIR/nonexistent" || rm .research/lab/checks/run-001.jsonl',
+      'cd "$TMPDIR/nonexistent" || echo x > .research/lab/checks/run-001.jsonl',
+      'cd "$TMPDIR/nonexistent" && false || rm .research/lab/checks/run-001.jsonl',
+      'cd "$TMPDIR/nonexistent" && false || echo x > .research/lab/checks/run-001.jsonl',
+      '! cd "$TMPDIR/nonexistent" && rm .research/lab/checks/run-001.jsonl',
+      '! cd "$TMPDIR/nonexistent" && echo x > .research/lab/checks/run-001.jsonl',
+      'false && { cd "$TMPDIR"; } || cd .research/lab/checks && rm run-001.jsonl',
+      'false && { cd "$TMPDIR"; } || cd .research/lab/checks && echo x > run-001.jsonl',
+      `false && cd "$TMPDIR" || cd .research/lab/checks && sh -c 'echo x > run-001.jsonl'`,
+      `false && cd "$TMPDIR" || cd .research/lab/checks && eval 'echo x > run-001.jsonl'`,
+      // Case arms: pushd/popd, sibling arm isolation, multiline, no-;;, quoted '*', fallthroughs, nested shells
+      'case x in a) pushd "$TMPDIR" ;; esac; pushd .research/lab/checks && rm run-001.jsonl',
+      'case x in a) pushd "$TMPDIR" ;; esac; pushd .research/lab/checks && echo x > run-001.jsonl',
+      'case b in a) cd "$TMPDIR" ;; b) cd .research/lab/checks && rm run-001.jsonl ;; esac',
+      'case b in a) cd "$TMPDIR" ;; b) cd .research/lab/checks && echo x > run-001.jsonl ;; esac',
+      'case x in a) cd "$TMPDIR"\nesac; cd .research/lab/checks && rm run-001.jsonl',
+      'case x in a) cd "$TMPDIR"\nesac; cd .research/lab/checks && echo x > run-001.jsonl',
+      'case x in\n  a)\n    cd "$TMPDIR"\n    ;;\nesac\ncd .research/lab/checks && rm run-001.jsonl',
+      'case x in\n  a)\n    cd "$TMPDIR"\n    ;;\nesac\ncd .research/lab/checks && echo x > run-001.jsonl',
+      'case x\nin\n  a) cd "$TMPDIR" ;;\nesac\ncd .research/lab/checks && rm run-001.jsonl',
+      'case x\nin\n  a) cd "$TMPDIR" ;;\nesac\ncd .research/lab/checks && echo x > run-001.jsonl',
+      "case x in '*') cd \"$TMPDIR\" ;; esac; cd .research/lab/checks && rm run-001.jsonl",
+      "case x in '*') cd \"$TMPDIR\" ;; esac; cd .research/lab/checks && echo x > run-001.jsonl",
+      'case x in a) cd "$TMPDIR" ;; *) ;; esac; cd .research/lab/checks && rm run-001.jsonl',
+      'case x in a) cd "$TMPDIR" ;; *) ;; esac; cd .research/lab/checks && echo x > run-001.jsonl',
+      "case x in a) cd .research/lab/checks ;& b) rm run-001.jsonl ;; esac",
+      "case x in a) cd .research/lab/checks ;& b) echo x > run-001.jsonl ;; esac",
+      "case x in a) cd .research/lab/checks ;| b) true ;; c) rm run-001.jsonl ;; esac",
+      "case x in a) cd .research/lab/checks ;| b) true ;; c) echo x > run-001.jsonl ;; esac",
+      "case x in a) cd .research/lab/checks ;;& b) true ;; c) rm run-001.jsonl ;; esac",
+      "case x in a) cd .research/lab/checks ;;& b) true ;; c) echo x > run-001.jsonl ;; esac",
+      'case x in *) false && cd "$TMPDIR" ;; esac; cd .research/lab/checks && rm run-001.jsonl',
+      'case x in *) false && cd "$TMPDIR" ;; esac; cd .research/lab/checks && echo x > run-001.jsonl',
+      'false && case x in *) cd "$TMPDIR" ;; esac || cd .research/lab/checks && rm run-001.jsonl',
+      'false && case x in *) cd "$TMPDIR" ;; esac || cd .research/lab/checks && echo x > run-001.jsonl',
+      `case x in a) cd "$TMPDIR" ;; esac; cd .research/lab/checks && sh -c 'echo x > run-001.jsonl'`,
+      "pushd .research/lab/checks; case x in a) popd ;; esac; rm run-001.jsonl",
+      "pushd .research/lab/checks; case x in a) popd ;; esac; echo x > run-001.jsonl",
+      'case x in *) cd "$TMPDIR" ;; esac > .research/lab/checks/run-001.jsonl',
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedCommands = [
+      // Benign && chains where cd into scratch must have succeeded before rm/redirect runs
+      `cd "${scratchCopy}" && cd .research/lab/checks && rm run-001.jsonl`,
+      'cd "$TMPDIR/copy" && cd .research/lab/checks && echo x > run-001.jsonl',
+      `test -d "${scratchCopy}" && cd "${scratchCopy}" && cd .research/lab/checks && rm run-001.jsonl`,
+      'test -d "$TMPDIR/copy" && cd "$TMPDIR/copy" && cd .research/lab/checks && echo x > run-001.jsonl',
+      `mkdir -p "${scratchCopy}" && cd "${scratchCopy}" && rm -rf .research/lab/checks`,
+      'mkdir -p "$TMPDIR/copy" && cd "$TMPDIR/copy" && echo x > .research/lab/checks/run-001.jsonl',
+      'if test -d "$TMPDIR/copy" && cd "$TMPDIR/copy"; then echo x > .research/lab/checks/run-001.jsonl; fi',
+      // Exhaustive wildcard case arms moving into scratch stay allowed
+      `case x in *) cd "${scratchCopy}" ;; esac; cd .research/lab/checks && rm run-001.jsonl`,
+      `case x in *) cd "${scratchCopy}" ;; esac; rm -rf .research/lab/checks`,
+      'case x in *) cd "$TMPDIR/copy" ;; esac; cd .research/lab/checks && echo x > run-001.jsonl',
+      `case "$x" in a) cd "${scratchCopy}" ;; *) cd "${scratchCopy}" ;; esac; rm -rf .research/lab/checks`,
+      'case "$x" in a) cd "$TMPDIR/copy" ;; *) cd "$TMPDIR/copy" ;; esac; cd .research/lab/checks && echo x > run-001.jsonl',
+      // Non-check-run targets after conditional &&/|| and case arms stay allowed
+      'false && cd "$TMPDIR" || echo ok > status.log',
+      'case x in a) cd "$TMPDIR" ;; esac; echo ok > status.log',
+      "case x in a) cd .research/lab/checks ;; esac; echo ok > /dev/null",
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
+
   test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
     const root = makeTempDir();
     const project = join(root, "proj");
