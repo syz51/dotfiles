@@ -2086,4 +2086,45 @@ describe("guard-check-runs shell command protection", () => {
     expect(mightTouchCheckRuns("echo hi > .research/lab/checks/a.jsonl", "/tmp/repo")).toBe(true);
     expect(mightTouchCheckRuns("echo hi > checks/a.jsonl", "/tmp/repo/.research/lab")).toBe(true);
   });
+
+  test("blocks printf format-specifier commands piped into shells (dotfiles-1159)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    writeFileSync(join(project, "temp.log"), "ok\n");
+    const opts = { tempRoots: [scratch], home: join(root, "home") };
+
+    const deniedCommands = [
+      'printf "rm %s\\n" .research/lab/checks/run-001.jsonl | sh',
+      'printf -- "rm %s\\n" .research/lab/checks/run-001.jsonl | bash',
+      'printf "rm %s\\n" temp.log .research/lab/checks/run-001.jsonl | sh',
+      'printf "echo 100%%; rm %s\\n" .research/lab/checks/run-001.jsonl | sh',
+      'printf "rm %q\\n" .research/lab/checks/run-001.jsonl | sh',
+      'printf "%b\\n" "rm\\x20.research/lab/checks/run-001.jsonl" | sh',
+      'printf "\\162\\155 %s\\n" .research/lab/checks/run-001.jsonl | sh',
+      'printf "%-4s%s\\n" rm .research/lab/checks/run-001.jsonl | sh',
+      'printf "rm .research/lab/checks/run-%03d.jsonl\\n" 1 | sh',
+      'printf "cd %s\\n%s %s\\n" .research/lab/checks rm run-001.jsonl | sh',
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    const allowedCommands = [
+      'printf "rm %s\\n" temp.log | sh',
+      'printf "cat %s\\n" .research/lab/checks/run-001.jsonl | sh',
+      'printf "echo %s\\n" .research/lab/checks/run-001.jsonl | sh',
+      'printf "rm %q\\n" "temp.log; rm .research/lab/checks/run-001.jsonl" | sh',
+      'printf -v cmd "rm %s\\n" .research/lab/checks/run-001.jsonl | sh',
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
 });

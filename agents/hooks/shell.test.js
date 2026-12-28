@@ -1516,3 +1516,88 @@ test("if/elif/else branches and zero-iteration while/until/for loops preserve pr
   expect(lastMake("while test -d /tmp && cd /tmp; do make; break; done")).toEqual({ dir: "/tmp", dirs: undefined });
   expect(lastMake("until ! cd sub; do make; break; done")).toEqual({ dir: "/repo/sub", dirs: undefined });
 });
+
+test("printf piped into a shell substitutes format specifiers in-place (dotfiles-1159)", () => {
+  const ranWords = (source) => {
+    const seen = [];
+    visitCommands(source, "/repo", (words) => {
+      seen.push(words);
+    });
+    return seen;
+  };
+
+  // In-place substitution preserves command verb and operand order
+  expect(ranWords('printf "rm %s\\n" .research/lab/checks/run-001.jsonl | sh')).toContainEqual([
+    "rm",
+    ".research/lab/checks/run-001.jsonl",
+  ]);
+  expect(ranWords('printf "r%s %s\\n" m foo.txt | bash')).toContainEqual(["rm", "foo.txt"]);
+
+  // Format-string repetition across extra arguments
+  expect(ranWords('printf "rm %s\\n" a.txt b.txt | sh')).toEqual(
+    expect.arrayContaining([
+      ["rm", "a.txt"],
+      ["rm", "b.txt"],
+    ]),
+  );
+  expect(ranWords('printf "%s " rm a.txt b.txt | sh')).toContainEqual(["rm", "a.txt", "b.txt"]);
+  expect(ranWords('printf "rm a.txt\\n" ignored1 ignored2 | sh')).toContainEqual(["rm", "a.txt"]);
+
+  // Option terminator `--` and `-v` variable assignment
+  expect(ranWords('printf -- "rm %s\\n" target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf -v cmd "rm %s\\n" target.txt | sh')).not.toContainEqual(["rm", "target.txt"]);
+
+  // Literal `%%` does not consume an argument
+  expect(ranWords('printf "echo 100%%; rm %s\\n" target.txt | sh')).toEqual(
+    expect.arrayContaining([
+      ["echo", "100%"],
+      ["rm", "target.txt"],
+    ]),
+  );
+
+  // `%b` interprets backslash escapes (including octal, hex, and `\c` stop) while `%s` keeps escapes literal
+  expect(ranWords('printf "%b\\n" "rm\\x20target.txt\\ncat ok" | sh')).toEqual(
+    expect.arrayContaining([
+      ["rm", "target.txt"],
+      ["cat", "ok"],
+    ]),
+  );
+  expect(ranWords('printf "%b\\n" "rm\\040target.txt\\c; echo skipped" | sh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "%b\\n" "echo ok\\c; rm target.txt" | sh')).not.toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "echo %s\\n" "a\\nrm target.txt" | sh')).not.toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "echo \'%s\'\\n" "a\\nb" | sh')).toContainEqual(["echo", "a\\nb"]);
+
+  // `%q` shell-quotes unsafe arguments so spaces and metacharacters remain a single word
+  expect(ranWords('printf "rm %q\\n" "a b; echo injected" | sh')).toContainEqual(["rm", "a b; echo injected"]);
+  expect(ranWords('printf "rm %q\\n" "a b; echo injected" | sh')).not.toContainEqual(["echo", "injected"]);
+  expect(ranWords('printf "rm %q\\n" .research/lab/checks/run-001.jsonl | sh')).toContainEqual([
+    "rm",
+    ".research/lab/checks/run-001.jsonl",
+  ]);
+  expect(ranWords('printf "%-3q%s\\n" rm target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+
+  // Backslash escapes in the format string (octal, hex, unicode, escaped backslash, NUL)
+  expect(ranWords('printf "\\162\\155 %s\\n" target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "\\x72\\x6d %s\\n" target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "\\u0072\\u006d %s\\n" target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "\\045s %s\\n" target.txt | sh')).toContainEqual(["%s", "target.txt"]);
+  expect(ranWords('printf "rm\\0 %s\\n" target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords("printf 'echo '\\''a\\\\nb'\\''\\n' | sh")).toContainEqual(["echo", "a\\nb"]);
+
+  // Width, precision, `*`, `%c`, numeric formatting, zsh positional specifiers, and nested printf
+  expect(ranWords('printf "%-4s%s\\n" rm target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "%*s%s\\n" -4 rm target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "%.*s %s\\n" 2 rmXYZ target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "%.*s %s\\n" "$P" rm target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "%c%c %s\\n" r m target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "rm run-%03d.jsonl\\n" 1 | sh')).toContainEqual(["rm", "run-001.jsonl"]);
+  expect(ranWords('printf "%2\\$s %1\\$s\\n" target.txt rm | zsh')).toContainEqual(["rm", "target.txt"]);
+  expect(ranWords('printf "%s %s\\n" "$(printf \'r%s\' m)" target.txt | sh')).toContainEqual(["rm", "target.txt"]);
+
+  // Process substitution with formatted printf
+  const dirs = [];
+  visitCommands('source <(printf "cd %s\\n" /other); make', "/repo", (words, dir, flags) => {
+    if (words[0] === "make") dirs.push({ dir, dirs: flags.dirs });
+  });
+  expect(dirs).toEqual([{ dir: undefined, dirs: ["/repo", "/other"] }]);
+});
