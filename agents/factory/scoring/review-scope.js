@@ -36,7 +36,7 @@ export function realFile(path) {
 // This device's checkouts of board repositories, longest root first: [{ repo, root }]
 // from the board client's [projects] in config.toml. None when the board is not set up.
 export function boardCheckouts(env = process.env) {
-  const file = join(env.BOARD_HOME ?? join(homedir(), ".local", "share", "agent-board"), "config.toml");
+  const file = join(expandCockpitPath("~/.local/share/agent-board", { env }), "config.toml");
   if (!existsSync(file)) return [];
   const projects = Bun.TOML.parse(readFileSync(file, "utf8")).projects ?? {};
   return Object.entries(projects)
@@ -159,8 +159,8 @@ function cockpitWorktreeMatchers(env = process.env) {
   return result;
 }
 
-function boardWorktreeRoots(env = process.env) {
-  const base = env.BOARD_HOME ?? join(resolveEnvHome(env), ".local", "share", "agent-board");
+export function boardWorktreeRoots(env = process.env) {
+  const base = expandCockpitPath("~/.local/share/agent-board", { env });
   return worktreeRootVariants(join(base, "worktrees"));
 }
 
