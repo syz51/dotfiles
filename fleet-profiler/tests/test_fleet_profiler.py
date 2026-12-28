@@ -970,6 +970,164 @@ repo-a\t M config.toml;
         self.assertEqual(len(rows["t3-with-extra"]), 8)
         self.assertEqual(rows["t3-with-extra"][3], "t3:50M (2M) + aux\\/bad .db:1.5M (0.2M)")
 
+    def test_cockpit_paths_expands_tilde_in_t3code_home_and_board_home(self) -> None:
+        cp = fp._cockpit_paths
+        assert cp is not None
+        home = "/Users/alice"
+
+        # T3CODE_HOME tilde expansion (~/..., ~, ~/, ~//..., and .. normalization)
+        t3_env = {"HOME": home, "T3CODE_HOME": "~/custom-t3"}
+        self.assertEqual(
+            cp.expand_cockpit_path("~/.t3/worktrees", home=home, env=t3_env),
+            Path("/Users/alice/custom-t3/worktrees"),
+        )
+        self.assertEqual(
+            cp.expand_cockpit_path("~/.t3", home=home, env=t3_env),
+            Path("/Users/alice/custom-t3"),
+        )
+        self.assertEqual(
+            cp.expand_cockpit_path("~/.t3/sub/../worktrees", home=home, env=t3_env),
+            Path("/Users/alice/custom-t3/worktrees"),
+        )
+        for tilde_root in ("~", "~/"):
+            self.assertEqual(
+                cp.expand_cockpit_path("~/.t3/worktrees", home=home, env={"HOME": home, "T3CODE_HOME": tilde_root}),
+                Path("/Users/alice/worktrees"),
+            )
+            self.assertEqual(
+                cp.expand_cockpit_path("~/.t3", home=home, env={"HOME": home, "T3CODE_HOME": tilde_root}),
+                Path("/Users/alice"),
+            )
+        self.assertEqual(
+            cp.expand_cockpit_path("~/.t3/worktrees", home=home, env={"HOME": home, "T3CODE_HOME": "~//custom-t3"}),
+            Path("/Users/alice/custom-t3/worktrees"),
+        )
+
+        # BOARD_HOME tilde expansion (~/..., ~, ~/)
+        board_env = {"HOME": home, "BOARD_HOME": "~/custom-board"}
+        self.assertEqual(
+            cp.expand_cockpit_path("~/.local/share/agent-board/worktrees", home=home, env=board_env),
+            Path("/Users/alice/custom-board/worktrees"),
+        )
+        self.assertEqual(
+            cp.expand_cockpit_path("~/.local/share/agent-board", home=home, env=board_env),
+            Path("/Users/alice/custom-board"),
+        )
+        for tilde_root in ("~", "~/"):
+            self.assertEqual(
+                cp.expand_cockpit_path(
+                    "~/.local/share/agent-board/worktrees",
+                    home=home,
+                    env={"HOME": home, "BOARD_HOME": tilde_root},
+                ),
+                Path("/Users/alice/worktrees"),
+            )
+            self.assertEqual(
+                cp.expand_cockpit_path(
+                    "~/.local/share/agent-board",
+                    home=home,
+                    env={"HOME": home, "BOARD_HOME": tilde_root},
+                ),
+                Path("/Users/alice"),
+            )
+
+        # _overlaps_secrets catches tilde-prefixed T3CODE_HOME / BOARD_HOME pointing into or enclosing secrets
+        self.assertTrue(
+            cp._overlaps_secrets(
+                "~/.t3/worktrees",
+                home=home,
+                env={"HOME": home, "T3CODE_HOME": "~/.local/state/agent-board/secrets"},
+            )
+        )
+        self.assertTrue(
+            cp._overlaps_secrets(
+                "~/.t3/secrets",
+                home=home,
+                env={"HOME": home, "T3CODE_HOME": "~/.local/state/agent-board"},
+            )
+        )
+        self.assertFalse(
+            cp._overlaps_secrets(
+                "~/.t3/worktrees",
+                home=home,
+                env={"HOME": home, "T3CODE_HOME": "~/.local/state/agent-board"},
+            )
+        )
+        self.assertTrue(
+            cp._overlaps_secrets(
+                "~/.t3",
+                home=home,
+                env={"HOME": home, "T3CODE_HOME": "~"},
+            )
+        )
+        self.assertTrue(
+            cp._overlaps_secrets(
+                "~/.t3/orca-e2ee-keypair.json",
+                home=home,
+                env={"HOME": home, "T3CODE_HOME": "~/Library/Application Support/orca"},
+            )
+        )
+        self.assertTrue(
+            cp._overlaps_secrets(
+                "~/.local/share/agent-board/secrets",
+                home=home,
+                env={"HOME": home, "BOARD_HOME": "~/.local/state/agent-board"},
+            )
+        )
+        self.assertTrue(
+            cp._overlaps_secrets(
+                "~/.local/share/agent-board/foo/../secrets",
+                home=home,
+                env={"HOME": home, "BOARD_HOME": "~/.local/state/agent-board"},
+            )
+        )
+        self.assertTrue(
+            cp._overlaps_secrets(
+                "~/.local/share/agent-board/worktrees",
+                home=home,
+                env={"HOME": home, "BOARD_HOME": "~/Library/Application Support/orca/antigravity-accounts/vault"},
+            )
+        )
+        self.assertFalse(
+            cp._overlaps_secrets(
+                "~/.local/share/agent-board/worktrees",
+                home=home,
+                env={"HOME": home, "BOARD_HOME": "~/custom-board"},
+            )
+        )
+
+        # Validation via load_cockpit_paths fails closed when tilde-prefixed env vars redirect onto secrets
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t3_reg = root / "t3-secret.toml"
+            t3_reg.write_text(
+                'schema_version = 1\n[core]\n[[cockpits]]\nid = "t3"\nenabled = true\n'
+                '[cockpits.retention]\nlsof_guard = true\n'
+                'roots = [{ path = "~/.t3/worktrees", kind = "worktrees" }]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(cp.CockpitPathsError):
+                cp.load_cockpit_paths(
+                    config_path=t3_reg,
+                    disable_local=True,
+                    home=root,
+                    env={"HOME": str(root), "T3CODE_HOME": "~/.local/state/agent-board/secrets"},
+                )
+
+            board_reg = root / "board-secret.toml"
+            board_reg.write_text(
+                'schema_version = 1\n[core]\n[[project_backups]]\nid = "board"\n'
+                'root = "~/.local/share/agent-board"\nallowlist = ["secrets"]\ncockpits = []\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(cp.CockpitPathsError):
+                cp.load_cockpit_paths(
+                    config_path=board_reg,
+                    disable_local=True,
+                    home=root,
+                    env={"HOME": str(root), "BOARD_HOME": "~/.local/state/agent-board"},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
