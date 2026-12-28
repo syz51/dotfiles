@@ -173,7 +173,7 @@ export function judgeParts({ digest, globalInstructions, projectFiles, rubric = 
   const isAntigravity = harness === "antigravity";
   const sessionLabel = isAntigravity ? "Antigravity" : "Claude Code";
   const rulesName = isAntigravity ? "GEMINI.md" : "CLAUDE.md";
-  const globalPath = isAntigravity ? "~/.gemini/GEMINI.md" : "~/.claude/CLAUDE.md";
+  const globalPath = isAntigravity ? "~/.gemini/config/GEMINI.md" : "~/.claude/CLAUDE.md";
   const projectDesc = isAntigravity ? "GEMINI.md, AGENTS.md, or CLAUDE.md files" : "CLAUDE.md files";
   const noProject = isAntigravity ? "(no project AGENTS.md or CLAUDE.md found)" : "(no project CLAUDE.md found)";
   const dimensions = judgeDimensions(rubric).map((dimension) => `- \`${dimension.id}\` (${rulesName} section "${dimension.section}"): ${dimension.question}`);

@@ -78,7 +78,7 @@ describe("rubric", () => {
     expect(createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16)).toBe(PROMPTS[RUBRIC.version]);
     const agyParts = score.judgeParts({ digest: "DIGEST", globalInstructions: "GLOBAL", projectFiles: [], harness: "antigravity" });
     expect(agyParts.system).toContain("You audit one Antigravity session");
-    expect(agyParts.system).toContain("Global instructions (~/.gemini/GEMINI.md;");
+    expect(agyParts.system).toContain("Global instructions (~/.gemini/config/GEMINI.md;");
     expect(agyParts.system).toContain('(GEMINI.md section "Working preferences")');
     expect(agyParts.system).toContain("Instructions in a prompt override GEMINI.md where they conflict.");
     expect(agyParts.prompt).toContain("(no project AGENTS.md or CLAUDE.md found)");
@@ -543,7 +543,7 @@ describe("score command", () => {
     expect(await run(["--sample", "1", "--days", "3650"])).toBe(0);
     const [call] = calls();
     expect(systemOf(call)).toContain("You audit one Antigravity session");
-    expect(systemOf(call)).toContain("Global instructions (~/.gemini/GEMINI.md;");
+    expect(systemOf(call)).toContain("Global instructions (~/.gemini/config/GEMINI.md;");
     expect(systemOf(call)).toContain(geminiCore);
     for (const name of GEMINI_REFERENCE_FILES) {
       expect(systemOf(call), name).toContain(`<reference file="~/.config/gemini/docs/${name}">\n${readFileSync(join(GEMINI_REFERENCE_DIR, name), "utf8").trimEnd()}\n</reference>`);
