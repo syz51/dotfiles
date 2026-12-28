@@ -25,11 +25,15 @@ const SESSION = {
   T3_ACP_MCP_ENDPOINT: "http://127.0.0.1:1234/mcp", T3_ACP_MCP_AUTHORIZATION: "Bearer token",
   T3_ACP_MCP_ENTRYPOINT: "/app/index.cjs", T3_ACP_MCP_NODE: "/bin/node",
   AGY_RUN_ACTIVE: "1",
+  ANTIGRAVITY_CONVERSATION_ID: "conv-123",
+  BOARD_RUN_ID: "run-123",
+  BOARD_SESSION_ID: "board-sess-123",
 };
 const KEPT = {
   PATH, HOME: "/home/someone", USER: "someone", LOGNAME: "someone", SHELL: "/bin/zsh", TERM: "xterm-256color", LANG: "en_US.UTF-8",
   ANTHROPIC_API_KEY: "kept", NOT_CLAUDE_X: "kept", CLAUDE: "kept", AI_AGENTS: "kept", T3CODE: "kept", T3_ACP_MCP: "kept",
   AGY_RUN_POLICY_FILE: "/tmp/policy.json", AGY_RUN_ACTIVE_EXTRA: "kept",
+  BOARD_HOME: "/tmp/board",
   SPACED: "a b  c", MULTILINE: "line 1\nCLAUDECODE=1\nline 3",
 };
 
@@ -81,7 +85,8 @@ test("without arguments prints the cleaned environment", () => {
   expect(run.status).toBe(0);
   expect(run.stdout).toContain("HOME=/home/someone\n");
   expect(run.stdout).toContain("AGY_RUN_POLICY_FILE=/tmp/policy.json\n");
-  expect(run.stdout).not.toMatch(/^(?:CLAUDE_CODE_SESSION_ID|T3CODE_THREAD_ID|T3CODE_DESKTOP_HOST_SCOPE|T3_ACP_MCP_ENDPOINT|T3_ACP_MCP_NODE|AI_AGENT|AGY_RUN_ACTIVE)=/m);
+  expect(run.stdout).toContain("BOARD_HOME=/tmp/board\n");
+  expect(run.stdout).not.toMatch(/^(?:CLAUDE_CODE_SESSION_ID|T3CODE_THREAD_ID|T3CODE_DESKTOP_HOST_SCOPE|T3_ACP_MCP_ENDPOINT|T3_ACP_MCP_NODE|AI_AGENT|AGY_RUN_ACTIVE|ANTIGRAVITY_CONVERSATION_ID|BOARD_RUN_ID|BOARD_SESSION_ID)=/m);
 });
 
 test("passes arguments and exit status through and replaces itself with the command", () => {
@@ -185,6 +190,36 @@ test("strips Orca and Herdr cockpit session variables while leaving unrelated va
   expect(SESSION_VARIABLE.test("ORCA_UNRELATED")).toBe(false);
   expect(SESSION_VARIABLE.test("HERDR")).toBe(false);
   expect(seenEnv(env)).toEqual({ ...KEPT, ORCA_UNRELATED: "kept", HERDR: "kept" });
+});
+
+test("strips Antigravity and agent-board session variables while keeping BOARD_HOME and non-matching names", () => {
+  const keptExtra = {
+    BOARD_HOME: "/tmp/board-home",
+    BOARD_API_URL: "http://127.0.0.1:8787",
+    ANTIGRAVITY_CONVERSATION_ID_EXTRA: "kept",
+    BOARD_RUN_ID_EXTRA: "kept",
+    BOARD_SESSION_ID_EXTRA: "kept",
+  };
+  const env = {
+    ...KEPT,
+    ...keptExtra,
+    ANTIGRAVITY_CONVERSATION_ID: "conv-parent",
+    BOARD_RUN_ID: "run-parent",
+    BOARD_SESSION_ID: "sess-parent",
+  };
+  for (const name of ["ANTIGRAVITY_CONVERSATION_ID", "BOARD_RUN_ID", "BOARD_SESSION_ID"]) {
+    expect(SESSION_VARIABLE.test(name)).toBe(true);
+  }
+  for (const name of Object.keys(keptExtra)) {
+    expect(SESSION_VARIABLE.test(name)).toBe(false);
+  }
+  expect(sessionVariables(env).sort()).toEqual([
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "BOARD_RUN_ID",
+    "BOARD_SESSION_ID",
+  ]);
+  expect(seenEnv(env)).toEqual({ ...KEPT, ...keptExtra });
+  expect(childEnv(env)).toEqual({ ...KEPT, ...keptExtra, AGENT_BOARD_HOOKS: "off" });
 });
 
 test("detectSession normalizes T3, Orca, Herdr, Claude, agy-run, and board sessions", () => {

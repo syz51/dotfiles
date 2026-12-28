@@ -5,11 +5,14 @@
 //
 // Covers Claude Code (`CLAUDECODE`, `CLAUDE_*`, `AI_AGENT`), T3 Code (`T3CODE_*`,
 // `T3_ACP_MCP_*`), Orca (`ORCA_AGENT_SESSION_ID`, `ORCA_STRUCTURED_SESSION`,
-// `ORCA_ENVIRONMENT`, `ORCA_PAIRING_CODE`), Herdr (`HERDR_*`), and headless `agy-run`
-// (`AGY_RUN_ACTIVE`). Other `AGY_RUN_*` variables such as `AGY_RUN_POLICY_FILE` are
-// intentionally kept so restricted `agy-run` policy enforcement cannot be stripped.
+// `ORCA_ENVIRONMENT`, `ORCA_PAIRING_CODE`), Herdr (`HERDR_*`), headless `agy-run`
+// (`AGY_RUN_ACTIVE`), Antigravity (`ANTIGRAVITY_CONVERSATION_ID`), and agent-board
+// (`BOARD_RUN_ID`, `BOARD_SESSION_ID`). Other `AGY_RUN_*` variables such as
+// `AGY_RUN_POLICY_FILE` are intentionally kept so restricted `agy-run` policy
+// enforcement cannot be stripped; non-session config variables such as `BOARD_HOME`
+// are likewise kept.
 export const SESSION_VARIABLE =
-  /^(?:CLAUDECODE|CLAUDE_\w*|AI_AGENT|T3CODE_\w*|T3_ACP_MCP_\w*|ORCA_AGENT_SESSION_ID|ORCA_STRUCTURED_SESSION|ORCA_ENVIRONMENT|ORCA_PAIRING_CODE|HERDR_\w*|AGY_RUN_ACTIVE)$/;
+  /^(?:CLAUDECODE|CLAUDE_\w*|AI_AGENT|T3CODE_\w*|T3_ACP_MCP_\w*|ORCA_AGENT_SESSION_ID|ORCA_STRUCTURED_SESSION|ORCA_ENVIRONMENT|ORCA_PAIRING_CODE|HERDR_\w*|AGY_RUN_ACTIVE|ANTIGRAVITY_CONVERSATION_ID|BOARD_RUN_ID|BOARD_SESSION_ID)$/;
 
 export const sessionVariables = (env) => Object.keys(env).filter((name) => SESSION_VARIABLE.test(name));
 
