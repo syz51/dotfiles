@@ -43,6 +43,7 @@ import {
   arithmetic,
   doubleQuote,
   expands,
+  formatPrintf,
   gitAlias,
   gitGlobalOptions,
   GLOB,
@@ -776,22 +777,20 @@ const PRINT_SIMPLE_ESCAPES = {
 
 const SILENT_NO_STDIN_BUILTINS = new Set(["true", "false", ":"]);
 
-function decodePrintEscapeAt(str, i, mode) {
+function decodeEchoEscapeAt(str, i) {
   const next = str[i + 1];
-  if (next === "c" && mode !== "printf") {
+  if (next === "c") {
     return { text: "", next: i + 2, stopped: true };
   }
   if (Object.hasOwn(PRINT_SIMPLE_ESCAPES, next)) {
     return { text: PRINT_SIMPLE_ESCAPES[next], next: i + 2, stopped: false };
   }
-  if (mode === "printf" && (next === '"' || next === "'")) {
-    return { text: next, next: i + 2, stopped: false };
-  }
   if (next === "x") {
     const hex = /^[0-9a-fA-F]{1,2}/.exec(str.slice(i + 2));
     if (hex) {
+      const code = parseInt(hex[0], 16);
       return {
-        text: String.fromCharCode(parseInt(hex[0], 16)),
+        text: code === 0 ? "" : String.fromCharCode(code),
         next: i + 2 + hex[0].length,
         stopped: false,
       };
@@ -804,25 +803,18 @@ function decodePrintEscapeAt(str, i, mode) {
       const cp = parseInt(hex[0], 16);
       if (cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
         return {
-          text: String.fromCodePoint(cp),
+          text: cp === 0 ? "" : String.fromCodePoint(cp),
           next: i + 2 + hex[0].length,
           stopped: false,
         };
       }
     }
   }
-  if (mode === "printf" && /[0-7]/.test(next)) {
-    const oct = /^[0-7]{1,3}/.exec(str.slice(i + 1));
-    return {
-      text: String.fromCharCode(parseInt(oct[0], 8) & 0xff),
-      next: i + 1 + oct[0].length,
-      stopped: false,
-    };
-  }
-  if (mode !== "printf" && next === "0") {
+  if (next === "0") {
     const oct = /^[0-7]{0,3}/.exec(str.slice(i + 2));
+    const code = parseInt(oct[0] || "0", 8) & 0xff;
     return {
-      text: String.fromCharCode(parseInt(oct[0] || "0", 8) & 0xff),
+      text: code === 0 ? "" : String.fromCharCode(code),
       next: i + 2 + oct[0].length,
       stopped: false,
     };
@@ -830,7 +822,7 @@ function decodePrintEscapeAt(str, i, mode) {
   return { text: "\\", next: i + 1, stopped: false };
 }
 
-function decodePrintEscapes(str, mode) {
+function decodeEchoEscapes(str) {
   let out = "";
   let i = 0;
   while (i < str.length) {
@@ -839,7 +831,7 @@ function decodePrintEscapes(str, mode) {
       i += 1;
       continue;
     }
-    const decoded = decodePrintEscapeAt(str, i, mode);
+    const decoded = decodeEchoEscapeAt(str, i);
     if (decoded.stopped) {
       return { text: out, stopped: true };
     }
@@ -847,67 +839,6 @@ function decodePrintEscapes(str, mode) {
     i = decoded.next;
   }
   return { text: out, stopped: false };
-}
-
-function formatPrintfOutput(format, values) {
-  let out = "";
-  let argIdx = 0;
-  const maxPasses = Math.max(1, values.length);
-  for (let pass = 0; pass < maxPasses; pass += 1) {
-    const startArgIdx = argIdx;
-    let usedPositional = false;
-    let stopped = false;
-    let j = 0;
-    while (j < format.length) {
-      const ch = format[j];
-      if (ch === "\\" && j + 1 < format.length) {
-        const decoded = decodePrintEscapeAt(format, j, "printf");
-        out += decoded.text;
-        j = decoded.next;
-        continue;
-      }
-      if (ch === "%") {
-        if (format[j + 1] === "%") {
-          out += "%";
-          j += 2;
-          continue;
-        }
-        const match = /^%(?:(\d+)\$)?[-#0 +']*(\*|\d+)?(?:\.(\*|\d+)?)?([a-zA-Z])/.exec(format.slice(j));
-        if (match) {
-          const [, posStr, widthStr, precStr, conv] = match;
-          if (widthStr === "*") argIdx += 1;
-          if (precStr === "*") argIdx += 1;
-          let val;
-          if (posStr !== undefined) {
-            usedPositional = true;
-            val = values[Number(posStr) - 1] ?? "";
-          } else {
-            val = argIdx < values.length ? values[argIdx++] : "";
-          }
-          if (conv === "b") {
-            const decoded = decodePrintEscapes(val, "percentB");
-            out += decoded.text;
-            if (decoded.stopped) {
-              stopped = true;
-              break;
-            }
-          } else if (conv === "q") {
-            out += `'${val.replaceAll("'", "'\\''")}'`;
-          } else if (conv === "c") {
-            out += val.slice(0, 1);
-          } else {
-            out += val;
-          }
-          j += match[0].length;
-          continue;
-        }
-      }
-      out += ch;
-      j += 1;
-    }
-    if (stopped || usedPositional || argIdx >= values.length || argIdx === startArgIdx) break;
-  }
-  return out;
 }
 
 function dedupeCapped(items, limit = MAX_PIPE_VARIANTS) {
@@ -1298,23 +1229,17 @@ function renderPrintVariants(name, rawArgs) {
     }
     const raw = rawArgs.slice(idx).join(" ") + (noNewline ? "" : "\n");
     if (interpretEscapes === true) {
-      return [decodePrintEscapes(raw, "echo").text];
+      return [decodeEchoEscapes(raw).text];
     }
     if (interpretEscapes === false) {
       return [raw];
     }
-    const decoded = decodePrintEscapes(raw, "echo").text;
+    const decoded = decodeEchoEscapes(raw).text;
     return decoded !== raw ? [raw, decoded] : [raw];
   }
   // printf
-  let idx = 0;
-  if (rawArgs[idx] === "--") {
-    idx += 1;
-  } else if (rawArgs[idx] === "-v" || (rawArgs[idx]?.startsWith("-v") && rawArgs[idx].length > 2)) {
-    return [];
-  }
-  if (idx >= rawArgs.length) return [];
-  return [formatPrintfOutput(rawArgs[idx], rawArgs.slice(idx + 1))];
+  const formatted = formatPrintf(rawArgs);
+  return formatted ? [formatted] : [];
 }
 
 function extractScriptPrintedVariants(script, ctx, depth, { stripTrailingNewlines = false } = {}) {

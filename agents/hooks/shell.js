@@ -1758,12 +1758,12 @@ function decodePrintfEscape(text, start, isB) {
     const digits = text.slice(start + 2, start + 2 + (c === "u" ? 4 : 8)).match(/^[0-9a-fA-F]+/)?.[0];
     if (digits) {
       const code = Number.parseInt(digits, 16);
-      if (code <= 0x10ffff) {
+      if (code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) {
         return { text: code === 0 ? "" : String.fromCodePoint(code), next: start + 2 + digits.length, stop: false };
       }
     }
   }
-  return { text: `\\${c}`, next: start + 2, stop: false };
+  return { text: "\\", next: start + 1, stop: false };
 }
 
 function decodePrintfEscapes(text, isB) {
@@ -1857,9 +1857,9 @@ function formatPrintfFloat(raw, spec, flags, width, leftAlign, hasPrecision, pre
  * positional (`%n$`), `*` width/precision, `%s`/`%b`/`%q`/`%c`/numeric/`%(…)T` conversions,
  * and POSIX format-string repetition across extra operands.
  */
-function formatPrintf(args) {
+export function formatPrintf(args) {
   if (args.length === 0) return "";
-  if (args[0] === "-v" && args.length >= 2) return "";
+  if (args[0] === "-v" || (args[0].startsWith("-v") && args[0].length > 2)) return "";
   const start = args[0] === "--" ? 1 : 0;
   if (start >= args.length) return "";
   const format = args[start];
