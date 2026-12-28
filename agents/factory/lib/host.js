@@ -2,8 +2,9 @@
 // board agent identities. Prefers CLAUDE_FACTORY_HOST / FACTORY_HOST, then the
 // board client's configured `device` in $BOARD_HOME/config.toml, then os.hostname().
 import { existsSync, readFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { hostname } from "node:os";
 import { join } from "node:path";
+import { expandCockpitPath } from "../../lib/cockpit-paths.js";
 
 export function sanitizeHost(raw) {
   const cleaned = String(raw ?? "")
@@ -16,8 +17,7 @@ export function sanitizeHost(raw) {
 }
 
 function boardDevice(env = process.env) {
-  const home = env.HOME || homedir();
-  const file = join(env.BOARD_HOME ?? join(home, ".local", "share", "agent-board"), "config.toml");
+  const file = join(expandCockpitPath("~/.local/share/agent-board", { env }), "config.toml");
   if (!existsSync(file)) return null;
   try {
     const parsed = Bun.TOML.parse(readFileSync(file, "utf8"));
