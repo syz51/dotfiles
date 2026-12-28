@@ -1701,6 +1701,24 @@ describe("hostId", () => {
     expect(sanitizeHost("Dev-Laptop.local")).toBe("dev-laptop");
     expect(sanitizeHost("   ")).toBe("local");
   });
+
+  test("resolves BOARD_HOME via expandCockpitPath for blank/whitespace fallback and tilde expansion", () => {
+    const fakeHome = join(scratch, "host-home");
+    const defaultBoard = join(fakeHome, ".local", "share", "agent-board");
+    const customBoard = join(fakeHome, "custom-board");
+    mkdirSync(defaultBoard, { recursive: true });
+    mkdirSync(customBoard, { recursive: true });
+    writeFileSync(join(defaultBoard, "config.toml"), 'device = "Default-Mac"\n');
+    writeFileSync(join(customBoard, "config.toml"), 'device = "Custom-Mac"\n');
+    writeFileSync(join(fakeHome, "config.toml"), 'device = "Home-Root-Mac"\n');
+
+    expect(hostId({ HOME: fakeHome })).toBe("default-mac");
+    expect(hostId({ HOME: fakeHome, BOARD_HOME: "" })).toBe("default-mac");
+    expect(hostId({ HOME: fakeHome, BOARD_HOME: "   " })).toBe("default-mac");
+    expect(hostId({ HOME: fakeHome, BOARD_HOME: "~/custom-board" })).toBe("custom-mac");
+    expect(hostId({ HOME: fakeHome, BOARD_HOME: "  ~/custom-board/  " })).toBe("custom-mac");
+    expect(hostId({ HOME: fakeHome, BOARD_HOME: "~" })).toBe("home-root-mac");
+  });
 });
 
 describe("cli", () => {

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { homedir } from "node:os";
-import { ghSubcommands, gitAlias, gitGlobalOptions, GLOB, globMatches, parseScript, visitCommands } from "./shell.js";
+import { ghSubcommands, gitAlias, gitGlobalOptions, GLOB, globMatches, parseScript, substitution, visitCommands } from "./shell.js";
 
 /** Every command `source` runs, with the directory it runs in. */
 function commands(source, cwd = "/repo") {
@@ -1319,4 +1319,54 @@ test("conditional &&/|| chains and case arms preserve pre-branch candidate direc
   expect(lastMake("case x in *) cd /tmp ;; esac; make")).toEqual({ dir: "/tmp", dirs: undefined });
   expect(lastMake("case x in a) cd /a ;; *) cd /b ;; esac; make")).toEqual({ dir: undefined, dirs: ["/a", "/b"] });
   expect(lastMake("case x in a) cd /tmp ;; *) cd /tmp ;; esac; make")).toEqual({ dir: "/tmp", dirs: undefined });
+});
+
+test("POSIX backtick substitutions unescape \\$, \\`, \\\\, line continuations, and \\\" inside double quotes (dotfiles-1157)", () => {
+  // Direct substitution() unescaping: unquoted keeps \" literal, doubleQuoted unescapes \".
+  expect(substitution('`echo \\$x \\`y\\` \\\\ \\" \\\\\\" \\a`', 0, false).body).toBe('echo $x `y` \\ \\" \\\\" \\a');
+  expect(substitution('`echo \\$x \\`y\\` \\\\ \\" \\\\\\" \\a`', 0, true).body).toBe('echo $x `y` \\ " \\" \\a');
+  expect(substitution("`echo 'a\\\nb'`", 0, false).body).toBe("echo 'ab'");
+  expect(substitution("`echo 'a\\\nb'`", 0, true).body).toBe("echo 'ab'");
+  expect(substitution("`echo a\\", 0, true).body).toBe("echo a\\");
+
+  // Double-quoted backtick unescapes \" so inner cd stays quoted and later commands keep the outer dir.
+  expect(parseScript('echo "`echo \\"; cd /tmp; \\" && pwd`"').commands[0].substitutions).toEqual([
+    'echo "; cd /tmp; " && pwd',
+  ]);
+  expect(commands('cd sub && echo "`echo \\"; cd /tmp; \\" && make`"')).toContainEqual(["make", "/repo/sub"]);
+
+  // Triple backslash before quote in double-quoted backtick unescapes to \" so inner cd runs.
+  expect(parseScript('echo "`echo \\\\\\"; cd /tmp; \\\\\\" && make`"').commands[0].substitutions).toEqual([
+    'echo \\"; cd /tmp; \\" && make',
+  ]);
+  expect(commands('cd sub && echo "`echo \\\\\\"; cd /tmp; \\\\\\" && make`"')).toContainEqual(["make", "/tmp"]);
+
+  // Unquoted backtick keeps \" literal so inner cd runs.
+  expect(parseScript('echo `echo \\"; cd /tmp; \\" && make`').commands[0].substitutions).toEqual([
+    'echo \\"; cd /tmp; \\" && make',
+  ]);
+  expect(commands('cd sub && echo `echo \\"; cd /tmp; \\" && make`')).toContainEqual(["make", "/tmp"]);
+
+  // Escaped nested backticks and escaped $(...) inside backticks are unescaped and visited.
+  expect(commands("cd sub && echo `echo \\`make a\\``")).toContainEqual(["make a", "/repo/sub"]);
+  expect(commands('cd sub && echo "`echo \\`make b\\``"')).toContainEqual(["make b", "/repo/sub"]);
+  expect(commands("cd sub && echo `echo \\$(make c)`")).toContainEqual(["make c", "/repo/sub"]);
+  expect(commands('cd sub && echo "`echo \\$(make d)`"')).toContainEqual(["make d", "/repo/sub"]);
+  expect(commands('cd sub && echo "`echo \\"\\`echo \\\\\\"; cd /tmp; \\\\\\" && make e\\`\\"`"')).toContainEqual([
+    "make e",
+    "/repo/sub",
+  ]);
+
+  // Double-quoted ${...} visits both zsh (unescaped \") and bash/sh (literal \") interpretations
+  // when they diverge; arithmetic $((...)) and unquoted heredocs keep \" literal in all shells.
+  expect(commands('cd sub && echo "${UNSET:-`echo \\"; cd /tmp; \\"; make`}"')).toEqual(
+    expect.arrayContaining([["make", "/repo/sub"], ["make", "/tmp"]]),
+  );
+  expect(commands('cd sub && echo "${UNSET:-"`echo \\"; cd /tmp; \\"; make`"}"')).toEqual(
+    expect.arrayContaining([["make", "/repo/sub"], ["make", "/tmp"]]),
+  );
+  expect(commands('cd sub && echo ${UNSET:-"`echo \\"; cd /tmp; \\"; make`"}')).not.toContainEqual(["make", "/tmp"]);
+  expect(commands('cd sub && echo ${UNSET:-"`echo \\"; cd /tmp; \\"; make`"}')).toContainEqual(["make", "/repo/sub"]);
+  expect(commands('cd sub && echo "$(( `echo \\"; cd /tmp; \\"; make` + 1 ))"')).toContainEqual(["make", "/tmp"]);
+  expect(parseScript('cat <<EOF\n"`echo \\"a\\"`"\nEOF').commands[0].substitutions).toEqual(['echo \\"a\\"']);
 });

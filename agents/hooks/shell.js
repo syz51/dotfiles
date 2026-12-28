@@ -195,12 +195,27 @@ function pushSub(substitutions, substitutionSpans, body, bodySpan) {
 }
 
 /**
+ * Extracts a command substitution at `start` and appends it to `substitutions`. Inside
+ * double-quoted `${…}` (`dialectAmbiguous`), zsh unescapes `\"` in backticks while bash and
+ * `/bin/sh` leave `\"` literal, so both interpretations are queued when they differ.
+ */
+function pushSubstitution(source, start, doubleQuoted, dialectAmbiguous, substitutions, substitutionSpans) {
+  const result = substitution(source, start, doubleQuoted);
+  pushSub(substitutions, substitutionSpans, result.body, result.bodySpan);
+  if (dialectAmbiguous && doubleQuoted && source[start] === "`") {
+    const unquoted = substitution(source, start, false);
+    if (unquoted.body !== result.body) pushSub(substitutions, substitutionSpans, unquoted.body, unquoted.bodySpan);
+  }
+  return result;
+}
+
+/**
  * The double-quoted `"…"` string starting at `start`: its text (with double-quote escapes
  * removed and substitutions or parameter expansions kept raw) and the index just past the
  * closing quote (or source.length when unclosed). When `substitutions` is given, any command
  * substitution inside the string (including inside nested `${…}`) is appended to it.
  */
-export function doubleQuote(source, start, substitutions, substitutionSpans) {
+export function doubleQuote(source, start, substitutions, substitutionSpans, inDoubleQuotedParam = false) {
   let j = start + 1;
   let text = "";
   while (j < source.length && source[j] !== '"') {
@@ -223,8 +238,7 @@ export function doubleQuote(source, start, substitutions, substitutionSpans) {
         j = end;
       }
     } else if ((source[j] === "$" && source[j + 1] === "(") || source[j] === "`") {
-      const { body, end, bodySpan } = substitution(source, j);
-      pushSub(substitutions, substitutionSpans, body, bodySpan);
+      const { end } = pushSubstitution(source, j, true, inDoubleQuotedParam, substitutions, substitutionSpans);
       text += source.slice(j, end);
       j = end;
     } else {
@@ -258,10 +272,8 @@ export function parameterExpansion(source, start, doubleQuoted, substitutions, s
         j = end;
       }
     } else if ((c === "$" && source[j + 1] === "(") || c === "`") {
-      const { body, end, bodySpan } = substitution(source, j);
-      pushSub(substitutions, substitutionSpans, body, bodySpan);
-      j = end;
-    } else if (c === '"') j = doubleQuote(source, j, substitutions, substitutionSpans).end;
+      j = pushSubstitution(source, j, doubleQuoted, doubleQuoted, substitutions, substitutionSpans).end;
+    } else if (c === '"') j = doubleQuote(source, j, substitutions, substitutionSpans, doubleQuoted).end;
     else if (!doubleQuoted && c === "$" && source[j + 1] === "'") j = closeQuote(source, j + 1, "'", true) + 1;
     else if (!doubleQuoted && c === "'") j = closeQuote(source, j, "'", false) + 1;
     else j += 1;
@@ -569,17 +581,40 @@ function arrayAssignment(source, open, substitutions, substitutionSpans, process
 }
 
 /**
+ * Unescapes POSIX backtick escapes (`\$`, `` \` ``, `\\`, `\<newline>`, plus `\"` when inside
+ * double quotes) from the raw text between `` `…` ``.
+ */
+function unescapeBacktick(raw, doubleQuoted) {
+  let out = "";
+  const escaped = doubleQuoted ? '$`\\"\n' : '$`\\\n';
+  for (let i = 0; i < raw.length; i += 1) {
+    if (raw[i] === "\\" && i + 1 < raw.length && escaped.includes(raw[i + 1])) {
+      if (raw[i + 1] !== "\n") out += raw[i + 1];
+      i += 1;
+    } else {
+      out += raw[i];
+    }
+  }
+  return out;
+}
+
+/**
  * The command substitution `$(…)` or `` `…` `` (or process substitution `<(…)`, `>(…)`, `=(…)`)
  * starting at `start`: its script (`body`), the index just past it (`end`), and its direct
  * source span (`bodySpan`, undefined for backticks, arithmetic, or unclosed substitutions).
- * Tracks nested quotes, expansions, arithmetic `$((…))`/`((…))`, `#` comments, `case … esac`
- * patterns, and `<<` / `<<-` heredoc bodies so quotes, parens, or backticks inside heredocs do
- * not end or swallow the substitution.
+ * For backtick substitutions, unescapes POSIX backtick backslash sequences (`\$`, `` \` ``,
+ * `\\`, `\<newline>`, and `\"` when `doubleQuoted` is true). Tracks nested quotes, expansions,
+ * arithmetic `$((…))`/`((…))`, `#` comments, `case … esac` patterns, and `<<` / `<<-` heredoc
+ * bodies so quotes, parens, or backticks inside heredocs do not end or swallow the substitution.
  */
-export function substitution(source, start) {
+export function substitution(source, start, doubleQuoted = false) {
   if (source[start] === "`") {
     const close = closeQuote(source, start, "`", true);
-    return { body: source.slice(start + 1, close), end: close < source.length ? close + 1 : source.length, bodySpan: undefined };
+    return {
+      body: unescapeBacktick(source.slice(start + 1, close), doubleQuoted),
+      end: close < source.length ? close + 1 : source.length,
+      bodySpan: undefined,
+    };
   }
   if (source[start] === "$" && source[start + 1] === "(" && source[start + 2] === "(") {
     const arithEnd = arithmetic(source, start + 1);
@@ -1653,7 +1688,7 @@ function program(argv, dir, remote = false, dirs = undefined, quoted = undefined
 }
 
 /** The scripts of `sh -c <script>` and fish's `-c`/`-C`/`--command`/`--init-command`, skipping options that take a value. */
-function shellScripts(words) {
+export function shellScripts(words) {
   return parseShellInvocation(words)?.scripts ?? [];
 }
 

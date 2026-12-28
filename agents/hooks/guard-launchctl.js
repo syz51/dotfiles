@@ -18,15 +18,13 @@
 // Exit 2 blocks the command and shows stderr; a crash is a non-blocking hook error (fail open).
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { expands, GLOB, visitCommands } from "./shell.js";
+import { expands, GLOB, shellScripts, visitCommands } from "./shell.js";
 
 const TOO_DEEP = "it nests shell commands too deeply to check.";
 const MENTION = /launchctl/i;
 const LAUNCHCTL_BIN = /^launchctl$/i;
 const ONE_PART_DOMAINS = new Set(["system"]);
 const TWO_PART_DOMAINS = new Set(["gui", "user", "login", "session", "pid"]);
-const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
-const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]);
 const PLAUSIBLE_HEREDOC_DELIM = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 
 function normalizePrefilter(command) {
@@ -617,27 +615,6 @@ export function findMismatchedHeredocViolation(source, cwd, depth = 0) {
   return undefined;
 }
 
-function extractInlineShellScripts(words) {
-  const name = basename(words[0]);
-  if (!SHELLS.has(name)) return [];
-  const scripts = [];
-  const fish = name === "fish";
-  for (let i = 1; i < words.length; i += 1) {
-    const word = words[i];
-    const long = fish ? /^--(?:command|init-command)(?:=(.*))?$/s.exec(word) : null;
-    if (long) scripts.push(long[1] ?? words[++i]);
-    else if (fish && word === "-C") scripts.push(words[++i]);
-    else if (SHELL_VALUE_OPTIONS.has(word)) i += 1;
-    else if (/^-[A-Za-z]*c[A-Za-z]*$/.test(word)) {
-      if (words[i + 1] !== undefined) scripts.push(words[i + 1]);
-      break;
-    } else if (!/^[-+]/.test(word)) {
-      break;
-    }
-  }
-  return scripts;
-}
-
 /**
  * Returns why `command` must not run, or `undefined` when it may.
  */
@@ -654,7 +631,7 @@ export function findLaunchctlViolation(command, cwd) {
       if (flags.opaque || words.length === 0) return undefined;
 
       // Also check mismatched nested heredocs inside inline shell scripts (`sh -c '...'`, `eval '...'`).
-      for (const script of extractInlineShellScripts(words)) {
+      for (const script of shellScripts(words)) {
         const inlineHeredoc = findMismatchedHeredocViolation(script, dir);
         if (inlineHeredoc) return inlineHeredoc;
       }
