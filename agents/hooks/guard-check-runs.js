@@ -50,6 +50,7 @@ import {
   globMatches,
   parameterExpansion,
   parseScript,
+  shellScripts,
   substitution,
   visitCommands,
 } from "./shell.js";
@@ -3807,6 +3808,381 @@ function isDestructiveFindExec(execArgv, dir, ctx, depth = 0) {
   });
 }
 
+function isDynamicOrProtectedXargsTarget(
+  target,
+  targetDir,
+  ctx,
+  { checkHoldsRuns = false, treatExplicitPathAsDynamic = false } = {},
+) {
+  if (typeof target !== "string" || !target) return false;
+  const expanded = expandEnvPrefix(target, ctx);
+  if (expands(expanded)) return true;
+  if (treatExplicitPathAsDynamic && isExplicitPathOperand(target)) return true;
+  if (targetDir === undefined && !isAbsolute(expanded)) return true;
+  return Boolean(
+    checkOperandForRuns(target, targetDir, ctx, {
+      allowMatchingOrigin: false,
+      checkHoldsRuns,
+      expandGlobs: true,
+      verbLabel: "xargs inline shell",
+    }),
+  );
+}
+
+function hasDestructiveXargsRedirect(script, dir, ctx) {
+  if (typeof script !== "string" || !script) return false;
+  const redirects = extractOutputRedirects(script, dir, ctx);
+  return redirects.some(({ target, dir: redirDir }) =>
+    isDynamicOrProtectedXargsTarget(target, redirDir, ctx),
+  );
+}
+
+function inspectXargsArgv(execArgv, dir, ctx, depth = 0) {
+  if (depth > FIND_EXEC_MAX_DEPTH) return true;
+  if (!execArgv || execArgv.length === 0) return false;
+  return inspectXargsShellScript(singleQuoteWords(execArgv), dir, ctx, depth, {
+    checkTopLevelRedirects: false,
+  });
+}
+
+function inspectXargsShellScript(script, dir, ctx, depth = 0, { checkTopLevelRedirects = true } = {}) {
+  if (depth > FIND_EXEC_MAX_DEPTH) return true;
+  if (typeof script !== "string" || !script) return false;
+  if (checkTopLevelRedirects && hasDestructiveXargsRedirect(script, dir, ctx)) {
+    return true;
+  }
+
+  const hit = visitCommands(
+    script,
+    dir,
+    (words, cmdDir, meta) => {
+      if (meta.remote) return undefined;
+      if (meta.opaque) return true;
+      if (words.length === 0) return undefined;
+
+      const cmdDirs = meta.dirs && meta.dirs.length > 0 ? meta.dirs : [cmdDir];
+      if (expands(expandEnvPrefix(words[0], ctx))) return true;
+
+      const rawBase = basename(words[0]);
+      const lowerBase = rawBase.toLowerCase();
+      const args = words.slice(1);
+
+      // On case-insensitive filesystems (macOS), normalize uppercase wrapper names (`ENV`, `SUDO`, ...).
+      if (CASE_INSENSITIVE && rawBase !== lowerBase && FIND_EXEC_SHELL_JS_WRAPPERS.has(lowerBase)) {
+        for (const d of cmdDirs) {
+          if (inspectXargsArgv([lowerBase, ...args], d, ctx, depth + 1)) return true;
+        }
+        return undefined;
+      }
+
+      const unwrapped = unwrapExtraFindExecWrapper(lowerBase, args);
+      if (unwrapped) {
+        if (unwrapped.script !== undefined) {
+          if (expands(expandEnvPrefix(unwrapped.script, ctx))) return true;
+          for (const d of cmdDirs) {
+            if (inspectXargsShellScript(unwrapped.script, d, ctx, depth + 1)) return true;
+          }
+          return undefined;
+        }
+        if (unwrapped.argv && unwrapped.argv.length > 0) {
+          for (const d of cmdDirs) {
+            if (inspectXargsArgv(unwrapped.argv, d, ctx, depth + 1)) return true;
+          }
+        }
+        return undefined;
+      }
+
+      if (FIND_EXEC_SHELLS.has(lowerBase)) {
+        const parsed = parseRedirectShellInvocation(words);
+        if (parsed) {
+          if (parsed.scripts.length > 0) {
+            const handledByShellJs = SHELL_NAMES.has(rawBase) ? new Set(shellScripts(words)) : null;
+            for (const innerScript of parsed.scripts) {
+              if (expands(expandEnvPrefix(innerScript, ctx))) return true;
+              for (const d of cmdDirs) {
+                if (hasDestructiveXargsRedirect(innerScript, d, ctx)) return true;
+                if (
+                  !handledByShellJs?.has(innerScript) &&
+                  inspectXargsShellScript(innerScript, d, ctx, depth + 1, { checkTopLevelRedirects: false })
+                ) {
+                  return true;
+                }
+              }
+            }
+          } else if (
+            parsed.readsStdin ||
+            (parsed.scriptOperand &&
+              /^[<=]\(/.test(parsed.scriptOperand) &&
+              expands(expandEnvPrefix(parsed.scriptOperand, ctx)))
+          ) {
+            return true;
+          }
+        }
+        return undefined;
+      }
+
+      if (lowerBase === "source" || lowerBase === ".") {
+        const target = args[0] === "--" ? args[1] : args[0];
+        if (target && /^[<=]\(/.test(target) && expands(expandEnvPrefix(target, ctx))) {
+          return true;
+        }
+        return undefined;
+      }
+
+      if (lowerBase === "eval") {
+        const evalWords = args[0] === "--" || args[0] === "-" ? args.slice(1) : args;
+        if (evalWords.some((w) => expands(expandEnvPrefix(w, ctx)))) return true;
+        if (evalWords.length > 0) {
+          const evalScript = evalWords.join(" ");
+          for (const d of cmdDirs) {
+            if (hasDestructiveXargsRedirect(evalScript, d, ctx)) return true;
+          }
+        }
+        return undefined;
+      }
+
+      const verb = FIND_EXEC_GNU_VERBS.has(lowerBase)
+        ? lowerBase.slice(1)
+        : lowerBase === "grmdir"
+          ? "rmdir"
+          : lowerBase;
+
+      if (meta.appended || meta.xargsReplaceOnly) {
+        if (verb === "git") {
+          const parsed = gitGlobalOptions(words, cmdDir);
+          let sub = words[parsed.index];
+          let subArgs = words.slice(parsed.index + 1);
+          if (sub) {
+            const alias = gitAlias(parsed.settings, sub);
+            if (alias?.unknown) return true;
+            if (alias?.words) {
+              sub = alias.words[0];
+              subArgs = [...alias.words.slice(1), ...subArgs];
+            }
+          }
+          const subLower = sub?.toLowerCase();
+          if (subLower === "rm" || subLower === "mv" || subLower === "checkout") return true;
+          if (subLower === "restore" && !isGitRestoreStagedOnly(subArgs)) return true;
+          if (subLower === "clean" && !parseGitCleanArgs(subArgs).dryRun) return true;
+        } else if (XARGS_DESTRUCTIVE_VERBS.has(verb)) {
+          const isInPlaceOrAlways =
+            verb === "sed"
+              ? hasSedInPlaceFlag(args)
+              : verb === "perl"
+                ? hasPerlInPlaceFlag(args)
+                : true;
+          if (isInPlaceOrAlways) return true;
+        }
+      }
+
+      for (const d of cmdDirs) {
+        if (verb === "rm" || verb === "unlink" || verb === "rmdir") {
+          const operands = collectOperands(args);
+          if (
+            operands.some((op) =>
+              isDynamicOrProtectedXargsTarget(op, d, ctx, { checkHoldsRuns: verb !== "unlink" }),
+            )
+          ) {
+            return true;
+          }
+          continue;
+        }
+
+        if (verb === "shred" || verb === "truncate") {
+          const valueShort = verb === "shred" ? new Set(["n", "s"]) : new Set(["s", "r"]);
+          const valueLong =
+            verb === "shred"
+              ? new Set(["--iterations", "--size", "--random-source"])
+              : new Set(["--size", "--reference"]);
+          const operands = collectOperands(args, { valueShort, valueLong });
+          if (operands.some((op) => isDynamicOrProtectedXargsTarget(op, d, ctx))) {
+            return true;
+          }
+          continue;
+        }
+
+        if (verb === "mv") {
+          const operands = collectOperands(args, {
+            valueShort: new Set(["t", "S"]),
+            valueLong: new Set(["--target-directory", "--suffix", "--backup"]),
+          });
+          for (let i = 0; i < args.length; i += 1) {
+            if (args[i] === "--") break;
+            if ((args[i] === "-t" || args[i] === "--target-directory") && args[i + 1]) {
+              operands.push(args[i + 1]);
+            } else if (args[i].startsWith("--target-directory=")) {
+              operands.push(args[i].slice("--target-directory=".length));
+            } else if (args[i].startsWith("-t") && args[i].length > 2) {
+              operands.push(args[i].slice(2));
+            }
+          }
+          if (operands.some((op) => isDynamicOrProtectedXargsTarget(op, d, ctx, { checkHoldsRuns: true }))) {
+            return true;
+          }
+          continue;
+        }
+
+        if (verb === "sed") {
+          if (!hasSedInPlaceFlag(args)) continue;
+          const operands = extractSedFileOperands(args);
+          if (operands.some((op) => isDynamicOrProtectedXargsTarget(op, d, ctx))) {
+            return true;
+          }
+          continue;
+        }
+
+        if (verb === "perl") {
+          if (!hasPerlInPlaceFlag(args)) continue;
+          const operands = collectOperands(args, {
+            valueShort: new Set(["e", "E", "I", "M", "m"]),
+            valueLong: new Set(),
+          });
+          if (operands.some((op) => isDynamicOrProtectedXargsTarget(op, d, ctx))) {
+            return true;
+          }
+          continue;
+        }
+
+        if (verb === "cp" || verb === "install" || verb === "ln") {
+          const dests = parseCopyDestinations(args);
+          if (dests.some((dest) => isDynamicOrProtectedXargsTarget(dest, d, ctx))) {
+            return true;
+          }
+          continue;
+        }
+
+        if (verb === "tee") {
+          const operands = collectOperands(args, { valueLong: new Set(["--output-error"]) });
+          if (operands.some((op) => isDynamicOrProtectedXargsTarget(op, d, ctx))) {
+            return true;
+          }
+          continue;
+        }
+
+        if (verb === "dd") {
+          for (const arg of args) {
+            if (arg.startsWith("of=")) {
+              if (isDynamicOrProtectedXargsTarget(arg.slice(3), d, ctx)) return true;
+            } else if (!arg.includes("=") && expands(expandEnvPrefix(arg, ctx))) {
+              return true;
+            }
+          }
+          continue;
+        }
+
+        if (verb === "git") {
+          const parsed = gitGlobalOptions(words, d);
+          let sub = words[parsed.index];
+          if (!sub) continue;
+          let subArgs = words.slice(parsed.index + 1);
+          const alias = gitAlias(parsed.settings, sub);
+          if (alias?.unknown) return true;
+          if (alias?.words) {
+            sub = alias.words[0];
+            subArgs = [...alias.words.slice(1), ...subArgs];
+          }
+          const subLower = sub.toLowerCase();
+          if (subLower === "rm" || subLower === "mv") {
+            const operands = collectOperands(subArgs);
+            if (operands.some((op) => isDynamicOrProtectedXargsTarget(op, parsed.dir, ctx, { checkHoldsRuns: true }))) {
+              return true;
+            }
+            continue;
+          }
+          if (subLower === "restore") {
+            if (isGitRestoreStagedOnly(subArgs)) continue;
+            const operands = collectOperands(subArgs, {
+              valueShort: GIT_RESTORE_VALUE_SHORT,
+              valueLong: GIT_RESTORE_VALUE_LONG,
+            });
+            if (operands.some((op) => isDynamicOrProtectedXargsTarget(op, parsed.dir, ctx, { checkHoldsRuns: true }))) {
+              return true;
+            }
+            continue;
+          }
+          if (subLower === "checkout") {
+            const dashDashIdx = subArgs.indexOf("--");
+            const operands = collectOperands(subArgs, {
+              valueShort: new Set(["b", "B", "U"]),
+              valueLong: new Set(["--conflict", "--orphan", "--pathspec-from-file"]),
+            });
+            const pathspecs = dashDashIdx !== -1 ? subArgs.slice(dashDashIdx + 1) : operands;
+            const creatingBranch = dashDashIdx === -1 && hasGitCheckoutBranchCreateFlag(subArgs);
+            if (
+              (dashDashIdx !== -1 || !creatingBranch) &&
+              pathspecs.some((op) =>
+                isDynamicOrProtectedXargsTarget(op, parsed.dir, ctx, {
+                  checkHoldsRuns: true,
+                  treatExplicitPathAsDynamic: !creatingBranch,
+                }),
+              )
+            ) {
+              return true;
+            }
+            if (parsed.dir) {
+              const { entryPath, realPath } = resolveTargetPaths(".", parsed.dir, ctx);
+              if (
+                (isCheckRunsPath(entryPath) || isCheckRunsPath(realPath)) &&
+                !isExemptScratchTarget(entryPath, realPath, ctx)
+              ) {
+                return true;
+              }
+            }
+            continue;
+          }
+          if (subLower === "clean") {
+            const { dryRun, pathspecs } = parseGitCleanArgs(subArgs);
+            if (dryRun) continue;
+            if (parsed.dir === undefined) return true;
+            if (
+              pathspecs.some((op) =>
+                isDynamicOrProtectedXargsTarget(op, parsed.dir, ctx, { checkHoldsRuns: true }),
+              )
+            ) {
+              return true;
+            }
+            if (checkGitClean(subArgs, parsed.dir, ctx)) return true;
+            continue;
+          }
+          continue;
+        }
+
+        if (verb === "find") {
+          const { starts, exprStart } = splitFindArgs(args);
+          const nested = tokenizeFindExpr(args.slice(exprStart), d, ctx, depth + 1);
+          const hasDestructiveFind =
+            nested.hasDestructiveExec ||
+            (nested.hasDeleteAction &&
+              !(
+                nested.hasTypeD &&
+                !nested.hasDeleteBeforeTypeD &&
+                !nested.hasDisjunction &&
+                !nested.hasNegation &&
+                !nested.hasAmbiguousExecTerminator
+              ));
+          if (hasDestructiveFind) {
+            const effectiveStarts = starts.length > 0 ? starts : ["."];
+            if (
+              effectiveStarts.some((s) =>
+                isDynamicOrProtectedXargsTarget(s, d, ctx, { checkHoldsRuns: true }),
+              )
+            ) {
+              return true;
+            }
+            if (checkFindCommand(args, d, ctx)) return true;
+          }
+          continue;
+        }
+      }
+
+      return undefined;
+    },
+    TOO_DEEP,
+  );
+
+  return hit === TOO_DEEP || Boolean(hit);
+}
+
 function splitFindArgs(args) {
   const flagStarts = [];
   const positionalStarts = [];
@@ -4524,6 +4900,27 @@ export function findCheckRunCommandViolation(command, cwd = process.cwd(), optio
         verb = `git ${sub.toLowerCase()}`;
         args = words.slice(subIndex + 1);
         effectiveDirs = [...new Set(parsedPerDir.map((p) => p.dir))];
+      }
+
+      // Inspect inline shell scripts invoked under xargs for positional/dynamic mutations,
+      // output redirects, and eval/nested-shell execution when the command mentions check runs.
+      if (meta.appended || meta.xargsReplaceOnly) {
+        const unwrappedXargs = unwrapRedirectCommand(
+          words.map((word) => ({ word, quoted: true })),
+          candidateDirs,
+          resolvedCwd,
+          ctx,
+        );
+        if (unwrappedXargs.scripts.length > 0) {
+          const shellLabel = basename(unwrappedXargs.words[0] || words[0]).toLowerCase();
+          for (const { script, dirs: scriptDirs } of unwrappedXargs.scripts) {
+            for (const d of scriptDirs) {
+              if (mentionsCheckRuns(d) && inspectXargsShellScript(script, d, ctx)) {
+                return formatDeny(`xargs ${shellLabel} -c`);
+              }
+            }
+          }
+        }
       }
 
       // Check xargs-supplied dynamic operands against check-runs mentions in the pipeline.

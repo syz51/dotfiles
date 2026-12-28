@@ -2312,4 +2312,191 @@ describe("guard-check-runs shell command protection", () => {
       ),
     ).toBeUndefined();
   });
+
+  test("blocks positional-arg xargs inline shell mutations, redirects, eval, and nested shells targeting check runs (dotfiles-1161)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    writeFileSync(join(project, "temp.log"), "ok\n");
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy, { initGit: false });
+    const linkToProj = join(scratch, "link-to-proj");
+    symlinkSync(project, linkToProj);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch, HOME: join(root, "home") },
+    };
+
+    const deniedCommands = [
+      // Core evidence cases from dotfiles-1161
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'echo x > "$1"\' _ "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'eval "$1"\' _ "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'sh -c "$1"\' _ "{}"',
+      // Positional parameter variants ($@, $*, $0, ${1}, variables, loops, fish $argv)
+      'echo ".research/lab/checks/run-001.jsonl" | xargs sh -c \'rm "$@"\' _',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs sh -c \'rm "$*"\' _',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs sh -c \'rm "$0"\'',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'rm "${1}"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -n1 sh -c \'rm -f "$1"\' _',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'f="$1"; rm "$f"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs sh -c \'for f in "$@"; do rm -f "$f"; done\' _',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} bash -lc \'rm -f "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} zsh -c \'unlink "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} dash -c \'rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} ash -c \'rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} fish -c \'rm $argv\' "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} fish -c \'echo ok\' -c \'rm $argv\' "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -euo pipefail -c \'rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c -- \'rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} bash --rcfile /dev/null -c \'rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} zsh -o pipefail -c \'rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} fish --command=\'rm $argv\' "{}"',
+      // Wrappers around or inside the xargs inline shell
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} env sh -c \'rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sudo sh -c \'rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} busybox sh -c \'rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} gtimeout 5 sh -c \'rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} su root -c \'rm "$1"\' -- _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} env TARGET="{}" sh -c \'rm "$TARGET"\'',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'env rm "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'grm "$1"\' _ "{}"',
+      // Output redirects, cd + relative redirect, and dynamic execution inside inline shell
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'echo x >> "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \': > "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'f="$1"; echo x > "$f"\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'cd "$1" && echo x > run-001.jsonl\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'cd "$1" && rm run-001.jsonl\' _ "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'eval "$@"\' _ "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'f="$1"; eval "$f"\' _ "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'bash -lc "$1"\' _ "{}"',
+      'echo "x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'sh -c "echo $1"\' _ "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'printf "%s\\n" "$1" | sh\' _ "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'sh <<< "$1"\' _ "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'sh -s < <(echo "$1")\' _ "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'sh <(echo "$1")\' _ "{}"',
+      'echo "echo x > .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'source <(printf "%s\\n" "$1")\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'cat "$1" | sh\' _ "{}"',
+      'echo "rm .research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'$1\' _ "{}"',
+      'echo "rm" | xargs -I{} sh -c \'"$1" .research/lab/checks/run-001.jsonl\' _ "{}"',
+      // Other destructive verbs inside positional-arg xargs inline shell
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'rmdir "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'shred "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'truncate -s 0 "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'mv "$1" /tmp/gone\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'mv -t "$1" /tmp/fake.jsonl\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'sed -i "" "s/true/false/" "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'perl -pi -e "s/true/false/" "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'cp /tmp/fake.jsonl "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'install /tmp/fake.jsonl "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'ln -sf /tmp/fake.jsonl "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'echo x | tee "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'dd if=/dev/zero of="$1" count=1\' _ "{}"',
+      'echo "of=.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'dd if=/dev/zero "$1" count=1\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'git rm -f "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'git mv "$1" /tmp/out.jsonl\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'git restore "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'git checkout -- "$1"\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'git -C "$1" clean -fd\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'git clean -fd "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'git -c alias.wipe="!rm -f" wipe "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'printf "%s\\n" "$1" | xargs git -c alias.wipe="!rm -f" wipe\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'find "$1" -delete\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'find "$1" -type d -exec rm -rf {} +\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'printf "%s\\n" "$1" | xargs rm -f\' _ "{}"',
+      // Split path segments, chdir wrappers, and symlinks under $TMPDIR pointing into real project
+      'cd .research/lab/checks && echo "run-001.jsonl" | xargs -I{} sh -c \'rm "$1"\' _ "{}"',
+      'cd .research/lab && echo "checks/run-001.jsonl" | xargs -I{} sh -c \'echo x > "$1"\' _ "{}"',
+      'echo "run-001.jsonl" | env -C .research/lab/checks xargs -I{} sh -c \'rm "$1"\' _ "{}"',
+      'echo "run-001.jsonl" | xargs -I{} env -C .research/lab/checks sh -c \'rm "$1"\' _ "{}"',
+      'echo "run-001.jsonl" | xargs -I{} genv -C .research/lab/checks sh -c \'rm "$1"\' _ "{}"',
+      `echo "${linkToProj}/.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c 'rm "$1"' _ "{}"`,
+      'echo "$TMPDIR/link-to-proj/.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'echo x > "$1"\' _ "{}"',
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    // Running from inside .research/lab/checks with positional-arg xargs inline shell
+    expect(
+      findCheckRunCommandViolation(
+        'echo "run-001.jsonl" | xargs -I{} sh -c \'rm "$1"\' _ "{}"',
+        join(project, ".research", "lab", "checks"),
+        opts,
+      ),
+    ).toContain("stored check run");
+    expect(
+      findCheckRunCommandViolation(
+        'd=.; cd "$d" && echo "run-001.jsonl" | xargs -I{} sh -c \'echo x > "$1"\' _ "{}"',
+        join(project, ".research", "lab", "checks"),
+        opts,
+      ),
+    ).toContain("stored check run");
+
+    const allowedCommands = [
+      // Read-only positional-arg xargs inline shells targeting check runs
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'cat "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs sh -c \'cat "$@"\' _',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'wc -l "$1" > /dev/null\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'cat "$1" > "$TMPDIR/out.txt"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'cat "$1" > out.log\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'cp "$1" "$TMPDIR/backup/"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'ln -sf "$1" "$TMPDIR/link.jsonl"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'dd if="$1" of=/dev/null\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'sed "s/true/false/" "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'perl -pe "s/true/false/" "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'git add "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'git restore --staged "$1"\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'git clean -nd "$1"\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'find "$1" -print\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'find "$1" -type d -delete\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'cd "$1" && cat run-001.jsonl\' _ "{}"',
+      'echo ".research/lab/checks" | xargs -I{} sh -c \'cd "$1" && ls > /dev/null\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} fish -c \'cat $argv\' "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} busybox sh -c \'cat "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'source ./helpers.sh && cat "$1"\' _ "{}"',
+      'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'cat "$1" > "$TMPDIR/a.tmp" && rm "$TMPDIR/a.tmp"\' _ "{}"',
+      // Unrelated non-check-run paths remain allowed
+      'echo "temp.log" | xargs -I{} sh -c \'rm "$1"\' _ "{}"',
+      'echo "temp.log" | xargs -I{} sh -c \'echo x > "$1"\' _ "{}"',
+      'echo "echo ok" | xargs -I{} sh -c \'eval "$1"\' _ "{}"',
+      'echo "echo ok" | xargs -I{} sh -c \'sh -c "$1"\' _ "{}"',
+      'echo ".research/notes.md" | xargs -I{} sh -c \'rm "$1"\' _ "{}"',
+      // Scratch / $TMPDIR positional-arg xargs inline shells remain allowed
+      'echo "$TMPDIR/copy/.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'rm "$1"\' _ "{}"',
+      'echo "$TMPDIR/copy/.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'echo x > "$1"\' _ "{}"',
+      'echo "echo x > $TMPDIR/copy/.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'eval "$1"\' _ "{}"',
+      'echo "echo x > $TMPDIR/copy/.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'sh -c "$1"\' _ "{}"',
+      `echo "${scratchCopy}/.research/lab/checks/run-001.jsonl" | xargs -I{} sh -c 'rm "$1"' _ "{}"`,
+      `cd "${scratchCopy}/.research/lab/checks" && echo "run-001.jsonl" | xargs -I{} sh -c 'rm "$1"' _ "{}"`,
+      // Remote ssh commands remain allowed
+      'ssh remote-host "echo \'.research/lab/checks/run-001.jsonl\' | xargs -I{} sh -c \'rm \\"$1\\"\' _ \'{}\'"',
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+
+    // Running inside a scratch copy remains allowed
+    expect(
+      findCheckRunCommandViolation(
+        'echo ".research/lab/checks/run-001.jsonl" | xargs -I{} sh -c \'rm "$1"\' _ "{}"',
+        scratchCopy,
+        opts,
+      ),
+    ).toBeUndefined();
+    expect(
+      findCheckRunCommandViolation(
+        'echo "run-001.jsonl" | xargs -I{} sh -c \'echo x > "$1"\' _ "{}"',
+        join(scratchCopy, ".research", "lab", "checks"),
+        opts,
+      ),
+    ).toBeUndefined();
+  });
 });
