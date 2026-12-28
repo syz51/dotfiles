@@ -782,42 +782,46 @@ def wait_for_serve_ready(
     last_detail = "no status response yet"
 
     while True:
-        proc = runner(cmd, env=run_env, timeout=15.0)
-        if proc.returncode == 0 and proc.stdout.strip():
-            try:
-                payload = json.loads(proc.stdout)
-            except json.JSONDecodeError as exc:
-                last_detail = f"invalid JSON from orca status: {exc}"
-            else:
-                result = payload.get("result") if isinstance(payload, dict) else None
-                runtime = result.get("runtime") if isinstance(result, dict) else None
-                app = result.get("app") if isinstance(result, dict) else None
-                state = runtime.get("state") if isinstance(runtime, dict) else None
-                reachable = runtime.get("reachable") if isinstance(runtime, dict) else None
-                pid = app.get("pid") if isinstance(app, dict) else None
-                if (
-                    isinstance(payload, dict)
-                    and payload.get("ok") is True
-                    and state == "ready"
-                    and reachable is True
-                    and isinstance(pid, int)
-                    and not isinstance(pid, bool)
-                    and pid > 1
-                ):
-                    live_rows = find_lingering_serve_pids(home=resolved_home, runner=runner, self_pid=self_pid)
-                    orcad_pids = [int(r["pid"]) for r in live_rows if r["role"] == "orcad"]
-                    if not orcad_pids or orcad_pids == [pid]:
-                        return {
-                            "ready": True,
-                            "pid": pid,
-                            "runtimeId": runtime.get("runtimeId") if isinstance(runtime, dict) else None,
-                            "orcad_pids": orcad_pids or [pid],
-                        }
-                    last_detail = f"multiple/mismatched orcad PIDs active: status={pid}, ps={orcad_pids}"
-                else:
-                    last_detail = f"runtime state={state!r}, reachable={reachable!r}, pid={pid!r}"
+        try:
+            proc = runner(cmd, env=run_env, timeout=15.0)
+        except subprocess.TimeoutExpired as exc:
+            last_detail = f"orca status timed out after {exc.timeout}s"
         else:
-            last_detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            if proc.returncode == 0 and proc.stdout.strip():
+                try:
+                    payload = json.loads(proc.stdout)
+                except json.JSONDecodeError as exc:
+                    last_detail = f"invalid JSON from orca status: {exc}"
+                else:
+                    result = payload.get("result") if isinstance(payload, dict) else None
+                    runtime = result.get("runtime") if isinstance(result, dict) else None
+                    app = result.get("app") if isinstance(result, dict) else None
+                    state = runtime.get("state") if isinstance(runtime, dict) else None
+                    reachable = runtime.get("reachable") if isinstance(runtime, dict) else None
+                    pid = app.get("pid") if isinstance(app, dict) else None
+                    if (
+                        isinstance(payload, dict)
+                        and payload.get("ok") is True
+                        and state == "ready"
+                        and reachable is True
+                        and isinstance(pid, int)
+                        and not isinstance(pid, bool)
+                        and pid > 1
+                    ):
+                        live_rows = find_lingering_serve_pids(home=resolved_home, runner=runner, self_pid=self_pid)
+                        orcad_pids = [int(r["pid"]) for r in live_rows if r["role"] == "orcad"]
+                        if not orcad_pids or orcad_pids == [pid]:
+                            return {
+                                "ready": True,
+                                "pid": pid,
+                                "runtimeId": runtime.get("runtimeId") if isinstance(runtime, dict) else None,
+                                "orcad_pids": orcad_pids or [pid],
+                            }
+                        last_detail = f"multiple/mismatched orcad PIDs active: status={pid}, ps={orcad_pids}"
+                    else:
+                        last_detail = f"runtime state={state!r}, reachable={reachable!r}, pid={pid!r}"
+            else:
+                last_detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
 
         if monotonic_fn() >= deadline:
             live_rows = find_lingering_serve_pids(home=resolved_home, runner=runner, self_pid=self_pid)
@@ -871,7 +875,11 @@ def restart_serve(
             "lingering": lingering,
         }
 
-    runner(["launchctl", "bootout", service], timeout=max(30.0, grace_seconds + 15.0))
+    bootout_timed_out = False
+    try:
+        runner(["launchctl", "bootout", service], timeout=max(30.0, grace_seconds + 15.0))
+    except subprocess.TimeoutExpired:
+        bootout_timed_out = True
 
     reap_report = reap_lingering_serve_processes(
         home=resolved_home,
@@ -922,6 +930,7 @@ def restart_serve(
         "label": LABEL,
         "service": service,
         "plist": str(target),
+        "bootout_timed_out": bootout_timed_out,
         "reaped": reap_report,
         "brake_cleared": brake_cleared,
         "readiness": readiness,
@@ -1148,10 +1157,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 reaped = res["reaped"]
                 ready = res.get("readiness") or {}
                 pid_note = f"ready pid={ready['pid']}" if ready.get("pid") else "bootstrapped"
+                bootout_note = " bootout_timed_out=True" if res.get("bootout_timed_out") else ""
                 print(
                     f"{LABEL}: restarted ({pid_note}; "
                     f"termed={reaped['termed']} killed={reaped['killed']} "
-                    f"brake_cleared={res['brake_cleared']})"
+                    f"brake_cleared={res['brake_cleared']}{bootout_note})"
                 )
             return 0
 

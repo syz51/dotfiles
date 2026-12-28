@@ -428,6 +428,7 @@ class TestOrcaHost(unittest.TestCase):
                 self_pid=9999,
             )
             self.assertTrue(res["ok"])
+            self.assertFalse(res["bootout_timed_out"])
             self.assertTrue(res["brake_cleared"])
             self.assertFalse(brake_path.exists())
             self.assertEqual(res["reaped"]["termed"], [3001])
@@ -436,6 +437,166 @@ class TestOrcaHost(unittest.TestCase):
             self.assertEqual(res["readiness"]["orcad_pids"], [4001])
             self.assertIn(["launchctl", "bootout", f"gui/501/{oh.LABEL}"], calls)
             self.assertEqual(state["bootstrap_calls"], 2)
+
+    def test_restart_serve_recovers_when_bootout_times_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            data_dir = oh.orca_data_dir(fake_home)
+            sidecar_dir = oh.sidecar_data_dir(fake_home)
+            data_dir.mkdir(parents=True)
+            plist_path = oh.launch_agent_path(fake_home)
+            plist_path.parent.mkdir(parents=True)
+            plist_path.write_bytes(oh.render_serve_plist(bind="127.0.0.1", home=fake_home))
+            brake_path = oh.serve_supervisor_brake_path(fake_home)
+            brake_path.write_text(json.dumps({"schemaVersion": 1, "failures": [1]}), encoding="utf-8")
+
+            state = {
+                "bootstrapped": False,
+                "alive": {
+                    3100: f"3100 1 /Applications/Orca.app/Contents/MacOS/Orca {data_dir}/serve-supervisor/x/index.js serve --supervise",
+                    3101: f"3101 3100 /node {data_dir}/orcad-artifacts/orcad-server.js --port 6768",
+                    3102: f"3102 3101 /Applications/Orca.app/Contents/MacOS/Orca --serve --user-data-dir={sidecar_dir}",
+                },
+            }
+            calls: list[list[str]] = []
+            clock = [0.0]
+
+            def fake_runner(cmd, *, env=None, timeout=30.0):
+                calls.append(list(cmd))
+                if cmd[0] == "ps":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(state["alive"].values()), stderr="")
+                if cmd[:2] == ["launchctl", "bootout"]:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+                if cmd[:2] == ["launchctl", "print"]:
+                    return subprocess.CompletedProcess(cmd, 113, stdout="", stderr="")
+                if cmd[:2] == ["launchctl", "bootstrap"]:
+                    state["bootstrapped"] = True
+                    state["alive"][4101] = f"4101 1 /node {data_dir}/orcad-artifacts/orcad-server.js --port 6768"
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if len(cmd) >= 2 and cmd[1] == "status":
+                    payload = {
+                        "ok": True,
+                        "result": {
+                            "app": {"running": True, "pid": 4101},
+                            "runtime": {"state": "ready", "reachable": True, "runtimeId": "rt-after-timeout"},
+                        },
+                    }
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            def fake_kill(pid: int, sig: int) -> None:
+                if sig == signal.SIGKILL:
+                    state["alive"].pop(pid, None)
+
+            def fake_sleep(dt: float) -> None:
+                clock[0] += dt
+
+            res = oh.restart_serve(
+                home=fake_home,
+                plist_path=plist_path,
+                orca_bin="/fake/orca",
+                grace_seconds=0.5,
+                ready_timeout_seconds=10.0,
+                uid=501,
+                platform="darwin",
+                runner=fake_runner,
+                kill_fn=fake_kill,
+                sleep_fn=fake_sleep,
+                monotonic_fn=lambda: clock[0],
+                self_pid=9999,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["bootout_timed_out"])
+            self.assertTrue(res["brake_cleared"])
+            self.assertFalse(brake_path.exists())
+            self.assertEqual(res["reaped"]["termed"], [3100, 3101])
+            self.assertEqual(res["reaped"]["killed"], [3100, 3101, 3102])
+            self.assertTrue(state["bootstrapped"])
+            self.assertEqual(res["readiness"]["pid"], 4101)
+            self.assertIn(["launchctl", "bootstrap", "gui/501", str(plist_path)], calls)
+
+    def test_wait_for_serve_ready_retries_after_timeout_and_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            data_dir = oh.orca_data_dir(fake_home)
+            data_dir.mkdir(parents=True)
+
+            status_calls = [0]
+            clock = [0.0]
+
+            def fake_runner(cmd, *, env=None, timeout=30.0):
+                if cmd[0] == "ps":
+                    ps_line = f"5001 1 /node {data_dir}/orcad-artifacts/orcad-server.js --port 6768"
+                    return subprocess.CompletedProcess(cmd, 0, stdout=ps_line, stderr="")
+                if len(cmd) >= 2 and cmd[1] == "status":
+                    status_calls[0] += 1
+                    if status_calls[0] == 1:
+                        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+                    payload = {
+                        "ok": True,
+                        "result": {
+                            "app": {"running": True, "pid": 5001},
+                            "runtime": {"state": "ready", "reachable": True, "runtimeId": "rt-retry"},
+                        },
+                    }
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            def fake_sleep(dt: float) -> None:
+                clock[0] += dt
+
+            ready = oh.wait_for_serve_ready(
+                home=fake_home,
+                orca_bin="/fake/orca",
+                timeout_seconds=5.0,
+                poll_interval=0.5,
+                runner=fake_runner,
+                sleep_fn=fake_sleep,
+                monotonic_fn=lambda: clock[0],
+                self_pid=9999,
+            )
+            self.assertEqual(status_calls[0], 2)
+            self.assertTrue(ready["ready"])
+            self.assertEqual(ready["pid"], 5001)
+            self.assertEqual(ready["runtimeId"], "rt-retry")
+
+    def test_wait_for_serve_ready_raises_orca_host_error_when_timeouts_exhaust_deadline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            data_dir = oh.orca_data_dir(fake_home)
+            data_dir.mkdir(parents=True)
+
+            status_calls = [0]
+            clock = [0.0]
+
+            def fake_runner(cmd, *, env=None, timeout=30.0):
+                if cmd[0] == "ps":
+                    ps_line = f"5002 1 /node {data_dir}/orcad-artifacts/orcad-server.js --port 6768"
+                    return subprocess.CompletedProcess(cmd, 0, stdout=ps_line, stderr="")
+                if len(cmd) >= 2 and cmd[1] == "status":
+                    status_calls[0] += 1
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            def fake_sleep(dt: float) -> None:
+                clock[0] += dt
+
+            with self.assertRaises(oh.OrcaHostError) as ctx:
+                oh.wait_for_serve_ready(
+                    home=fake_home,
+                    orca_bin="/fake/orca",
+                    timeout_seconds=1.0,
+                    poll_interval=0.5,
+                    runner=fake_runner,
+                    sleep_fn=fake_sleep,
+                    monotonic_fn=lambda: clock[0],
+                    self_pid=9999,
+                )
+            self.assertEqual(status_calls[0], 3)
+            msg = str(ctx.exception)
+            self.assertIn("timed out", msg)
+            self.assertIn("15.0s", msg)
+            self.assertIn("5002(orcad)", msg)
 
 
 if __name__ == "__main__":
