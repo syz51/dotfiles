@@ -33,6 +33,7 @@ import {
   shouldIsolateGeminiConfig,
   verifyAgySignedIn,
 } from "./agy-run.js";
+import { detectSession } from "../../agents/bin/session-env.js";
 
 const AGY_RUN = join(import.meta.dir, "agy-run.js");
 const POLICY_HOOK = join(import.meta.dir, "agy-run-policy.js");
@@ -85,6 +86,7 @@ if (args[0] === "login" && args[1] === "--status") {
     args,
     cwd: process.cwd(),
     HOME: childHome,
+    allEnv: { ...process.env },
     keychains: childHome ? symlinkInfo(join(childHome, "Library", "Keychains")) : null,
     securityPlist: childHome ? symlinkInfo(join(childHome, "Library", "Preferences", "com.apple.security.plist")) : null,
   };
@@ -131,6 +133,7 @@ const log = {
     GEMINI_HOME: process.env.GEMINI_HOME ?? null,
     SSH_CONNECTION: process.env.SSH_CONNECTION ?? null,
   },
+  allEnv: { ...process.env },
   geminiConfig: configDir
     ? {
         mcpConfig: mcpPath && existsSync(mcpPath) ? JSON.parse(readFileSync(mcpPath, "utf8")) : null,
@@ -778,6 +781,81 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     expect(log.schema).toEqual({ type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] });
     expect(log.stdinMessages).toHaveLength(1);
     expect(log.stdinMessages[0].event).toBe("user");
+  });
+
+  test("strips ANTIGRAVITY_CONVERSATION_ID, BOARD_RUN_ID, BOARD_SESSION_ID, Orca, Herdr, and SESSION_VARIABLE env vars from child agy while preserving BOARD_HOME", () => {
+    const home = createTestHome();
+    const work = join(scratch, "work-env-strip");
+    const boardHome = join(scratch, "board-home");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(boardHome, { recursive: true });
+
+    const { bin, logFile, authLogFile } = createFakeAgyCli({ reply: "ok" });
+
+    const strippedVars = {
+      ANTIGRAVITY_CONVERSATION_ID: "parent-conv-leaked",
+      BOARD_RUN_ID: "board-run-leaked",
+      BOARD_SESSION_ID: "board-session-leaked",
+      ORCA_AGENT_SESSION_ID: "orca-session-leaked",
+      ORCA_STRUCTURED_SESSION: "1",
+      ORCA_ENVIRONMENT: "orca-env-leaked",
+      ORCA_PAIRING_CODE: "orca-pair-leaked",
+      HERDR_SESSION_ID: "herdr-session-leaked",
+      HERDR_THREAD_ID: "herdr-thread-leaked",
+      HERDR_ENVIRONMENT: "herdr-env-leaked",
+      T3CODE_THREAD_ID: "t3-thread-leaked",
+      T3_ACP_MCP_PORT: "9999",
+      T3_CUSTOM_VAR: "t3-custom-leaked",
+      CLAUDECODE: "1",
+      CLAUDE_CODE_SESSION_ID: "claude-session-leaked",
+      AI_AGENT: "claude",
+      AGY_ACP_PORT: "12345",
+      AGY_RUN_POLICY_FILE: "/tmp/parent-policy.json",
+      GEMINI_API_KEY: "secret-key",
+      SSH_CONNECTION: "1.2.3.4 1234 5.6.7.8 22",
+    };
+
+    const run = spawnSync(
+      process.execPath,
+      [AGY_RUN, "--cwd", work, "--full-access", "--output-format", "stream-json"],
+      {
+        input: "Check clean env",
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: home,
+          AGY_RUN_BIN: bin,
+          BOARD_HOME: boardHome,
+          BOARD_AGENT: "script:sched-demo-air",
+          AGENT_BOARD_HOOKS: "on",
+          ...strippedVars,
+        },
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const log = JSON.parse(readFileSync(logFile, "utf8"));
+    const authLog = JSON.parse(readFileSync(authLogFile, "utf8"));
+
+    for (const childEnv of [log.allEnv, authLog.allEnv]) {
+      for (const key of Object.keys(strippedVars)) {
+        expect(Object.prototype.hasOwnProperty.call(childEnv, key), `${key} should be stripped`).toBe(false);
+      }
+      expect(childEnv.BOARD_HOME).toBe(boardHome);
+      expect(childEnv.BOARD_AGENT).toBe("script:sched-demo-air");
+      expect(childEnv.AGENT_BOARD_HOOKS).toBe("off");
+      expect(childEnv.AGY_RUN_ACTIVE).toBe("1");
+      expect(detectSession(childEnv)).toEqual({
+        cockpit: "agy-run",
+        sessionId: null,
+        sessionIds: [],
+        runId: null,
+        environment: null,
+        headless: true,
+        structured: false,
+        hasSession: true,
+      });
+    }
   });
 
   test("restricted proposer mode denies ~/.gemini/antigravity-cli OAuth token, SSH reads, and shell via AGY_RUN_POLICY_FILE", () => {
