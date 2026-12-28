@@ -144,7 +144,7 @@ const XARGS_SAFE_SHORT_BOOL = new Set(["0", "o", "p", "r", "t", "x"]);
 const XARGS_SAFE_SHORT_VALUE = new Set(["a", "d", "E", "P", "R", "S", "s"]);
 const XARGS_SAFE_LONG_BOOL = new Set(["--null", "--open-tty", "--interactive", "--no-run-if-empty", "--verbose", "--exit"]);
 const XARGS_SAFE_LONG_VALUE = new Set(["--arg-file", "--delimiter", "--max-procs", "--max-chars"]);
-// find actions that run a command up to `;` or `+`.
+// find actions that run a command up to `;` or `{} +`.
 const FIND_EXEC = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 
 const ANSI_C_ESCAPES = { a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?" };
@@ -1533,10 +1533,19 @@ function findScripts(words, dir, dirs) {
   const scripts = [];
   for (let i = 1; i < words.length; i += 1) {
     if (!FIND_EXEC.has(words[i])) continue;
+    const isOk = words[i] === "-ok" || words[i] === "-okdir";
     let j = i + 1;
-    while (j < words.length && words[j] !== ";" && words[j] !== "+") j += 1;
+    while (j < words.length && words[j] !== ";" && !(words[j] === "+" && j > i + 1 && words[j - 1] === "{}")) j += 1;
     const perMatch = words[i].endsWith("dir");
-    scripts.push({ script: quote(words.slice(i + 1, j)), dir: perMatch ? undefined : dir, dirs: perMatch ? undefined : dirs });
+    const entryDir = perMatch ? undefined : dir;
+    const entryDirs = perMatch ? undefined : dirs;
+    scripts.push({ script: quote(words.slice(i + 1, j)), dir: entryDir, dirs: entryDirs });
+    // BSD find terminates -ok/-okdir on `{} +`, while POSIX/GNU find keeps scanning until `;`.
+    // When a later `;` exists, inspect both the BSD split (by advancing i = j) and the GNU span up to `;`.
+    if (isOk && words[j] === "+") {
+      const semi = words.indexOf(";", j + 1);
+      if (semi !== -1) scripts.push({ script: quote(words.slice(i + 1, semi)), dir: entryDir, dirs: entryDirs });
+    }
     i = j;
   }
   return scripts;

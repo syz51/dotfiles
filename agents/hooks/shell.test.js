@@ -135,6 +135,43 @@ test("find -execdir and -okdir run in each match's directory, which is unknown h
   expect(commands("find /other -okdir make {} +")[0]).toEqual(["make {}", undefined]);
 });
 
+test("find -exec/-execdir/-ok/-okdir only terminate on '+' when immediately preceded by '{}' (dotfiles-1142)", () => {
+  // Bare '+' not preceded by '{}' is an argument to the wrapped command, not a terminator.
+  expect(commands("find /tmp -maxdepth 0 -exec env -u + git checkout main \\;")).toContainEqual(["git checkout main", "/repo"]);
+  expect(commands("find /tmp -maxdepth 0 -exec env -u + git checkout main {} +")).toContainEqual(["git checkout main {}", "/repo"]);
+  expect(commands("find /tmp -maxdepth 0 -execdir env -u + git checkout main \\;")).toContainEqual(["git checkout main", undefined]);
+  expect(commands("find /tmp -maxdepth 0 -ok env -u + git checkout main \\;")).toContainEqual(["git checkout main", "/repo"]);
+  expect(commands("find /tmp -maxdepth 0 -okdir env -u + git checkout main \\;")).toContainEqual(["git checkout main", undefined]);
+
+  // Embedded '{}', non-adjacent '{}', or leading '+' do not terminate on '+'.
+  expect(commands("find . -exec env -u x{} -u + git checkout main \\;")).toContainEqual(["git checkout main", "/repo"]);
+  expect(commands("find . -exec env -u {} -u + git checkout main \\;")).toContainEqual(["git checkout main", "/repo"]);
+  expect(commands("find . -exec echo {}x + -exec git push -f \\;")[0]).toEqual(["echo {}x + -exec git push -f", "/repo"]);
+  expect(commands("find . -exec + git checkout main \\;")[0]).toEqual(["+ git checkout main", "/repo"]);
+
+  // Valid '{} +' terminates the action so subsequent primaries are still visited.
+  expect(commands("find . -exec echo {} + -exec git checkout main \\;")).toEqual([
+    ["echo {}", "/repo"],
+    ["git checkout main", "/repo"],
+    ["find . -exec echo {} + -exec git checkout main ;", "/repo"],
+  ]);
+  expect(commands("find . -exec {} + -exec make \\;")).toEqual([
+    ["{}", "/repo"],
+    ["make", "/repo"],
+    ["find . -exec {} + -exec make ;", "/repo"],
+  ]);
+
+  // -ok/-okdir with '{} +' followed by ';' inspect both BSD's split at '{} +' and POSIX/GNU's span up to ';'.
+  expect(commands("find . -ok echo {} + -exec git push -f \\;")).toContainEqual(["git push -f", "/repo"]);
+  expect(commands("find . -ok eval echo {} + '; git push -f' \\;")).toContainEqual(["git push -f", "/repo"]);
+  expect(commands("find . -okdir echo {} + -exec git push -f \\;")).toContainEqual(["git push -f", "/repo"]);
+  expect(commands("find . -okdir eval echo {} + '; git push -f' \\;")).toContainEqual(["git push -f", undefined]);
+  expect(commands("find . -ok echo {} +")).toEqual([
+    ["echo {}", "/repo"],
+    ["find . -ok echo {} +", "/repo"],
+  ]);
+});
+
 test("fish runs its --command and --init-command scripts", () => {
   expect(commands("fish --command 'make a'")).toContainEqual(["make a", "/repo"]);
   expect(commands("fish --command='make b'")).toContainEqual(["make b", "/repo"]);
