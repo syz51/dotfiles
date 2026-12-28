@@ -1074,24 +1074,6 @@ const FIND_EXEC_GNU_VERBS = new Set([
   "gdd",
   "gfind",
 ]);
-const FIND_EXEC_EXTRA_WRAPPER_VALUE_OPTS = {
-  sudo: new Set([
-    "--user",
-    "--group",
-    "--host",
-    "--prompt",
-    "--close-from",
-    "--chroot",
-    "--command-timeout",
-    "--other-user",
-    "--role",
-    "--type",
-  ]),
-  nice: new Set(["--adjustment"]),
-  env: new Set(["-a", "--argv0"]),
-  stdbuf: new Set(["--input", "--output", "--error"]),
-  time: new Set(["--format", "--output"]),
-};
 
 function singleQuoteWords(words) {
   return words.map((word) => `'${word.replaceAll("'", "'\\''")}'`).join(" ");
@@ -1138,17 +1120,6 @@ function skipLeadingOptions(args, { valueShort = new Set(), valueLong = new Set(
   return { rest: args.slice(i), options };
 }
 
-function hasDanglingWrapperValueOption(meta) {
-  const last = meta.wrappers?.at(-1);
-  if (!last || !last.rawArgs || last.rawArgs.length === 0) return null;
-  const lastRaw = last.rawArgs.at(-1);
-  const extraOpts = FIND_EXEC_EXTRA_WRAPPER_VALUE_OPTS[last.name];
-  if (!extraOpts) return null;
-  if (extraOpts.has(lastRaw)) return last.name;
-  if (last.name === "env" && /^-[A-Za-z]*a$/.test(lastRaw)) return last.name;
-  return null;
-}
-
 function unwrapExtraFindExecWrapper(verb, args) {
   if (FIND_EXEC_GNU_WRAPPERS.has(verb)) {
     return { argv: [verb.slice(1), ...args] };
@@ -1185,11 +1156,20 @@ function unwrapExtraFindExecWrapper(verb, args) {
     return null;
   }
   if (verb === "coreutils") {
-    const { rest, options } = skipLeadingOptions(args, {
-      valueLong: new Set(["--coreutils-prog"]),
-    });
-    const prog = options.find(([f]) => f === "--coreutils-prog")?.[1];
-    if (prog) return { argv: [prog, ...rest] };
+    const first = args[0];
+    if (!first) return null;
+    if (first.startsWith("--coreutils-prog=")) {
+      const prog = first.slice("--coreutils-prog=".length);
+      return prog ? { argv: [prog, ...args.slice(1)] } : null;
+    }
+    if (first === "--coreutils-prog" && args[1]) {
+      return { argv: [args[1], ...args.slice(2)] };
+    }
+    if (first.startsWith("--coreutils-prog-shebang=")) {
+      const prog = first.slice("--coreutils-prog-shebang=".length);
+      return prog ? { argv: [prog, ...args.slice(1)] } : null;
+    }
+    const { rest } = skipLeadingOptions(args);
     return rest.length > 0 ? { argv: rest } : null;
   }
   if (verb === "chroot") {
@@ -1362,17 +1342,6 @@ function inspectFindExecScript(script, dir, ctx, depth = 0, { checkTopLevelRedir
       if (meta.remote) return undefined;
       if (meta.opaque) return true;
       if (words.length === 0) return undefined;
-
-      // Handle wrapper value options that shell.js does not consume (e.g. `sudo --user root`,
-      // `nice --adjustment 10`, `env -a arg0`).
-      const danglingWrapper = hasDanglingWrapperValueOption(meta);
-      if (danglingWrapper) {
-        const remaining = words.slice(1);
-        if (remaining.length === 0) return undefined;
-        return isDestructiveFindExec([danglingWrapper, ...remaining], cmdDir, ctx, depth + 1)
-          ? true
-          : undefined;
-      }
 
       const rawBase = basename(words[0]);
       const lowerBase = rawBase.toLowerCase();

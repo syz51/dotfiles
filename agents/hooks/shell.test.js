@@ -96,6 +96,21 @@ test("wrappers are skipped, reading options as getopt does", () => {
   expect(commands("sudo --chdir=sub make")).toEqual([["make", "/repo/sub"]]);
   expect(commands("env -S 'make all'")).toEqual([["make all", "/repo"]]);
   expect(commands("env -Smake")).toEqual([["make", "/repo"]]);
+  expect(commands("env -ua make")).toEqual([["make", "/repo"]]);
+  expect(commands("env -Pa make")).toEqual([["make", "/repo"]]);
+  expect(commands("env -Ca make")).toEqual([["make", "/repo/a"]]);
+  expect(commands("env -aa make")).toEqual([["make", "/repo"]]);
+  expect(commands("env -a -u make")).toEqual([["make", "/repo"]]);
+  expect(commands("env -ia -u make")).toEqual([["make", "/repo"]]);
+  expect(commands("env --argv0 -u make")).toEqual([["make", "/repo"]]);
+  expect(commands("env --argv0=x make")).toEqual([["make", "/repo"]]);
+  expect(commands("sudo --user root --group wheel --prompt -u make")).toEqual([["make", "/repo"]]);
+  expect(commands("sudo --host h --close-from 3 --chroot /tmp --command-timeout 10 --other-user root --role r --type t make")).toEqual([["make", "/repo"]]);
+  expect(commands("sudo -r r -t t make")).toEqual([["make", "/repo"]]);
+  expect(commands("nice --adjustment 10 make")).toEqual([["make", "/repo"]]);
+  expect(commands("nice --adjustment -n make")).toEqual([["make", "/repo"]]);
+  expect(commands("stdbuf --input 0 --output -i --error 0 make")).toEqual([["make", "/repo"]]);
+  expect(commands("time --format -o --output /tmp/t make")).toEqual([["make", "/repo"]]);
   expect(commands("coproc job { make; }")).toEqual([["make", "/repo"]]);
 });
 
