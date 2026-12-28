@@ -213,6 +213,15 @@ def _resolve_home(home: Optional[Path | str] = None, env: Optional[Mapping[str, 
     return Path.home()
 
 
+def _expand_home_prefix(raw: str, resolved_home: Path) -> Path:
+    if raw == "~":
+        return resolved_home
+    if raw.startswith("~/"):
+        rel = raw[2:].lstrip("/")
+        return resolved_home / rel if rel else resolved_home
+    return Path(raw)
+
+
 def expand_cockpit_path(
     raw_path: str,
     *,
@@ -225,24 +234,21 @@ def expand_cockpit_path(
 
     t3_home = (effective_env.get("T3CODE_HOME") or "").strip()
     if t3_home and (trimmed == "~/.t3" or trimmed.startswith("~/.t3/")):
+        base = _expand_home_prefix(t3_home, resolved_home)
         suffix = trimmed[len("~/.t3") :].lstrip("/")
-        expanded = Path(t3_home) / suffix if suffix else Path(t3_home)
+        expanded = base / suffix if suffix else base
         return Path(os.path.normpath(str(expanded)))
 
     board_home = (effective_env.get("BOARD_HOME") or "").strip()
     if board_home and (
         trimmed == "~/.local/share/agent-board" or trimmed.startswith("~/.local/share/agent-board/")
     ):
+        base = _expand_home_prefix(board_home, resolved_home)
         suffix = trimmed[len("~/.local/share/agent-board") :].lstrip("/")
-        expanded = Path(board_home) / suffix if suffix else Path(board_home)
+        expanded = base / suffix if suffix else base
         return Path(os.path.normpath(str(expanded)))
 
-    if trimmed == "~":
-        expanded = resolved_home
-    elif trimmed.startswith("~/"):
-        expanded = resolved_home / trimmed[2:]
-    else:
-        expanded = Path(trimmed)
+    expanded = _expand_home_prefix(trimmed, resolved_home)
     return Path(os.path.normpath(str(expanded)))
 
 
