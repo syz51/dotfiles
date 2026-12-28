@@ -596,6 +596,125 @@ describe("guard-check-runs shell command protection", () => {
     }
   });
 
+  test("tracks shell keywords and pushd/popd before cd in extractOutputRedirects (dotfiles-1146)", () => {
+    const root = makeTempDir();
+    const project = join(root, "proj");
+    const scratch = join(root, "scratch-tmp");
+    mkdirSync(scratch, { recursive: true });
+    createResearchProject(project);
+    const scratchCopy = join(scratch, "copy");
+    createResearchProject(scratchCopy);
+    const opts = {
+      tempRoots: [scratch],
+      home: join(root, "home"),
+      env: { CLAUDE_PROJECT_DIR: project, TMPDIR: scratch, HOME: join(root, "home") },
+    };
+
+    const deniedCommands = [
+      // Core evidence cases from dotfiles-1146
+      "pushd .research/lab/checks && echo x > run-001.jsonl",
+      'for d in .research/lab/checks; do cd "$d" && echo x > run-001.jsonl; done',
+      "if cd .research/lab/checks; then echo x > run-001.jsonl; fi",
+      `find . -type d -exec sh -c 'for d in "$@"; do cd "$d" && echo x > run-001.jsonl; done' _ {} +`,
+      // pushd/popd flags, redirects, and directory-stack operations
+      "pushd -- .research/lab/checks && echo x > run-001.jsonl",
+      "pushd -P .research/lab/checks >/dev/null && echo x > run-001.jsonl",
+      "pushd -q .research/lab/checks && echo x > run-001.jsonl",
+      "pushd .research/lab/checks && pushd /tmp && popd && echo x > run-001.jsonl",
+      "pushd .research/lab/checks && pushd /tmp && pushd && echo x > run-001.jsonl",
+      "pushd .research/lab/checks && pushd /tmp && pushd +1 && echo x > run-001.jsonl",
+      "pushd -n .research/lab/checks && pushd && echo x > run-001.jsonl",
+      "cd .research/lab/checks && cd /tmp && cd - && echo x > run-001.jsonl",
+      // Compound keywords and transparent builtins before cd / pushd
+      "if true; then cd .research/lab/checks && echo x > run-001.jsonl; fi",
+      "if false; then true; else cd .research/lab/checks && echo x > run-001.jsonl; fi",
+      "if false; then true; elif cd .research/lab/checks; then echo x > run-001.jsonl; fi",
+      "if false; then cd /tmp; else cd .research/lab/checks; fi; echo x > run-001.jsonl",
+      "if cd .research/lab/checks; then true; else cd /tmp; fi; echo x > run-001.jsonl",
+      "if false; then cd /tmp; fi && cd .research/lab/checks && echo x > run-001.jsonl",
+      "while cd .research/lab/checks; do echo x > run-001.jsonl; break; done",
+      "until ! cd .research/lab/checks; do echo x > run-001.jsonl; break; done",
+      "{ cd .research/lab/checks && echo x > run-001.jsonl; }",
+      "{ pushd .research/lab/checks >/dev/null && echo x > run-001.jsonl; }",
+      "! cd .research/lab/checks || echo x > run-001.jsonl",
+      "builtin cd .research/lab/checks && echo x > run-001.jsonl",
+      "builtin pushd .research/lab/checks && echo x > run-001.jsonl",
+      "command -p cd .research/lab/checks && echo x > run-001.jsonl",
+      "CDPATH=.research/lab cd checks && echo x > run-001.jsonl",
+      // Dynamic variable / loop cd and pushd targeting check runs
+      'for d in .research/lab/checks; do pushd "$d" >/dev/null && echo x > run-001.jsonl; popd >/dev/null; done',
+      'for d in .research/lab; do cd "$d" && echo x > checks/run-001.jsonl; done',
+      'for d in .research/lab; do cd "$d/checks" && echo x > run-001.jsonl; done',
+      'for d in .research; do cd "$d" && echo x > lab/checks/run-001.jsonl; done',
+      'cd .research/lab && for d in checks; do cd "$d" && echo x > run-001.jsonl; done',
+      'd=.research/lab/checks; cd "$d" && echo x > run-001.jsonl',
+      'd=.research/lab; cd "$d" && cd checks && echo x > run-001.jsonl',
+      // Nested inline shells, eval, and command substitutions after pushd / compound-keyword cd
+      "pushd .research/lab/checks && sh -c 'echo x > run-001.jsonl'",
+      "if cd .research/lab/checks; then sh -c 'echo x > run-001.jsonl'; fi",
+      "if cd .research/lab/checks; then eval 'echo x > run-001.jsonl'; fi",
+      `for d in .research/lab/checks; do cd "$d" && sh -c 'echo x > run-001.jsonl'; done`,
+      "pushd .research/lab/checks && echo $(echo x > run-001.jsonl)",
+      "pushd .research/lab/checks && (cd /tmp) && echo x > run-001.jsonl",
+      "pushd .research/lab/checks && echo hi > >(cd /tmp; cat) && echo x > run-001.jsonl",
+      "pushd .research/lab/checks && (cd /tmp) && sh -c 'echo x > run-001.jsonl'",
+      "(cd .research/lab/checks; case x in a) echo x > run-001.jsonl ;; esac)",
+      // Inside find -exec / -execdir / -ok / -okdir inline shells
+      `find . -type d -exec sh -c 'for d in "$@"; do pushd "$d" >/dev/null && echo x > run-001.jsonl; popd >/dev/null; done' _ {} +`,
+      `find . -type d -exec sh -c 'cd "$1" && (cd /tmp) && echo x > run-001.jsonl' _ {} \\;`,
+      `find . -type d -exec sh -c 'if cd "$1"; then echo x > run-001.jsonl; fi' _ {} \\;`,
+      `find . -type d -exec sh -c '{ cd "$1" && echo x > run-001.jsonl; }' _ {} \\;`,
+      `find . -type d -exec sh -c 'while cd "$1"; do echo x > run-001.jsonl; break; done' _ {} \\;`,
+      `find . -type d -exec sh -c 'pushd .research/lab/checks && echo x > run-001.jsonl' \\;`,
+      `find . -type d -execdir sh -c 'cd /tmp && cd - && echo x > run-001.jsonl' \\;`,
+      `find . -type d -execdir sh -c 'pushd /tmp && popd && echo x > run-001.jsonl' \\;`,
+      `find . -type d -ok sh -c 'for d in "$@"; do cd "$d" && echo x > run-001.jsonl; done' _ {} \\;`,
+    ];
+
+    for (const cmd of deniedCommands) {
+      const hit = findCheckRunCommandViolation(cmd, project, opts);
+      expect(hit, `expected deny for: ${cmd}`).toBeDefined();
+      expect(hit).toContain("stored check run");
+    }
+
+    // Running from inside `.research` itself with pushd into lab/checks
+    expect(
+      findCheckRunCommandViolation("pushd lab/checks && echo x > run-001.jsonl", join(project, ".research"), opts),
+    ).toContain("stored check run");
+
+    const allowedCommands = [
+      // Benign redirects after popd, bare cd, unrelated loops, and absolute safe destinations
+      "pushd .research/lab/checks && cat run-001.jsonl && popd && echo ok > status.log",
+      "pushd .research/lab/checks && echo ok > /dev/null && popd && echo ok > status.log",
+      "(cd .research/lab/checks && cat run-001.jsonl) && echo ok > status.log",
+      "cd .research/lab/checks && cd && echo ok > status.log",
+      'for d in src tests; do cd "$d" && echo ok > status.log; done',
+      'for d in .research/lab/checks; do cd "$d" && echo ok > /dev/null; done',
+      'for d in .research/lab/checks; do cd "$d" && echo ok > "$TMPDIR/out.txt"; done',
+      "if cd .research/lab/checks; then echo ok > /dev/null; fi",
+      "if [ -d .research/lab/checks ]; then cat .research/lab/checks/run-001.jsonl; else echo ok > status.log; fi",
+      "command -v cd && echo ok > status.log",
+      `find . -type d -exec sh -c 'for d in "$@"; do cd "$d" && echo ok > /dev/null; done' _ {} +`,
+      `find . -type d -exec sh -c 'for d in "$@"; do cd "$d" && echo ok > "$TMPDIR/out.txt"; done' _ {} +`,
+      `find . -type d -exec sh -c 'if cd "$1"; then ls > /dev/null; fi' _ {} \\;`,
+      `find . -type d -exec sh -c 'pushd "$1" >/dev/null && ls > /dev/null && popd >/dev/null' _ {} \\;`,
+      // Scratch roots remain allowed for pushd, compound-keyword cd, and find -exec loops
+      `pushd "${scratchCopy}/.research/lab/checks" && echo x > run-001.jsonl`,
+      'pushd "$TMPDIR/copy/.research/lab/checks" && echo x > run-001.jsonl',
+      `for d in "${scratchCopy}/.research/lab/checks"; do cd "$d" && echo x > run-001.jsonl; done`,
+      'for d in "$TMPDIR/copy/.research/lab/checks"; do cd "$d" && echo x > run-001.jsonl; done',
+      'for d in "$TMPDIR/copy/.research/lab"; do cd "$d" && echo x > checks/run-001.jsonl; done',
+      'for d in "$TMPDIR/copy/.research/lab"; do cd "$d/checks" && echo x > run-001.jsonl; done',
+      'd="$TMPDIR/copy/.research/lab/checks"; cd "$d" && echo x > run-001.jsonl',
+      `if cd "${scratchCopy}/.research/lab/checks"; then echo x > run-001.jsonl; fi`,
+      `find "${scratchCopy}" -type d -exec sh -c 'for d in "$@"; do cd "$d" && echo x > run-001.jsonl; done' _ {} +`,
+    ];
+
+    for (const cmd of allowedCommands) {
+      expect(findCheckRunCommandViolation(cmd, project, opts), `expected allow for: ${cmd}`).toBeUndefined();
+    }
+  });
+
   test("blocks git checkout pathspecs without -- while allowing branch switches (dotfiles-1133)", () => {
     const root = makeTempDir();
     const project = join(root, "proj");
