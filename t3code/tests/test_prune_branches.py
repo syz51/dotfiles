@@ -1042,7 +1042,15 @@ class DefaultDbPathTest(unittest.TestCase):
     def test_main_resolves_default_db_dynamically_and_honors_explicit_db(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
+        root = Path(tmp.name).resolve()
+        config = root / "gitconfig"
+        config.write_text("[user]\n\tname = Test\n\temail = test@example.com\n[advice]\n\tdetachedHead = false\n")
+        git_env = mock.patch.dict(os.environ)
+        git_env.start()
+        self.addCleanup(git_env.stop)
+        for name in [name for name in os.environ if name.startswith("GIT_")]:
+            del os.environ[name]
+        os.environ.update({"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1"})
         fake_home = root / "home"
         default_db = fake_home / ".t3" / "userdata" / "statev2.sqlite"
         tilde_db = fake_home / "custom-t3" / "userdata" / "statev2.sqlite"
@@ -1077,7 +1085,12 @@ class DefaultDbPathTest(unittest.TestCase):
             self.assertEqual(code, 0)
             return out.getvalue().splitlines()
 
-        path_env = {"PATH": os.environ.get("PATH", ""), "HOME": str(fake_home)}
+        path_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(fake_home),
+            "GIT_CONFIG_GLOBAL": str(config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
 
         # Unset T3CODE_HOME -> ~/.t3/userdata/statev2.sqlite
         self.assertEqual(run_dry([], path_env), [f"{default_fx.repo} t3/from-default"])
