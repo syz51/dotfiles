@@ -23,12 +23,45 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEFAULT_DB = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+_AGENTS_LIB = Path(__file__).resolve().parent.parent / "agents" / "lib"
+if _AGENTS_LIB.is_dir() and str(_AGENTS_LIB) not in sys.path:
+    sys.path.insert(0, str(_AGENTS_LIB))
+try:
+    import cockpit_paths as _cockpit_paths  # type: ignore[import-not-found]
+except ImportError:
+    _cockpit_paths = None
+
+DEFAULT_T3_DB_RAW = "~/.t3/userdata/statev2.sqlite"
+
+
+def default_db_path(env: Mapping[str, str] | None = None) -> Path:
+    effective_env = os.environ if env is None else env
+    if _cockpit_paths is not None:
+        return _cockpit_paths.expand_cockpit_path(DEFAULT_T3_DB_RAW, env=effective_env)
+    env_home = (effective_env.get("HOME") or "").strip()
+    resolved_home = Path(env_home) if env_home else Path.home()
+    t3_home = (effective_env.get("T3CODE_HOME") or "").strip()
+    if t3_home:
+        if t3_home == "~":
+            base = resolved_home
+        elif t3_home.startswith("~/"):
+            rel = t3_home[2:].lstrip("/")
+            base = resolved_home / rel if rel else resolved_home
+        else:
+            base = Path(t3_home)
+    else:
+        base = resolved_home / ".t3"
+    return Path(os.path.normpath(str(base / "userdata" / "statev2.sqlite")))
+
+
+DEFAULT_DB = default_db_path()
 
 ACTIVE_RUN_STATUSES = ("queued", "preparing", "starting", "running", "waiting")
 FINISHED_SUBAGENT_STATUSES = ("completed", "failed", "cancelled", "interrupted")
@@ -114,7 +147,7 @@ def append_log(log_path: Path, phase: str, thread_ids: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="T3 state database")
+    parser.add_argument("--db", type=Path, default=None, help="T3 state database")
     parser.add_argument("--log", type=Path, help="append a JSON line per call to this file")
     parser.add_argument(
         "--phase",
@@ -123,7 +156,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    thread_ids = find_candidates(args.db)
+    db_path = args.db if args.db is not None else default_db_path()
+    thread_ids = find_candidates(db_path)
     if args.log is not None:
         append_log(args.log, args.phase, thread_ids)
     for thread_id in thread_ids:

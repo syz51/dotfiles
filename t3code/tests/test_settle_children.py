@@ -2,10 +2,12 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "settle_children.py"
 spec = importlib.util.spec_from_file_location("settle_children", SCRIPT)
@@ -241,6 +243,79 @@ class MainTest(unittest.TestCase):
         self.assertEqual([r["count"] for r in records], [2, 1])
         self.assertEqual(records[1]["threadIds"], ["b"])
         self.assertTrue(all(r["at"].endswith("+00:00") for r in records))
+
+
+class DefaultDbPathTest(unittest.TestCase):
+    def test_resolves_default_db_from_t3code_home_with_and_without_cockpit_paths(self):
+        self.assertIsNotNone(settle_children._cockpit_paths)
+        fake_home = Path("/tmp/t3-settle-home")
+        cases = [
+            ("unset", {"HOME": str(fake_home)}, fake_home / ".t3" / "userdata" / "statev2.sqlite"),
+            ("empty", {"HOME": str(fake_home), "T3CODE_HOME": ""}, fake_home / ".t3" / "userdata" / "statev2.sqlite"),
+            ("spaces", {"HOME": str(fake_home), "T3CODE_HOME": "   \t\n  "}, fake_home / ".t3" / "userdata" / "statev2.sqlite"),
+            ("absolute", {"HOME": str(fake_home), "T3CODE_HOME": "/opt/custom-t3"}, Path("/opt/custom-t3/userdata/statev2.sqlite")),
+            ("padded_absolute", {"HOME": str(fake_home), "T3CODE_HOME": "  /opt/custom-t3/  "}, Path("/opt/custom-t3/userdata/statev2.sqlite")),
+            ("tilde", {"HOME": str(fake_home), "T3CODE_HOME": "~/custom-t3"}, fake_home / "custom-t3" / "userdata" / "statev2.sqlite"),
+            ("tilde_double_slash", {"HOME": str(fake_home), "T3CODE_HOME": "~//custom-t3"}, fake_home / "custom-t3" / "userdata" / "statev2.sqlite"),
+            ("padded_tilde", {"HOME": str(fake_home), "T3CODE_HOME": "  ~/custom-t3/  "}, fake_home / "custom-t3" / "userdata" / "statev2.sqlite"),
+            ("bare_tilde", {"HOME": str(fake_home), "T3CODE_HOME": "~"}, fake_home / "userdata" / "statev2.sqlite"),
+        ]
+        for mode in ("cockpit_paths", "fallback"):
+            patcher = mock.patch.object(settle_children, "_cockpit_paths", None) if mode == "fallback" else contextlib.nullcontext()
+            with patcher:
+                for label, env, expected in cases:
+                    with self.subTest(mode=mode, case=label):
+                        self.assertEqual(settle_children.default_db_path(env=env), expected)
+
+    def test_main_resolves_default_db_dynamically_and_honors_explicit_db(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        fake_home = root / "home"
+        default_db = fake_home / ".t3" / "userdata" / "statev2.sqlite"
+        tilde_db = fake_home / "custom-t3" / "userdata" / "statev2.sqlite"
+        abs_db = root / "abs-t3" / "userdata" / "statev2.sqlite"
+        explicit_db = root / "explicit.sqlite"
+
+        def make_fixture(db_path: Path, child_id: str) -> None:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            fx = Fixture(db_path)
+            self.addCleanup(fx.db.close)
+            fx.thread("root", settled=True)
+            fx.thread(child_id, parent="root")
+            fx.db.commit()
+
+        make_fixture(default_db, "child-default")
+        make_fixture(tilde_db, "child-tilde")
+        make_fixture(abs_db, "child-abs")
+        make_fixture(explicit_db, "child-explicit")
+
+        def run_cli(argv: list[str], env: dict[str, str]) -> list[str]:
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out):
+                code = settle_children.main(argv)
+            self.assertEqual(code, 0)
+            return out.getvalue().splitlines()
+
+        base_env = {"HOME": str(fake_home)}
+
+        # Unset T3CODE_HOME -> ~/.t3/userdata/statev2.sqlite
+        self.assertEqual(run_cli([], base_env), ["child-default"])
+
+        # Blank / whitespace-only T3CODE_HOME -> ~/.t3/userdata/statev2.sqlite
+        self.assertEqual(run_cli([], {**base_env, "T3CODE_HOME": "  \t "}), ["child-default"])
+
+        # Absolute T3CODE_HOME
+        self.assertEqual(run_cli([], {**base_env, "T3CODE_HOME": str(root / "abs-t3")}), ["child-abs"])
+
+        # Whitespace-padded tilde T3CODE_HOME
+        self.assertEqual(run_cli([], {**base_env, "T3CODE_HOME": "  ~/custom-t3/  "}), ["child-tilde"])
+
+        # Explicit --db overrides T3CODE_HOME
+        self.assertEqual(
+            run_cli(["--db", str(explicit_db)], {**base_env, "T3CODE_HOME": "  ~/custom-t3/  "}),
+            ["child-explicit"],
+        )
 
 
 class RoutinePromptTest(unittest.TestCase):

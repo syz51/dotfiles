@@ -1017,6 +1017,87 @@ class PruneTest(unittest.TestCase):
             self.assertEqual(env.get("LANGUAGE"), "C", call.args[0])
 
 
+class DefaultDbPathTest(unittest.TestCase):
+    def test_resolves_default_db_from_t3code_home_with_and_without_cockpit_paths(self):
+        self.assertIsNotNone(prune_branches._cockpit_paths)
+        fake_home = Path("/tmp/t3-prune-home")
+        cases = [
+            ("unset", {"HOME": str(fake_home)}, fake_home / ".t3" / "userdata" / "statev2.sqlite"),
+            ("empty", {"HOME": str(fake_home), "T3CODE_HOME": ""}, fake_home / ".t3" / "userdata" / "statev2.sqlite"),
+            ("spaces", {"HOME": str(fake_home), "T3CODE_HOME": "   \t\n  "}, fake_home / ".t3" / "userdata" / "statev2.sqlite"),
+            ("absolute", {"HOME": str(fake_home), "T3CODE_HOME": "/opt/custom-t3"}, Path("/opt/custom-t3/userdata/statev2.sqlite")),
+            ("padded_absolute", {"HOME": str(fake_home), "T3CODE_HOME": "  /opt/custom-t3/  "}, Path("/opt/custom-t3/userdata/statev2.sqlite")),
+            ("tilde", {"HOME": str(fake_home), "T3CODE_HOME": "~/custom-t3"}, fake_home / "custom-t3" / "userdata" / "statev2.sqlite"),
+            ("tilde_double_slash", {"HOME": str(fake_home), "T3CODE_HOME": "~//custom-t3"}, fake_home / "custom-t3" / "userdata" / "statev2.sqlite"),
+            ("padded_tilde", {"HOME": str(fake_home), "T3CODE_HOME": "  ~/custom-t3/  "}, fake_home / "custom-t3" / "userdata" / "statev2.sqlite"),
+            ("bare_tilde", {"HOME": str(fake_home), "T3CODE_HOME": "~"}, fake_home / "userdata" / "statev2.sqlite"),
+        ]
+        for mode in ("cockpit_paths", "fallback"):
+            patcher = mock.patch.object(prune_branches, "_cockpit_paths", None) if mode == "fallback" else contextlib.nullcontext()
+            with patcher:
+                for label, env, expected in cases:
+                    with self.subTest(mode=mode, case=label):
+                        self.assertEqual(prune_branches.default_db_path(env=env), expected)
+
+    def test_main_resolves_default_db_dynamically_and_honors_explicit_db(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        fake_home = root / "home"
+        default_db = fake_home / ".t3" / "userdata" / "statev2.sqlite"
+        tilde_db = fake_home / "custom-t3" / "userdata" / "statev2.sqlite"
+        abs_db = root / "abs-t3" / "userdata" / "statev2.sqlite"
+        explicit_db = root / "explicit.sqlite"
+
+        def make_fixture(db_path: Path, repo_name: str, branch_name: str) -> Fixture:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            fx_root = root / repo_name
+            fx_root.mkdir(parents=True, exist_ok=True)
+            fx = Fixture(fx_root)
+            fx.db.close()
+            shutil.move(str(fx.db_path), str(db_path))
+            fx.db_path = db_path
+            fx.db = sqlite3.connect(db_path)
+            self.addCleanup(fx.db.close)
+            fx.project("p", fx.repo)
+            fx.branch(branch_name)
+            fx.thread("p", branch_name)
+            fx.db.commit()
+            return fx
+
+        default_fx = make_fixture(default_db, "fx-default", "t3/from-default")
+        tilde_fx = make_fixture(tilde_db, "fx-tilde", "t3/from-tilde")
+        abs_fx = make_fixture(abs_db, "fx-abs", "t3/from-abs")
+        explicit_fx = make_fixture(explicit_db, "fx-explicit", "t3/from-explicit")
+
+        def run_dry(argv: list[str], env: dict[str, str]) -> list[str]:
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out):
+                code = prune_branches.main([*argv, "--dry-run"])
+            self.assertEqual(code, 0)
+            return out.getvalue().splitlines()
+
+        path_env = {"PATH": os.environ.get("PATH", ""), "HOME": str(fake_home)}
+
+        # Unset T3CODE_HOME -> ~/.t3/userdata/statev2.sqlite
+        self.assertEqual(run_dry([], path_env), [f"{default_fx.repo} t3/from-default"])
+
+        # Blank / whitespace-only T3CODE_HOME -> ~/.t3/userdata/statev2.sqlite
+        self.assertEqual(run_dry([], {**path_env, "T3CODE_HOME": "   "}), [f"{default_fx.repo} t3/from-default"])
+
+        # Absolute T3CODE_HOME
+        self.assertEqual(run_dry([], {**path_env, "T3CODE_HOME": str(root / "abs-t3")}), [f"{abs_fx.repo} t3/from-abs"])
+
+        # Whitespace-padded tilde T3CODE_HOME
+        self.assertEqual(run_dry([], {**path_env, "T3CODE_HOME": "  ~/custom-t3/  "}), [f"{tilde_fx.repo} t3/from-tilde"])
+
+        # Explicit --db overrides T3CODE_HOME
+        self.assertEqual(
+            run_dry(["--db", str(explicit_db)], {**path_env, "T3CODE_HOME": "  ~/custom-t3/  "}),
+            [f"{explicit_fx.repo} t3/from-explicit"],
+        )
+
+
 class RoutinePromptTest(unittest.TestCase):
     def test_prompt_prunes_with_this_script_and_a_log_after_verifying(self):
         prompt = (SCRIPT.parent / "settle-children.prompt.md").read_text()
