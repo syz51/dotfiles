@@ -375,10 +375,10 @@ def links(repo: Path) -> list:
     link. An existing $CODEX_HOME is checked even when the command is missing, so a moved or
     updating install does not hide a copy. When ~/.gemini/config exists, its GEMINI.md,
     SKILLS_CATALOG.md, hooks.json, dotfiles skill links (under agents/skills/), and active
-    ~/.local/bin launchers (agent-schedule, agy-run, gnotebook, gnotebook-monitor, deck-view, no-session-env, session-search)
-    are checked as symlinks (mcp_config.json is reconciled separately so host-local entries
-    like t3-code are preserved). When Tailscale.app is installed, ~/.local/bin/tailscale is
-    checked against shell/bin/tailscale."""
+    ~/.local/bin launchers (agent-schedule, agy-run, gnotebook, gnotebook-monitor, deck-view,
+    no-session-env, session-search, vp, vpr) are checked as symlinks (mcp_config.json is
+    reconciled separately so host-local entries like t3-code are preserved). When Tailscale.app
+    is installed, ~/.local/bin/tailscale is checked against shell/bin/tailscale."""
     gemini_config = HOME / ".gemini" / "config"
     dotfiles_skills = ("cheat-sheets", "diff-review", "full-stop", "headless-browser", "ui-climb", "work-stages")
     gemini = (
@@ -391,6 +391,10 @@ def links(repo: Path) -> list:
         + [
             (HOME / ".local" / "bin" / name, repo / "agents" / "bin" / name)
             for name in ("deck-view", "no-session-env", "session-search")
+        ]
+        + [
+            (HOME / ".local" / "bin" / name, repo / "shell" / "bin" / name)
+            for name in ("vp", "vpr")
         ]
         if os.path.lexists(gemini_config)
         else []
