@@ -5,12 +5,13 @@
 // Blocks reading protected secret files and directories — including
 // `~/.local/state/agent-board/secrets/` (and `$XDG_STATE_HOME/agent-board/secrets/` when set),
 // `~/.local/share/agent-board/token` (and `$BOARD_HOME/token` when set),
+// `~/.config/gh/hosts.yml` (and `$GH_CONFIG_DIR/hosts.yml` / `$XDG_CONFIG_HOME/gh/hosts.yml` when set),
 // `~/Library/Application Support/orca/antigravity-accounts/vault`,
 // `~/Library/Application Support/orca/orca-e2ee-keypair.json`,
 // `~/Library/Application Support/orca/agent-session-authority.key`, and any additional
 // `[core] exclude_paths` from `cockpit-paths.toml` — including through symlinks or relative
 // `..` traversals, so agents never load secret bytes into LLM context (agent-board-1065,
-// dotfiles-1096, dotfiles-1109, dotfiles-1169).
+// dotfiles-1096, dotfiles-1109, dotfiles-1169, dotfiles-1182).
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -48,7 +49,7 @@ export function isReadFileTool(toolName) {
 }
 
 /** Resolves all denied secret paths (files and directories; always includes mandatory secret excludes). */
-export function resolveDeniedReadDirs({ home = homedir(), env = process.env, registry = null } = {}) {
+export function resolveDeniedReadDirs({ home = homedir(), env = process.env, registry = null, cwd = process.cwd() } = {}) {
   let reg = registry;
   if (!reg) {
     try {
@@ -60,8 +61,10 @@ export function resolveDeniedReadDirs({ home = homedir(), env = process.env, reg
   const rawDirs = [
     join(home, ".local", "state", "agent-board", "secrets"),
     join(home, ".local", "share", "agent-board", "token"),
+    join(home, ".config", "gh", "hosts.yml"),
     ...secretExcludePaths(reg, { home, env }),
   ];
+  const baseDir = cwd || "/";
   const out = [];
   const seen = new Set();
   const add = (p) => {
@@ -75,7 +78,7 @@ export function resolveDeniedReadDirs({ home = homedir(), env = process.env, reg
   for (const dir of rawDirs) {
     add(dir);
     try {
-      add(resolveRealPath(dir, "/", home));
+      add(resolveRealPath(dir, baseDir, home));
     } catch {
       // Keep lexical path even if ancestor is unreadable.
     }
@@ -104,7 +107,7 @@ export function findFileReadViolation(
     return `refused to read "${filePath}" because its real path could not be verified (${err.message}).`;
   }
 
-  const dirs = deniedDirs ?? resolveDeniedReadDirs({ home, env, registry });
+  const dirs = deniedDirs ?? resolveDeniedReadDirs({ home, env, registry, cwd: resolvedCwd });
   for (const secretPath of dirs) {
     if (isWithinDir(realPath, secretPath)) {
       const relation = normalizeCmp(realPath) === normalizeCmp(secretPath)
@@ -112,7 +115,7 @@ export function findFileReadViolation(
         : `lies inside protected secret path "${secretPath}"`;
       return (
         `reading "${filePath}" (resolves to "${realPath}") is denied because it ${relation} ` +
-        "(protected secret files/directories such as 0600 request_secret files, agent-board device token, and Orca vault/keys). " +
+        "(protected secret files/directories such as 0600 request_secret files, agent-board device token, gh CLI hosts.yml, and Orca vault/keys). " +
         "Never read secret bytes into LLM context; pass secret file paths directly to the consuming " +
         'command when needed (for example `sudo -S -p \'\' <cmd> < "$file"`).'
       );

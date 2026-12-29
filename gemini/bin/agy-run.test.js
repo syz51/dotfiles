@@ -2825,4 +2825,170 @@ describe("agy-run cockpit read-deny paths", () => {
       { path: defaultToken, decision: "deny" },
     ]);
   });
+
+  test("internalDenyPaths denies default ~/.config/gh/hosts.yml, relative/tilde GH_CONFIG_DIR/hosts.yml, and relative/tilde XDG_CONFIG_HOME/gh/hosts.yml (direct and symlink) while allowing sibling ~/.config files and gh CLI commands", () => {
+    const home = createTestHome("gh-hosts-deny-home");
+    const work = join(scratch, "gh-hosts-work");
+    const defaultConfigDir = join(home, ".config");
+    const defaultGhDir = join(defaultConfigDir, "gh");
+    const defaultHosts = join(defaultGhDir, "hosts.yml");
+    const defaultGhConfig = join(defaultGhDir, "config.yml");
+    const defaultHostsBak = join(defaultGhDir, "hosts.yml.bak");
+    const siblingDotfile = join(defaultConfigDir, "nvim", "init.lua");
+
+    const relGhDir = join(work, "rel-gh");
+    const relGhHosts = join(relGhDir, "hosts.yml");
+    const relGhConfig = join(relGhDir, "config.yml");
+
+    const relXdgDir = join(work, "rel-xdg");
+    const relXdgHosts = join(relXdgDir, "gh", "hosts.yml");
+    const relXdgGhConfig = join(relXdgDir, "gh", "config.yml");
+    const relXdgOther = join(relXdgDir, "other", "settings.toml");
+
+    const linkToDefaultHosts = join(work, "link-default-gh-hosts.yml");
+    const linkToRelGhHosts = join(work, "link-rel-gh-hosts.yml");
+    const linkToRelXdgHosts = join(work, "link-rel-xdg-hosts.yml");
+
+    mkdirSync(defaultGhDir, { recursive: true });
+    mkdirSync(join(defaultConfigDir, "nvim"), { recursive: true });
+    mkdirSync(relGhDir, { recursive: true });
+    mkdirSync(join(relXdgDir, "gh"), { recursive: true });
+    mkdirSync(join(relXdgDir, "other"), { recursive: true });
+    writeFileSync(defaultHosts, "github.com:\n  oauth_token: gho_default\n", { mode: 0o600 });
+    writeFileSync(defaultGhConfig, "git_protocol: ssh\n");
+    writeFileSync(defaultHostsBak, "backup-note\n");
+    writeFileSync(siblingDotfile, "-- nvim config\n");
+    writeFileSync(relGhHosts, "github.com:\n  oauth_token: gho_rel\n", { mode: 0o600 });
+    writeFileSync(relGhConfig, "git_protocol: https\n");
+    writeFileSync(relXdgHosts, "github.com:\n  oauth_token: gho_rel_xdg\n", { mode: 0o600 });
+    writeFileSync(relXdgGhConfig, "git_protocol: ssh\n");
+    writeFileSync(relXdgOther, "ok = true\n");
+    symlinkSync(defaultHosts, linkToDefaultHosts);
+    symlinkSync(relGhHosts, linkToRelGhHosts);
+    symlinkSync(relXdgHosts, linkToRelXdgHosts);
+
+    const deniedFiles = [
+      defaultHosts,
+      relGhHosts,
+      relXdgHosts,
+      linkToDefaultHosts,
+      linkToRelGhHosts,
+      linkToRelXdgHosts,
+    ];
+    const allowedFiles = [
+      defaultGhConfig,
+      defaultHostsBak,
+      siblingDotfile,
+      relGhConfig,
+      relXdgGhConfig,
+      relXdgOther,
+    ];
+
+    const { bin, logFile } = createFakeAgyCli({
+      hookChecks: [
+        ...allowedFiles.map((p) => ({ cwd: work, toolCall: { name: "read_file", args: { Path: p } } })),
+        ...deniedFiles.map((p) => ({ cwd: work, toolCall: { name: "read_file", args: { Path: p } } })),
+        ...deniedFiles.map((p) => ({ cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: p } } })),
+        { cwd: work, toolCall: { name: "edit_file", args: { Path: relGhHosts, Target: "a", Replacement: "b" } } },
+        { cwd: work, toolCall: { name: "write_file", args: { Path: relXdgHosts, Content: "x" } } },
+        { cwd: work, toolCall: { name: "run_command", args: { CommandLine: "gh auth status" } } },
+      ],
+      reply: "done",
+    });
+
+    const childEnv = {
+      ...process.env,
+      HOME: home,
+      GH_CONFIG_DIR: "rel-gh",
+      XDG_CONFIG_HOME: "rel-xdg",
+      AGY_RUN_BIN: bin,
+    };
+    delete childEnv.COCKPIT_PATHS_LOCAL;
+    delete childEnv.COCKPIT_PATHS_CONFIG;
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--tools", "Read,Edit,Write,Bash",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect gh hosts deny",
+        encoding: "utf8",
+        env: childEnv,
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const log = JSON.parse(readFileSync(logFile, "utf8"));
+    const results = log.hookResults.map((r) => ({ tool: r.tool, path: r.path, decision: r.output?.decision }));
+    expect(results).toEqual([
+      ...allowedFiles.map((p) => ({ tool: "read_file", path: p, decision: "allow" })),
+      ...deniedFiles.map((p) => ({ tool: "read_file", path: p, decision: "deny" })),
+      ...deniedFiles.map((p) => ({ tool: "view_file", path: p, decision: "deny" })),
+      { tool: "edit_file", path: relGhHosts, decision: "deny" },
+      { tool: "write_file", path: relXdgHosts, decision: "deny" },
+      { tool: "run_command", path: null, decision: "allow" },
+    ]);
+
+    // Also verify tilde-prefixed GH_CONFIG_DIR and XDG_CONFIG_HOME
+    const tildeGhDir = join(home, "custom-tilde-gh");
+    const tildeGhHosts = join(tildeGhDir, "hosts.yml");
+    const tildeGhConfig = join(tildeGhDir, "config.yml");
+    const tildeXdgDir = join(home, "custom-tilde-xdg");
+    const tildeXdgHosts = join(tildeXdgDir, "gh", "hosts.yml");
+    const tildeXdgOther = join(tildeXdgDir, "other", "settings.toml");
+    mkdirSync(tildeGhDir, { recursive: true });
+    mkdirSync(join(tildeXdgDir, "gh"), { recursive: true });
+    mkdirSync(join(tildeXdgDir, "other"), { recursive: true });
+    writeFileSync(tildeGhHosts, "github.com:\n  oauth_token: gho_tilde\n", { mode: 0o600 });
+    writeFileSync(tildeGhConfig, "git_protocol: ssh\n");
+    writeFileSync(tildeXdgHosts, "github.com:\n  oauth_token: gho_tilde_xdg\n", { mode: 0o600 });
+    writeFileSync(tildeXdgOther, "ok = true\n");
+
+    const tildeMock = createFakeAgyCli({
+      hookChecks: [
+        { cwd: work, toolCall: { name: "read_file", args: { Path: tildeGhConfig } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: tildeXdgOther } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: tildeGhHosts } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: tildeXdgHosts } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: defaultHosts } } },
+      ],
+      reply: "done",
+    });
+    const tildeEnv = {
+      ...childEnv,
+      GH_CONFIG_DIR: "~/custom-tilde-gh",
+      XDG_CONFIG_HOME: "~/custom-tilde-xdg",
+      AGY_RUN_BIN: tildeMock.bin,
+    };
+    const tildeRun = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect tilde gh hosts deny",
+        encoding: "utf8",
+        env: tildeEnv,
+      },
+    );
+    expect(tildeRun.status, tildeRun.stderr).toBe(0);
+    const tildeLog = JSON.parse(readFileSync(tildeMock.logFile, "utf8"));
+    expect(tildeLog.hookResults.map((r) => ({ path: r.path, decision: r.output?.decision }))).toEqual([
+      { path: tildeGhConfig, decision: "allow" },
+      { path: tildeXdgOther, decision: "allow" },
+      { path: tildeGhHosts, decision: "deny" },
+      { path: tildeXdgHosts, decision: "deny" },
+      { path: defaultHosts, decision: "deny" },
+    ]);
+  });
 });
