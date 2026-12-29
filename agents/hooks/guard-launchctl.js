@@ -13,7 +13,9 @@
 // 3. Mismatched nested heredoc delimiters where an outer heredoc closes while an inner heredoc
 //    is still open, exposing a subsequent `launchctl bootout` invocation to the enclosing shell.
 // 4. Bare `xargs launchctl` / `xargs launchctl bootout` where xargs supplies the subcommand or
-//    bootout target dynamically.
+//    bootout target dynamically, opaque `xargs` commands mentioning `launchctl`, and
+//    shell-expanded or globbed `launchctl` subcommands (e.g. `launchctl "$SUB" ...`,
+//    `launchctl boot* ...`, or `xargs sh -c 'launchctl $1' _`).
 //
 // Exit 2 blocks the command and shows stderr; a crash is a non-blocking hook error (fail open).
 import { readFileSync } from "node:fs";
@@ -628,7 +630,11 @@ export function findLaunchctlViolation(command, cwd) {
     command,
     cwd,
     (words, dir, flags) => {
-      if (flags.opaque || words.length === 0) return undefined;
+      if (flags.opaque) {
+        const display = words.length > 0 ? `\`${words.join(" ")}\`: ` : "";
+        return `${display}xargs runs an opaque command that the guard cannot inspect, so it cannot verify whether it invokes a domain-level \`launchctl bootout\`. Write the \`launchctl\` subcommand and concrete service target explicitly.`;
+      }
+      if (words.length === 0) return undefined;
 
       // Also check mismatched nested heredocs inside inline shell scripts (`sh -c '...'`, `eval '...'`).
       for (const script of shellScripts(words)) {
@@ -648,6 +654,10 @@ export function findLaunchctlViolation(command, cwd) {
 
       if (flags.appended && sub === undefined) {
         return `${display}: xargs supplies the launchctl subcommand and target dynamically, which may run a domain-level \`launchctl bootout\`. Write the launchctl subcommand and concrete service target explicitly.`;
+      }
+
+      if (sub !== undefined && (expands(sub) || GLOB.test(sub))) {
+        return `${display}: \`launchctl\` subcommand \`${sub}\` is shell-expanded or globbed, so the guard cannot verify whether it runs a domain-level \`launchctl bootout\`. Pass the \`launchctl\` subcommand literally.`;
       }
 
       if (sub !== "bootout") return undefined;

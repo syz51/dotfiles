@@ -201,6 +201,41 @@ describe("guard-launchctl: unvalidated shell variable expansions", () => {
   });
 });
 
+describe("guard-launchctl: dynamic/globbed subcommands and opaque xargs", () => {
+  test.each([
+    'SUB=bootout; launchctl "$SUB" gui/501',
+    "launchctl ${SUB} gui/501",
+    "launchctl $(echo bootout) gui/501",
+    "launchctl `echo bootout` gui/501",
+    "launchctl boot* gui/501",
+    "launchctl [b]ootout gui/501",
+    "launchctl bootou? gui/501",
+    "launchctl {bootout,list} gui/501",
+    "launchctl $'boo\\x74out' gui/501",
+    "printf 'bootout\\n' | xargs -I{} launchctl {} gui/501",
+    "printf 'bootout gui/501\\n' | xargs sh -c 'launchctl $1' _",
+    "printf 'bootout gui/501\\n' | xargs sh -c 'launchctl \"$@\"' _",
+    "sudo /bin/launchctl \"$SUB\" gui/501",
+  ])("blocks dynamic or globbed launchctl subcommand: %s", (cmd) => {
+    const reason = findLaunchctlViolation(cmd, "/tmp");
+    expect(reason, cmd).toBeDefined();
+    expect(reason, cmd).toContain("Pass the `launchctl` subcommand literally");
+  });
+
+  test.each([
+    "printf 'launchctl bootout gui/501\\n' | xargs -I{} sh -c '{}'",
+    "printf 'launchctl bootout gui/501\\n' | xargs sh -c",
+    "printf 'launchctl bootout gui/501\\n' | xargs sudo",
+    "printf 'launchctl bootout gui/501\\n' | xargs eval",
+    "printf 'host launchctl bootout gui/501\\n' | xargs ssh",
+    "printf '; launchctl bootout gui/501\\n' | xargs ssh host true",
+  ])("blocks opaque xargs mentioning launchctl: %s", (cmd) => {
+    const reason = findLaunchctlViolation(cmd, "/tmp");
+    expect(reason, cmd).toBeDefined();
+    expect(reason, cmd).toContain("opaque command");
+  });
+});
+
 describe("guard-launchctl: mismatched nested heredoc delimiters", () => {
   test("blocks outer EOF closing inner PLIST heredoc before literal launchctl bootout", () => {
     const cmd = [
@@ -408,12 +443,16 @@ describe("guard-launchctl: allowed safe commands", () => {
     "launchctl print system",
     "launchctl bootstrap gui/501 /path/to/foo.plist",
     "launchctl kickstart -k gui/501/com.example.foo",
+    'launchctl kickstart -k "gui/$(id -u)/$LABEL"',
     "launchctl enable gui/501/com.example.foo",
     "launchctl disable gui/501/com.example.foo",
     "launchctl list",
     "launchctl help bootout",
     "launchctl bootout --help",
     "launchctl bootout -h",
+    "printf 'gui/501\\n' | xargs launchctl print",
+    "printf 'gui/501/com.example.foo\\n' | xargs -I{} launchctl kickstart -k {}",
+    "printf 'com.example.foo\\n' | xargs sh -c 'launchctl print \"gui/501/$1\"' _",
     "echo 'launchctl bootout gui/501'",
     "rg 'launchctl bootout' agents/hooks",
     "git commit -m 'block launchctl bootout gui/501'",
@@ -433,6 +472,16 @@ describe("guard-launchctl CLI entrypoint", () => {
     expect(blockedVar.status).toBe(2);
     expect(blockedVar.stderr).toStartWith("Blocked by the guard-launchctl hook:");
     expect(blockedVar.stderr).toContain("${LABEL}");
+
+    const blockedDynamicSub = runHook('SUB=bootout; launchctl "$SUB" gui/501');
+    expect(blockedDynamicSub.status).toBe(2);
+    expect(blockedDynamicSub.stderr).toStartWith("Blocked by the guard-launchctl hook:");
+    expect(blockedDynamicSub.stderr).toContain("Pass the `launchctl` subcommand literally");
+
+    const blockedOpaque = runHook("printf 'launchctl bootout gui/501\\n' | xargs -I{} sh -c '{}'");
+    expect(blockedOpaque.status).toBe(2);
+    expect(blockedOpaque.stderr).toStartWith("Blocked by the guard-launchctl hook:");
+    expect(blockedOpaque.stderr).toContain("opaque command");
 
     const allowedService = runHook("launchctl bootout --wait gui/501/com.example.foo");
     expect(allowedService.status).toBe(0);
