@@ -18,6 +18,7 @@ from typing import Any, Mapping, Optional
 SCHEMA_VERSION = 1
 MANDATORY_SECRET_EXCLUDES: tuple[str, ...] = (
     "~/.local/state/agent-board/secrets",
+    "~/.local/share/agent-board/token",
     "~/Library/Application Support/orca/antigravity-accounts/vault",
     "~/Library/Application Support/orca/orca-e2ee-keypair.json",
     "~/Library/Application Support/orca/agent-session-authority.key",
@@ -259,6 +260,7 @@ def _mandatory_secret_dirs(
     effective_env = os.environ if env is None else env
     dirs = [
         resolved_home / ".local" / "state" / "agent-board" / "secrets",
+        resolved_home / ".local" / "share" / "agent-board" / "token",
         resolved_home / "Library" / "Application Support" / "orca" / "antigravity-accounts" / "vault",
         resolved_home / "Library" / "Application Support" / "orca" / "orca-e2ee-keypair.json",
         resolved_home / "Library" / "Application Support" / "orca" / "agent-session-authority.key",
@@ -266,6 +268,10 @@ def _mandatory_secret_dirs(
     xdg_state = (effective_env.get("XDG_STATE_HOME") or "").strip()
     if xdg_state:
         dirs.append(expand_cockpit_path(xdg_state, home=resolved_home, env=effective_env) / "agent-board" / "secrets")
+    board_home = (effective_env.get("BOARD_HOME") or "").strip()
+    if board_home:
+        board_base = Path(os.path.normpath(str(_expand_home_prefix(board_home, resolved_home))))
+        dirs.append(board_base / "token")
     return dirs
 
 
@@ -277,10 +283,17 @@ def secret_exclude_paths(
 ) -> list[Path]:
     resolved_home = _resolve_home(home, env)
     effective_env = os.environ if env is None else env
-    raw = list(MANDATORY_SECRET_EXCLUDES)
+    raw = [
+        *MANDATORY_SECRET_EXCLUDES,
+        str(resolved_home / ".local" / "share" / "agent-board" / "token"),
+    ]
     xdg_state = (effective_env.get("XDG_STATE_HOME") or "").strip()
     if xdg_state:
         raw.append(str(expand_cockpit_path(xdg_state, home=resolved_home, env=effective_env) / "agent-board" / "secrets"))
+    board_home = (effective_env.get("BOARD_HOME") or "").strip()
+    if board_home:
+        board_base = Path(os.path.normpath(str(_expand_home_prefix(board_home, resolved_home))))
+        raw.append(str(board_base / "token"))
     if isinstance(registry, dict):
         core = registry.get("core")
         if isinstance(core, dict) and isinstance(core.get("exclude_paths"), list):

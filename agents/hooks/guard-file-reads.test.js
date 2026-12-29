@@ -109,4 +109,94 @@ describe("guard-file-reads", () => {
     expect(findFileReadViolation({ toolName: "read_file", filePath: siblingMeta, cwd: root }, opts)).toBeUndefined();
     expect(findFileReadViolation({ toolName: "Read", filePath: prefixSibling, cwd: root }, opts)).toBeUndefined();
   });
+
+  test("denies read_file/Read on ~/.local/share/agent-board/token and $BOARD_HOME/token (direct, tilde, .., symlinks) while allowing worktrees and transcripts", () => {
+    const defaultBoardDir = join(home, ".local", "share", "agent-board");
+    const defaultWorktreeFile = join(defaultBoardDir, "worktrees", "repo", "run-1", "README.md");
+    const defaultTranscriptFile = join(defaultBoardDir, "state", "transcripts", "session.jsonl");
+    const defaultToken = join(defaultBoardDir, "token");
+    const defaultTokenBak = join(defaultBoardDir, "token.bak");
+    const linkToDefaultToken = join(root, "link-default-board-token");
+    const linkToDefaultBoardDir = join(root, "link-default-board-dir");
+
+    const customBoardDir = join(root, "custom-board-home");
+    const customWorktreeFile = join(customBoardDir, "worktrees", "repo", "run-2", "README.md");
+    const customTranscriptFile = join(customBoardDir, "state", "transcripts", "session.jsonl");
+    const customToken = join(customBoardDir, "token");
+    const customTokenBak = join(customBoardDir, "token.bak");
+    const linkToCustomToken = join(root, "link-custom-board-token");
+    const linkToCustomBoardDir = join(root, "link-custom-board-dir");
+
+    const tildeBoardDir = join(home, "tilde-board-home");
+    const tildeWorktreeFile = join(tildeBoardDir, "worktrees", "repo", "run-3", "README.md");
+    const tildeToken = join(tildeBoardDir, "token");
+
+    mkdirSync(join(defaultBoardDir, "worktrees", "repo", "run-1"), { recursive: true });
+    mkdirSync(join(defaultBoardDir, "state", "transcripts"), { recursive: true });
+    mkdirSync(join(customBoardDir, "worktrees", "repo", "run-2"), { recursive: true });
+    mkdirSync(join(customBoardDir, "state", "transcripts"), { recursive: true });
+    mkdirSync(join(tildeBoardDir, "worktrees", "repo", "run-3"), { recursive: true });
+
+    writeFileSync(defaultToken, "default-bearer-token\n", { mode: 0o600 });
+    writeFileSync(defaultTokenBak, "not-a-secret\n");
+    writeFileSync(defaultWorktreeFile, "# worktree ok\n");
+    writeFileSync(defaultTranscriptFile, "{}\n");
+    symlinkSync(defaultToken, linkToDefaultToken);
+    symlinkSync(defaultBoardDir, linkToDefaultBoardDir);
+
+    writeFileSync(customToken, "custom-bearer-token\n", { mode: 0o600 });
+    writeFileSync(customTokenBak, "not-a-secret\n");
+    writeFileSync(customWorktreeFile, "# custom worktree ok\n");
+    writeFileSync(customTranscriptFile, "{}\n");
+    symlinkSync(customToken, linkToCustomToken);
+    symlinkSync(customBoardDir, linkToCustomBoardDir);
+
+    writeFileSync(tildeToken, "tilde-bearer-token\n", { mode: 0o600 });
+    writeFileSync(tildeWorktreeFile, "# tilde worktree ok\n");
+
+    const defaultOpts = { home, env: { HOME: home } };
+    for (const [toolName, filePath, cwd] of [
+      ["read_file", defaultToken, root],
+      ["Read", "~/.local/share/agent-board/token", root],
+      ["view_file", "../token", join(defaultBoardDir, "state")],
+      ["read_file", linkToDefaultToken, root],
+      ["Read", join(linkToDefaultBoardDir, "token"), root],
+    ]) {
+      const reason = findFileReadViolation({ toolName, filePath, cwd }, defaultOpts);
+      expect(reason, `${toolName} ${filePath}`).toBeDefined();
+      expect(reason).toContain(defaultToken);
+      expect(reason).toContain("matches protected secret path");
+      expect(reason).toContain("agent-board device token");
+    }
+    expect(findFileReadViolation({ toolName: "read_file", filePath: defaultWorktreeFile, cwd: root }, defaultOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: defaultTranscriptFile, cwd: root }, defaultOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "Read", filePath: defaultTokenBak, cwd: root }, defaultOpts)).toBeUndefined();
+
+    // When BOARD_HOME is set, both $BOARD_HOME/token and default ~/.local/share/agent-board/token are denied
+    const customOpts = { home, env: { HOME: home, BOARD_HOME: customBoardDir } };
+    for (const [toolName, filePath, cwd, expectedReal] of [
+      ["read_file", customToken, root, customToken],
+      ["Read", "../token", join(customBoardDir, "state"), customToken],
+      ["read_file", linkToCustomToken, root, customToken],
+      ["Read", join(linkToCustomBoardDir, "token"), root, customToken],
+      ["read_file", defaultToken, root, defaultToken],
+      ["Read", "~/.local/share/agent-board/token", root, defaultToken],
+      ["read_file", linkToDefaultToken, root, defaultToken],
+    ]) {
+      const reason = findFileReadViolation({ toolName, filePath, cwd }, customOpts);
+      expect(reason, `custom BOARD_HOME ${toolName} ${filePath}`).toBeDefined();
+      expect(reason).toContain(expectedReal);
+      expect(reason).toContain("matches protected secret path");
+    }
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customWorktreeFile, cwd: root }, customOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customTranscriptFile, cwd: root }, customOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "Read", filePath: customTokenBak, cwd: root }, customOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: defaultWorktreeFile, cwd: root }, customOpts)).toBeUndefined();
+
+    // Tilde-prefixed BOARD_HOME also denies ~/tilde-board-home/token and default token while allowing worktrees
+    const tildeOpts = { home, env: { HOME: home, BOARD_HOME: "~/tilde-board-home" } };
+    expect(findFileReadViolation({ toolName: "read_file", filePath: tildeToken, cwd: root }, tildeOpts)).toContain(tildeToken);
+    expect(findFileReadViolation({ toolName: "read_file", filePath: defaultToken, cwd: root }, tildeOpts)).toContain(defaultToken);
+    expect(findFileReadViolation({ toolName: "read_file", filePath: tildeWorktreeFile, cwd: root }, tildeOpts)).toBeUndefined();
+  });
 });

@@ -2717,4 +2717,112 @@ describe("agy-run cockpit read-deny paths", () => {
       ...deniedFiles.map((p) => ({ tool: "view_file", path: p, decision: "deny" })),
     ]);
   });
+
+  test("internalDenyPaths denies default ~/.local/share/agent-board/token and relative/tilde BOARD_HOME/token (direct and symlink) while allowing worktrees", () => {
+    const home = createTestHome("board-token-deny-home");
+    const work = join(scratch, "board-token-work");
+    const defaultBoardDir = join(home, ".local", "share", "agent-board");
+    const defaultToken = join(defaultBoardDir, "token");
+    const defaultWorktreeFile = join(defaultBoardDir, "worktrees", "repo", "run-1", "index.js");
+    const relBoardDir = join(work, "rel-board");
+    const relToken = join(relBoardDir, "token");
+    const relWorktreeFile = join(relBoardDir, "worktrees", "repo", "run-2", "index.js");
+    const relTokenBak = join(relBoardDir, "token.bak");
+    const linkToDefaultToken = join(work, "link-default-token");
+    const linkToRelToken = join(work, "link-rel-token");
+
+    mkdirSync(work, { recursive: true });
+    mkdirSync(join(defaultBoardDir, "worktrees", "repo", "run-1"), { recursive: true });
+    mkdirSync(join(relBoardDir, "worktrees", "repo", "run-2"), { recursive: true });
+    writeFileSync(defaultToken, "default-device-token\n", { mode: 0o600 });
+    writeFileSync(defaultWorktreeFile, "export const ok = 1;\n");
+    writeFileSync(relToken, "rel-device-token\n", { mode: 0o600 });
+    writeFileSync(relWorktreeFile, "export const ok = 2;\n");
+    writeFileSync(relTokenBak, "backup-note\n");
+    symlinkSync(defaultToken, linkToDefaultToken);
+    symlinkSync(relToken, linkToRelToken);
+
+    const deniedFiles = [defaultToken, relToken, linkToDefaultToken, linkToRelToken];
+    const allowedFiles = [defaultWorktreeFile, relWorktreeFile, relTokenBak];
+
+    const { bin, logFile } = createFakeAgyCli({
+      hookChecks: [
+        ...allowedFiles.map((p) => ({ cwd: work, toolCall: { name: "read_file", args: { Path: p } } })),
+        ...deniedFiles.map((p) => ({ cwd: work, toolCall: { name: "read_file", args: { Path: p } } })),
+        ...deniedFiles.map((p) => ({ cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: p } } })),
+      ],
+      reply: "done",
+    });
+
+    const childEnv = { ...process.env, HOME: home, BOARD_HOME: "rel-board", AGY_RUN_BIN: bin };
+    delete childEnv.COCKPIT_PATHS_LOCAL;
+    delete childEnv.COCKPIT_PATHS_CONFIG;
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect board token deny",
+        encoding: "utf8",
+        env: childEnv,
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const log = JSON.parse(readFileSync(logFile, "utf8"));
+    const results = log.hookResults.map((r) => ({ tool: r.tool, path: r.path, decision: r.output?.decision }));
+    expect(results).toEqual([
+      ...allowedFiles.map((p) => ({ tool: "read_file", path: p, decision: "allow" })),
+      ...deniedFiles.map((p) => ({ tool: "read_file", path: p, decision: "deny" })),
+      ...deniedFiles.map((p) => ({ tool: "view_file", path: p, decision: "deny" })),
+    ]);
+
+    // Also verify tilde-prefixed BOARD_HOME
+    const tildeBoardDir = join(home, "custom-tilde-board");
+    const tildeToken = join(tildeBoardDir, "token");
+    const tildeWorktreeFile = join(tildeBoardDir, "worktrees", "repo", "run-3", "index.js");
+    mkdirSync(join(tildeBoardDir, "worktrees", "repo", "run-3"), { recursive: true });
+    writeFileSync(tildeToken, "tilde-device-token\n", { mode: 0o600 });
+    writeFileSync(tildeWorktreeFile, "export const ok = 3;\n");
+
+    const tildeMock = createFakeAgyCli({
+      hookChecks: [
+        { cwd: work, toolCall: { name: "read_file", args: { Path: tildeWorktreeFile } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: tildeToken } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: defaultToken } } },
+      ],
+      reply: "done",
+    });
+    const tildeEnv = { ...childEnv, BOARD_HOME: "~/custom-tilde-board", AGY_RUN_BIN: tildeMock.bin };
+    const tildeRun = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect tilde board token deny",
+        encoding: "utf8",
+        env: tildeEnv,
+      },
+    );
+    expect(tildeRun.status, tildeRun.stderr).toBe(0);
+    const tildeLog = JSON.parse(readFileSync(tildeMock.logFile, "utf8"));
+    expect(tildeLog.hookResults.map((r) => ({ path: r.path, decision: r.output?.decision }))).toEqual([
+      { path: tildeWorktreeFile, decision: "allow" },
+      { path: tildeToken, decision: "deny" },
+      { path: defaultToken, decision: "deny" },
+    ]);
+  });
 });

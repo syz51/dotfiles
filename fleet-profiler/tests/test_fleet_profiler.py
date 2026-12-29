@@ -630,15 +630,16 @@ repo-a\t M config.toml;
                     "~/Library/Application Support/orca/antigravity-accounts/vault",
                     orca["backup"]["exclude"],
                 )
-                for orca_key in (
+                for secret_path in (
+                    "~/.local/share/agent-board/token",
                     "~/Library/Application Support/orca/orca-e2ee-keypair.json",
                     "~/Library/Application Support/orca/agent-session-authority.key",
                 ):
-                    self.assertIn(orca_key, loaded["core"]["exclude_paths"])
-                    self.assertIn(orca_key, orca["retention"]["exclude"])
-                    self.assertIn(orca_key, orca["backup"]["exclude"])
+                    self.assertIn(secret_path, loaded["core"]["exclude_paths"])
+                    self.assertIn(secret_path, orca["retention"]["exclude"])
+                    self.assertIn(secret_path, orca["backup"]["exclude"])
                     self.assertIn(
-                        cp.expand_cockpit_path(orca_key, home=root, env={"HOME": str(root)}),
+                        cp.expand_cockpit_path(secret_path, home=root, env={"HOME": str(root)}),
                         cp.secret_exclude_paths(loaded, home=root, env={"HOME": str(root)}),
                     )
                 self.assertEqual(
@@ -1127,6 +1128,79 @@ repo-a\t M config.toml;
                     home=root,
                     env={"HOME": str(root), "BOARD_HOME": "~/.local/state/agent-board"},
                 )
+
+    def test_cockpit_paths_protects_default_and_custom_board_home_token(self) -> None:
+        cp = fp._cockpit_paths
+        assert cp is not None
+        home = "/Users/alice"
+        default_token = Path("/Users/alice/.local/share/agent-board/token")
+
+        # Default env includes ~/.local/share/agent-board/token
+        default_excludes = cp.secret_exclude_paths(None, home=home, env={"HOME": home})
+        self.assertIn(default_token, default_excludes)
+
+        # Absolute and tilde BOARD_HOME cover BOTH default token and $BOARD_HOME/token without blocking worktrees
+        for board_home, expected_custom_token in (
+            ("/tmp/custom-board", Path("/tmp/custom-board/token")),
+            ("~/custom-board", Path("/Users/alice/custom-board/token")),
+        ):
+            env = {"HOME": home, "BOARD_HOME": board_home}
+            excludes = cp.secret_exclude_paths(None, home=home, env=env)
+            self.assertIn(default_token, excludes)
+            self.assertIn(expected_custom_token, excludes)
+            self.assertNotIn(expected_custom_token.parent, excludes)
+            self.assertNotIn(expected_custom_token.parent / "worktrees", excludes)
+
+            for blocked in (
+                "~/.local/share/agent-board/token",
+                "~/.local/share/agent-board/sub/../token",
+                "~/.local/share/agent-board",
+                str(default_token),
+                str(expected_custom_token),
+                str(expected_custom_token.parent),
+            ):
+                self.assertTrue(cp._overlaps_secrets(blocked, home=home, env=env), f"{board_home}: {blocked}")
+
+            for allowed in (
+                "~/.local/share/agent-board/worktrees",
+                "~/.local/share/agent-board/state/transcripts",
+                "~/.local/share/agent-board/token.bak",
+                str(expected_custom_token.parent / "worktrees"),
+                str(expected_custom_token.parent / "state" / "transcripts"),
+                f"{expected_custom_token}.bak",
+            ):
+                self.assertFalse(cp._overlaps_secrets(allowed, home=home, env=env), f"{board_home}: {allowed}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            custom_board = root / "custom-board"
+            bad_token_reg = root / "bad-board-token.toml"
+            bad_token_reg.write_text(
+                'schema_version = 1\ncockpits = []\n[core]\n[[project_backups]]\nid = "board-token"\n'
+                f'root = "{custom_board}"\nallowlist = ["token"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(cp.CockpitPathsError, "agent-board secrets"):
+                cp.load_cockpit_paths(
+                    config_path=bad_token_reg,
+                    disable_local=True,
+                    home=root,
+                    env={"HOME": str(root), "BOARD_HOME": str(custom_board)},
+                )
+
+            safe_board_reg = root / "safe-board-siblings.toml"
+            safe_board_reg.write_text(
+                'schema_version = 1\ncockpits = []\n[core]\n[[project_backups]]\nid = "board-siblings"\n'
+                f'root = "{custom_board}"\nallowlist = ["worktrees", "state/transcripts", "token.bak"]\n',
+                encoding="utf-8",
+            )
+            loaded = cp.load_cockpit_paths(
+                config_path=safe_board_reg,
+                disable_local=True,
+                home=root,
+                env={"HOME": str(root), "BOARD_HOME": str(custom_board)},
+            )
+            self.assertIn("~/.local/share/agent-board/token", loaded["project_backups"][0]["exclude"])
 
 
 if __name__ == "__main__":
