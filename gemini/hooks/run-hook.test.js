@@ -1554,6 +1554,72 @@ describe("Antigravity hook adapter", () => {
     expect(behindFallback.reason).toContain("is behind main");
     expect(behindFallback.reason).toContain("billing-skipped fallback checks");
 
+    // Billing-skipped Actions job satisfied by a head-commit workflow_dispatch run absent from statusCheckRollup (dotfiles-1173)
+    const headDispatchGraphql = {
+      data: {
+        repository: {
+          object: {
+            checkSuites: {
+              nodes: [
+                {
+                  app: { slug: "github-actions" },
+                  workflowRun: { workflow: { name: "Checks" } },
+                  checkRuns: billingGraphql.data.repository.object.checkSuites.nodes[0].checkRuns,
+                  headRuns: {
+                    totalCount: 1,
+                    nodes: [
+                      {
+                        databaseId: 11,
+                        name: "build",
+                        status: "COMPLETED",
+                        conclusion: "FAILURE",
+                        detailsUrl: "https://github.com/syz51/dotfiles/actions/runs/7/job/11",
+                        startedAt: "2026-12-29T07:00:00Z",
+                      },
+                    ],
+                  },
+                },
+                {
+                  app: { slug: "github-actions" },
+                  workflowRun: { workflow: { name: "Checks" } },
+                  checkRuns: { nodes: [] },
+                  headRuns: {
+                    totalCount: 1,
+                    nodes: [
+                      {
+                        databaseId: 21,
+                        name: "build",
+                        status: "COMPLETED",
+                        conclusion: "SUCCESS",
+                        detailsUrl: "https://github.com/syz51/dotfiles/actions/runs/8/job/21",
+                        startedAt: "2026-12-29T07:10:00Z",
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    };
+    expect(
+      callMerge(
+        { number: 12, expectedHeadSha: HEAD },
+        { view: { statusCheckRollup: [skippedJob] }, graphql: headDispatchGraphql },
+      ),
+    ).toEqual({ decision: "allow" });
+    const behindHeadDispatch = callMerge(
+      { number: 12, expectedHeadSha: HEAD },
+      {
+        view: { statusCheckRollup: [skippedJob] },
+        graphql: headDispatchGraphql,
+        compare: { ahead_by: 1, behind_by: 0, status: "ahead" },
+      },
+    );
+    expect(behindHeadDispatch.decision).toBe("deny");
+    expect(behindHeadDispatch.reason).toContain("is behind main");
+
     // Draft PR -> deny
     const draft = callMerge({ number: 12, expectedHeadSha: HEAD }, { view: { isDraft: true } });
     expect(draft.decision).toBe("deny");
