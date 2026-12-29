@@ -353,12 +353,17 @@ def _git_runner(
     *,
     held: Callable[[], list] = list,
     clock: Callable[[], float] = time.time,
+    held_on_timeout: Optional[list] = None,
 ) -> Runner:
     def wrapped(args: list) -> subprocess.CompletedProcess:
         res = run(args)
         if args and args[0] == "git" and res.returncode == COMMAND_TIMEOUT_EXIT:
             ended_at = clock()
-            if not held():
+            late = held()
+            if late:
+                if held_on_timeout is not None and not held_on_timeout:
+                    held_on_timeout.extend(late)
+            else:
                 problem = cleanup_timed_out_index_lock(repo, run, ended_at, subcommand=_git_subcommand(args))
                 if problem is not None and problem not in problems:
                     problems.append(problem)
@@ -670,6 +675,8 @@ def default_branch(
         held=held,
         retry_backoffs=retry_backoffs,
     )
+    if held():
+        return BRANCH
     if remote_head.returncode == 0:
         for line in remote_head.stdout.splitlines():
             if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
@@ -925,7 +932,8 @@ def sync(
     """Fetch and fast-forward when safe; return the problems found. A fetch can take
     minutes, so a live run may take a lock meanwhile: held() is asked again after it."""
     problems = []
-    repo_run = _git_runner(repo, run, problems, held=held, clock=clock)
+    held_on_timeout: list = []
+    repo_run = _git_runner(repo, run, problems, held=held, clock=clock, held_on_timeout=held_on_timeout)
     git = lambda *args: repo_run(["git", "-C", str(repo), *args])  # noqa: E731
     if pace_seconds > 0:
         sleep(pace_seconds)
@@ -937,6 +945,10 @@ def sync(
         if branch is None
         else branch
     )
+    if branch is None:
+        late = held()
+        if late:
+            return Outcome([], fetch_failed=False, held=late, branch=target_branch)
     fetched = _run_git_remote(
         repo,
         repo_run,
@@ -955,6 +967,8 @@ def sync(
     changed = sorted(
         line[3:] for line in git("status", "--porcelain", "--untracked-files=no").stdout.splitlines() if line.strip()
     )
+    if held_on_timeout:
+        return Outcome([], fetch_failed=fetch_failed, held=held_on_timeout, branch=target_branch)
     if current != target_branch:
         off_kind = "off-main" if target_branch == BRANCH else "off-branch"
         problems.append((off_kind, f"the checkout is on {current or 'a detached HEAD'}, not {target_branch}"))
@@ -973,6 +987,8 @@ def sync(
         else:
             ahead = git("rev-list", "--count", f"{REMOTE}/{target_branch}..HEAD").stdout.strip()
             problems.append(("diverged", f"{ahead} local commit(s) are not on {REMOTE}/{target_branch}"))
+    if pulled is None and held_on_timeout:
+        return Outcome([], fetch_failed=fetch_failed, held=held_on_timeout, branch=target_branch)
     repo_clean = not problems
     headless_browser_synced = None
     if sync_headless_browser and repo_clean and not fetch_failed:
@@ -1037,6 +1053,7 @@ def sync(
 def sync_extra(
     repo: Path,
     run: Runner,
+    held: Callable[[], list] = list,
     *,
     clock: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
@@ -1044,11 +1061,17 @@ def sync_extra(
     retry_backoffs: tuple[float, ...] = FETCH_RETRY_BACKOFFS,
 ) -> Outcome:
     """Validate and sync one listed extra checkout on its default branch."""
+    late = held()
+    if late:
+        return Outcome([], held=late)
     if not repo.exists():
         return Outcome([("missing", f"{short(repo)} does not exist")])
     if not repo.is_dir():
         return Outcome([("not-a-repo", f"{short(repo)} is not a directory")])
     inside = run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"])
+    late = held()
+    if late:
+        return Outcome([], held=late)
     if inside.returncode != 0 or inside.stdout.strip() != "true":
         extra_problems = [("not-a-repo", f"{short(repo)} is not a git repository")]
         if inside.returncode == COMMAND_TIMEOUT_EXIT:
@@ -1059,6 +1082,7 @@ def sync_extra(
     return sync(
         repo,
         run,
+        held,
         branch=None,
         check_links=False,
         check_git_identity=False,
@@ -1382,14 +1406,18 @@ def check(
 ) -> int:
     state_path = state_dir / "state.json"
     state = load_state(state_path)
-    held = holds(state_dir, now)
+
+    def held_cb() -> list:
+        return holds(state_dir, now)
+
+    held = held_cb()
     outcome = (
         None
         if held
         else sync(
             repo,
             run,
-            lambda: holds(state_dir, now),
+            held_cb,
             gemini_mcp_servers=state.gemini_mcp_servers,
             sleep=sleep,
             retry_backoffs=retry_backoffs,
@@ -1418,25 +1446,44 @@ def check(
     state.head = primary_entry["head"]
     if outcome.gemini_mcp_servers is not None:
         state.gemini_mcp_servers = outcome.gemini_mcp_servers
+    skipped_held = None
     if repos_error is None:
         ordered_extra = order_extra_repos(extra_repos, state.repos, now)
         results_by_key = {}
         for extra in ordered_extra:
+            extra_held = held_cb()
+            if extra_held:
+                skipped_held = extra_held
+                break
             key = short(extra)
             existing = state.repos.get(key)
             entry = dict(existing) if isinstance(existing, dict) else {"reported": [], "fetch_failing_since": None, "head": None}
             extra_outcome = sync_extra(
                 extra,
                 run,
+                held_cb,
                 sleep=sleep,
                 pace_seconds=pace_seconds,
                 retry_backoffs=retry_backoffs,
             )
+            if extra_outcome.held:
+                skipped_held = extra_outcome.held
+                break
             record_outcome(extra, extra_outcome, entry, state_dir, run, board, now, host, primary=False)
             results_by_key[key] = entry
-        state.repos = {short(extra): results_by_key[short(extra)] for extra in extra_repos}
+        next_repos = {}
+        for extra in extra_repos:
+            key = short(extra)
+            if key in results_by_key:
+                next_repos[key] = results_by_key[key]
+            elif isinstance(state.repos.get(key), dict):
+                next_repos[key] = state.repos[key]
+        state.repos = next_repos
     state.last_check = now.isoformat()
     save_state(state_path, state)
+    if skipped_held:
+        append_event(state_dir, {"at": now.isoformat(), "skipped": "a live suite run holds a lock", "locks": skipped_held})
+        print(f"skipped: a live suite run holds {', '.join(skipped_held)}")
     return 0
 
 

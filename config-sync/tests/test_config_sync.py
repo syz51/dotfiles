@@ -767,6 +767,216 @@ class LockTests(Sandbox):
         self.assertFalse((self.state / "locks").exists())
         self.assertEqual(self.head(), target)
 
+    def make_extra(self, name, branch="main"):
+        root = Path(self.temp.name) / "lock-extras" / name
+        origin = root / "origin.git"
+        upstream = root / "upstream"
+        checkout = root / name
+        root.mkdir(parents=True)
+        git(root, "init", "--bare", "-b", branch, str(origin))
+        git(root, "clone", str(origin), str(upstream))
+        (upstream / "README.md").write_text(f"{name}\n")
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-m", "first")
+        git(upstream, "push", "origin", f"HEAD:{branch}")
+        git(root, "clone", str(origin), str(checkout))
+        return {"name": name, "branch": branch, "origin": origin, "upstream": upstream, "checkout": checkout}
+
+    def advance_extra(self, extra, filename="next"):
+        (extra["upstream"] / f"{filename}.txt").write_text(filename)
+        git(extra["upstream"], "add", ".")
+        git(extra["upstream"], "commit", "-m", filename)
+        git(extra["upstream"], "push", "origin", f"HEAD:{extra['branch']}")
+        return git(extra["upstream"], "rev-parse", "HEAD")
+
+    def write_repos(self, *lines):
+        target = self.state / "repos.txt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("\n".join(str(line) for line in lines) + "\n")
+        return target
+
+    def seed_state(self, repos_state):
+        state = sync.State(repos=repos_state)
+        sync.save_state(self.state / "state.json", state)
+
+    def events(self):
+        return [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines() if line.strip()]
+
+    def test_lock_taken_after_primary_sync_skips_extra_checkouts_and_preserves_state(self):
+        primary_target = self.advance("primary-next")
+        alpha = self.make_extra("alpha")
+        beta = self.make_extra("beta")
+        gamma = self.make_extra("gamma")
+        alpha_before = git(alpha["checkout"], "rev-parse", "HEAD")
+        beta_before = git(beta["checkout"], "rev-parse", "HEAD")
+        gamma_before = git(gamma["checkout"], "rev-parse", "HEAD")
+        self.advance_extra(alpha)
+        self.advance_extra(beta)
+        self.advance_extra(gamma)
+        # Seed prior state for alpha and beta; leave gamma absent to ensure no KeyError on unvisited new repos.
+        alpha_state = {"reported": ["dirty: 1 tracked file(s) changed: a.txt"], "fetch_failing_since": None, "head": alpha_before}
+        beta_state = {"reported": [], "fetch_failing_since": (NOW - timedelta(hours=2)).isoformat(), "head": beta_before}
+        self.seed_state({sync.short(alpha["checkout"]): alpha_state, sync.short(beta["checkout"]): beta_state})
+        repos_file = self.write_repos(alpha["checkout"], beta["checkout"], gamma["checkout"])
+
+        test = self
+        extra_paths = {str(alpha["checkout"]), str(beta["checkout"]), str(gamma["checkout"])}
+        extra_git_calls = []
+
+        class LockAfterPrimaryRunner(Runner):
+            def __call__(self, args):
+                if args[0] == "git" and any(p in args for p in extra_paths):
+                    extra_git_calls.append(args)
+                result = super().__call__(args)
+                # Global git identity check runs at the very end of primary sync().
+                if args[:2] == ["git", "config"]:
+                    test.lock(f"{os.getpid()}\n")
+                return result
+
+        runner = LockAfterPrimaryRunner()
+        self.assertEqual(self.check(runner, repos_file=repos_file), 0)
+        self.assertEqual(self.head(), primary_target)
+        self.assertEqual(extra_git_calls, [])
+        self.assertEqual(git(alpha["checkout"], "rev-parse", "HEAD"), alpha_before)
+        self.assertEqual(git(beta["checkout"], "rev-parse", "HEAD"), beta_before)
+        self.assertEqual(git(gamma["checkout"], "rev-parse", "HEAD"), gamma_before)
+        saved_repos = self.state_json()["repos"]
+        self.assertEqual(saved_repos[sync.short(alpha["checkout"])], alpha_state)
+        self.assertEqual(saved_repos[sync.short(beta["checkout"])], beta_state)
+        self.assertNotIn(sync.short(gamma["checkout"]), saved_repos)
+        self.assertIn("skipped: a live suite run holds", self.stdout.getvalue())
+        self.assertEqual(self.events()[-1]["locks"], [f"live-suite-1.lock (pid {os.getpid()})"])
+
+    def test_lock_taken_during_extra_checkout_pacing_stops_remaining_repos_and_preserves_state(self):
+        extras = [self.make_extra(name) for name in ("alpha", "beta", "gamma")]
+        before = {item["name"]: git(item["checkout"], "rev-parse", "HEAD") for item in extras}
+        targets = {item["name"]: self.advance_extra(item) for item in extras}
+        seed_repos = {
+            sync.short(extras[0]["checkout"]): {"reported": [], "fetch_failing_since": None, "head": before["alpha"]},
+            sync.short(extras[1]["checkout"]): {"reported": ["dirty: b.txt"], "fetch_failing_since": None, "head": before["beta"]},
+            sync.short(extras[2]["checkout"]): {
+                "reported": [],
+                "fetch_failing_since": (NOW - timedelta(hours=3)).isoformat(),
+                "head": before["gamma"],
+            },
+        }
+        self.seed_state(seed_repos)
+        repos_file = self.write_repos(*(item["checkout"] for item in extras))
+        ordered_paths = sync.order_extra_repos([item["checkout"] for item in extras], seed_repos, NOW)
+        by_path = {item["checkout"]: item for item in extras}
+        first, second, third = (by_path[p] for p in ordered_paths)
+
+        git_calls = []
+
+        class RecordingRunner(Runner):
+            def __call__(self, args):
+                if args[0] == "git":
+                    git_calls.append(args)
+                return super().__call__(args)
+
+        sleeps = []
+
+        def sleep_and_lock_on_second(delay):
+            sleeps.append(delay)
+            if len(sleeps) == 2:
+                self.lock(f"{os.getpid()}\n")
+
+        runner = RecordingRunner()
+        self.assertEqual(self.check(runner, repos_file=repos_file, sleep=sleep_and_lock_on_second), 0)
+        self.assertEqual(sleeps, [sync.FETCH_PACE_SECONDS, sync.FETCH_PACE_SECONDS])
+        # First extra repo completed and fast-forwarded.
+        self.assertEqual(git(first["checkout"], "rev-parse", "HEAD"), targets[first["name"]])
+        # Second stopped during pacing (no fetch/merge); third was never touched at all.
+        self.assertEqual(git(second["checkout"], "rev-parse", "HEAD"), before[second["name"]])
+        self.assertEqual(git(third["checkout"], "rev-parse", "HEAD"), before[third["name"]])
+        self.assertFalse(any(str(second["checkout"]) in call and "fetch" in call for call in git_calls))
+        self.assertFalse(any(str(third["checkout"]) in call for call in git_calls))
+
+        saved_repos = self.state_json()["repos"]
+        self.assertEqual(saved_repos[sync.short(first["checkout"])]["head"], targets[first["name"]])
+        self.assertEqual(saved_repos[sync.short(second["checkout"])], seed_repos[sync.short(second["checkout"])])
+        self.assertEqual(saved_repos[sync.short(third["checkout"])], seed_repos[sync.short(third["checkout"])])
+        self.assertIn("skipped: a live suite run holds", self.stdout.getvalue())
+        self.assertEqual(self.events()[-1]["locks"], [f"live-suite-1.lock (pid {os.getpid()})"])
+
+    def test_lock_taken_during_extra_ls_remote_or_fetch_skips_merge_and_remaining_repos(self):
+        cases = ("ls-remote", "fetch", "fetch-backoff")
+        for mode in cases:
+            with self.subTest(mode):
+                lock_file = self.state / "locks" / "live-suite-1.lock"
+                lock_file.unlink(missing_ok=True)
+                (self.state / "events.jsonl").unlink(missing_ok=True)
+
+                first = self.make_extra(f"{mode}-first")
+                second = self.make_extra(f"{mode}-second")
+                if mode == "ls-remote":
+                    git(first["checkout"], "remote", "set-head", "origin", "-d")
+                first_before = git(first["checkout"], "rev-parse", "HEAD")
+                second_before = git(second["checkout"], "rev-parse", "HEAD")
+                self.advance_extra(first)
+                self.advance_extra(second)
+                seed_repos = {
+                    sync.short(first["checkout"]): {"reported": [], "fetch_failing_since": (NOW - timedelta(hours=4)).isoformat(), "head": first_before},
+                    sync.short(second["checkout"]): {"reported": ["dirty: s.txt"], "fetch_failing_since": None, "head": second_before},
+                }
+                self.seed_state(seed_repos)
+                repos_file = self.write_repos(first["checkout"], second["checkout"])
+
+                test = self
+                first_str = str(first["checkout"])
+                second_str = str(second["checkout"])
+                git_calls = []
+                first_fetches = 0
+
+                class ExtraLockRunner(Runner):
+                    def __call__(self, args):
+                        nonlocal first_fetches
+                        if args[0] == "git":
+                            git_calls.append(args)
+                        if args[0] == "git" and first_str in args:
+                            if mode == "ls-remote" and "ls-remote" in args:
+                                result = super().__call__(args)
+                                test.lock(f"{os.getpid()}\n")
+                                return result
+                            if mode == "fetch" and "fetch" in args:
+                                result = super().__call__(args)
+                                test.lock(f"{os.getpid()}\n")
+                                return result
+                            if mode == "fetch-backoff" and "fetch" in args:
+                                first_fetches += 1
+                                return subprocess.CompletedProcess(
+                                    args,
+                                    128,
+                                    "",
+                                    "kex_exchange_identification: read: Connection reset by peer\n",
+                                )
+                        return super().__call__(args)
+
+                sleeps = []
+
+                def sleep_cb(delay):
+                    sleeps.append(delay)
+                    if mode == "fetch-backoff" and delay == sync.FETCH_RETRY_BACKOFFS[0]:
+                        self.lock(f"{os.getpid()}\n")
+
+                runner = ExtraLockRunner()
+                self.assertEqual(self.check(runner, repos_file=repos_file, sleep=sleep_cb), 0)
+                self.assertEqual(git(first["checkout"], "rev-parse", "HEAD"), first_before)
+                self.assertEqual(git(second["checkout"], "rev-parse", "HEAD"), second_before)
+                if mode == "ls-remote":
+                    self.assertFalse(any(first_str in call and "fetch" in call for call in git_calls))
+                if mode == "fetch-backoff":
+                    self.assertEqual(first_fetches, 1)
+                    self.assertEqual(sleeps, [sync.FETCH_PACE_SECONDS, sync.FETCH_RETRY_BACKOFFS[0]])
+                self.assertFalse(any(first_str in call and "merge" in call for call in git_calls))
+                self.assertFalse(any(second_str in call for call in git_calls))
+                saved_repos = self.state_json()["repos"]
+                self.assertEqual(saved_repos[sync.short(first["checkout"])], seed_repos[sync.short(first["checkout"])])
+                self.assertEqual(saved_repos[sync.short(second["checkout"])], seed_repos[sync.short(second["checkout"])])
+                self.assertEqual(runner.reports(), [])
+                self.assertIn("skipped: a live suite run holds", self.stdout.getvalue())
+                self.assertEqual(self.events()[-1]["locks"], [f"live-suite-1.lock (pid {os.getpid()})"])
+
 
 class InstallTests(unittest.TestCase):
     def test_the_agent_runs_check_every_half_hour_with_the_board_on_path(self):
@@ -2039,6 +2249,71 @@ class TimeoutLockTests(Sandbox):
         self.assertTrue(lock.exists())
         self.assertEqual(runner.reports(), [])
         self.assertIn("skipped: a live suite run holds", self.stdout.getvalue())
+
+    def test_timed_out_extra_repo_git_with_held_suite_lock_leaves_index_lock_alone(self):
+        for subcommand in ("rev-parse", "fetch", "merge"):
+            with self.subTest(subcommand):
+                suite_lock = self.state / "locks" / "live-suite-1.lock"
+                suite_lock.unlink(missing_ok=True)
+                (self.state / "events.jsonl").unlink(missing_ok=True)
+
+                extras = []
+                for name in (f"{subcommand}-first", f"{subcommand}-second"):
+                    root = Path(self.temp.name) / "timeout-lock-extras" / name
+                    origin = root / "origin.git"
+                    upstream = root / "upstream"
+                    checkout = root / name
+                    root.mkdir(parents=True)
+                    git(root, "init", "--bare", "-b", "main", str(origin))
+                    git(root, "clone", str(origin), str(upstream))
+                    (upstream / "README.md").write_text(f"{name}\n")
+                    git(upstream, "add", ".")
+                    git(upstream, "commit", "-m", "first")
+                    git(upstream, "push", "origin", "HEAD:main")
+                    git(root, "clone", str(origin), str(checkout))
+                    (upstream / "next.txt").write_text("next")
+                    git(upstream, "add", ".")
+                    git(upstream, "commit", "-m", "next")
+                    git(upstream, "push", "origin", "HEAD:main")
+                    extras.append(checkout)
+
+                first, second = extras
+                first_before = git(first, "rev-parse", "HEAD")
+                second_before = git(second, "rev-parse", "HEAD")
+                seed_repos = {
+                    sync.short(first): {"reported": [], "fetch_failing_since": (NOW - timedelta(hours=2)).isoformat(), "head": first_before},
+                    sync.short(second): {"reported": ["dirty: keep.txt"], "fetch_failing_since": None, "head": second_before},
+                }
+                sync.save_state(self.state / "state.json", sync.State(repos=seed_repos))
+                repos_file = self.state / "repos.txt"
+                repos_file.parent.mkdir(parents=True, exist_ok=True)
+                repos_file.write_text(f"{first}\n{second}\n")
+
+                index_lock = first / ".git" / "index.lock"
+
+                def on_timeout():
+                    index_lock.write_text("")
+                    suite_lock.parent.mkdir(parents=True, exist_ok=True)
+                    suite_lock.write_text(f"{os.getpid()}\n")
+                    stamp = (NOW - timedelta(minutes=1)).timestamp()
+                    os.utime(suite_lock, (stamp, stamp))
+
+                runner = self.make_timeout_runner(
+                    timeout_subcommand=subcommand,
+                    target_repo=first,
+                    on_timeout=on_timeout,
+                )
+                self.assertEqual(self.check(runner, repos_file=repos_file), 0)
+                self.assertTrue(index_lock.exists())
+                self.assertEqual(runner.reports(), [])
+                self.assertEqual(git(first, "rev-parse", "HEAD"), first_before)
+                self.assertEqual(git(second, "rev-parse", "HEAD"), second_before)
+                saved_repos = self.state_json()["repos"]
+                self.assertEqual(saved_repos[sync.short(first)], seed_repos[sync.short(first)])
+                self.assertEqual(saved_repos[sync.short(second)], seed_repos[sync.short(second)])
+                self.assertIn("skipped: a live suite run holds", self.stdout.getvalue())
+                events = [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines() if line.strip()]
+                self.assertEqual(events[-1]["locks"], [f"live-suite-1.lock (pid {os.getpid()})"])
 
 
 class FetchBurstMitigationTests(Sandbox):
