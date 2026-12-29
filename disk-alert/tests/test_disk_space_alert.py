@@ -1115,6 +1115,14 @@ class CommandLineTest(unittest.TestCase):
             "osascript", f"""printf 'notify %s\\n' "$*" >> '{self.log}'"""
         )
         self.state_dir = self.root / "state"
+        # Isolate CLI tests from host ps/lsof so offline suites pass without lsof installed.
+        running_processes_patch = mock.patch.object(
+            alert,
+            "running_processes",
+            return_value=alert.Processes(frozenset(), "/sbin/launchd\n", ("/",)),
+        )
+        self.running_processes_mock = running_processes_patch.start()
+        self.addCleanup(running_processes_patch.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -1423,6 +1431,7 @@ class CommandLineTest(unittest.TestCase):
                 now=later,
             )
         self.assertTrue(folder.exists() and (target / "debug").exists())
+        self.running_processes_mock.assert_not_called()
 
     def test_failed_sweep_command_logs_it_and_fails(self):
         claude_tmp, _folder = self.idle_session()
