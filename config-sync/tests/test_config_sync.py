@@ -288,6 +288,34 @@ class BlockedTests(Sandbox):
         self.assertEqual(self.check(runner), 0)
         self.assertIn("AGENTS.md is a broken link, not a link to ", runner.reports()[0][12])
 
+    def test_chained_vp_and_vpr_launcher_symlinks_resolve_and_detect_missing(self):
+        shell_bin = self.repo / "shell" / "bin"
+        shell_bin.mkdir(parents=True)
+        (shell_bin / "vp").write_text("#!/bin/sh\n")
+        (shell_bin / "vpr").symlink_to("vp")
+        local_bin = self.home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        (local_bin / "vp").symlink_to(shell_bin / "vp")
+        (local_bin / "vpr").symlink_to(shell_bin / "vpr")
+
+        with mock.patch.object(
+            sync,
+            "links",
+            side_effect=lambda repo: [
+                (local_bin / "vp", repo / "shell" / "bin" / "vp"),
+                (local_bin / "vpr", repo / "shell" / "bin" / "vpr"),
+            ],
+        ):
+            runner = Runner()
+            self.assertEqual(self.check(runner), 0)
+            self.assertEqual(runner.reports(), [])
+
+            (local_bin / "vpr").unlink()
+            runner2 = Runner()
+            self.assertEqual(self.check(runner2), 0)
+            self.assertEqual(len(runner2.reports()), 1)
+            self.assertIn("vpr is missing, not a link to ", runner2.reports()[0][12])
+
 
 class ReportTests(Sandbox):
     def make_dirty(self):
@@ -833,6 +861,8 @@ class InstallTests(unittest.TestCase):
             (Path.home() / ".local/bin/deck-view", Path("/r/agents/bin/deck-view")),
             (Path.home() / ".local/bin/no-session-env", Path("/r/agents/bin/no-session-env")),
             (Path.home() / ".local/bin/session-search", Path("/r/agents/bin/session-search")),
+            (Path.home() / ".local/bin/vp", Path("/r/shell/bin/vp")),
+            (Path.home() / ".local/bin/vpr", Path("/r/shell/bin/vpr")),
         ])
 
     def test_tailscale_app_checks_local_bin_tailscale_launcher_link(self):
