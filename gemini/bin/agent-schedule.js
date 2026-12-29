@@ -43,6 +43,44 @@ export const JOB_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh"]);
 export const BOARD_ALREADY_CLOSED_RE = /already\s+(?:closed|answered|withdrawn|resolved)|not\s+open/i;
 export const AGY_TIMEOUT_EXIT_CODE = 124;
+export const GIT_FETCH_RETRY_BACKOFFS_MS = [5_000, 15_000, 30_000];
+export const TRANSIENT_GIT_FETCH_ERROR_RE = new RegExp(
+  [
+    "could not resolve host(?:name)?",
+    "nodename nor servname provided",
+    "temporary failure in name resolution",
+    "name or service not known",
+    "\\b(?:getaddrinfo|gaierror|eai_again|eai_noname)\\b",
+    "network is unreachable",
+    "no route to host",
+    "connection (?:timed out|refused|reset by (?:peer|\\S+ port \\d+)|closed by (?:remote host|\\S+ port \\d+))",
+    "operation timed out",
+    "timed out",
+    "broken pipe",
+    "kex_exchange_identification:",
+    "ssh_exchange_identification:",
+    "banner exchange:",
+    "the remote end hung up unexpectedly",
+    "early eof",
+    "(?:failed|unable|couldn't) to connect to",
+    "couldn't connect to server",
+    "(?:recv|send) failure",
+    "rpc failed",
+    "ssl_connect",
+    "ssl_read",
+    "gnutls_handshake",
+    "openssl ssl_",
+    "libressl",
+    "schannel",
+    "tls handshake",
+    "unexpected eof while reading",
+    "http/2 stream \\d+ was not closed cleanly",
+    "the requested url returned error: (?:429|500|502|503|504)\\b",
+    "status code (?:429|500|502|503|504)\\b",
+    "(?:internal server error|bad gateway|service unavailable|gateway timeout)",
+  ].join("|"),
+  "i",
+);
 
 export function expandHome(target, home = homedir()) {
   if (typeof target !== "string") return "";
@@ -796,12 +834,79 @@ export function deliverFailureAlert({
   };
 }
 
+function defaultSleepSync(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  if (typeof Bun !== "undefined" && typeof Bun.sleepSync === "function") {
+    Bun.sleepSync(ms);
+    return;
+  }
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.ceil(ms));
+}
+
+export function isTransientGitFetchError(res) {
+  if (!res || res.status === 0) return false;
+  if (res.error?.code === "ETIMEDOUT") return false;
+  const output = `${res.stderr || ""}\n${res.stdout || ""}\n${res.error?.message || ""}`;
+  return TRANSIENT_GIT_FETCH_ERROR_RE.test(output);
+}
+
+export function fetchOriginBranchWithRetry({
+  git,
+  repo,
+  branchName,
+  retryBackoffsMs = GIT_FETCH_RETRY_BACKOFFS_MS,
+  sleepSyncImpl = defaultSleepSync,
+  logStderr = (line) => process.stderr.write(`${line}\n`),
+}) {
+  const backoffs = Array.isArray(retryBackoffsMs) ? retryBackoffsMs : GIT_FETCH_RETRY_BACKOFFS_MS;
+  const maxAttempts = backoffs.length + 1;
+  const retries = [];
+  let attempt = 1;
+  let fetchRes = git(["fetch", "--quiet", "origin", branchName]);
+
+  for (const delayMs of backoffs) {
+    if (fetchRes.status === 0 || !isTransientGitFetchError(fetchRes)) {
+      break;
+    }
+    const detail = (fetchRes.stderr || fetchRes.stdout || fetchRes.error?.message || "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .slice(0, 300);
+    retries.push({
+      attempt,
+      exit_code: fetchRes.status ?? null,
+      delay_ms: delayMs,
+      error: detail,
+    });
+    const delaySec = delayMs % 1000 === 0 ? String(delayMs / 1000) : (delayMs / 1000).toFixed(1);
+    logStderr(
+      `[agent-schedule] git fetch origin ${branchName} failed in ${repo} ` +
+        `(attempt ${attempt}/${maxAttempts}, transient): ${detail || `exit ${fetchRes.status}`}; ` +
+        `retrying in ${delaySec}s`,
+    );
+    if (delayMs > 0) {
+      sleepSyncImpl(delayMs);
+    }
+    attempt += 1;
+    fetchRes = git(["fetch", "--quiet", "origin", branchName]);
+  }
+
+  return {
+    fetchRes,
+    attempts: attempt,
+    retries,
+  };
+}
+
 export function prepareWorktree({
   job,
   runId,
   stateDir,
   env,
   execSyncImpl = defaultExecSync,
+  fetchRetryBackoffsMs = GIT_FETCH_RETRY_BACKOFFS_MS,
+  sleepSyncImpl = defaultSleepSync,
+  logStderr = (line) => process.stderr.write(`${line}\n`),
 }) {
   if (!job.worktree) {
     if (!existsSync(job.repo)) {
@@ -811,6 +916,8 @@ export function prepareWorktree({
       workDir: job.repo,
       createdWorktree: false,
       resolvedCommit: null,
+      fetchAttempts: 0,
+      fetchRetries: [],
       cleanup() {},
     };
   }
@@ -826,14 +933,34 @@ export function prepareWorktree({
     execSyncImpl("git", ["-C", job.repo, ...args], { env, timeout: 120_000, ...opts });
 
   let targetRef = job.baseRef;
+  let fetchAttempts = 0;
+  let fetchRetries = [];
+  const throwWithFetchMeta = (message) => {
+    const err = new Error(message);
+    err.fetchAttempts = fetchAttempts;
+    err.fetchRetries = fetchRetries;
+    throw err;
+  };
   if (job.startFromOrigin) {
     const remoteCheck = git(["remote", "get-url", "origin"]);
     if (remoteCheck.status === 0) {
       const branchName = targetRef.startsWith("origin/") ? targetRef.slice("origin/".length) : targetRef;
-      const fetchRes = git(["fetch", "--quiet", "origin", branchName]);
+      const fetched = fetchOriginBranchWithRetry({
+        git,
+        repo: job.repo,
+        branchName,
+        retryBackoffsMs: fetchRetryBackoffsMs,
+        sleepSyncImpl,
+        logStderr,
+      });
+      fetchAttempts = fetched.attempts;
+      fetchRetries = fetched.retries;
+      const { fetchRes } = fetched;
       if (fetchRes.status !== 0 && targetRef.startsWith("origin/")) {
-        throw new Error(
-          `git fetch origin ${branchName} failed in ${job.repo}: ${(fetchRes.stderr || fetchRes.stdout || "").trim()}`,
+        const detail = (fetchRes.stderr || fetchRes.stdout || fetchRes.error?.message || "").trim();
+        const attemptSuffix = fetchAttempts > 1 ? ` after ${fetchAttempts} attempts` : "";
+        throwWithFetchMeta(
+          `git fetch origin ${branchName} failed in ${job.repo}${attemptSuffix}: ${detail}`,
         );
       }
       if (!targetRef.startsWith("origin/")) {
@@ -850,7 +977,7 @@ export function prepareWorktree({
 
   const revRes = git(["rev-parse", "--verify", `${targetRef}^{commit}`]);
   if (revRes.status !== 0) {
-    throw new Error(
+    throwWithFetchMeta(
       `Cannot resolve base_ref "${targetRef}" in ${job.repo}: ${(revRes.stderr || revRes.stdout || "").trim()}`,
     );
   }
@@ -858,7 +985,7 @@ export function prepareWorktree({
 
   const addRes = git(["worktree", "add", "--detach", wtDir, resolvedCommit]);
   if (addRes.status !== 0) {
-    throw new Error(
+    throwWithFetchMeta(
       `git worktree add failed in ${job.repo}: ${(addRes.stderr || addRes.stdout || "").trim()}`,
     );
   }
@@ -883,13 +1010,20 @@ export function prepareWorktree({
     });
     if (initRes.status !== 0) {
       if (!job.keepWorktreeOnFailure) cleanup();
-      throw new Error(
+      throwWithFetchMeta(
         `init_script "${job.initScript}" failed (exit ${initRes.status}): ${(initRes.stderr || initRes.stdout || "").trim().slice(-500)}`,
       );
     }
   }
 
-  return { workDir: wtDir, createdWorktree: true, resolvedCommit, cleanup };
+  return {
+    workDir: wtDir,
+    createdWorktree: true,
+    resolvedCommit,
+    fetchAttempts,
+    fetchRetries,
+    cleanup,
+  };
 }
 
 export function buildHeadlessSystemPrompt({ job, boardAgent, workDir }) {
@@ -1270,6 +1404,11 @@ export function formatInspectReport(audit, { includeThinking = true } = {}) {
   if (rec.usage) {
     lines.push(`- **Usage:** \`${JSON.stringify(rec.usage)}\``);
   }
+  if (Array.isArray(rec.git_fetch_retries) && rec.git_fetch_retries.length > 0) {
+    lines.push(
+      `- **Git Fetch Retries:** \`${rec.git_fetch_retries.length}\` (attempts: \`${rec.git_fetch_attempts ?? rec.git_fetch_retries.length + 1}\`)`,
+    );
+  }
   if (rec.error) {
     lines.push(`- **Error:** ${rec.error}`);
   }
@@ -1370,6 +1509,9 @@ export async function runScheduledJob({
   execSyncImpl = defaultExecSync,
   spawnAgyImpl = spawnAgyRunAsync,
   nowFn = () => new Date(),
+  fetchRetryBackoffsMs = GIT_FETCH_RETRY_BACKOFFS_MS,
+  sleepSyncImpl = defaultSleepSync,
+  logStderr = (line) => process.stderr.write(`${line}\n`),
 }) {
   const job = config.jobs.find((j) => j.id === jobId);
   if (!job) {
@@ -1446,6 +1588,8 @@ export async function runScheduledJob({
     }
 
     let wt = null;
+    let gitFetchAttempts = 0;
+    let gitFetchRetries = [];
     let status = "failed";
     let exitCode = 1;
     let errorSummary = null;
@@ -1454,7 +1598,18 @@ export async function runScheduledJob({
     let stdoutText = "";
 
     try {
-      wt = prepareWorktree({ job, runId, stateDir, env: childEnv, execSyncImpl });
+      wt = prepareWorktree({
+        job,
+        runId,
+        stateDir,
+        env: childEnv,
+        execSyncImpl,
+        fetchRetryBackoffsMs,
+        sleepSyncImpl,
+        logStderr,
+      });
+      gitFetchAttempts = wt.fetchAttempts ?? 0;
+      gitFetchRetries = wt.fetchRetries ?? [];
 
       const { cmd, prefixArgs } = resolveAgyRunCommand({ home, env, explicit: agyRunOverride });
       const systemPrompt = buildHeadlessSystemPrompt({ job, boardAgent, workDir: wt.workDir });
@@ -1507,6 +1662,12 @@ export async function runScheduledJob({
       status = "failed";
       exitCode = 1;
       errorSummary = err?.message || String(err);
+      if (Number.isInteger(err?.fetchAttempts)) {
+        gitFetchAttempts = err.fetchAttempts;
+      }
+      if (Array.isArray(err?.fetchRetries)) {
+        gitFetchRetries = err.fetchRetries;
+      }
     } finally {
       if (wt && wt.createdWorktree) {
         if (status === "ok" || !job.keepWorktreeOnFailure) {
@@ -1605,6 +1766,8 @@ export async function runScheduledJob({
       base_ref: job.baseRef,
       resolved_commit: wt?.resolvedCommit ?? null,
       worktree_dir: wt?.workDir ?? null,
+      git_fetch_attempts: gitFetchAttempts,
+      git_fetch_retries: gitFetchRetries,
       t3_source_task_id: job.t3SourceTaskId,
       stdout_text: stdoutText,
       stderr_tail: stderrTail,
@@ -1632,6 +1795,9 @@ export async function runScheduledJob({
       `- **Transcript:** \`${record.transcript_path ?? "n/a"}\``,
       `- **Artifact:** \`${artifactPath}\``,
     ];
+    if (gitFetchRetries.length > 0) {
+      mdLines.push(`- **Git Fetch Retries:** \`${gitFetchRetries.length}\` (attempts: \`${gitFetchAttempts}\`)`);
+    }
     if (errorSummary) mdLines.push(`- **Error:** ${errorSummary}`);
     if (alertAskId) mdLines.push(`- **Open Alert Ask:** \`#${alertAskId}\``);
     mdLines.push(``, `## Output`, ``, stdoutText || "_(no output)_", ``);
@@ -1660,6 +1826,8 @@ export async function runScheduledJob({
       transcript_full_path: record.transcript_full_path,
       transcript_compact_path: record.transcript_compact_path,
       consecutive_failures: consecutiveFailures,
+      git_fetch_attempts: gitFetchAttempts,
+      git_fetch_retry_count: gitFetchRetries.length,
       artifact: artifactPath,
       error: errorSummary ? errorSummary.slice(0, 300) : null,
       alert_ask_id: alertAskId,

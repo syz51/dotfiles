@@ -20,10 +20,13 @@ import {
   buildPlistXml,
   collectStatus,
   defaultProgramArguments,
+  fetchOriginBranchWithRetry,
   formatInspectReport,
   formatScheduleHuman,
+  GIT_FETCH_RETRY_BACKOFFS_MS,
   inspectScheduledRun,
   installJobs,
+  isTransientGitFetchError,
   listJobRuns,
   loadConfig,
   loadRunArtifact,
@@ -391,6 +394,281 @@ describe("worktree lifecycle and locking", () => {
     const lock3 = acquireLock(tmp, "job-a", { pid: process.pid });
     expect(lock3.acquired).toBe(true);
     lock3.release();
+  });
+
+  test("isTransientGitFetchError matches transient DNS/network/TLS errors and rejects permanent errors", () => {
+    expect(
+      isTransientGitFetchError({
+        status: 128,
+        stdout: "",
+        stderr:
+          "ssh: Could not resolve hostname github.com: nodename nor servname provided, or not known\nfatal: Could not read from remote repository.",
+      }),
+    ).toBe(true);
+    expect(
+      isTransientGitFetchError({
+        status: 128,
+        stdout: "",
+        stderr: "fatal: unable to access 'https://github.com/org/repo.git/': Could not resolve host: github.com",
+      }),
+    ).toBe(true);
+    expect(
+      isTransientGitFetchError({
+        status: 128,
+        stdout: "",
+        stderr: "kex_exchange_identification: read: Connection reset by peer",
+      }),
+    ).toBe(true);
+    expect(
+      isTransientGitFetchError({
+        status: 128,
+        stdout: "",
+        stderr: "fatal: unable to access 'https://github.com/org/repo.git/': LibreSSL SSL_connect: SSL_ERROR_SYSCALL",
+      }),
+    ).toBe(true);
+    expect(
+      isTransientGitFetchError({
+        status: 128,
+        stdout: "",
+        stderr: "fatal: unable to access 'https://github.com/org/repo.git/': The requested URL returned error: 503",
+      }),
+    ).toBe(true);
+
+    // Non-transient / success / hard spawnSync timeout should not retry.
+    expect(isTransientGitFetchError({ status: 0, stdout: "", stderr: "" })).toBe(false);
+    expect(
+      isTransientGitFetchError({
+        status: null,
+        stdout: "",
+        stderr: "ssh: Could not resolve hostname github.com",
+        error: { code: "ETIMEDOUT", message: "spawnSync git ETIMEDOUT" },
+      }),
+    ).toBe(false);
+    expect(
+      isTransientGitFetchError({
+        status: 128,
+        stdout: "",
+        stderr: "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+      }),
+    ).toBe(false);
+    expect(
+      isTransientGitFetchError({
+        status: 128,
+        stdout: "",
+        stderr: "fatal: couldn't find remote ref nonexistent-branch",
+      }),
+    ).toBe(false);
+  });
+
+  test("prepareWorktree retries transient git fetch DNS failures with bounded backoff and succeeds", () => {
+    const tmp = makeTempDir();
+    const { repo } = initGitRepo(join(tmp, "repo"), { withBareOrigin: true });
+    const stateDir = join(tmp, "state");
+
+    let fetchCalls = 0;
+    const sleeps = [];
+    const stderrLines = [];
+    const dnsStderr =
+      "ssh: Could not resolve hostname github.com: nodename nor servname provided, or not known\n" +
+      "fatal: Could not read from remote repository.\n";
+
+    const wt = prepareWorktree({
+      job: {
+        id: "retry-ok",
+        repo,
+        worktree: true,
+        baseRef: "origin/main",
+        startFromOrigin: true,
+        initScript: null,
+        keepWorktreeOnFailure: false,
+      },
+      runId: "20261229T010000Z-abc123",
+      stateDir,
+      env: process.env,
+      sleepSyncImpl: (ms) => sleeps.push(ms),
+      logStderr: (line) => stderrLines.push(line),
+      execSyncImpl: (cmd, args, opts) => {
+        if (cmd === "git" && args.includes("fetch")) {
+          fetchCalls += 1;
+          if (fetchCalls <= 2) {
+            return { status: 128, stdout: "", stderr: dnsStderr };
+          }
+        }
+        return spawnSync(cmd, args, { encoding: "utf8", ...opts });
+      },
+    });
+
+    try {
+      expect(wt.createdWorktree).toBe(true);
+      expect(wt.resolvedCommit).toMatch(/^[0-9a-f]{40}$/);
+      expect(fetchCalls).toBe(3);
+      expect(sleeps).toEqual(GIT_FETCH_RETRY_BACKOFFS_MS.slice(0, 2));
+      expect(wt.fetchAttempts).toBe(3);
+      expect(wt.fetchRetries).toHaveLength(2);
+      expect(wt.fetchRetries[0]).toMatchObject({
+        attempt: 1,
+        exit_code: 128,
+        delay_ms: GIT_FETCH_RETRY_BACKOFFS_MS[0],
+      });
+      expect(wt.fetchRetries[0].error).toContain("Could not resolve hostname github.com");
+      expect(wt.fetchRetries[1]).toMatchObject({
+        attempt: 2,
+        exit_code: 128,
+        delay_ms: GIT_FETCH_RETRY_BACKOFFS_MS[1],
+      });
+      expect(stderrLines).toHaveLength(2);
+      expect(stderrLines[0]).toContain("attempt 1/4, transient");
+      expect(stderrLines[0]).toContain("retrying in 5s");
+      expect(stderrLines[1]).toContain("attempt 2/4, transient");
+      expect(stderrLines[1]).toContain("retrying in 15s");
+    } finally {
+      wt.cleanup();
+    }
+  });
+
+  test("prepareWorktree throws with attempt metadata when transient git fetch retries are exhausted", () => {
+    const tmp = makeTempDir();
+    const { repo } = initGitRepo(join(tmp, "repo"), { withBareOrigin: true });
+    const stateDir = join(tmp, "state");
+
+    let fetchCalls = 0;
+    const sleeps = [];
+    const stderrLines = [];
+    const dnsStderr =
+      "ssh: Could not resolve hostname github.com: nodename nor servname provided, or not known\n";
+
+    let caught = null;
+    try {
+      prepareWorktree({
+        job: {
+          id: "retry-exhaust",
+          repo,
+          worktree: true,
+          baseRef: "origin/main",
+          startFromOrigin: true,
+          initScript: null,
+          keepWorktreeOnFailure: false,
+        },
+        runId: "20261229T020000Z-def456",
+        stateDir,
+        env: process.env,
+        sleepSyncImpl: (ms) => sleeps.push(ms),
+        logStderr: (line) => stderrLines.push(line),
+        execSyncImpl: (cmd, args, opts) => {
+          if (cmd === "git" && args.includes("fetch")) {
+            fetchCalls += 1;
+            return { status: 128, stdout: "", stderr: dnsStderr };
+          }
+          return spawnSync(cmd, args, { encoding: "utf8", ...opts });
+        },
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).not.toBeNull();
+    expect(caught.message).toContain(`git fetch origin main failed in ${repo} after 4 attempts`);
+    expect(caught.message).toContain("Could not resolve hostname github.com");
+    expect(caught.fetchAttempts).toBe(4);
+    expect(caught.fetchRetries).toHaveLength(3);
+    expect(fetchCalls).toBe(4);
+    expect(sleeps).toEqual([...GIT_FETCH_RETRY_BACKOFFS_MS]);
+    expect(stderrLines).toHaveLength(3);
+    expect(stderrLines[2]).toContain("attempt 3/4, transient");
+    expect(stderrLines[2]).toContain("retrying in 30s");
+  });
+
+  test("prepareWorktree fails fast without retrying non-transient git fetch errors", () => {
+    const tmp = makeTempDir();
+    const { repo } = initGitRepo(join(tmp, "repo"), { withBareOrigin: true });
+    const stateDir = join(tmp, "state");
+
+    let fetchCalls = 0;
+    const sleeps = [];
+    const stderrLines = [];
+
+    let caught = null;
+    try {
+      prepareWorktree({
+        job: {
+          id: "perm-fail",
+          repo,
+          worktree: true,
+          baseRef: "origin/main",
+          startFromOrigin: true,
+          initScript: null,
+          keepWorktreeOnFailure: false,
+        },
+        runId: "20261229T030000Z-999999",
+        stateDir,
+        env: process.env,
+        sleepSyncImpl: (ms) => sleeps.push(ms),
+        logStderr: (line) => stderrLines.push(line),
+        execSyncImpl: (cmd, args, opts) => {
+          if (cmd === "git" && args.includes("fetch")) {
+            fetchCalls += 1;
+            return {
+              status: 128,
+              stdout: "",
+              stderr: "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+            };
+          }
+          return spawnSync(cmd, args, { encoding: "utf8", ...opts });
+        },
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).not.toBeNull();
+    expect(caught.message).toContain(`git fetch origin main failed in ${repo}:`);
+    expect(caught.message).not.toContain("after");
+    expect(caught.fetchAttempts).toBe(1);
+    expect(caught.fetchRetries).toEqual([]);
+    expect(fetchCalls).toBe(1);
+    expect(sleeps).toEqual([]);
+    expect(stderrLines).toEqual([]);
+  });
+
+  test("fetchOriginBranchWithRetry stops immediately if a transient error transitions to a permanent error", () => {
+    const responses = [
+      { status: 128, stdout: "", stderr: "kex_exchange_identification: Connection closed by remote host" },
+      { status: 128, stdout: "", stderr: "fatal: couldn't find remote ref main" },
+    ];
+    let idx = 0;
+    const sleeps = [];
+    const logs = [];
+    const res = fetchOriginBranchWithRetry({
+      git: () => responses[idx++],
+      repo: "/tmp/repo",
+      branchName: "main",
+      retryBackoffsMs: [1000, 2000, 4000],
+      sleepSyncImpl: (ms) => sleeps.push(ms),
+      logStderr: (line) => logs.push(line),
+    });
+    expect(res.attempts).toBe(2);
+    expect(res.retries).toHaveLength(1);
+    expect(sleeps).toEqual([1000]);
+    expect(logs).toHaveLength(1);
+    expect(res.fetchRes.stderr).toContain("couldn't find remote ref");
+
+    // Also exercise the real defaultSleepSync path with a tiny 1ms backoff.
+    let calls = 0;
+    const realSleepRes = fetchOriginBranchWithRetry({
+      git: () => {
+        calls += 1;
+        return calls === 1
+          ? { status: 128, stdout: "", stderr: "ssh: connect to host github.com port 22: Operation timed out" }
+          : { status: 0, stdout: "", stderr: "" };
+      },
+      repo: "/tmp/repo",
+      branchName: "main",
+      retryBackoffsMs: [1],
+      logStderr: () => {},
+    });
+    expect(realSleepRes.attempts).toBe(2);
+    expect(realSleepRes.fetchRes.status).toBe(0);
+    expect(realSleepRes.retries).toHaveLength(1);
   });
 });
 
@@ -778,6 +1056,117 @@ minute = 30
     const reacquired2 = acquireLock(stateDir2, "demo-job", { pid: process.pid });
     expect(reacquired2.acquired).toBe(true);
     reacquired2.release();
+  });
+
+  test("runScheduledJob records git fetch retry metadata on retry-then-succeed and exhaustion paths", async () => {
+    const tmp = makeTempDir();
+    const { repo } = initGitRepo(join(tmp, "repo"), { withBareOrigin: true });
+    const stateDir = join(tmp, "state");
+    const config = setupConfig(tmp, repo);
+    const dnsStderr =
+      "ssh: Could not resolve hostname github.com: nodename nor servname provided, or not known\n";
+
+    // 1. Transient failure on attempt 1 -> succeeds on attempt 2.
+    let fetchAttempt1 = 0;
+    const sleeps1 = [];
+    const stderr1 = [];
+    const okRes = await runScheduledJob({
+      config,
+      jobId: "demo-job",
+      home: tmp,
+      stateDir,
+      noAlert: true,
+      env: { ...process.env, FACTORY_HOST: "air" },
+      agyRunOverride: "/fake/agy-run",
+      boardBinOverride: null,
+      osascriptBin: null,
+      fetchRetryBackoffsMs: [5_000, 15_000],
+      sleepSyncImpl: (ms) => sleeps1.push(ms),
+      logStderr: (line) => stderr1.push(line),
+      execSyncImpl: (cmd, args, opts) => {
+        if (cmd === "git" && args.includes("fetch")) {
+          fetchAttempt1 += 1;
+          if (fetchAttempt1 === 1) {
+            return { status: 128, stdout: "", stderr: dnsStderr };
+          }
+        }
+        return spawnSync(cmd, args, { encoding: "utf8", ...opts });
+      },
+      spawnAgyImpl: async () => ({
+        code: 0,
+        signal: null,
+        timedOut: false,
+        stderr: "",
+        stdout: JSON.stringify({
+          is_error: false,
+          text: "Recovered after DNS blip.",
+          model: "gemini-4-neon",
+          observed_model: "gemini-4-neon-high",
+          effort: "high",
+          efforts: { high: 1 },
+        }),
+      }),
+    });
+
+    expect(okRes.status).toBe("ok");
+    expect(sleeps1).toEqual([5_000]);
+    expect(stderr1).toHaveLength(1);
+    expect(okRes.record.git_fetch_attempts).toBe(2);
+    expect(okRes.record.git_fetch_retries).toHaveLength(1);
+    expect(okRes.record.git_fetch_retries[0].error).toContain("Could not resolve hostname github.com");
+
+    const okMd = readFileSync(join(stateDir, "runs", "demo-job", "latest.md"), "utf8");
+    expect(okMd).toContain("**Git Fetch Retries:** `1` (attempts: `2`)");
+    const okInspect = formatInspectReport(inspectScheduledRun({ jobId: "demo-job", home: tmp, stateDir }));
+    expect(okInspect).toContain("**Git Fetch Retries:** `1` (attempts: `2`)");
+
+    // 2. All attempts fail with transient DNS error -> run fails without invoking agy-run and persists retry metadata.
+    let spawnCalled = false;
+    const sleeps2 = [];
+    const stderr2 = [];
+    const failRes = await runScheduledJob({
+      config,
+      jobId: "demo-job",
+      home: tmp,
+      stateDir,
+      noAlert: true,
+      env: { ...process.env, FACTORY_HOST: "air" },
+      agyRunOverride: "/fake/agy-run",
+      boardBinOverride: null,
+      osascriptBin: null,
+      fetchRetryBackoffsMs: [5_000, 15_000, 30_000],
+      sleepSyncImpl: (ms) => sleeps2.push(ms),
+      logStderr: (line) => stderr2.push(line),
+      execSyncImpl: (cmd, args, opts) => {
+        if (cmd === "git" && args.includes("fetch")) {
+          return { status: 128, stdout: "", stderr: dnsStderr };
+        }
+        return spawnSync(cmd, args, { encoding: "utf8", ...opts });
+      },
+      spawnAgyImpl: async () => {
+        spawnCalled = true;
+        return { code: 0, signal: null, timedOut: false, stdout: "{}", stderr: "" };
+      },
+    });
+
+    expect(spawnCalled).toBe(false);
+    expect(failRes.status).toBe("failed");
+    expect(failRes.exitCode).toBe(1);
+    expect(sleeps2).toEqual([5_000, 15_000, 30_000]);
+    expect(stderr2).toHaveLength(3);
+    expect(failRes.record.error).toContain("after 4 attempts");
+    expect(failRes.record.git_fetch_attempts).toBe(4);
+    expect(failRes.record.git_fetch_retries).toHaveLength(3);
+
+    const events = readFileSync(join(stateDir, "events.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(events[0].git_fetch_attempts).toBe(2);
+    expect(events[0].git_fetch_retry_count).toBe(1);
+    expect(events[1].event).toBe("run_failed");
+    expect(events[1].git_fetch_attempts).toBe(4);
+    expect(events[1].git_fetch_retry_count).toBe(3);
   });
 });
 
