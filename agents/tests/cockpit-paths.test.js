@@ -39,6 +39,7 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(reg.core.worktree_roots).toContain("~/.local/share/agent-board/worktrees");
     expect(reg.core.exclude_paths).toContain("~/.local/state/agent-board/secrets");
     expect(reg.core.exclude_paths).toContain("~/.local/share/agent-board/token");
+    expect(reg.core.exclude_paths).toContain("~/.config/gh/hosts.yml");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/antigravity-accounts/vault");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/orca-e2ee-keypair.json");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/agent-session-authority.key");
@@ -70,8 +71,10 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(cockpitById.t3.retention.lsof_guard).toBe(true);
     expect(cockpitById.t3.retention.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.t3.retention.exclude).toContain("~/.local/share/agent-board/token");
+    expect(cockpitById.t3.retention.exclude).toContain("~/.config/gh/hosts.yml");
     expect(cockpitById.t3.backup.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.t3.backup.exclude).toContain("~/.local/share/agent-board/token");
+    expect(cockpitById.t3.backup.exclude).toContain("~/.config/gh/hosts.yml");
     expect(cockpitById.t3.backup.settings_allowlist.length).toBeGreaterThan(0);
     expect(cockpitById.t3.backup.settings_allowlist).toEqual([
       "~/.t3/userdata/settings.json",
@@ -161,6 +164,9 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     );
     expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
       join(emptyHome, ".local", "share", "agent-board", "token"),
+    );
+    expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
+      join(emptyHome, ".config", "gh", "hosts.yml"),
     );
     expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
       join(emptyHome, "Library", "Application Support", "orca", "antigravity-accounts", "vault"),
@@ -759,6 +765,125 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     });
     expect(loadedSafe.project_backups.find((b) => b.id === "board-siblings")?.exclude).toContain(
       "~/.local/share/agent-board/token",
+    );
+  });
+
+  test("protects default ~/.config/gh/hosts.yml, $GH_CONFIG_DIR/hosts.yml, and $XDG_CONFIG_HOME/gh/hosts.yml without blocking sibling ~/.config files", () => {
+    const fakeHome = join(root, "home-gh-hosts");
+    const defaultConfigDir = join(fakeHome, ".config");
+    const defaultGhDir = join(defaultConfigDir, "gh");
+    const defaultHosts = join(defaultGhDir, "hosts.yml");
+    const customGhAbs = join(root, "custom-gh-abs");
+    const customGhAbsHosts = join(customGhAbs, "hosts.yml");
+    const customGhTildeDir = join(fakeHome, "alt-gh");
+    const customGhTildeHosts = join(customGhTildeDir, "hosts.yml");
+    const customXdgAbs = join(root, "custom-xdg-abs");
+    const customXdgAbsHosts = join(customXdgAbs, "gh", "hosts.yml");
+    const customXdgTildeDir = join(fakeHome, "alt-xdg");
+    const customXdgTildeHosts = join(customXdgTildeDir, "gh", "hosts.yml");
+
+    mkdirSync(defaultGhDir, { recursive: true });
+    mkdirSync(join(defaultConfigDir, "nvim"), { recursive: true });
+    mkdirSync(customGhAbs, { recursive: true });
+    mkdirSync(customGhTildeDir, { recursive: true });
+    mkdirSync(join(customXdgAbs, "gh"), { recursive: true });
+    mkdirSync(join(customXdgTildeDir, "gh"), { recursive: true });
+    writeFileSync(defaultHosts, "github.com:\n  oauth_token: gho_default\n", { mode: 0o600 });
+    writeFileSync(customGhAbsHosts, "github.com:\n  oauth_token: gho_abs\n", { mode: 0o600 });
+    writeFileSync(customGhTildeHosts, "github.com:\n  oauth_token: gho_tilde\n", { mode: 0o600 });
+    writeFileSync(customXdgAbsHosts, "github.com:\n  oauth_token: gho_xdg_abs\n", { mode: 0o600 });
+    writeFileSync(customXdgTildeHosts, "github.com:\n  oauth_token: gho_xdg_tilde\n", { mode: 0o600 });
+
+    const absEnv = { HOME: fakeHome, GH_CONFIG_DIR: customGhAbs, XDG_CONFIG_HOME: customXdgAbs };
+    const absSecrets = secretExcludePaths(null, { home: fakeHome, env: absEnv });
+    expect(absSecrets).toContain(defaultHosts);
+    expect(absSecrets).toContain(customGhAbsHosts);
+    expect(absSecrets).toContain(customXdgAbsHosts);
+    expect(absSecrets).not.toContain(defaultConfigDir);
+    expect(absSecrets).not.toContain(defaultGhDir);
+    expect(absSecrets).not.toContain(customGhAbs);
+    expect(absSecrets).not.toContain(customXdgAbs);
+    expect(absSecrets).not.toContain(join(customXdgAbs, "gh"));
+
+    const tildeEnv = { HOME: fakeHome, GH_CONFIG_DIR: "~/alt-gh", XDG_CONFIG_HOME: "~/alt-xdg" };
+    const tildeSecrets = secretExcludePaths(null, { home: fakeHome, env: tildeEnv });
+    expect(tildeSecrets).toContain(defaultHosts);
+    expect(tildeSecrets).toContain(customGhTildeHosts);
+    expect(tildeSecrets).toContain(customXdgTildeHosts);
+    expect(tildeSecrets).not.toContain(customGhTildeDir);
+    expect(tildeSecrets).not.toContain(customXdgTildeDir);
+
+    const denies = cockpitReadDenyPaths(null, {
+      home: fakeHome,
+      env: { ...absEnv, COCKPIT_PATHS_CONFIG: REPO_REGISTRY },
+    });
+    expect(denies.files).toEqual(expect.arrayContaining([defaultHosts, customGhAbsHosts, customXdgAbsHosts]));
+    expect(denies.dirs).not.toContain(defaultConfigDir);
+    expect(denies.dirs).not.toContain(defaultGhDir);
+    expect(denies.dirs).not.toContain(customGhAbs);
+    expect(denies.dirs).not.toContain(customXdgAbs);
+    expect(denies.dirs).not.toContain(join(customXdgAbs, "gh"));
+
+    // Validation fails closed when retention targets/encloses default or custom gh hosts.yml
+    for (const [slug, badPath, env] of [
+      ["default-hosts", "~/.config/gh/hosts.yml", { HOME: fakeHome }],
+      ["default-hosts-dotdot", "~/.config/gh/sub/../hosts.yml", { HOME: fakeHome }],
+      ["default-gh-dir", "~/.config/gh", { HOME: fakeHome }],
+      ["default-config-dir", "~/.config", { HOME: fakeHome }],
+      ["custom-gh-hosts", `${customGhAbs}/hosts.yml`, absEnv],
+      ["custom-gh-dir", customGhAbs, absEnv],
+      ["custom-xdg-hosts", `${customXdgAbs}/gh/hosts.yml`, absEnv],
+      ["custom-xdg-gh-dir", `${customXdgAbs}/gh`, absEnv],
+      ["custom-xdg-dir", customXdgAbs, absEnv],
+      ["tilde-gh-hosts", "~/alt-gh/hosts.yml", tildeEnv],
+      ["tilde-xdg-hosts", "~/alt-xdg/gh/hosts.yml", tildeEnv],
+    ]) {
+      const badRetention = join(root, `gh-hosts-ret-${slug}.toml`);
+      writeFileSync(
+        badRetention,
+        [
+          "schema_version = 1",
+          "[[cockpits]]",
+          'id = "orca"',
+          "[cockpits.retention]",
+          "lsof_guard = true",
+          `roots = [{ path = "${badPath}", kind = "dir" }]`,
+        ].join("\n"),
+      );
+      expect(
+        () => loadCockpitPaths({ configPath: REPO_REGISTRY, localPath: badRetention, home: fakeHome, env }),
+        `retention ${slug}`,
+      ).toThrow(/agent-board secrets/);
+    }
+
+    // Sibling ~/.config entries and non-secret gh config remain allowed in project_backups
+    const safeGhOverlay = join(root, "gh-safe-siblings.toml");
+    writeFileSync(
+      safeGhOverlay,
+      [
+        "schema_version = 1",
+        "[[project_backups]]",
+        'id = "config-siblings"',
+        `root = "${defaultConfigDir}"`,
+        'allowlist = ["nvim", "gh/config.yml", "gh/hosts.yml.bak"]',
+        "[[project_backups]]",
+        'id = "custom-gh-siblings"',
+        `root = "${customGhAbs}"`,
+        'allowlist = ["config.yml", "hosts.yml.bak"]',
+        "[[project_backups]]",
+        'id = "custom-xdg-siblings"',
+        `root = "${customXdgAbs}"`,
+        'allowlist = ["nvim", "gh/config.yml"]',
+      ].join("\n"),
+    );
+    const loadedSafe = loadCockpitPaths({
+      configPath: REPO_REGISTRY,
+      localPath: safeGhOverlay,
+      home: fakeHome,
+      env: absEnv,
+    });
+    expect(loadedSafe.project_backups.find((b) => b.id === "config-siblings")?.exclude).toContain(
+      "~/.config/gh/hosts.yml",
     );
   });
 });

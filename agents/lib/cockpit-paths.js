@@ -9,6 +9,7 @@ export const SCHEMA_VERSION = 1;
 export const MANDATORY_SECRET_EXCLUDES = Object.freeze([
   "~/.local/state/agent-board/secrets",
   "~/.local/share/agent-board/token",
+  "~/.config/gh/hosts.yml",
   "~/Library/Application Support/orca/antigravity-accounts/vault",
   "~/Library/Application Support/orca/orca-e2ee-keypair.json",
   "~/Library/Application Support/orca/agent-session-authority.key",
@@ -249,6 +250,7 @@ export function secretExcludePaths(registry = null, { home, env = process.env } 
   const raw = [
     ...MANDATORY_SECRET_EXCLUDES,
     join(resolvedHome, ".local", "share", "agent-board", "token"),
+    join(resolvedHome, ".config", "gh", "hosts.yml"),
   ];
   if (typeof env?.XDG_STATE_HOME === "string" && env.XDG_STATE_HOME.trim()) {
     const xdgState = expandCockpitPath(env.XDG_STATE_HOME.trim(), { home: resolvedHome, env });
@@ -257,6 +259,14 @@ export function secretExcludePaths(registry = null, { home, env = process.env } 
   if (typeof env?.BOARD_HOME === "string" && env.BOARD_HOME.trim()) {
     const boardHome = stripTrailingSlashes(normalize(expandHomePrefix(env.BOARD_HOME.trim(), resolvedHome)));
     if (boardHome) raw.push(join(boardHome, "token"));
+  }
+  if (typeof env?.GH_CONFIG_DIR === "string" && env.GH_CONFIG_DIR.trim()) {
+    const ghConfigDir = expandCockpitPath(env.GH_CONFIG_DIR.trim(), { home: resolvedHome, env });
+    if (ghConfigDir) raw.push(join(ghConfigDir, "hosts.yml"));
+  }
+  if (typeof env?.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.trim()) {
+    const xdgConfigHome = expandCockpitPath(env.XDG_CONFIG_HOME.trim(), { home: resolvedHome, env });
+    if (xdgConfigHome) raw.push(join(xdgConfigHome, "gh", "hosts.yml"));
   }
   if (Array.isArray(registry?.core?.exclude_paths)) {
     raw.push(...registry.core.exclude_paths);
@@ -279,6 +289,7 @@ function mandatorySecretDirs({ home, env = process.env } = {}) {
   const dirs = [
     stripTrailingSlashes(join(resolvedHome, ".local", "state", "agent-board", "secrets")),
     stripTrailingSlashes(join(resolvedHome, ".local", "share", "agent-board", "token")),
+    stripTrailingSlashes(join(resolvedHome, ".config", "gh", "hosts.yml")),
     stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "antigravity-accounts", "vault")),
     stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "orca-e2ee-keypair.json")),
     stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "agent-session-authority.key")),
@@ -290,6 +301,14 @@ function mandatorySecretDirs({ home, env = process.env } = {}) {
   if (typeof env?.BOARD_HOME === "string" && env.BOARD_HOME.trim()) {
     const boardHome = stripTrailingSlashes(normalize(expandHomePrefix(env.BOARD_HOME.trim(), resolvedHome)));
     if (boardHome) dirs.push(stripTrailingSlashes(join(boardHome, "token")));
+  }
+  if (typeof env?.GH_CONFIG_DIR === "string" && env.GH_CONFIG_DIR.trim()) {
+    const ghConfigDir = expandCockpitPath(env.GH_CONFIG_DIR.trim(), { home: resolvedHome, env });
+    if (ghConfigDir) dirs.push(stripTrailingSlashes(join(ghConfigDir, "hosts.yml")));
+  }
+  if (typeof env?.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.trim()) {
+    const xdgConfigHome = expandCockpitPath(env.XDG_CONFIG_HOME.trim(), { home: resolvedHome, env });
+    if (xdgConfigHome) dirs.push(stripTrailingSlashes(join(xdgConfigHome, "gh", "hosts.yml")));
   }
   return dirs;
 }
@@ -1045,7 +1064,8 @@ function staticRootFromGlob(expandedPath, resolvedHome) {
  * (+ `-wal`/`-shm` and optional `sqlite_wal`), baseline Orca macOS/XDG state
  * directories (`~/Library/Application Support/orca` and `~/.orca`), and all
  * `secretExcludePaths()` entries (mandatory secret excludes, `$XDG_STATE_HOME/agent-board/secrets`,
- * `$BOARD_HOME/token`, and merged `[core].exclude_paths`).
+ * `$BOARD_HOME/token`, `$GH_CONFIG_DIR/hosts.yml`, `$XDG_CONFIG_HOME/gh/hosts.yml`,
+ * and merged `[core].exclude_paths`).
  *
  * Returns `{ dirs, files }` with deduplicated absolute paths so callers can emit
  * directory globs (`/**`) for `dirs` and exact file rules for `files`.

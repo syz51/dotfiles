@@ -788,11 +788,20 @@ export async function runAgyPrompt({
     const customBoardHome = env.BOARD_HOME?.trim()
       ? resolve(callerBase, expandHome(env.BOARD_HOME.trim(), home))
       : null;
-    const cockpitDenyEnv = customT3Home || customBoardHome
+    const customGhConfigDir = env.GH_CONFIG_DIR?.trim()
+      ? resolve(callerBase, expandHome(env.GH_CONFIG_DIR.trim(), home))
+      : null;
+    const customXdgConfigHome = env.XDG_CONFIG_HOME?.trim()
+      ? resolve(callerBase, expandHome(env.XDG_CONFIG_HOME.trim(), home))
+      : null;
+    const cockpitDenyEnv =
+      customT3Home || customBoardHome || customGhConfigDir || customXdgConfigHome
       ? {
           ...env,
           ...(customT3Home ? { T3CODE_HOME: customT3Home } : {}),
           ...(customBoardHome ? { BOARD_HOME: customBoardHome } : {}),
+          ...(customGhConfigDir ? { GH_CONFIG_DIR: customGhConfigDir } : {}),
+          ...(customXdgConfigHome ? { XDG_CONFIG_HOME: customXdgConfigHome } : {}),
         }
       : env;
     const cockpitDenies = cockpitReadDenyPaths(null, { home, env: cockpitDenyEnv });
@@ -812,6 +821,9 @@ export async function runAgyPrompt({
         ...cockpitDenies.files,
         join(home, ".config", "agent-desktop"),
         join(home, ".config", "colab-cli", "accounts"),
+        join(home, ".config", "gh", "hosts.yml"),
+        ...(customGhConfigDir ? [join(customGhConfigDir, "hosts.yml")] : []),
+        ...(customXdgConfigHome ? [join(customXdgConfigHome, "gh", "hosts.yml")] : []),
         join(home, ".config", "kb-rag-agent"),
         join(home, ".config", "rclone", "colab-drive.conf"),
         join(home, ".config", "zenodo"),

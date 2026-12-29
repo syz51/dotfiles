@@ -22,10 +22,11 @@ noise_path_fragments = [
   ".gemini/antigravity-cli",
 ]
 # Always excluded from backups and retention across all core/cockpit entries,
-# and blocked from agent read-file / proposer context (agent-board-1065, dotfiles-1093, dotfiles-1109, dotfiles-1169).
+# and blocked from agent read-file / proposer context (agent-board-1065, dotfiles-1093, dotfiles-1109, dotfiles-1169, dotfiles-1182).
 exclude_paths = [
   "~/.local/state/agent-board/secrets",
   "~/.local/share/agent-board/token",
+  "~/.config/gh/hosts.yml",
   "~/Library/Application Support/orca/antigravity-accounts/vault",
   "~/Library/Application Support/orca/orca-e2ee-keypair.json",
   "~/Library/Application Support/orca/agent-session-authority.key",
