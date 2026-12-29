@@ -31,9 +31,43 @@ def fake_cli(
     return script
 
 
-def run(cwd: Path, *args: str, cmd: str = 'vp', launcher: Path | None = None) -> subprocess.CompletedProcess:
+def fake_node(bin_dir: Path, label: str) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    node = bin_dir / 'node'
+    node.write_text(
+        '#!/bin/sh\n'
+        'script=$1\n'
+        'shift\n'
+        'resolved=$(command -v node 2>/dev/null || true)\n'
+        f'printf "node:{label} script=%s args=%s which=%s path=%s\\n" "$(basename -- "$script")" "$*" "$resolved" "$PATH"\n'
+    )
+    node.chmod(0o755)
+    return node
+
+
+def fake_env_node_cli(
+    project: Path,
+    cmd: str = 'vp',
+    *,
+    subdir: tuple[str, ...] = ('node_modules', '.bin'),
+) -> Path:
+    bin_dir = project.joinpath(*subdir)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / cmd
+    script.write_text('#!/usr/bin/env node\n// fake vite-plus entry\n')
+    script.chmod(0o755)
+    return script
+
+
+def run(
+    cwd: Path,
+    *args: str,
+    cmd: str = 'vp',
+    launcher: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     exe = launcher if launcher is not None else LAUNCHERS[cmd]
-    return subprocess.run([str(exe), *args], cwd=cwd, capture_output=True, text=True)
+    return subprocess.run([str(exe), *args], cwd=cwd, env=env, capture_output=True, text=True)
 
 
 class VpLauncherTest(unittest.TestCase):
@@ -148,6 +182,92 @@ class VpLauncherTest(unittest.TestCase):
                 self.assertEqual(result.stdout, '')
                 self.assertIn(f'{cmd}: no node_modules/.bin/{cmd}', result.stderr)
                 self.assertIn('run bun install', result.stderr)
+
+    def minimal_env(self, home: Path, **extra: str) -> dict[str, str]:
+        env = {
+            'PATH': '/usr/bin:/bin',
+            'HOME': str(home),
+        }
+        for key, value in extra.items():
+            env[key] = value
+        return env
+
+    def test_appends_fnm_default_node_when_node_is_missing_from_path(self) -> None:
+        for cmd in ('vp', 'vpr'):
+            fake_env_node_cli(self.root, cmd)
+        cases = [
+            ('FNM_DIR with spaces', lambda h: h / 'custom fnm', lambda h: {'FNM_DIR': str(h / 'custom fnm')}),
+            ('XDG_DATA_HOME', lambda h: h / 'xdg' / 'fnm', lambda h: {'XDG_DATA_HOME': str(h / 'xdg')}),
+            ('~/.local/share/fnm', lambda h: h / '.local' / 'share' / 'fnm', lambda _h: {}),
+            ('~/Library/Application Support/fnm', lambda h: h / 'Library' / 'Application Support' / 'fnm', lambda _h: {}),
+            ('~/.fnm', lambda h: h / '.fnm', lambda _h: {}),
+        ]
+        for idx, (label, fnm_dir_fn, extra_env_fn) in enumerate(cases):
+            with self.subTest(label=label):
+                home = self.root / f'home-{idx}'
+                home.mkdir()
+                fnm_dir = fnm_dir_fn(home)
+                node_bin = fnm_dir / 'aliases' / 'default' / 'bin'
+                node_exe = fake_node(node_bin, label)
+                env = self.minimal_env(home, **extra_env_fn(home))
+                for cmd in ('vp', 'vpr'):
+                    result = run(self.root, 'check', '--fix', cmd=cmd, env=env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f'node:{label} script={cmd} args=check --fix', result.stdout)
+                    self.assertIn(f'which={node_exe}', result.stdout)
+                    self.assertIn(f'path=/usr/bin:/bin:{node_bin}', result.stdout)
+
+    def test_preserves_existing_node_on_path_and_skips_unusable_fnm_candidates(self) -> None:
+        fake_env_node_cli(self.root, 'vp')
+        home = self.root / 'home-existing'
+        home.mkdir()
+        existing_bin = self.root / 'active-node-bin'
+        existing_node = fake_node(existing_bin, 'active')
+        fnm_bin = home / '.local' / 'share' / 'fnm' / 'aliases' / 'default' / 'bin'
+        fake_node(fnm_bin, 'fnm-default')
+
+        env = self.minimal_env(home)
+        env['PATH'] = f'{existing_bin}:/usr/bin:/bin'
+        result = run(self.root, 'check', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'node:active script=vp args=check which={existing_node} path={existing_bin}:/usr/bin:/bin\n', result.stdout)
+
+        # Unusable higher-priority FNM_DIR (directory or non-executable node) falls through.
+        for kind in ('dir', 'nonexec'):
+            with self.subTest(kind=kind):
+                bad_fnm = self.root / f'bad-fnm-{kind}'
+                bad_node = bad_fnm / 'aliases' / 'default' / 'bin' / 'node'
+                if kind == 'dir':
+                    bad_node.mkdir(parents=True)
+                else:
+                    bad_node.parent.mkdir(parents=True)
+                    bad_node.write_text('#!/bin/sh\nexit 99\n')
+                    bad_node.chmod(0o644)
+                fallback_env = self.minimal_env(home, FNM_DIR=str(bad_fnm))
+                res = run(self.root, 'check', env=fallback_env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn('node:fnm-default script=vp args=check', res.stdout)
+
+    def test_ancestor_fallback_also_ensures_node_on_path(self) -> None:
+        project = self.root / 'ancestor-project'
+        caller_vp = fake_cli(project, 'caller', 'vp')
+        fake_env_node_cli(project, 'vpr')
+        fixture = self.root / 'ancestor-fixture'
+        fixture.mkdir()
+        home = self.root / 'ancestor-home'
+        home.mkdir()
+        node_bin = home / '.local' / 'share' / 'fnm' / 'aliases' / 'default' / 'bin'
+        node_exe = fake_node(node_bin, 'ancestor-fnm')
+        env = self.minimal_env(home)
+
+        result = subprocess.run(
+            [str(caller_vp), 'nested', str(fixture), str(LAUNCHERS['vpr'])],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'node:ancestor-fnm script=vpr args=inner which={node_exe}', result.stdout)
 
 
 if __name__ == '__main__':

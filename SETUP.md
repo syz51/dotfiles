@@ -179,17 +179,24 @@ its scripts with `node` directly or with `BUN_OPTIONS= bun run <script>`.
 `~/.zshenv` on each Mac also puts `$HOME/.local/bin`, `$HOME/.bun/bin`, and
 `/opt/homebrew/bin` on `PATH` (`export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:$PATH"`),
 so non-interactive shells, such as `ssh` commands, find user launchers, `bun`/`bunx`,
-and Homebrew tools such as `gh`.
+and Homebrew tools such as `gh`. Because non-interactive shells do not source `~/.zshrc`'s
+`fnm env`, `~/.zshenv` also appends fnm's default `node` bin directory (`aliases/default/bin`)
+to `PATH` when `node` is not already reachable, so `#!/usr/bin/env node` tools such as Vite+
+(`vp`/`vpr`) and `tsgolint` work in non-interactive shells while interactive shells still
+let `fnm env` prepend the project's version and `guard-runtimes` still governs direct `node`
+invocations.
 
 Projects such as the T3 Code fork run their tasks with Vite+ (`vp` and `vpr`), but no global
 Vite+ is installed: its installer needs pnpm or downloads its own Node.js and pnpm. Instead,
 `shell/bin/vp` (and its `shell/bin/vpr` symlink, dispatching by `basename "$0"`) runs the
 nearest `node_modules/.bin/vp` or `node_modules/.bin/vpr` above the working directory, so
-each project runs its own lockfile version. A project's `vp` or `vpr` can start `vp` or
-`vpr` outside the project, as T3 Code's desktop build tests do in temporary fixtures. Then
-the launcher runs the caller's matching CLI beside the `vp`/`vpr` binary whose absolute path
-is in an ancestor process's arguments. Otherwise, outside a project it exits with status 127
-and says to run `bun install`. Link both on each Mac:
+each project runs its own lockfile version. Before `exec`ing the project CLI, `shell/bin/vp`
+also appends fnm's default `node` bin to `PATH` when `node` is not already reachable, so
+`vp` and `vpr` still work outside zsh or before `~/.zshenv` is updated. A project's `vp` or
+`vpr` can start `vp` or `vpr` outside the project, as T3 Code's desktop build tests do in
+temporary fixtures. Then the launcher runs the caller's matching CLI beside the `vp`/`vpr`
+binary whose absolute path is in an ancestor process's arguments. Otherwise, outside a
+project it exits with status 127 and says to run `bun install`. Link both on each Mac:
 
 ```sh
 ln -sfn ~/.config/shell/bin/vp ~/.local/bin/vp
@@ -224,7 +231,7 @@ uses for child processes. Link it on each Mac:
 ln -sfn ~/.config/agents/bin/no-session-env ~/.local/bin/no-session-env
 ```
 
-Review and apply the targeted startup changes to `~/.zshrc` and `~/.bashrc` with:
+Review and apply the targeted startup changes to `~/.zshrc`, `~/.bashrc`, and `~/.zshenv` with:
 
 ```sh
 uv run --no-project ~/.config/shell/apply-startup-fixes.py
