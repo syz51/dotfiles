@@ -268,6 +268,105 @@ describe("guard-docker: explicit per-command override", () => {
   });
 });
 
+describe("guard-docker: opaque xargs and dynamic/globbed subcommands", () => {
+  test.each([
+    ["printf 'docker rm -f supabase-db\\n' | xargs -I{} sh -c '{}'", "/tmp"],
+    ["printf 'podman rm -f supabase-db\\n' | xargs -I{} sh -c '{}'", "/tmp"],
+    ["printf 'docker rm -f supabase-db\\n' | xargs sh -c", "/tmp"],
+    ["printf 'docker rm -f supabase-db\\n' | xargs sudo", "/tmp"],
+    ["printf 'docker\\n' | xargs -I{} {} rm -f supabase-db", "/tmp"],
+    ["printf 'rm -f supabase-db\\n' | xargs ssh deploy@remote-host docker", "/tmp"],
+    ["docker ps -q --filter name=my-temp-app | xargs -I{} sh -c 'docker rm -f {}'", "/tmp"],
+    ["echo 'prune --volumes' | xargs docker system", "/tmp"],
+    ["ALLOW_UNSAFE_DOCKER=1 printf 'docker rm -f supabase-db\\n' | xargs -I{} sh -c '{}'", "/tmp"],
+    ["printf 'docker rm -f supabase-db\\n' | xargs -I{} env ALLOW_UNSAFE_DOCKER={} sh -c '{}'", "/tmp"],
+  ])("blocks opaque or bare-system xargs mentioning docker/podman: %s", (cmd, cwd) => {
+    const reason = findDockerViolation(cmd, cwd);
+    expect(reason).toBeDefined();
+    expect(reason).toContain("xargs");
+    expect(reason).toContain("ALLOW_UNSAFE_DOCKER=1");
+  });
+
+  test.each([
+    ['docker "$CMD" -v app', "/tmp"],
+    ['docker "$CMD" -fv app', "/tmp"],
+    ['docker "$CMD" --volumes app', "/tmp"],
+    ['docker "$CMD" --volumes=true app', "/tmp"],
+    ['docker "$CMD" -- supabase-db', "/tmp"],
+    ["docker r? -v app", "/tmp"],
+    ["docker [r]m -f supabase-db", "/tmp"],
+    ["docker r* --volumes app", "/tmp"],
+    ["docker {rm,stop} supabase-db", "/tmp"],
+    ['podman "$CMD" -v app', "/tmp"],
+    ['docker container "$CMD" -v app', "/tmp"],
+    ['docker container "$CMD" supabase-db', "/tmp"],
+    ["docker container r? --volumes app", "/tmp"],
+    ['docker --context prod "$CMD" db', "/tmp"],
+    ['docker compose -p supabase "$CMD"', "/tmp/other"],
+    ['docker compose "$CMD" -p supabase', "/tmp/other"],
+    ['docker compose "$CMD" -v', "/tmp/my-app"],
+    ['docker compose "$CMD" --volumes', "/tmp/my-app"],
+    ['docker compose "$CMD" -fsv app', "/tmp/my-app"],
+    ['docker compose "$CMD" -f /srv/supabase/docker-compose.yml', "/tmp/other"],
+    ['docker compose "$CMD" -f prod-db', "/tmp/my-app"],
+    ['docker compose "$CMD" supabase-db', "/tmp/my-app"],
+    ['docker compose -p prod "$CMD" db', "/tmp/other"],
+    ['docker compose "$CMD"', "/srv/supabase"],
+    ["docker compose d?wn -v", "/tmp/my-app"],
+    ["docker compose -p supabase d*", "/tmp/other"],
+    ["docker compose [r]m supabase-db", "/tmp/my-app"],
+    ['docker-compose -p supabase "$CMD"', "/tmp/other"],
+    ['podman-compose "$CMD" -v', "/tmp/my-app"],
+    ['docker volume "$CMD" supabase-db', "/tmp"],
+    ['docker volume "$CMD"', "/tmp"],
+    ['docker volume "$CMD" my-temp-vol', "/tmp"],
+    ["docker volume p*", "/tmp"],
+    ["docker volume r? my-temp-vol", "/tmp"],
+    ["docker volume [r]m supabase_db_data", "/tmp"],
+    ['podman volume "$CMD" my-vol', "/tmp"],
+    ['docker system "$CMD" --volumes', "/tmp"],
+    ['docker system "$CMD" -af --volumes=true', "/tmp"],
+    ["docker system p* --volumes", "/tmp"],
+    ["docker system [p]rune --volumes", "/tmp"],
+    ['podman system "$CMD" --volumes', "/tmp"],
+    ['docker ps -q --filter ancestor=postgres:17 | xargs docker "$CMD" -f', "/tmp"],
+    ['docker "$CMD" -f $(docker ps -aq)', "/tmp"],
+    ['docker "$CMD" -f $(docker ps -q --filter name=supabase-db)', "/tmp"],
+  ])("blocks expanded or globbed subcommand targeting protected DBs, stacks, or volumes: %s (cwd %s)", (cmd, cwd) => {
+    const reason = findDockerViolation(cmd, cwd);
+    expect(reason).toBeDefined();
+    expect(reason).toContain("ALLOW_UNSAFE_DOCKER=1");
+  });
+
+  test.each([
+    ["printf 'docker rm -f supabase-db\\n' | ALLOW_UNSAFE_DOCKER=1 xargs -I{} sh -c '{}'", "/tmp"],
+    ["printf 'docker rm -f supabase-db\\n' | xargs -I{} env ALLOW_UNSAFE_DOCKER=1 sh -c '{}'", "/tmp"],
+    ["docker ps -q --filter name=my-temp-app | xargs -I{} sh -c 'docker logs \"$1\"' _ {}", "/tmp"],
+    ["printf 'echo ok\\n' | xargs -I{} sh -c '{}'", "/tmp"],
+    ['ALLOW_UNSAFE_DOCKER=1 docker "$CMD" -v app', "/tmp"],
+    ["ALLOW_UNSAFE_DOCKER=1 docker r? supabase-db", "/tmp"],
+    ['ALLOW_UNSAFE_DOCKER=1 docker container "$CMD" -v app', "/tmp"],
+    ['ALLOW_UNSAFE_DOCKER=1 docker compose -p supabase "$CMD"', "/tmp/other"],
+    ['ALLOW_UNSAFE_DOCKER=1 docker compose "$CMD" -v', "/tmp/my-app"],
+    ['ALLOW_UNSAFE_DOCKER=1 docker volume "$CMD" supabase-db', "/tmp"],
+    ['ALLOW_UNSAFE_DOCKER=1 docker system "$CMD" --volumes', "/tmp"],
+    ['docker "$CMD" my-temp-container', "/tmp"],
+    ['docker "$CMD" --volumes=false app', "/tmp"],
+    ['docker "$CMD" --help -v supabase-db', "/tmp"],
+    ['docker container "$CMD" my-temp-container', "/tmp"],
+    ['docker compose "$CMD" app', "/tmp/my-app"],
+    ['docker compose "$CMD" --volumes=false', "/tmp/my-app"],
+    ['docker compose "$CMD" --help -v', "/srv/supabase"],
+    ['docker volume "$CMD" --help', "/tmp"],
+    ['docker system "$CMD"', "/tmp"],
+    ['docker system "$CMD" -v', "/tmp"],
+    ['docker system "$CMD" --volumes=false', "/tmp"],
+    ['docker system "$CMD" --help --volumes', "/tmp"],
+  ])("allows overridden, safe positional xargs, --help, and benign dynamic commands: %s (cwd %s)", (cmd, cwd) => {
+    expect(findDockerViolation(cmd, cwd)).toBeUndefined();
+  });
+});
+
 describe("guard-docker CLI entrypoint", () => {
   test("exits 2 with stderr reason on blocked command and 0 on allowed command", () => {
     const blocked = runHook("docker ps -q --filter ancestor=postgres:17 | xargs docker rm -f");

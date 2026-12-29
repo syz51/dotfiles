@@ -10,14 +10,18 @@
 // 3. Volume-deleting commands (`docker rm -v`/`--volumes`, `docker compose down -v`/`--volumes`,
 //    `docker compose rm -v`/`--volumes`, `docker volume prune`, `docker system prune --volumes`,
 //    and dynamic/xargs `docker volume rm`).
-// 4. Bare `xargs docker` where xargs supplies the subcommand itself.
+// 4. Bare `xargs docker` where xargs supplies the subcommand itself, opaque `xargs` invocations
+//    in commands mentioning docker/podman, and shell-expanded or globbed subcommands targeting
+//    protected databases, protected compose stacks, or volumes.
 //
 // Each destructive command may be explicitly authorized per invocation by prefixing that command
 // with `ALLOW_UNSAFE_DOCKER=1` (e.g. `ALLOW_UNSAFE_DOCKER=1 docker rm -f supabase-db`).
 // Exit 2 blocks the command and shows stderr; a crash is a non-blocking hook error (fail open).
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
-import { expands, visitCommands } from "./shell.js";
+import { expands, GLOB, visitCommands } from "./shell.js";
+
+const isDynamic = (word) => expands(word) || GLOB.test(word);
 
 const OVERRIDE_ASSIGNMENT = "ALLOW_UNSAFE_DOCKER=1";
 const OVERRIDE_HINT =
@@ -410,7 +414,11 @@ export function findDockerViolation(command, cwd) {
     command,
     cwd,
     (words, dir, flags) => {
-      if (flags.opaque || words.length === 0) return undefined;
+      if (words.length === 0) return undefined;
+      if (flags.opaque) {
+        if (hasOverride(flags.assignments)) return undefined;
+        return `\`${words.join(" ")}\`: xargs runs the words it reads as a command or script the guard cannot see, so it cannot verify whether it performs destructive docker/podman operations. Write the command out literally, pass each item as an argument (\`xargs -I{} sh -c '… "$1" …' _ {}\`), or loop with \`while read\`. ${OVERRIDE_HINT}`;
+      }
       const parsed = classifyDockerCommand(words, dir);
       if (!parsed || parsed.help) return undefined;
 
@@ -418,8 +426,12 @@ export function findDockerViolation(command, cwd) {
       const display = `\`${words.join(" ")}\``;
       const { kind, subcommand, args, contextTokens } = parsed;
 
-      // Bare `xargs docker` (or `xargs docker container`) where xargs supplies the subcommand.
-      if (flags.appended && subcommand === undefined && (kind === "top" || kind === "container" || kind === "compose" || kind === "volume")) {
+      // Bare `xargs docker` (or `xargs docker container|compose|volume|system`) where xargs supplies the subcommand.
+      if (
+        flags.appended &&
+        subcommand === undefined &&
+        (kind === "top" || kind === "container" || kind === "compose" || kind === "volume" || kind === "system")
+      ) {
         if (override) return undefined;
         return `${display}: xargs supplies the docker subcommand and arguments the guard cannot see, which may stop, kill, or remove protected containers or volumes. Write the docker subcommand explicitly. ${OVERRIDE_HINT}`;
       }
@@ -490,11 +502,25 @@ export function findDockerViolation(command, cwd) {
           return undefined;
         }
 
-        // Shell-expanded subcommand (`docker "$CMD" supabase-db`)
-        if (subcommand !== undefined && expands(subcommand) && !override) {
-          const protectedTarget = args.find((t) => !t.startsWith("-") && !expands(t) && isProtectedDbTarget(t, contextTokens));
+        // Dynamic (shell-expanded or globbed) subcommand (`docker "$CMD" supabase-db`, `docker r? -v app`)
+        if (subcommand !== undefined && isDynamic(subcommand)) {
+          const op = parseActionArgs(args, { shortVolumeFlag: true });
+          if (op.help || override) return undefined;
+          if (op.volumes) {
+            return `${display}: the shell fills in or globs the docker subcommand \`${subcommand}\` with \`-v\`/\`--volumes\`, which may delete attached container volumes. Write the docker subcommand literally. ${OVERRIDE_HINT}`;
+          }
+          const protectedTarget = op.targets.find((t) => !expands(t) && isProtectedDbTarget(t, contextTokens));
           if (protectedTarget) {
-            return `${display}: the shell fills in the docker subcommand \`${subcommand}\` while targeting protected database container \`${protectedTarget}\`. Write the docker subcommand literally. ${OVERRIDE_HINT}`;
+            return `${display}: the shell fills in or globs the docker subcommand \`${subcommand}\` while targeting protected database container \`${protectedTarget}\`. Write the docker subcommand literally. ${OVERRIDE_HINT}`;
+          }
+          const receivesDynamicTargets =
+            flags.appended ||
+            flags.piped ||
+            flags.repeating ||
+            op.hasExpandingArg ||
+            op.targets.length === 0;
+          if (receivesDynamicTargets) {
+            dynamicDestructiveOps.push({ canonical: subcommand, display });
           }
         }
         return undefined;
@@ -542,6 +568,33 @@ export function findDockerViolation(command, cwd) {
           }
           return undefined;
         }
+
+        if (subcommand !== undefined && isDynamic(subcommand)) {
+          const op = parseActionArgs(args, {
+            valueShort: new Set(["p"]),
+            shortVolumeFlag: true,
+            composePersistent: true,
+          });
+          const opWithFile = parseActionArgs(args, {
+            valueShort: new Set(["p", "f"]),
+            shortVolumeFlag: true,
+            composePersistent: true,
+          });
+          if ((op.help && opWithFile.help) || override) return undefined;
+          const allContext = [...contextTokens, ...op.extraContextTokens, ...opWithFile.extraContextTokens];
+          if (op.volumes || opWithFile.volumes) {
+            return `${display}: the shell fills in or globs the compose subcommand \`${subcommand}\` with \`-v\`/\`--volumes\`, which may delete persistent volumes. Write the compose subcommand literally. ${OVERRIDE_HINT}`;
+          }
+          const protectedTarget = [...op.targets, ...opWithFile.targets].find(
+            (t) => !expands(t) && isProtectedDbTarget(t, allContext),
+          );
+          if (protectedTarget) {
+            return `${display}: the shell fills in or globs the compose subcommand \`${subcommand}\` while targeting protected database service \`${protectedTarget}\`. Write the compose subcommand literally. ${OVERRIDE_HINT}`;
+          }
+          if (isProtectedComposeStack(allContext)) {
+            return `${display}: the shell fills in or globs the compose subcommand \`${subcommand}\` against a protected \`supabase\` compose stack. Write the compose subcommand literally. ${OVERRIDE_HINT}`;
+          }
+        }
         return undefined;
       }
 
@@ -561,16 +614,33 @@ export function findDockerViolation(command, cwd) {
           if (flags.appended || flags.repeating || op.hasExpandingArg) {
             return `${display}: deletes volumes from dynamic or piped input, which may include protected database volumes. Name non-database volumes literally. ${OVERRIDE_HINT}`;
           }
+          return undefined;
+        }
+        if (subcommand !== undefined && isDynamic(subcommand)) {
+          const op = parseActionArgs(args);
+          if (op.help || override) return undefined;
+          return `${display}: the shell fills in or globs the volume subcommand \`${subcommand}\`, which may prune or remove persistent database volumes. Write the volume subcommand literally. ${OVERRIDE_HINT}`;
         }
         return undefined;
       }
 
-      if (kind === "system" && subcommand === "prune") {
-        const op = parseActionArgs(args, { valueLong: new Set(["--filter"]) });
-        if (op.help || override) return undefined;
-        if (op.volumes) {
-          return `${display}: \`docker system prune --volumes\` deletes unused volumes host-wide, risking irreversible database data loss. Omit \`--volumes\`. ${OVERRIDE_HINT}`;
+      if (kind === "system") {
+        if (subcommand === "prune") {
+          const op = parseActionArgs(args, { valueLong: new Set(["--filter"]) });
+          if (op.help || override) return undefined;
+          if (op.volumes) {
+            return `${display}: \`docker system prune --volumes\` deletes unused volumes host-wide, risking irreversible database data loss. Omit \`--volumes\`. ${OVERRIDE_HINT}`;
+          }
+          return undefined;
         }
+        if (subcommand !== undefined && isDynamic(subcommand)) {
+          const op = parseActionArgs(args, { valueLong: new Set(["--filter"]) });
+          if (op.help || override) return undefined;
+          if (op.volumes) {
+            return `${display}: the shell fills in or globs the system subcommand \`${subcommand}\` with \`--volumes\`, which may delete unused volumes host-wide. Write the system subcommand literally. ${OVERRIDE_HINT}`;
+          }
+        }
+        return undefined;
       }
 
       return undefined;
