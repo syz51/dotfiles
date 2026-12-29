@@ -1063,6 +1063,10 @@ describe("hook process", () => {
       "git diff",
       'gh pr view "$PR"',
       'gh api "repos/$OWNER/$REPO/pulls/$PR"',
+      'gh api --jq ".[]" repos/owner/repo',
+      'gh api --paginate "repos/$OWNER/$REPO/pulls"',
+      'gh issue --state "$STATE" list',
+      "echo 12345 | xargs -I{} gh api -q '.check_runs[].conclusion' --paginate repos/o/r/check-suites/{}/check-runs",
       "ssh host 'cd /main && git $SUB -m x'",
       "ssh host 'cd /main && gh pr $SUB 123'",
     ]) {
@@ -1418,6 +1422,8 @@ describe("commands xargs supplies or extends (dotfiles-338)", () => {
     // xargs supplies gh's subcommand, appends to gh pr merge, or supplies the whole command
     ["echo 'merge 12' | xargs gh pr", "merges a pull request"],
     ["echo 'checkout 12' | xargs gh -R owner/repo pr", "merges a pull request"],
+    ["echo 'checkout 12' | xargs gh -b val pr", "merges a pull request"],
+    ["echo 'checkout 12' | xargs gh pr -b val", "merges a pull request"],
     ["echo '12' | xargs gh pr merge -R owner/repo", "merges a pull request"],
     ["echo 'git switch feature' | xargs sudo", "xargs runs the words it reads"],
     ["echo '-exec git switch feature ;' | xargs find . -maxdepth 0", "xargs runs the words it reads"],
@@ -1967,7 +1973,7 @@ describe("shell-expanded and globbed git and gh subcommands (dotfiles-1186)", ()
     ["ssh host 'cd /main && gh [p]r checkout 123'", "/main"],
     ["ssh host 'cd /main && gh pr $SUB 123'", "/main"],
     ["ssh host 'cd /main && gh $GRP checkout 123'", "/main"],
-    // Literal read-only subcommands with dynamic arguments stay allowed in shared main checkouts
+    // Literal read-only subcommands with dynamic arguments or flags stay allowed in shared main checkouts and unknown dirs
     ["git status", "/main"],
     ['git log -n "$N"', "/main"],
     ['git diff "$BASE"', "/main"],
@@ -1976,7 +1982,19 @@ describe("shell-expanded and globbed git and gh subcommands (dotfiles-1186)", ()
     ['gh pr --web view "$PR"', "/main"],
     ['gh -R "$REPO" pr view 12', "/main"],
     ['gh api "repos/$OWNER/$REPO/pulls/$PR"', "/main"],
+    ['gh api --jq ".[]" repos/owner/repo', "/main"],
+    ['gh api -q ".[0].number" repos/owner/repo', "/main"],
+    ['gh api --paginate "repos/$OWNER/$REPO/pulls"', "/main"],
+    ['gh api -f "query=$Q" graphql', "/main"],
+    ['gh api -H "Authorization: $TOK" repos/a/b', "/main"],
     ['gh issue view "$ISSUE"', "/main"],
+    ['gh issue --state "$STATE" list', "/main"],
+    ['gh run -L "$N" list', "/main"],
+    ["echo 12345 | xargs -I{} gh api -q '.check_runs[].conclusion' --paginate repos/o/r/check-suites/{}/check-runs", "/main"],
+    ["echo 12345 | xargs -I{} gh api --paginate=true repos/o/r/check-suites/{}/check-runs | jq '.check_runs'", "/main"],
+    ['cd "$D" && gh api --jq ".[]" repos/owner/repo', "/linked"],
+    ['cd "$D" && gh api --paginate "repos/$OWNER/$REPO/pulls"', "/linked"],
+    ['cd "$D" && gh issue --state "$STATE" list', "/linked"],
   ])("allows %s (from %s)", (command, cwd) => {
     expect(verdict(command, cwd)).toBeUndefined();
   });

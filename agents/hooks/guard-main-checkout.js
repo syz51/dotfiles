@@ -781,14 +781,19 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
     if (isGh) {
       // gh reads options anywhere, and one before the subcommand may take the next word as its
       // value, so with such an option any checkout or merge word counts.
+      const { other: otherBeforeGroup } = ghSubcommands(words, 1);
       const { path: [group, subcommand], next, repo, other } = ghSubcommands(words, 2);
-      const prIndex = other !== undefined ? words.indexOf("pr", 1) : -1;
+      const prIndex = otherBeforeGroup !== undefined ? words.indexOf("pr", 1) : -1;
       const prNext = prIndex !== -1 ? ghSubcommands(words.slice(prIndex), 1).path[0] : undefined;
       const dynamicSubcommand = isDynamic(group)
         || (group === "pr" && isDynamic(subcommand))
-        || (other !== undefined && (isDynamic(subcommand) || isDynamic(prNext)));
+        || (otherBeforeGroup !== undefined && (isDynamic(subcommand) || isDynamic(prNext)));
       // xargs may add the subcommand itself.
-      const hidden = appended && (group === undefined || (group === "pr" && subcommand === undefined) || other !== undefined);
+      const hidden = appended && (
+        group === undefined
+        || otherBeforeGroup !== undefined
+        || (group === "pr" && (subcommand === undefined || other !== undefined))
+      );
       const directMerge = !appended && other === undefined && group === "pr" && subcommand === "merge";
       const merges = hidden
         || (group === "pr" && subcommand === "merge" && (!directMerge || !ghMergeHasRepo(words.slice(next), repo, words.slice(1, next))))
