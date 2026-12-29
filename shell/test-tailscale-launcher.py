@@ -1,5 +1,6 @@
 """The tailscale launcher runs Tailscale.app's bundled CLI or falls back to another PATH binary."""
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,9 @@ class TailscaleLauncherTest(unittest.TestCase):
     def run_launcher(self, *args: str,
                      extra_path: list[Path] | None = None,
                      apps_dir: Path | str | None = None,
+                     proxy_socket: Path | str | None = '',
+                     proxy_bin: Path | str | None = None,
+                     proxy_fallback_dirs: list[Path] | str | None = '',
                      include_system_path: bool = True,
                      extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         path_parts = [str(self.local_bin)]
@@ -54,6 +58,15 @@ class TailscaleLauncherTest(unittest.TestCase):
             'PATH': ':'.join(path_parts),
             'TAILSCALE_APPLICATIONS_DIR': str(self.apps if apps_dir is None else apps_dir),
         }
+        if proxy_socket is not None:
+            env['TAILSCALE_PROXY_SOCKET'] = str(proxy_socket)
+        if proxy_bin is not None:
+            env['TAILSCALE_PROXY_BIN'] = str(proxy_bin)
+        if proxy_fallback_dirs is not None:
+            if isinstance(proxy_fallback_dirs, list):
+                env['TAILSCALE_PROXY_FALLBACK_DIRS'] = ':'.join(str(p) for p in proxy_fallback_dirs)
+            else:
+                env['TAILSCALE_PROXY_FALLBACK_DIRS'] = proxy_fallback_dirs
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -64,6 +77,21 @@ class TailscaleLauncherTest(unittest.TestCase):
             text=True,
             timeout=10,
         )
+
+    def make_unix_socket(self, name: str = 'tailscaled.socket', listen: bool = True) -> Path:
+        # Keep socket path short (<104 bytes on macOS).
+        sock_dir = Path(tempfile.mkdtemp(prefix='ts-sock-', dir='/tmp')).resolve()
+        self.addCleanup(subprocess.run, ['rm', '-rf', str(sock_dir)])
+        sock_path = sock_dir / name
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(str(sock_path))
+        if listen:
+            sock.listen(16)
+            self.addCleanup(sock.close)
+        else:
+            # Close without unlinking to simulate a stale socket left after SIGKILL.
+            sock.close()
+        return sock_path
 
     def test_runs_system_applications_tailscale_preserving_bundle_argv0_args_and_exit_code(self) -> None:
         app_bin = fake_app(self.apps, 'system-app', exit_code=4)
@@ -151,6 +179,7 @@ class TailscaleLauncherTest(unittest.TestCase):
             'HOME': str(self.home),
             'PATH': f'{self.local_bin}:/usr/bin:/bin',
             'TAILSCALE_APPLICATIONS_DIR': str(self.apps),
+            'TAILSCALE_PROXY_SOCKET': '',
         }
         result = subprocess.run(
             ['/bin/zsh', '-fc', 'command -v tailscale && tailscale version'],
@@ -165,6 +194,166 @@ class TailscaleLauncherTest(unittest.TestCase):
         self.assertEqual(lines[0], str(self.link))
         self.assertTrue(lines[1].startswith('zsh-app|'))
         self.assertTrue(lines[1].endswith('|[version]'))
+
+    def test_routes_to_cli_with_socket_when_proxy_socket_is_active(self) -> None:
+        fake_app(self.apps, 'system-app')
+        sock_path = self.make_unix_socket()
+        brew_bin = self.root / 'brew-bin'
+        make_script(
+            brew_bin / 'tailscale',
+            'printf "proxy-cli|"\n'
+            'for arg in "$@"; do printf "[%s]" "$arg"; done\n'
+            'printf "\\n"\n'
+            'exit 3\n',
+        )
+        result = self.run_launcher(
+            'status', '--json', 'arg with spaces', '',
+            extra_path=[brew_bin],
+            proxy_socket=sock_path,
+        )
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            f'proxy-cli|[--socket={sock_path}][status][--json][arg with spaces][]\n',
+        )
+
+    def test_preserves_caller_socket_flag_without_duplicating_proxy_socket(self) -> None:
+        fake_app(self.apps, 'system-app')
+        sock_path = self.make_unix_socket()
+        brew_bin = self.root / 'brew-bin'
+        make_script(
+            brew_bin / 'tailscale',
+            'for arg in "$@"; do printf "[%s]" "$arg"; done\nprintf "\\n"\n',
+        )
+        for args in (
+            ('--socket=/custom.sock', 'status'),
+            ('--socket', '/custom.sock', 'status'),
+            ('-socket=/custom.sock', 'status'),
+        ):
+            result = self.run_launcher(*args, extra_path=[brew_bin], proxy_socket=sock_path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = ''.join(f'[{a}]' for a in args) + '\n'
+            self.assertEqual(result.stdout, expected)
+
+    def test_falls_back_to_app_when_proxy_socket_exists_without_cli_binary(self) -> None:
+        app_bin = fake_app(self.apps, 'system-app')
+        sock_path = self.make_unix_socket()
+        result = self.run_launcher(
+            'status',
+            proxy_socket=sock_path,
+            include_system_path=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, f'system-app|{app_bin}|[status]\n')
+
+    def test_falls_back_to_app_when_proxy_socket_is_stale_not_listening(self) -> None:
+        app_bin = fake_app(self.apps, 'system-app')
+        stale_sock = self.make_unix_socket(listen=False)
+        brew_bin = self.root / 'brew-bin'
+        make_script(brew_bin / 'tailscale', 'echo wrong\n')
+        result = self.run_launcher(
+            'status',
+            extra_path=[brew_bin],
+            proxy_socket=stale_sock,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, f'system-app|{app_bin}|[status]\n')
+
+    def test_skips_tailscale_app_shim_on_path_and_picks_real_cli(self) -> None:
+        fake_app(self.apps, 'system-app')
+        sock_path = self.make_unix_socket()
+        usr_local = self.root / 'usr-local-bin'
+        make_script(
+            usr_local / 'tailscale',
+            '/Applications/Tailscale.app/Contents/MacOS/Tailscale "$@"\n',
+        )
+        brew_bin = self.root / 'opt-homebrew-bin'
+        make_script(
+            brew_bin / 'tailscale',
+            'printf "brew-real|%s\\n" "$*"\n',
+        )
+        # Even when /usr/local/bin precedes /opt/homebrew/bin on PATH (macOS path_helper default)
+        # or when brew_bin is only in fallback dirs, skip the Tailscale.app shim.
+        result_path = self.run_launcher(
+            'status',
+            extra_path=[usr_local, brew_bin],
+            proxy_socket=sock_path,
+        )
+        self.assertEqual(result_path.returncode, 0, result_path.stderr)
+        self.assertEqual(result_path.stdout, f'brew-real|--socket={sock_path} status\n')
+
+        result_fallback = self.run_launcher(
+            'status',
+            extra_path=[usr_local],
+            proxy_socket=sock_path,
+            proxy_fallback_dirs=[brew_bin],
+        )
+        self.assertEqual(result_fallback.returncode, 0, result_fallback.stderr)
+        self.assertEqual(result_fallback.stdout, f'brew-real|--socket={sock_path} status\n')
+
+    def test_prepends_proxy_socket_when_socket_flag_appears_after_subcommand(self) -> None:
+        fake_app(self.apps, 'system-app')
+        sock_path = self.make_unix_socket()
+        brew_bin = self.root / 'brew-bin'
+        make_script(
+            brew_bin / 'tailscale',
+            'for arg in "$@"; do printf "[%s]" "$arg"; done\nprintf "\\n"\n',
+        )
+        result = self.run_launcher(
+            'ssh', 'sai', 'mycmd', '--socket=/tmp/remote.sock',
+            extra_path=[brew_bin],
+            proxy_socket=sock_path,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            f'[--socket={sock_path}][ssh][sai][mycmd][--socket=/tmp/remote.sock]\n',
+        )
+
+    def test_empty_or_invalid_proxy_bin_override_honors_disable_without_path_fallback(self) -> None:
+        app_bin = fake_app(self.apps, 'system-app')
+        sock_path = self.make_unix_socket()
+        brew_bin = self.root / 'brew-bin'
+        make_script(brew_bin / 'tailscale', 'echo wrong\n')
+        for override in ('', str(self.root / 'missing-tailscale')):
+            result = self.run_launcher(
+                'status',
+                extra_path=[brew_bin],
+                proxy_socket=sock_path,
+                proxy_bin=override,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, f'system-app|{app_bin}|[status]\n')
+
+    def test_ignores_regular_file_at_proxy_socket_path(self) -> None:
+        app_bin = fake_app(self.apps, 'system-app')
+        regular_file = self.root / 'not-a-socket'
+        regular_file.write_text('not a socket\n')
+        brew_bin = self.root / 'brew-bin'
+        make_script(brew_bin / 'tailscale', 'echo wrong\n')
+        result = self.run_launcher(
+            'status',
+            extra_path=[brew_bin],
+            proxy_socket=regular_file,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, f'system-app|{app_bin}|[status]\n')
+
+    def test_uses_explicit_tailscale_proxy_bin_override(self) -> None:
+        fake_app(self.apps, 'system-app')
+        sock_path = self.make_unix_socket()
+        explicit_cli = make_script(
+            self.root / 'custom-cli' / 'tailscale',
+            'printf "explicit|%s\\n" "$*"\n',
+        )
+        result = self.run_launcher(
+            'ip', '-4',
+            proxy_socket=sock_path,
+            proxy_bin=explicit_cli,
+            include_system_path=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, f'explicit|--socket={sock_path} ip -4\n')
 
 
 if __name__ == '__main__':
