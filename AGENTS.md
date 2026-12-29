@@ -24,4 +24,5 @@ uv run --no-project --python 3.11 python -B -m unittest discover -s kache/tests 
 uv run --no-project --python 3.11 python -B -m unittest discover -s config-sync/tests -v
 uv run --no-project --python 3.11 python -B -m unittest discover -s fleet-profiler/tests -v
 uv run --no-project --python 3.11 python -B -m unittest discover -s orca/tests -v
+uv run --no-project --python 3.11 python -B -m unittest discover -s agent-board/tests -v
 ```
