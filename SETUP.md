@@ -898,6 +898,28 @@ agents may not start the Codex CLI.
 Over SSH or from launchd the login Keychain is locked, so `board login` there stores the
 token in `~/.local/share/agent-board/token` (mode 0600) instead.
 
+Review-judge and worker Macs need three additional host prerequisites alongside `board watch`:
+
+- **`gh` CLI with file-backed `0600` credentials:** headless `launchd` and SSH runs cannot
+  unlock macOS `login.keychain-db`, so authenticate `gh` with
+  `gh auth login --hostname github.com --git-protocol ssh --insecure-storage --with-token`
+  and verify `gh auth status` succeeds without Keychain prompts.
+- **`cargo-deny >= 0.19`:** required to parse RustSec CVSS:4.0 advisories (e.g.,
+  `RUSTSEC-2026-0073`); on Intel Macs where Homebrew/GitHub releases lack x86_64 bottles,
+  build with `cargo install --locked --force cargo-deny`.
+- **Local Postgres 17 for DB-backed test suites (e.g. `kb-rag`):** listen on
+  `127.0.0.1:54329` (database `kbrag`, superuser `kbrag`), either via Docker/Colima
+  (`docker compose up -d`) or a native Postgres 17 `LaunchAgent` (e.g., Postgres.app
+  universal binaries), plus a host-local `0600` `.env` in the primary checkout.
+
+Verify a host's readiness with:
+
+```sh
+uv run --no-project --python 3.11 python -B agent-board/check_host.py
+```
+
+Pass `--skip-postgres` on hosts that do not run Postgres-backed test suites.
+
 Agents' asks reach you on Telegram, and you can answer them from a shell with a user token
 kept in its own `BOARD_HOME`, so it does not replace the device's token. Create it on the
 server (`board admin device <mac>-user --user`, which prints the token once) and pipe it
@@ -1313,6 +1335,7 @@ uv run --no-project --python 3.11 python -B -m unittest discover -s kache/tests 
 uv run --no-project --python 3.11 python -B -m unittest discover -s config-sync/tests -v
 uv run --no-project --python 3.11 python -B -m unittest discover -s fleet-profiler/tests -v
 uv run --no-project --python 3.11 python -B -m unittest discover -s orca/tests -v
+uv run --no-project --python 3.11 python -B -m unittest discover -s agent-board/tests -v
 ```
 
 The `agents/tests` and `gemini` suites run offline and in CI:
