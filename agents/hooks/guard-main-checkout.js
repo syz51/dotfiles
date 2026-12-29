@@ -25,7 +25,8 @@
 // .git/config. Exit 2 blocks
 // the command and shows stderr to Claude. The guard fails closed when a local command's
 // target directory is unknown (e.g., after an untracked `cd -`, `popd`, variable/glob `cd`,
-// or dynamic `git -C`), while preserving remote `ssh` commands, read-only flows, and
+// or dynamic `git -C`) or when a git/gh subcommand uses shell expansion or a glob, while
+// preserving remote `ssh` commands, read-only flows, and
 // tracked `pushd`/`popd` and `cd -` transitions; it fails open on a crash, on a script
 // nested too deeply, and when `--git-dir`/`--work-tree` names another repository. In a main checkout it also
 // blocks a command xargs supplies, and words xargs adds to a git or gh command that could
@@ -569,6 +570,8 @@ function lossReason(top, subcommand, args, dir, git) {
     + "Set them aside first with `git -c claude.mainCheckout=allow stash push -m <why>`, which keeps them recoverable, then run the command again.";
 }
 
+const isDynamic = (word) => typeof word === "string" && (expands(word) || GLOB.test(word));
+
 function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, worktreeOptions) {
   const { dir, settings, otherRepo: unknownRepo, index } = gitGlobalOptions(words, cwd);
   // `-c merge.autostash=true` and the like can turn a fast-forward into something else.
@@ -613,7 +616,7 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
       }
     }
   }
-  if (subcommand === "config" && setsOverride(args))
+  if ((subcommand === "config" || isDynamic(subcommand)) && setsOverride(args))
     return { reason: "claude.mainCheckout in git config is the user's standing switch for the guard-main-checkout hook, and only the user sets it. "
       + `For one change the user asked for in a main checkout, pass it on that git command instead: ${USER_ASKED_ROUTE}` };
   // The words xargs adds to a bare `git` can hold `-C <path>`, which names any repository.
@@ -622,6 +625,21 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
   }
   if (subcommand === "config" && appended && !args.some((arg) => CONFIG_READS.includes(arg))) {
     return { reason: "xargs adds words the guard cannot see to `git config`, and they may set claude.mainCheckout, which only the user sets. Write the command out literally." };
+  }
+  if (isDynamic(subcommand)) {
+    if (!unknownRepo) {
+      if (dir === undefined) {
+        return { reason: `the git subcommand \`${subcommand}\` uses shell expansion or a glob the guard cannot read, and its target directory is unknown, `
+          + `so it may change the branch of a main checkout other threads share. ${UNKNOWN_DIR_ROUTE} Write the subcommand out literally.` };
+      }
+      const top = sharedMainCheckout(dir, git, tempRoots, worktreeOptions);
+      if (top !== undefined) {
+        return { reason: `the git subcommand \`${subcommand}\` uses shell expansion or a glob the guard cannot read, and it may change the branch of ${top}, `
+          + "a main checkout other threads share. Write the subcommand out literally, or move into your own worktree first "
+          + "(EnterWorktree in Claude Code, a worktree thread in T3) and run it there. Do not run it from a script to get past this guard." };
+      }
+    }
+    return { stashMutator: true };
   }
   // The words xargs adds can make a safe form change the branch, as `git checkout` plus a branch name does.
   if (appended && !keepsForm(subcommand, args) && !unknownRepo) {
@@ -651,7 +669,6 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
   return { reason: blockReason(top, HINTS[subcommand] ?? "", USER_ASKED_ROUTE) };
 }
 
-const isDynamic = (word) => expands(word) || GLOB.test(word);
 const isValidRepoValue = (repo) => typeof repo === "string" && repo.length > 0 && !repo.startsWith("-") && repo !== "=" && !isDynamic(repo);
 
 /**
@@ -687,6 +704,16 @@ const GH_ROUTE = "If the user's own message asked for this pull request here, ch
   + "`git fetch origin pull/<N>/head:<branch>`, then `git -c claude.mainCheckout=allow switch <branch>`; "
   + "for a pull request from a fork you will push to, add the fork as a remote, fetch its branch and switch with `--track`. "
   + "Never ask the user to run it.";
+
+const UNKNOWN_DIR_GH_DYNAMIC = "its gh subcommand uses shell expansion or a glob the guard cannot read, and its target directory is unknown "
+  + "(for example after `cd -`, `popd`, or a variable or glob `cd`), so it may change the branch of a main checkout other threads share. "
+  + "Write the gh subcommand out literally, or run it from a literal worktree path "
+  + "(for example `cd /path/to/worktree && gh ...`) so the guard can verify it is not a shared main checkout. "
+  + "Do not run it from a script to get past this guard.";
+
+const ghDynamicReason = (top) => `its gh subcommand uses shell expansion or a glob the guard cannot read, and it may change the branch of ${top}, `
+  + "a main checkout other threads share. Write the gh subcommand out literally, or move into your own worktree first "
+  + "(EnterWorktree in Claude Code, a worktree thread in T3) and run it there. Do not run it from a script to get past this guard.";
 
 // Without an explicit `-R`/`--repo` flag, `gh pr merge` leaves `CanDeleteLocalBranch` true and
 // may switch, pull or delete branches in the local checkout (see `ghMergeHasRepo`).
@@ -755,6 +782,11 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
       // gh reads options anywhere, and one before the subcommand may take the next word as its
       // value, so with such an option any checkout or merge word counts.
       const { path: [group, subcommand], next, repo, other } = ghSubcommands(words, 2);
+      const prIndex = other !== undefined ? words.indexOf("pr", 1) : -1;
+      const prNext = prIndex !== -1 ? ghSubcommands(words.slice(prIndex), 1).path[0] : undefined;
+      const dynamicSubcommand = isDynamic(group)
+        || (group === "pr" && isDynamic(subcommand))
+        || (other !== undefined && (isDynamic(subcommand) || isDynamic(prNext)));
       // xargs may add the subcommand itself.
       const hidden = appended && (group === undefined || (group === "pr" && subcommand === undefined) || other !== undefined);
       const directMerge = !appended && other === undefined && group === "pr" && subcommand === "merge";
@@ -763,13 +795,15 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
         || (other !== undefined && words.includes("pr") && words.includes("merge"));
       const checksOut = (group === "pr" && ["checkout", "co"].includes(subcommand))
         || (other !== undefined && words.includes("pr") && (words.includes("checkout") || words.includes("co")));
-      if (!merges && !checksOut) return undefined;
+      if (!dynamicSubcommand && !merges && !checksOut) return undefined;
       for (const candidate of ordered) {
         if (candidate === undefined) {
-          return `\`${words.join(" ")}\`: ${merges ? UNKNOWN_DIR_GH_MERGE : UNKNOWN_DIR_GH_CHECKOUT}`;
+          return `\`${words.join(" ")}\`: ${dynamicSubcommand ? UNKNOWN_DIR_GH_DYNAMIC : (merges ? UNKNOWN_DIR_GH_MERGE : UNKNOWN_DIR_GH_CHECKOUT)}`;
         }
         const top = sharedMainCheckout(candidate, git, tempRoots, worktreeOptions);
-        if (top !== undefined) return `\`${words.join(" ")}\`: ${merges ? mergeReason(top) : blockReason(top, "", GH_ROUTE)}`;
+        if (top !== undefined) {
+          return `\`${words.join(" ")}\`: ${dynamicSubcommand ? ghDynamicReason(top) : (merges ? mergeReason(top) : blockReason(top, "", GH_ROUTE))}`;
+        }
       }
     }
     return undefined;

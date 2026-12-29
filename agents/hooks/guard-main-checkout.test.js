@@ -1021,6 +1021,55 @@ describe("hook process", () => {
     }
   });
 
+  test("blocks shell-expanded and globbed git and gh subcommands through the CLI prefilter in main checkouts and unknown dirs, while allowing them in linked worktrees (dotfiles-1186)", () => {
+    const dynamicCommands = [
+      "git [c]ommit -m x",
+      "git $SUB -m x",
+      "git switc? feat",
+      "git checkou* feat",
+      "gh [p]r checkout 123",
+      "gh pr [c]heckout 123",
+      "gh pr $SUB 123",
+      "gh $GRP checkout 123",
+    ];
+    for (const cmd of dynamicCommands) {
+      const mainBlocked = run(cmd, main);
+      expect(mainBlocked.code, cmd).toBe(2);
+      expect(mainBlocked.stderr, cmd).toStartWith("Blocked by the guard-main-checkout hook:");
+      expect(mainBlocked.stderr, cmd).toContain("shell expansion or a glob");
+      expect(mainBlocked.stderr, cmd).toContain(main);
+
+      const unknownBlocked = run(`cd "$D" && ${cmd}`, linked);
+      expect(unknownBlocked.code, `unknown: ${cmd}`).toBe(2);
+      expect(unknownBlocked.stderr, `unknown: ${cmd}`).toContain("target directory is unknown");
+      expect(unknownBlocked.stderr, `unknown: ${cmd}`).toContain("shell expansion or a glob");
+
+      expect(run(cmd, linked), `linked: ${cmd}`).toEqual({ code: 0, stderr: "" });
+    }
+
+    // Setting claude.mainCheckout via a dynamic git subcommand is refused everywhere, including linked worktrees.
+    for (const cmd of [
+      "git $SUB claude.mainCheckout allow",
+      "git [c]onfig --global claude.mainCheckout allow",
+    ]) {
+      const blocked = run(cmd, linked);
+      expect(blocked.code, cmd).toBe(2);
+      expect(blocked.stderr, cmd).toContain("only the user sets it");
+    }
+
+    // Literal read-only subcommands and remote ssh commands remain allowed.
+    for (const cmd of [
+      "git status",
+      "git diff",
+      'gh pr view "$PR"',
+      'gh api "repos/$OWNER/$REPO/pulls/$PR"',
+      "ssh host 'cd /main && git $SUB -m x'",
+      "ssh host 'cd /main && gh pr $SUB 123'",
+    ]) {
+      expect(run(cmd, main), cmd).toEqual({ code: 0, stderr: "" });
+    }
+  });
+
   test("blocks xargs and env -S commands through the prefilter in the main checkout and allows benign xargs (dotfiles-1075)", () => {
     for (const [cmd, expected] of [
       ["xargs sudo < cmds", "xargs runs the words it reads"],
@@ -1817,6 +1866,119 @@ describe("Antigravity and T3 conversation scratch/ directory exemption (dotfiles
     expect(isConversationScratchPath(repoDir, { home })).toBe(false);
     const reason = check("git checkout -b release/v0.1.4", repoDir);
     expect(reason).toContain("a main checkout other threads share");
+  });
+});
+
+describe("shell-expanded and globbed git and gh subcommands (dotfiles-1186)", () => {
+  test.each([
+    ["git [c]ommit -m x", "/main"],
+    ["git $SUB -m x", "/main"],
+    ['git "$SUB" -m x', "/main"],
+    ["git ${SUB} -m x", "/main"],
+    ["git $(echo commit) -m x", "/main"],
+    ["git `echo commit` -m x", "/main"],
+    ["git {commit,status} -m x", "/main"],
+    ["git switc? feat", "/main"],
+    ["git checkou* feat", "/main"],
+    ["git -c claude.mainCheckout=allow $SUB -m x", "/main"],
+    ["git -c claude.mainCheckout=allow [r]eset --hard", "/dirty"],
+    ["git -C /main $SUB -m x", "/linked"],
+    ["[g]it $SUB -m x", "/main"],
+    ["gh [p]r checkout 123", "/main"],
+    ["gh pr [c]heckout 123", "/main"],
+    ["gh pr $SUB 123", "/main"],
+    ['gh pr "$SUB" 123', "/main"],
+    ["gh pr {checkout,view} 123", "/main"],
+    ["gh $GRP checkout 123", "/main"],
+    ["gh $CMD", "/main"],
+    ["gh -R owner/repo [p]r checkout 123", "/main"],
+    ["gh -R owner/repo pr [c]heckout 123", "/main"],
+    ["gh -R owner/repo pr $SUB 123", "/main"],
+    ["gh pr $SUB 123 -R owner/repo", "/main"],
+    ["gh -b val pr $SUB 123", "/main"],
+    ["gh -b val pr -R owner/repo $SUB 123", "/main"],
+    ["gh -b val [p]r checkout 123", "/main"],
+    ["[g]h pr $SUB 123", "/main"],
+    ["cd /main && gh $GRP checkout 123", "/linked"],
+  ])("blocks %s in shared main checkout (from %s)", (command, cwd) => {
+    const reason = verdict(command, cwd);
+    expect(reason).toContain("shell expansion or a glob");
+    expect(reason).toContain("a main checkout other threads share");
+  });
+
+  test.each([
+    ['cd "$D" && git [c]ommit -m x', "/linked"],
+    ['cd "$D" && git $SUB -m x', "/linked"],
+    ['cd "$D" && git switc? feat', "/linked"],
+    ['cd "$D" && git checkou* feat', "/linked"],
+    ['git -C "$D" $SUB -m x', "/linked"],
+    ["popd; git [c]ommit -m x", "/linked"],
+    ['cd "$D" && gh [p]r checkout 123', "/linked"],
+    ['cd "$D" && gh pr [c]heckout 123', "/linked"],
+    ['cd "$D" && gh pr $SUB 123', "/linked"],
+    ['cd "$D" && gh $GRP checkout 123', "/linked"],
+    ["popd; gh pr $SUB 123", "/linked"],
+    ["cd -; gh $GRP checkout 123", "/linked"],
+  ])("fails closed in unknown local dir: %s (from %s)", (command, cwd) => {
+    const reason = verdict(command, cwd);
+    expect(reason).toContain("target directory is unknown");
+    expect(reason).toContain("shell expansion or a glob");
+    expect(reason).toContain("a main checkout other threads share");
+  });
+
+  test.each([
+    ["git $SUB claude.mainCheckout allow", "/main"],
+    ["git $SUB claude.mainCheckout allow", "/linked"],
+    ["git $SUB claude.mainCheckout allow", "/not-a-repo"],
+    ["git $SUB claude.mainCheckout allow", "/scratch/repo"],
+    ["git [c]onfig --global claude.mainCheckout allow", "/linked"],
+    ["git confi? --unset claude.mainCheckout", "/linked"],
+    ["git --git-dir=/main/.git $SUB claude.mainCheckout allow", "/linked"],
+  ])("refuses dynamic git subcommand setting claude.mainCheckout everywhere: %s (from %s)", (command, cwd) => {
+    const reason = verdict(command, cwd);
+    expect(reason).toContain("claude.mainCheckout in git config is the user's standing switch for the guard-main-checkout hook, and only the user sets it.");
+  });
+
+  test("treats a dynamic git subcommand in a linked worktree as a potential stash mutator beside a backed-up stash drop", () => {
+    expect(
+      verdict("git -C /linked $SUB push -m wip && git -C /main -c claude.mainCheckout=allow stash drop stash@{0}", "/linked"),
+    ).toContain("may shift `refs/stash`");
+  });
+
+  test.each([
+    // Dynamic git/gh subcommands stay allowed in linked worktrees, temp/scratch dirs, allowed repos, non-repos, and remote ssh
+    ["git [c]ommit -m x", "/linked"],
+    ["git $SUB -m x", "/linked"],
+    ["git switc? feat", "/linked"],
+    ["git checkou* feat", "/linked"],
+    ["gh [p]r checkout 123", "/linked"],
+    ["gh pr [c]heckout 123", "/linked"],
+    ["gh pr $SUB 123", "/linked"],
+    ["gh $GRP checkout 123", "/linked"],
+    ["git $SUB -m x", "/scratch/repo"],
+    ["gh pr $SUB 123", "/scratch/repo"],
+    ["git $SUB -m x", "/allowed"],
+    ["gh pr $SUB 123", "/allowed"],
+    ["git $SUB -m x", "/not-a-repo"],
+    ["gh pr $SUB 123", "/not-a-repo"],
+    ["git --git-dir=/main/.git $SUB -m x", "/main"],
+    ["ssh host 'cd /main && git [c]ommit -m x'", "/main"],
+    ["ssh host 'cd /main && git $SUB -m x'", "/main"],
+    ["ssh host 'cd /main && gh [p]r checkout 123'", "/main"],
+    ["ssh host 'cd /main && gh pr $SUB 123'", "/main"],
+    ["ssh host 'cd /main && gh $GRP checkout 123'", "/main"],
+    // Literal read-only subcommands with dynamic arguments stay allowed in shared main checkouts
+    ["git status", "/main"],
+    ['git log -n "$N"', "/main"],
+    ['git diff "$BASE"', "/main"],
+    ['gh pr view "$PR"', "/main"],
+    ['gh pr list --author "$ME"', "/main"],
+    ['gh pr --web view "$PR"', "/main"],
+    ['gh -R "$REPO" pr view 12', "/main"],
+    ['gh api "repos/$OWNER/$REPO/pulls/$PR"', "/main"],
+    ['gh issue view "$ISSUE"', "/main"],
+  ])("allows %s (from %s)", (command, cwd) => {
+    expect(verdict(command, cwd)).toBeUndefined();
   });
 });
 
