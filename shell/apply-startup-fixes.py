@@ -23,6 +23,26 @@ COMPLETIONS = 'source "$HOME/.config/shell/completions.zsh"\n'
 UV_EVALS = 'eval "$(uv generate-shell-completion zsh)"\neval "$(uvx --generate-shell-completion zsh)"\n'
 FNM_OLD = "fnm env --use-on-cd --version-file-strategy=recursive"
 FNM_NEW = "fnm env --shell zsh --use-on-cd --version-file-strategy=recursive"
+ZSHENV_FNM_NODE = """# Fallback Node.js for non-interactive shells (e.g. vp/tsgolint); interactive shells use fnm env.
+if ! command -v node >/dev/null 2>&1; then
+  () {
+    emulate -L zsh
+    local _fnm_dir
+    for _fnm_dir in \\
+      ${FNM_DIR:+"$FNM_DIR"} \\
+      ${XDG_DATA_HOME:+"$XDG_DATA_HOME/fnm"} \\
+      ${HOME:+"$HOME/.local/share/fnm"} \\
+      ${HOME:+"$HOME/Library/Application Support/fnm"} \\
+      ${HOME:+"$HOME/.fnm"}; do
+      if [[ -f "$_fnm_dir/aliases/default/bin/node" && -x "$_fnm_dir/aliases/default/bin/node" ]]; then
+        export PATH="${PATH:+$PATH:}$_fnm_dir/aliases/default/bin"
+        break
+      fi
+    done
+  }
+fi
+"""
+ZSHENV_FNM_CONFLICT = re.compile(r"^[ \t]*[^#\n]*(?:\bfnm\b|aliases/default/bin)", re.MULTILINE)
 
 
 def move_compinit(text: str) -> str:
@@ -92,17 +112,38 @@ def transform_bash(text: str) -> str:
     return text.replace(old, new, 1)
 
 
+def transform_zshenv(text: str) -> str:
+    count = text.count(ZSHENV_FNM_NODE)
+    if count == 1:
+        remainder = text.replace(ZSHENV_FNM_NODE, "", 1)
+        if ZSHENV_FNM_CONFLICT.search(remainder):
+            raise ValueError("Unexpected fnm initialization in .zshenv; refusing configuration drift")
+        return text
+    if count > 1 or ZSHENV_FNM_CONFLICT.search(text):
+        raise ValueError("Unexpected fnm initialization in .zshenv; refusing configuration drift")
+    if not text:
+        return ZSHENV_FNM_NODE
+    if text.endswith("\n\n"):
+        return text + ZSHENV_FNM_NODE
+    if text.endswith("\n"):
+        return text + "\n" + ZSHENV_FNM_NODE
+    return text + "\n\n" + ZSHENV_FNM_NODE
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path, default=Path.home())
     parser.add_argument("--apply", action="store_true", help="write validated changes and private backups")
     args = parser.parse_args()
     changes = []
-    for filename, transform, shell in (
-        (".zshrc", transform_zsh, "/bin/zsh"),
-        (".bashrc", transform_bash, "/bin/bash"),
+    for filename, transform, shell, required in (
+        (".zshrc", transform_zsh, "/bin/zsh", True),
+        (".bashrc", transform_bash, "/bin/bash", True),
+        (".zshenv", transform_zshenv, "/bin/zsh", False),
     ):
         target = args.target_dir / filename
+        if not required and not os.path.lexists(target):
+            continue
         info = target.lstat()
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Refusing non-regular or symlink target: {target}")

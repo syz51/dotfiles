@@ -54,6 +54,30 @@ PLAIN_ZSHRC_INSTALLED = PLAIN_ZSHRC.replace(
     'source $ZSH/oh-my-zsh.sh\nsource "$HOME/.config/shell/completions.zsh"\n',
 ).replace('eval "$(atuin init zsh)"\n', 'source "$HOME/.config/shell/interactive.zsh"\n')
 PLAIN_BASHRC = 'eval "$(atuin init bash)"\n\n. "$HOME/.atuin/bin/env"\n'
+ZSHENV = (
+    'export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:$PATH"\n'
+    'export BUN_OPTIONS=--bun\n'
+)
+ZSHENV_FNM_BLOCK = '''# Fallback Node.js for non-interactive shells (e.g. vp/tsgolint); interactive shells use fnm env.
+if ! command -v node >/dev/null 2>&1; then
+  () {
+    emulate -L zsh
+    local _fnm_dir
+    for _fnm_dir in \\
+      ${FNM_DIR:+"$FNM_DIR"} \\
+      ${XDG_DATA_HOME:+"$XDG_DATA_HOME/fnm"} \\
+      ${HOME:+"$HOME/.local/share/fnm"} \\
+      ${HOME:+"$HOME/Library/Application Support/fnm"} \\
+      ${HOME:+"$HOME/.fnm"}; do
+      if [[ -f "$_fnm_dir/aliases/default/bin/node" && -x "$_fnm_dir/aliases/default/bin/node" ]]; then
+        export PATH="${PATH:+$PATH:}$_fnm_dir/aliases/default/bin"
+        break
+      fi
+    done
+  }
+fi
+'''
+ZSHENV_INSTALLED = ZSHENV + '\n' + ZSHENV_FNM_BLOCK
 
 
 class ScratchTest(unittest.TestCase):
@@ -520,6 +544,164 @@ class InstallerTests(ScratchTest):
         self.bash.symlink_to(actual.name)
         self.assert_refused_without_changes('non-regular or symlink')
         self.assertEqual(len(list(self.root.iterdir())), 3)
+
+    def test_zshenv_dry_run_apply_backup_and_idempotence(self):
+        zshenv = self.root / '.zshenv'
+        zshenv.write_text(ZSHENV)
+        zshenv.chmod(0o640)
+        original = self.snapshot()
+        dry = self.install()
+        self.assertIn('.zshenv', dry.stdout)
+        self.assertEqual(self.snapshot(), original)
+        self.install('--apply')
+        self.assertEqual(zshenv.read_text(), ZSHENV_INSTALLED)
+        self.assertEqual(stat.S_IMODE(zshenv.stat().st_mode), 0o640)
+        backups = list(self.root.glob('.zshenv.startup-backup-*'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+        self.assertEqual(backups[0].read_bytes(), original['.zshenv'])
+        installed = self.snapshot()
+        self.assertIn('already installed', self.install('--apply').stdout)
+        self.assertEqual(self.snapshot(), installed)
+
+    def test_zshenv_edge_layouts_and_comments(self):
+        zshenv = self.root / '.zshenv'
+        for label, content, expected in [
+            ('no trailing newline', 'export BUN_OPTIONS=--bun',
+             'export BUN_OPTIONS=--bun\n\n' + ZSHENV_FNM_BLOCK),
+            ('empty file', '', ZSHENV_FNM_BLOCK),
+            ('commented fnm line', '# fnm lives in ~/.zshrc\n' + ZSHENV,
+             '# fnm lives in ~/.zshrc\n' + ZSHENV_INSTALLED),
+        ]:
+            with self.subTest(label):
+                self.write(ZSHRC_INSTALLED,
+                           '# preserve me\nsource "$HOME/.atuin/bin/env"\neval "$(atuin init bash)"\n')
+                zshenv.write_text(content)
+                self.install('--apply')
+                self.assertEqual(zshenv.read_text(), expected)
+                for b in self.root.glob('*.startup-backup-*'):
+                    b.unlink()
+
+    def test_zshenv_drift_syntax_and_symlink_refuse_all_writes(self):
+        zshenv = self.root / '.zshenv'
+        for label, content, diagnostic in [
+            ('custom fnm env', ZSHENV + 'eval "$(fnm env --shell zsh)"\n', 'drift'),
+            ('custom aliases path', ZSHENV + 'export PATH="$HOME/.local/share/fnm/aliases/default/bin:$PATH"\n', 'drift'),
+            ('duplicate block', ZSHENV_INSTALLED + '\n' + ZSHENV_FNM_BLOCK, 'drift'),
+            ('installed plus custom fnm', ZSHENV_INSTALLED + 'fnm use default\n', 'drift'),
+            ('syntax error', ZSHENV + 'if then\n', 'Syntax validation'),
+        ]:
+            with self.subTest(label):
+                self.write(ZSHRC, BASHRC)
+                zshenv.write_text(content)
+                self.assert_refused_without_changes(diagnostic)
+        zshenv.unlink()
+        for label, target in [('valid symlink', 'real-zshenv'), ('broken symlink', 'missing-zshenv')]:
+            with self.subTest(label):
+                self.write(ZSHRC, BASHRC)
+                if label == 'valid symlink':
+                    (self.root / target).write_text(ZSHENV)
+                zshenv.symlink_to(target)
+                result = self.install('--apply', succeeds=False)
+                self.assertIn('non-regular or symlink', result.stderr)
+                self.assertEqual(self.zsh.read_text(), ZSHRC)
+                self.assertEqual(self.bash.read_text(), BASHRC)
+                zshenv.unlink()
+                if (self.root / target).exists():
+                    (self.root / target).unlink()
+
+
+class ZshenvNodeFallbackTests(ScratchTest):
+    """Non-interactive zsh sourcing the installed .zshenv fallback finds fnm's default node."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        (self.home / '.zshrc').write_text(ZSHRC_INSTALLED)
+        (self.home / '.bashrc').write_text(
+            '# preserve me\nsource "$HOME/.atuin/bin/env"\neval "$(atuin init bash)"\n'
+        )
+        self.zshenv = self.home / '.zshenv'
+        self.zshenv.write_text(ZSHENV)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / 'apply-startup-fixes.py'),
+             '--target-dir', str(self.home), '--apply'],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def make_fake_node(self, bin_dir: Path, label: str) -> Path:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        node = bin_dir / 'node'
+        node.write_text(f'#!/bin/sh\nprintf "node:{label} %s\\n" "$*"\n')
+        node.chmod(0o755)
+        return node
+
+    def run_noninteractive_zsh(self, script: str, **extra_env: str) -> subprocess.CompletedProcess:
+        env = {
+            'PATH': '/usr/bin:/bin',
+            'HOME': str(self.home),
+            'ZDOTDIR': str(self.home),
+            'TMPDIR': str(self.root),
+        }
+        env.update(extra_env)
+        return subprocess.run(
+            ['/bin/zsh', '-c', script],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+
+    def test_finds_fnm_default_node_across_locations_and_runs_env_node(self):
+        fake_vp = self.root / 'fake-vp'
+        fake_vp.write_text('#!/usr/bin/env node\n// fake vp\n')
+        fake_vp.chmod(0o755)
+
+        cases = [
+            ('FNM_DIR with spaces', lambda h: h / 'my fnm', lambda h: {'FNM_DIR': str(h / 'my fnm')}),
+            ('XDG_DATA_HOME', lambda h: h / 'xdg' / 'fnm', lambda h: {'XDG_DATA_HOME': str(h / 'xdg')}),
+            ('~/.local/share/fnm', lambda h: h / '.local' / 'share' / 'fnm', lambda _h: {}),
+            ('~/Library/Application Support/fnm', lambda h: h / 'Library' / 'Application Support' / 'fnm', lambda _h: {}),
+            ('~/.fnm', lambda h: h / '.fnm', lambda _h: {}),
+        ]
+        for idx, (label, fnm_dir_fn, extra_fn) in enumerate(cases):
+            with self.subTest(label):
+                case_home = self.root / f'case-{idx}'
+                case_home.mkdir()
+                (case_home / '.zshenv').write_text(self.zshenv.read_text())
+                node_bin = fnm_dir_fn(case_home) / 'aliases' / 'default' / 'bin'
+                node_exe = self.make_fake_node(node_bin, label)
+                extra = extra_fn(case_home)
+                res = self.run_noninteractive_zsh(
+                    f'print -r -- "which:$(command -v node)"\n'
+                    f'print -r -- "leaked:${{+_fnm_dir}}"\n'
+                    f'"{fake_vp}" check\n',
+                    HOME=str(case_home),
+                    ZDOTDIR=str(case_home),
+                    **extra,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stderr, '')
+                self.assertIn(f'which:{node_exe}\n', res.stdout)
+                self.assertIn('leaked:0\n', res.stdout)
+                self.assertIn(f'node:{label} {fake_vp} check\n', res.stdout)
+
+    def test_preserves_existing_node_and_stays_silent_when_missing(self):
+        # Missing everywhere: clean exit, no stderr, no node.
+        missing = self.run_noninteractive_zsh('command -v node || print -r -- "missing"')
+        self.assertEqual((missing.returncode, missing.stdout, missing.stderr), (0, 'missing\n', ''))
+
+        # Existing node on PATH wins over fnm default.
+        existing_bin = self.root / 'existing-bin'
+        existing_node = self.make_fake_node(existing_bin, 'existing')
+        fnm_bin = self.home / '.local' / 'share' / 'fnm' / 'aliases' / 'default' / 'bin'
+        self.make_fake_node(fnm_bin, 'fnm-default')
+        present = self.run_noninteractive_zsh(
+            'print -r -- "which:$(command -v node)"; print -r -- "path:$PATH"',
+            PATH=f'{existing_bin}:/usr/bin:/bin',
+        )
+        self.assertEqual(present.returncode, 0, present.stderr)
+        self.assertIn(f'which:{existing_node}\n', present.stdout)
+        self.assertNotIn(str(fnm_bin), present.stdout)
 
 
 if __name__ == '__main__':

@@ -5,10 +5,40 @@ case $cmd in
   vp | vpr) ;;
   *) cmd=vp ;;
 esac
+# Non-interactive shells may not run ~/.zshrc's `fnm env`, leaving `node` off PATH for
+# `#!/usr/bin/env node` and child tools such as tsgolint. Append fnm's default bin only
+# when `node` is not already reachable, so an active shell's chosen version wins.
+ensure_node_on_path() {
+  if command -v node >/dev/null 2>&1; then
+    return 0
+  fi
+  for fnm_dir in \
+    "${FNM_DIR:-}" \
+    "${XDG_DATA_HOME:+$XDG_DATA_HOME/fnm}" \
+    "${HOME:+$HOME/.local/share/fnm}" \
+    "${HOME:+$HOME/Library/Application Support/fnm}" \
+    "${HOME:+$HOME/.fnm}"
+  do
+    [ -n "$fnm_dir" ] || continue
+    if [ -f "$fnm_dir/aliases/default/bin/node" ] && [ -x "$fnm_dir/aliases/default/bin/node" ]; then
+      PATH="${PATH:+$PATH:}$fnm_dir/aliases/default/bin"
+      export PATH
+      return 0
+    fi
+  done
+}
+
+run_target() {
+  target=$1
+  shift
+  ensure_node_on_path
+  exec "$target" "$@"
+}
+
 dir=$PWD
 while :; do
   if [ -x "$dir/node_modules/.bin/$cmd" ]; then
-    exec "$dir/node_modules/.bin/$cmd" "$@"
+    run_target "$dir/node_modules/.bin/$cmd" "$@"
   fi
   [ "$dir" = / ] && break
   dir=$(dirname -- "$dir")
@@ -22,7 +52,7 @@ while [ "${pid:-1}" -gt 1 ]; do
     case $word in
       /*/node_modules/.bin/vp | /*/node_modules/.bin/vpr | /*/node_modules/vite-plus/bin/vp | /*/node_modules/vite-plus/bin/vpr)
         target="${word%/*}/$cmd"
-        [ -x "$target" ] && exec "$target" "$@" ;;
+        [ -x "$target" ] && run_target "$target" "$@" ;;
     esac
   done
   pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
