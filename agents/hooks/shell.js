@@ -2744,7 +2744,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       if (opaque) {
         const opaqueDir = dir !== undefined || dirs !== undefined ? dir : before;
         const opaqueDirs = dir !== undefined || dirs !== undefined ? dirs : beforeDirs;
-        const violation = visit(argv, opaqueDir, { appended: true, xargsReplaceOnly: false, opaque: true, remote: here, topLevel, piped, background: inBackground, repeating: isRepeating, ...(opaqueDirs !== undefined && { dirs: opaqueDirs }) });
+        const violation = visit(argv, opaqueDir, { appended: true, xargsReplaceOnly: false, opaque: true, remote: here, topLevel, piped, background: inBackground, repeating: isRepeating, assignments, ...(opaqueDirs !== undefined && { dirs: opaqueDirs }) });
         if (violation) return violation;
       }
       if (name === "cd" || name === "pushd" || name === "popd") {

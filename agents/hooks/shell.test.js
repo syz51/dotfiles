@@ -907,6 +907,23 @@ test("visit collects leading assignments, unwraps no-session-env, and calls onAs
   run("ANTHROPIC_MODEL=sonnet; claude -p hi");
   expect(seen).toEqual([["claude -p hi", []]]);
   expect(standalone).toEqual([["", ["ANTHROPIC_MODEL=sonnet"]]]);
+
+  // Opaque xargs visits also expose leading/env assignments (with {} expanded so input cannot forge an override).
+  const opaqueSeen = [];
+  const runOpaque = (source) => {
+    opaqueSeen.length = 0;
+    visitCommands(source, "/repo", (words, _dir, { opaque, assignments }) => {
+      if (opaque) opaqueSeen.push([words.join(" "), assignments]);
+    });
+  };
+  runOpaque("printf 'cmd\\n' | ALLOW_UNSAFE_DOCKER=1 xargs -I{} sh -c '{}'");
+  expect(opaqueSeen).toEqual([["ALLOW_UNSAFE_DOCKER=1 xargs -I{} sh -c {}", ["ALLOW_UNSAFE_DOCKER=1"]]]);
+  runOpaque("printf 'cmd\\n' | xargs -I{} env ALLOW_UNSAFE_DOCKER=1 sh -c '{}'");
+  expect(opaqueSeen).toEqual([["xargs -I{} env ALLOW_UNSAFE_DOCKER=1 sh -c {}", ["ALLOW_UNSAFE_DOCKER=1"]]]);
+  runOpaque("ALLOW_UNSAFE_DOCKER=1 printf 'cmd\\n' | xargs -I{} sh -c '{}'");
+  expect(opaqueSeen).toEqual([["xargs -I{} sh -c {}", []]]);
+  runOpaque("printf '1\\n' | xargs -I{} env ALLOW_UNSAFE_DOCKER={} sh -c '{}'");
+  expect(opaqueSeen).toEqual([["xargs -I{} env ALLOW_UNSAFE_DOCKER={} sh -c {}", ["ALLOW_UNSAFE_DOCKER=${xargs}"]]]);
 });
 
 test("heredocs inside $(...) skip body text without misreading quotes, parens, or backticks (dotfiles-958)", () => {
