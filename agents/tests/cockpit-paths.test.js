@@ -38,6 +38,7 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     ]);
     expect(reg.core.worktree_roots).toContain("~/.local/share/agent-board/worktrees");
     expect(reg.core.exclude_paths).toContain("~/.local/state/agent-board/secrets");
+    expect(reg.core.exclude_paths).toContain("~/.local/share/agent-board/token");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/antigravity-accounts/vault");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/orca-e2ee-keypair.json");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/agent-session-authority.key");
@@ -68,7 +69,9 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(cockpitById.t3.enabled).toBe(true);
     expect(cockpitById.t3.retention.lsof_guard).toBe(true);
     expect(cockpitById.t3.retention.exclude).toContain("~/.local/state/agent-board/secrets");
+    expect(cockpitById.t3.retention.exclude).toContain("~/.local/share/agent-board/token");
     expect(cockpitById.t3.backup.exclude).toContain("~/.local/state/agent-board/secrets");
+    expect(cockpitById.t3.backup.exclude).toContain("~/.local/share/agent-board/token");
     expect(cockpitById.t3.backup.settings_allowlist.length).toBeGreaterThan(0);
     expect(cockpitById.t3.backup.settings_allowlist).toEqual([
       "~/.t3/userdata/settings.json",
@@ -155,6 +158,9 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["t3", "orca"]);
     expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
       join(emptyHome, ".local", "state", "agent-board", "secrets"),
+    );
+    expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
+      join(emptyHome, ".local", "share", "agent-board", "token"),
     );
     expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
       join(emptyHome, "Library", "Application Support", "orca", "antigravity-accounts", "vault"),
@@ -662,5 +668,97 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(denies.files).not.toContain(xdgBoardSecrets);
     expect(denies.files).not.toContain(fakeHome);
     expect(denies.files).not.toContain("/");
+  });
+
+  test("protects default ~/.local/share/agent-board/token and custom BOARD_HOME/token without blocking worktrees or transcripts", () => {
+    const fakeHome = join(root, "home-board-token");
+    const defaultBoardDir = join(fakeHome, ".local", "share", "agent-board");
+    const defaultToken = join(defaultBoardDir, "token");
+    const customBoardAbs = join(root, "custom-board-abs");
+    const customTokenAbs = join(customBoardAbs, "token");
+    const customBoardTildeDir = join(fakeHome, "alt-board");
+    const customTokenTilde = join(customBoardTildeDir, "token");
+
+    mkdirSync(join(defaultBoardDir, "worktrees"), { recursive: true });
+    mkdirSync(join(customBoardAbs, "worktrees"), { recursive: true });
+    mkdirSync(join(customBoardTildeDir, "worktrees"), { recursive: true });
+    writeFileSync(defaultToken, "default-device-token\n", { mode: 0o600 });
+    writeFileSync(customTokenAbs, "custom-abs-token\n", { mode: 0o600 });
+    writeFileSync(customTokenTilde, "custom-tilde-token\n", { mode: 0o600 });
+
+    // secretExcludePaths includes both default token and custom BOARD_HOME/token (absolute and tilde)
+    const absEnv = { HOME: fakeHome, BOARD_HOME: customBoardAbs };
+    const absSecrets = secretExcludePaths(null, { home: fakeHome, env: absEnv });
+    expect(absSecrets).toContain(defaultToken);
+    expect(absSecrets).toContain(customTokenAbs);
+    expect(absSecrets).not.toContain(customBoardAbs);
+    expect(absSecrets).not.toContain(join(customBoardAbs, "worktrees"));
+
+    const tildeEnv = { HOME: fakeHome, BOARD_HOME: "~/alt-board" };
+    const tildeSecrets = secretExcludePaths(null, { home: fakeHome, env: tildeEnv });
+    expect(tildeSecrets).toContain(defaultToken);
+    expect(tildeSecrets).toContain(customTokenTilde);
+    expect(tildeSecrets).not.toContain(customBoardTildeDir);
+
+    // cockpitReadDenyPaths denies both default and custom BOARD_HOME/token as files, not their parent/worktrees
+    const denies = cockpitReadDenyPaths(null, {
+      home: fakeHome,
+      env: { ...absEnv, COCKPIT_PATHS_CONFIG: REPO_REGISTRY },
+    });
+    expect(denies.files).toEqual(expect.arrayContaining([defaultToken, customTokenAbs]));
+    expect(denies.dirs).not.toContain(defaultBoardDir);
+    expect(denies.dirs).not.toContain(customBoardAbs);
+    expect(denies.dirs).not.toContain(join(customBoardAbs, "worktrees"));
+    expect(denies.dirs).not.toContain(join(customBoardAbs, "state", "transcripts"));
+
+    // Validation fails closed when retention or backup targets/encloses default or custom BOARD_HOME/token
+    for (const [slug, badPath, env] of [
+      ["default-token", "~/.local/share/agent-board/token", { HOME: fakeHome }],
+      ["default-token-dotdot", "~/.local/share/agent-board/sub/../token", { HOME: fakeHome }],
+      ["default-board-dir", "~/.local/share/agent-board", { HOME: fakeHome }],
+      ["custom-board-token", `${customBoardAbs}/token`, absEnv],
+      ["custom-board-dir", customBoardAbs, absEnv],
+      ["tilde-board-token", "~/alt-board/token", tildeEnv],
+      ["tilde-board-dir", "~/alt-board", tildeEnv],
+    ]) {
+      const badRetention = join(root, `board-token-ret-${slug}.toml`);
+      writeFileSync(
+        badRetention,
+        [
+          "schema_version = 1",
+          "[[cockpits]]",
+          'id = "orca"',
+          "[cockpits.retention]",
+          "lsof_guard = true",
+          `roots = [{ path = "${badPath}", kind = "dir" }]`,
+        ].join("\n"),
+      );
+      expect(
+        () => loadCockpitPaths({ configPath: REPO_REGISTRY, localPath: badRetention, home: fakeHome, env }),
+        `retention ${slug}`,
+      ).toThrow(/agent-board secrets/);
+    }
+
+    // Sibling worktrees, transcripts, and token.bak remain allowed in project_backups / retention
+    const safeBoardOverlay = join(root, "board-safe-siblings.toml");
+    writeFileSync(
+      safeBoardOverlay,
+      [
+        "schema_version = 1",
+        "[[project_backups]]",
+        'id = "board-siblings"',
+        `root = "${customBoardAbs}"`,
+        'allowlist = ["worktrees", "state/transcripts", "token.bak"]',
+      ].join("\n"),
+    );
+    const loadedSafe = loadCockpitPaths({
+      configPath: REPO_REGISTRY,
+      localPath: safeBoardOverlay,
+      home: fakeHome,
+      env: absEnv,
+    });
+    expect(loadedSafe.project_backups.find((b) => b.id === "board-siblings")?.exclude).toContain(
+      "~/.local/share/agent-board/token",
+    );
   });
 });

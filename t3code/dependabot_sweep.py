@@ -4,8 +4,9 @@
 This script inspects open pull requests authored by `app/dependabot` via the `gh` CLI,
 skips archived repositories, parses version bumps (including major bumps inside grouped
 PRs, `requirement` bumps, and Cargo `0.x` minor bumps), deduplicates re-run check runs,
-checks base-branch required status checks, and classifies each PR into one deterministic
-action bucket:
+resolves billing-skipped GitHub Actions fallbacks (CircleCI / head-commit Actions runs)
+with base-ancestry verification, checks base-branch required status checks, and classifies
+each PR into one deterministic action bucket:
 
 - `ready_to_merge`: green checks, mergeable, clean, not a major bump, not blocked
 - `update_branch`: green checks, not a major bump, branch is BEHIND base
@@ -43,7 +44,20 @@ DEFAULT_RETRY_DELAY = 2.0
 DEFAULT_WORKERS = 8
 SEARCH_LIMIT = 100
 ACTIONABLE_ACTIONS = frozenset({"ready_to_merge", "update_branch", "conflicting"})
-ACTIONS_JOB_RE = re.compile(r"/actions/runs/(\d+)/job/\d+")
+ACTIONS_JOB_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
+
+BILLING_PREFIXES = (
+    "The job was not started because recent account payments have failed or your spending limit",
+    "The job was not started because an Actions budget is preventing further use.",
+)
+FAILED_RUNS_QUERY = """query($owner: String!, $name: String!, $oid: GitObjectID!) {
+  repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit {
+    checkSuites(first: 20, filterBy: {appId: 15368}) { nodes { app { slug }
+      workflowRun { workflow { name } }
+      checkRuns(first: 30, filterBy: {checkType: ALL, conclusions: [FAILURE]}) { nodes {
+        databaseId steps(first: 1) { totalCount } annotations(first: 10) { totalCount nodes { path message annotationLevel } } } }
+      headRuns: checkRuns(first: 100, filterBy: {checkType: ALL}) { totalCount nodes {
+        databaseId name status conclusion detailsUrl startedAt } } } } } } } }"""
 
 FAILED_CONCLUSIONS = frozenset(
     {
@@ -226,6 +240,82 @@ def _actions_run_id(item: dict[str, Any]) -> str | None:
     return match.group(1) if match else None
 
 
+def _actions_job_id(item: dict[str, Any]) -> str | None:
+    """Return the GitHub Actions job ID for an Actions CheckRun, else None."""
+    typename = item.get("__typename")
+    if typename and typename != "CheckRun":
+        return None
+    details_url = str(item.get("detailsUrl") or "")
+    match = ACTIONS_JOB_RE.search(details_url)
+    return match.group(2) if match else None
+
+
+def _is_check_passed(item: dict[str, Any]) -> bool:
+    status = str(item.get("status") or "").strip().upper()
+    conclusion = str(item.get("conclusion") or "").strip().upper()
+    state = str(item.get("state") or "").strip().upper()
+    if status and status != "COMPLETED" and not conclusion:
+        return False
+    return (conclusion or state) == "SUCCESS"
+
+
+def _is_check_pending(item: dict[str, Any]) -> bool:
+    status = str(item.get("status") or "").strip().upper()
+    conclusion = str(item.get("conclusion") or "").strip().upper()
+    state = str(item.get("state") or "").strip().upper()
+    if status and status != "COMPLETED" and not conclusion:
+        return True
+    verdict = conclusion or state
+    return verdict in PENDING_STATES or not verdict
+
+
+def _is_billing_skipped_check(
+    item: dict[str, Any],
+    billing_skipped: set[str] | frozenset[str],
+) -> bool:
+    if not billing_skipped:
+        return False
+    job_id = _actions_job_id(item)
+    if job_id is None or job_id not in billing_skipped:
+        return False
+    status = str(item.get("status") or "").strip().upper()
+    conclusion = str(item.get("conclusion") or "").strip().upper()
+    if status and status != "COMPLETED" and not conclusion:
+        return False
+    return conclusion == "FAILURE"
+
+
+def _merge_billing_head_checks(
+    rollup: list[dict[str, Any]],
+    billing_skipped: set[str] | frozenset[str],
+    head_checks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Append non-duplicate head-commit Actions checks for workflows with billing-skipped jobs."""
+    if not billing_skipped or not head_checks:
+        return rollup
+    latest_rollup = _dedupe_check_runs(rollup)
+    skipped_workflows = {
+        str(item.get("workflowName") or "")
+        for item in latest_rollup
+        if _is_billing_skipped_check(item, billing_skipped) and item.get("workflowName")
+    }
+    if not skipped_workflows:
+        return rollup
+    seen_jobs = {job_id for item in rollup if (job_id := _actions_job_id(item)) is not None}
+    extra_checks: list[dict[str, Any]] = []
+    for check in head_checks:
+        job_id = _actions_job_id(check)
+        if (
+            job_id is None
+            or job_id in seen_jobs
+            or str(check.get("workflowName") or "") not in skipped_workflows
+        ):
+            continue
+        seen_jobs.add(job_id)
+        extra_checks.append(check)
+    return [*rollup, *extra_checks] if extra_checks else rollup
+
+
 def _started_sort_key(item: dict[str, Any]) -> str:
     """Return a comparable start-time key; only unfinished unstarted checks sort newest."""
     ts = _normalize_timestamp(item.get("startedAt"))
@@ -256,12 +346,27 @@ def _dedupe_check_runs(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [entry[2] for entry in latest.values()]
 
 
-def classify_checks(rollup: list[dict[str, Any]] | None) -> dict[str, Any]:
+def classify_checks(
+    rollup: list[dict[str, Any]] | None,
+    *,
+    billing_skipped: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
     items = _dedupe_check_runs(rollup or [])
+    skipped_ids = billing_skipped or frozenset()
     passed: list[str] = []
     failed: list[dict[str, str]] = []
     pending: list[str] = []
     neutral: list[str] = []
+    actions_failed_count = 0
+    billing_fallback_count = 0
+
+    workflows_of: dict[str, set[str]] = {}
+    if skipped_ids:
+        for item in items:
+            if _is_billing_skipped_check(item, skipped_ids):
+                job_name = str(item.get("name") or "")
+                wf_name = str(item.get("workflowName") or "")
+                workflows_of.setdefault(job_name, set()).add(wf_name)
 
     for item in items:
         name = str(item.get("name") or item.get("context") or "unknown")
@@ -274,9 +379,46 @@ def classify_checks(rollup: list[dict[str, Any]] | None) -> dict[str, Any]:
             pending.append(name)
             continue
 
+        if _is_billing_skipped_check(item, skipped_ids):
+            job_name = str(item.get("name") or "")
+            wf_name = str(item.get("workflowName") or "")
+            ambiguous_name = len(workflows_of.get(job_name, ())) > 1
+            actions_fallbacks = (
+                [
+                    other
+                    for other in items
+                    if _actions_job_id(other) is not None
+                    and str(other.get("workflowName") or "") == wf_name
+                    and str(other.get("name") or "") == job_name
+                    and not _is_billing_skipped_check(other, skipped_ids)
+                ]
+                if wf_name and job_name
+                else []
+            )
+            suffix = f": {job_name}"
+            non_actions_fallbacks = (
+                [
+                    other
+                    for other in items
+                    if _actions_job_id(other) is None
+                    and (label := str(other.get("context") or other.get("name") or "")).endswith(suffix)
+                    and len(label) > len(suffix)
+                ]
+                if job_name and not ambiguous_name
+                else []
+            )
+            fallbacks = [*actions_fallbacks, *non_actions_fallbacks]
+            if any(_is_check_passed(other) for other in fallbacks):
+                billing_fallback_count += 1
+            elif not any(_is_check_pending(other) for other in fallbacks):
+                failed.append({"name": name, "verdict": conclusion or state, "url": url})
+            continue
+
         verdict = conclusion or state
         if verdict in FAILED_CONCLUSIONS:
             failed.append({"name": name, "verdict": verdict, "url": url})
+            if verdict == "FAILURE" and _actions_job_id(item) is not None:
+                actions_failed_count += 1
         elif verdict in PENDING_STATES or not verdict:
             pending.append(name)
         elif verdict == "SUCCESS":
@@ -302,6 +444,8 @@ def classify_checks(rollup: list[dict[str, Any]] | None) -> dict[str, Any]:
         "failed": failed,
         "pending": pending,
         "neutralCount": len(neutral),
+        "actionsFailedCount": actions_failed_count,
+        "billingFallbackCount": billing_fallback_count,
     }
 
 
@@ -388,17 +532,241 @@ def fetch_requires_status_checks(
     return False
 
 
+def fetch_billing_skipped_jobs(
+    repo: str,
+    head_oid: str,
+    *,
+    runner: Runner | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+) -> tuple[set[str], list[dict[str, Any]]]:
+    """Read Commit.checkSuites for head_oid to detect billing-skipped Actions jobs and headRuns."""
+    if "/" not in repo:
+        raise RuntimeError(f"invalid repository name: {repo!r}")
+    owner, name = repo.split("/", 1)
+    if not owner or not name or not head_oid:
+        raise RuntimeError(f"missing owner, repo name, or head OID for {repo!r}")
+    answer = run_gh_json(
+        [
+            "api",
+            "graphql",
+            "-f",
+            f"query={FAILED_RUNS_QUERY}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"name={name}",
+            "-f",
+            f"oid={head_oid}",
+        ],
+        runner=runner,
+        timeout=timeout,
+        retry_delay=retry_delay,
+    )
+    if not isinstance(answer, dict) or answer.get("errors"):
+        raise RuntimeError(f"unexpected GraphQL response for {repo}@{head_oid}")
+    suites = (
+        ((((answer.get("data") or {}).get("repository") or {}).get("object") or {}).get("checkSuites") or {})
+        .get("nodes")
+    )
+    if not isinstance(suites, list):
+        return (set(), [])
+
+    skipped: set[str] = set()
+    head_checks: list[dict[str, Any]] = []
+    for suite in suites:
+        if not isinstance(suite, dict):
+            continue
+        if (suite.get("app") or {}).get("slug") != "github-actions":
+            continue
+        for run in (suite.get("checkRuns") or {}).get("nodes") or []:
+            if not isinstance(run, dict):
+                continue
+            db_id = run.get("databaseId")
+            if db_id is None or isinstance(db_id, bool):
+                continue
+            steps_total = (run.get("steps") or {}).get("totalCount")
+            ann_obj = run.get("annotations") or {}
+            ann_total = ann_obj.get("totalCount")
+            annotations = ann_obj.get("nodes")
+            if (
+                type(steps_total) is not int
+                or steps_total != 0
+                or type(ann_total) is not int
+                or not isinstance(annotations, list)
+                or len(annotations) != ann_total
+            ):
+                continue
+            if not all(isinstance(ann, dict) and ann.get("path") == ".github" for ann in annotations):
+                continue
+            billing = [
+                ann
+                for ann in annotations
+                if ann.get("annotationLevel") == "FAILURE"
+                and isinstance(ann.get("message"), str)
+                and ann["message"].startswith(BILLING_PREFIXES)
+            ]
+            if len(billing) == 1 and all(
+                ann is billing[0] or ann.get("annotationLevel") == "NOTICE"
+                for ann in annotations
+            ):
+                skipped.add(str(db_id))
+
+        workflow_name = ((suite.get("workflowRun") or {}).get("workflow") or {}).get("name")
+        head_runs = suite.get("headRuns") or {}
+        head_nodes = head_runs.get("nodes")
+        if not isinstance(workflow_name, str) or not workflow_name or not isinstance(head_nodes, list):
+            continue
+        head_total = head_runs.get("totalCount")
+        if type(head_total) is not int or head_total < 0 or head_total > len(head_nodes):
+            continue
+        for run in head_nodes:
+            if not isinstance(run, dict):
+                continue
+            run_name = run.get("name")
+            if not isinstance(run_name, str) or not run_name:
+                continue
+            details_url = run.get("detailsUrl")
+            check = {
+                "__typename": "CheckRun",
+                "workflowName": workflow_name,
+                "name": run_name,
+                "status": run.get("status") or "",
+                "conclusion": run.get("conclusion") or "",
+                "detailsUrl": details_url if isinstance(details_url, str) else "",
+                "startedAt": run.get("startedAt"),
+            }
+            job_id = _actions_job_id(check)
+            if job_id is None:
+                continue
+            db_id = run.get("databaseId")
+            if db_id is not None and (isinstance(db_id, bool) or str(db_id) != job_id):
+                continue
+            head_checks.append(check)
+
+    return (skipped, head_checks)
+
+
+def fetch_base_ahead_of_head(
+    repo: str,
+    head: str,
+    base: str,
+    *,
+    runner: Runner | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+) -> int:
+    """Return how many commits `base` is ahead of `head` via GitHub's compare API (fail-closed)."""
+    if not head or not base:
+        raise RuntimeError("missing headRefOid or baseRefName to verify base ancestry")
+    encoded_head = quote(head, safe="")
+    encoded_base = quote(base, safe="")
+    answer = run_gh_json(
+        ["api", f"repos/{repo}/compare/{encoded_head}...{encoded_base}?per_page=1"],
+        runner=runner,
+        timeout=timeout,
+        retry_delay=retry_delay,
+    )
+    if not isinstance(answer, dict):
+        raise RuntimeError(f"unexpected compare response for {repo} {head}...{base}")
+    ahead_by = answer.get("ahead_by")
+    if type(ahead_by) is not int or ahead_by < 0:
+        raise RuntimeError(f"invalid ahead_by ({ahead_by!r}) when comparing {head} with {base}")
+    return ahead_by
+
+
+def inspect_billing_fallbacks(
+    repo: str,
+    pr: dict[str, Any],
+    *,
+    runner: Runner | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+) -> dict[str, Any]:
+    """Query billing-skipped Actions jobs, headRuns, and base ancestry when eligible."""
+    if pr.get("isDraft"):
+        return {}
+    rollup = pr.get("statusCheckRollup")
+    if not isinstance(rollup, list):
+        return {}
+    initial = classify_checks(rollup)
+    if not initial["failed"] or len(initial["failed"]) != initial["actionsFailedCount"]:
+        return {}
+    head_oid = str(pr.get("headRefOid") or "")
+    if not head_oid:
+        return {}
+    try:
+        billing_skipped, head_checks = fetch_billing_skipped_jobs(
+            repo,
+            head_oid,
+            runner=runner,
+            timeout=timeout,
+            retry_delay=retry_delay,
+        )
+    except RuntimeError:
+        return {}
+    if not billing_skipped:
+        return {}
+
+    effective_rollup = _merge_billing_head_checks(rollup, billing_skipped, head_checks)
+    resolved_checks = classify_checks(effective_rollup, billing_skipped=billing_skipped)
+
+    files = [str(f.get("path") or "") for f in (pr.get("files") or []) if f.get("path")]
+    labels = [str(l.get("name") or "") for l in (pr.get("labels") or []) if l.get("name")]
+    major_bumps = detect_major_bumps(str(pr.get("title") or ""), str(pr.get("body") or ""), files, labels)
+    review_decision = str(pr.get("reviewDecision") or "").upper()
+    mergeable = str(pr.get("mergeable") or "UNKNOWN").upper()
+    merge_state = str(pr.get("mergeStateStatus") or "UNKNOWN").upper()
+
+    base_ahead: int | None = None
+    base_ahead_error: str | None = None
+    if (
+        resolved_checks["state"] == "passed"
+        and resolved_checks["billingFallbackCount"] > 0
+        and not major_bumps
+        and review_decision not in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}
+        and mergeable == "MERGEABLE"
+        and merge_state in {"CLEAN", "HAS_HOOKS", "UNSTABLE"}
+    ):
+        base_branch = str(pr.get("baseRefName") or "")
+        try:
+            base_ahead = fetch_base_ahead_of_head(
+                repo,
+                head_oid,
+                base_branch,
+                runner=runner,
+                timeout=timeout,
+                retry_delay=retry_delay,
+            )
+        except RuntimeError as exc:
+            base_ahead_error = str(exc)
+
+    return {
+        "billing_skipped": billing_skipped,
+        "head_checks": head_checks,
+        "base_ahead_of_head": base_ahead,
+        "base_ahead_error": base_ahead_error,
+    }
+
+
 def classify_pr(
     pr: dict[str, Any],
     repo_meta: dict[str, Any],
     *,
     requires_status_checks: bool = False,
+    billing_skipped: set[str] | frozenset[str] | None = None,
+    head_checks: list[dict[str, Any]] | None = None,
+    base_ahead_of_head: int | None = None,
+    base_ahead_error: str | None = None,
 ) -> dict[str, Any]:
     files = [str(f.get("path") or "") for f in (pr.get("files") or []) if f.get("path")]
     labels = [str(l.get("name") or "") for l in (pr.get("labels") or []) if l.get("name")]
     title = str(pr.get("title") or "")
     body = str(pr.get("body") or "")
-    checks = classify_checks(pr.get("statusCheckRollup"))
+    rollup = pr.get("statusCheckRollup") or []
+    effective_rollup = _merge_billing_head_checks(rollup, billing_skipped or frozenset(), head_checks or [])
+    checks = classify_checks(effective_rollup, billing_skipped=billing_skipped)
+    billing_fallback_used = checks["billingFallbackCount"] > 0
     major_bumps = detect_major_bumps(title, body, files, labels)
 
     mergeable = str(pr.get("mergeable") or "UNKNOWN").upper()
@@ -406,6 +774,7 @@ def classify_pr(
     review_decision = str(pr.get("reviewDecision") or "").upper()
     is_draft = bool(pr.get("isDraft"))
     auto_merge_enabled = pr.get("autoMergeRequest") is not None
+    base_branch = str(pr.get("baseRefName") or repo_meta.get("default_branch") or "main")
 
     if is_draft:
         action = "skip_draft"
@@ -435,6 +804,31 @@ def classify_pr(
     elif merge_state == "BLOCKED":
         action = "blocked"
         reason = f"blocked (mergeStateStatus={merge_state}, reviewDecision={review_decision or 'NONE'})"
+    elif (
+        billing_fallback_used
+        and checks["state"] == "passed"
+        and mergeable == "MERGEABLE"
+        and merge_state in {"CLEAN", "HAS_HOOKS", "UNSTABLE"}
+    ):
+        if (
+            base_ahead_error
+            or base_ahead_of_head is None
+            or type(base_ahead_of_head) is not int
+            or base_ahead_of_head < 0
+        ):
+            detail = base_ahead_error or f"invalid ahead_by ({base_ahead_of_head!r})"
+            action = "needs_review"
+            reason = f"billing-skipped fallback checks passed, but base ancestry verification failed: {detail}"
+        elif base_ahead_of_head > 0:
+            commit_word = "commit" if base_ahead_of_head == 1 else "commits"
+            action = "update_branch"
+            reason = (
+                f"billing-skipped fallback checks passed, but head is behind {base_branch} "
+                f"by {base_ahead_of_head} {commit_word}"
+            )
+        else:
+            action = "ready_to_merge"
+            reason = f"all {checks['passedCount']} checks passed via billing-skipped fallback and PR is {merge_state}"
     elif checks["state"] == "passed" and mergeable == "MERGEABLE" and merge_state in {"CLEAN", "HAS_HOOKS"}:
         action = "ready_to_merge"
         reason = f"all {checks['passedCount']} checks passed and PR is {merge_state}"
@@ -448,7 +842,7 @@ def classify_pr(
         "title": title,
         "url": str(pr.get("url") or ""),
         "headRefOid": str(pr.get("headRefOid") or ""),
-        "baseRefName": str(pr.get("baseRefName") or repo_meta.get("default_branch") or "main"),
+        "baseRefName": base_branch,
         "action": action,
         "reason": reason,
         "mergeMethod": choose_merge_method(repo_meta),
@@ -756,15 +1150,50 @@ def build_plan(
                 except Exception:
                     branch_checks_cache[branch_key] = False
 
+    billing_contexts: dict[tuple[str, int], dict[str, Any]] = {}
+    billing_candidates: list[tuple[str, int, dict[str, Any]]] = []
+    for repo, number, detail in fetched_details:
+        if not detail.get("isDraft") and detail.get("headRefOid") and isinstance(detail.get("statusCheckRollup"), list):
+            try:
+                initial_checks = classify_checks(detail["statusCheckRollup"])
+            except Exception:
+                continue
+            if initial_checks["failed"] and len(initial_checks["failed"]) == initial_checks["actionsFailedCount"]:
+                billing_candidates.append((repo, number, detail))
+
+    if billing_candidates:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(billing_candidates))) as pool:
+            billing_futures = {
+                (repo, number): pool.submit(
+                    inspect_billing_fallbacks,
+                    repo,
+                    detail,
+                    runner=runner,
+                    timeout=timeout,
+                    retry_delay=retry_delay,
+                )
+                for repo, number, detail in billing_candidates
+            }
+            for pr_key, future in billing_futures.items():
+                try:
+                    billing_contexts[pr_key] = future.result()
+                except Exception:
+                    billing_contexts[pr_key] = {}
+
     for repo, number, detail in fetched_details:
         meta = repo_cache[repo]
         try:
             base_branch = str(detail.get("baseRefName") or meta.get("default_branch") or "main")
+            billing_ctx = billing_contexts.get((repo, number), {})
             items.append(
                 classify_pr(
                     detail,
                     meta,
                     requires_status_checks=branch_checks_cache.get((repo, base_branch), False),
+                    billing_skipped=billing_ctx.get("billing_skipped"),
+                    head_checks=billing_ctx.get("head_checks"),
+                    base_ahead_of_head=billing_ctx.get("base_ahead_of_head"),
+                    base_ahead_error=billing_ctx.get("base_ahead_error"),
                 )
             )
         except Exception as exc:
@@ -798,6 +1227,8 @@ def _compact_checks(checks: dict[str, Any]) -> dict[str, Any]:
         compact["pending"] = checks["pending"]
     if checks["neutralCount"]:
         compact["neutralCount"] = checks["neutralCount"]
+    if checks.get("billingFallbackCount"):
+        compact["billingFallbackCount"] = checks["billingFallbackCount"]
     return compact
 
 
