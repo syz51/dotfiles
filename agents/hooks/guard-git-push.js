@@ -16,7 +16,33 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { expands, gitAlias, gitGlobalOptions, GLOB, globMatches, visitCommands } from "./shell.js";
+import { expands, GIT_VALUE_OPTIONS, gitAlias, gitGlobalOptions, GLOB, globMatches, visitCommands } from "./shell.js";
+
+const isDynamic = (word) => expands(word) || GLOB.test(word);
+
+function leadingGlobMatches(word, chars) {
+  if (word === "") return false;
+  if (word[0] === "*" || word[0] === "?") return true;
+  if (word[0] !== "[") return false;
+  let j = 1;
+  if (word[j] === "!" || word[j] === "^") j += 1;
+  if (word[j] === "]") j += 1;
+  while (j < word.length) {
+    if (word[j] === "[" && (word[j + 1] === ":" || word[j + 1] === "=" || word[j + 1] === ".")) {
+      const endClass = word.indexOf(`${word[j + 1]}]`, j + 2);
+      if (endClass !== -1) {
+        j = endClass + 2;
+        continue;
+      }
+    }
+    if (word[j] === "]") {
+      const bracket = word.slice(0, j + 1);
+      return chars.some((ch) => globMatches(bracket, ch));
+    }
+    j += 1;
+  }
+  return false;
+}
 
 const DEFAULT_BRANCHES = ["main", "master"];
 const TOO_DEEP = "it nests shell commands too deeply to check.";
@@ -54,9 +80,10 @@ function parsePush(args) {
     }
     if (arg.startsWith("--")) {
       const equals = arg.indexOf("=");
+      const optName = equals === -1 ? arg : arg.slice(0, equals);
       // An option's value may come from a variable, as in --force-with-lease=main:$SHA; its name may not.
-      if (expands(equals === -1 ? arg : arg.slice(0, equals))) push.unresolved ??= arg;
-      const name = longOption(equals === -1 ? arg : arg.slice(0, equals));
+      if (isDynamic(optName)) push.unresolved ??= arg;
+      const name = longOption(optName);
       const value = equals === -1 ? undefined : arg.slice(equals + 1);
       if (name === "--force") push.force = true;
       else if (name === "--no-force") push.force = false;
@@ -75,11 +102,11 @@ function parsePush(args) {
       else if (name === "--repo") {
         // --repo names the remote, as the first positional does.
         push.repo = value ?? args[++i];
-        if (push.repo !== undefined && expands(push.repo)) push.unresolved ??= arg;
+        if (push.repo !== undefined && isDynamic(push.repo)) push.unresolved ??= value === undefined ? push.repo : arg;
       } else if (PUSH_VALUE_OPTIONS.has(name) && value === undefined) i += 1;
     } else if (arg.startsWith("-") && arg.length > 1) {
       // Letters up to -o, whose value is the rest of the word, are options.
-      if (expands(arg.slice(0, arg.indexOf("o") === -1 ? arg.length : arg.indexOf("o") + 1))) push.unresolved ??= arg;
+      if (isDynamic(arg.slice(0, arg.indexOf("o") === -1 ? arg.length : arg.indexOf("o") + 1))) push.unresolved ??= arg;
       for (let k = 1; k < arg.length; k += 1) {
         if (arg[k] === "f") push.force = true;
         else if (arg[k] === "d") push.remove = true;
@@ -94,15 +121,23 @@ function parsePush(args) {
     }
   }
   push.unresolved ??= push.positionals.find(expands);
+  if (push.positionals[0] !== undefined && GLOB.test(push.positionals[0])) push.unresolved ??= push.positionals[0];
+  push.unresolved ??= push.positionals.slice(1).find((spec) => leadingGlobMatches(spec, ["-", "+", ":"]));
   return push;
 }
 
 /** The branch a refspec destination names: { all }, { name }, { other } for tags and other refs, or { unknown }. */
 export function branchOf(target, current, pushTarget) {
-  if ((target.startsWith("refs/") && !target.startsWith("refs/heads/")) || target.startsWith("tags/") || target.startsWith("remotes/")) {
+  if (target.startsWith("tags/") || target.startsWith("remotes/")) {
     return { other: true };
   }
-  if (target.includes("*")) return { all: true };
+  if (target.startsWith("refs/") && !target.startsWith("refs/heads/")) {
+    const rest = target.slice("refs/".length);
+    const slash = rest.indexOf("/");
+    const namespace = slash === -1 ? rest : rest.slice(0, slash);
+    return GLOB.test(namespace) ? { all: true } : { other: true };
+  }
+  if (GLOB.test(target)) return { all: true };
   if (target === "@{push}") return pushTarget();
   if (target === "HEAD" || target === "@") return current();
   if (target.startsWith("refs/heads/")) return { name: target.slice("refs/heads/".length) };
@@ -217,17 +252,32 @@ function gitPush(words, dir, git, state, { appended, remote }) {
   const globals = gitGlobalOptions(words, dir);
   // A repository on another host is unknown here, whatever path -C names.
   if (!remote) dir = globals.dir;
-  // `-c key=value` and `--config-env key=VAR` set configuration for this one command.
-  const pushConfigOption = globals.settings.find(({ setting, key }) => expands(setting) || isPushConfig(key))?.setting;
   const fail = (reason) => `\`${words.join(" ")}\`: ${reason}`;
+  for (let i = 1; i < globals.index && i < words.length; i += 1) {
+    const word = words[i];
+    const equals = word.indexOf("=");
+    const flag = equals === -1 ? word : word.slice(0, equals);
+    if (isDynamic(flag)) {
+      return fail(`the shell fills in the git option \`${word}\`, so the guard cannot see whether it pushes.`);
+    }
+    if (GIT_VALUE_OPTIONS.has(word)) i += 1;
+  }
+  // `-c key=value` and `--config-env key=VAR` set configuration for this one command.
+  const pushConfigOption = globals.settings.find(({ setting, key }) => isDynamic(setting) || isPushConfig(key))?.setting;
   let [subcommand, ...args] = words.slice(globals.index);
   const alias = gitAlias(globals.settings, subcommand);
   if (alias?.unknown !== undefined) {
     return fail(`\`${alias.unknown}\` makes the git subcommand an alias the guard cannot read, so it may push. Run the command it stands for instead.`);
   }
+  if (subcommand !== undefined) {
+    const globAlias = globals.settings.find(({ key }) => GLOB.test(key) && globMatches(key, `alias.${subcommand.toLowerCase()}`))?.setting;
+    if (globAlias !== undefined) {
+      return fail(`\`${globAlias}\` makes the git subcommand an alias the guard cannot read, so it may push. Run the command it stands for instead.`);
+    }
+  }
   if (alias !== undefined) [subcommand, ...args] = [...alias.words, ...args];
   if (subcommand === "config" && args.some(isPushConfig)) state.configChanged = true;
-  if (subcommand !== undefined && expands(subcommand)) return fail(`the shell fills in the git subcommand \`${subcommand}\`, so the guard cannot see whether it pushes.`);
+  if (subcommand !== undefined && isDynamic(subcommand)) return fail(`the shell fills in the git subcommand \`${subcommand}\`, so the guard cannot see whether it pushes.`);
   if (appended && (subcommand === undefined || subcommand === "push")) {
     return fail("xargs adds arguments the guard cannot see, such as --force or a refspec. Write the push out literally.");
   }
@@ -274,11 +324,11 @@ if (import.meta.main) {
   const command = input?.tool_input?.command;
   // A cheap prefilter on the text without line continuations, quotes and backslashes, as the shell
   // removes them (g"i"t, g\it), and any case, as macOS volumes run GIT as git. Glob characters
-  // (* ? [) let glob command names such as [g]it or /usr/bin/g?t through, an alias that the
-  // command line sets may push without the word, shell expansions may fill in the name or
-  // subcommand, and xargs may supply or extend a command without naming git or push.
+  // (* ? [) let globbed command names, subcommands, options, settings and refspecs through, an
+  // alias that the command line sets may push without the word, shell expansions may fill in the
+  // name or subcommand, and xargs may supply or extend a command without naming git or push.
   const text = typeof command === "string" ? command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, "") : "";
-  if ((/git|[*?[]/i.test(text) && /push|alias\.|[$`{]/i.test(text)) || (/[$`{]/.test(text) && /push/i.test(text)) || /xargs/i.test(text)) {
+  if ((/git/i.test(text) && /push|alias\.|[$`{]/i.test(text)) || (/[$`{]/.test(text) && /push/i.test(text)) || /[*?[]|xargs/i.test(text)) {
     const cwd = typeof input.cwd === "string" ? input.cwd : process.cwd();
     const violation = findViolation(command, cwd, runGit);
     if (violation) {
