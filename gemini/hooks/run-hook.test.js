@@ -4743,4 +4743,84 @@ esac
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("PreToolUse guard-runtimes blocks opaque xargs and bare launcher xargs while allowing benign substrings (dotfiles-1175)", () => {
+    const combined =
+      "guard-git-push,guard-runtimes,guard-main-checkout,guard-docker,guard-launchctl,guard-check-runs,guard-pr-merge,guard-asks";
+
+    const blockedByGuardRuntimes = [
+      `printf 'python3\\n' | xargs sh -c '$0 -c 1'`,
+      `echo 'python3 -c 1' | xargs -I{} sh -c '{}'`,
+      `printf 'codex\\n' | xargs -I{} sh -c '{} --help'`,
+      `echo python3 | xargs env`,
+      `echo 'npm install' | xargs bunx`,
+      `cat pkg.txt | xargs bun x`,
+      `echo install | xargs vp`,
+      `echo 'node a.js' | xargs vp exec`,
+      `echo 'node a.js' | xargs vp env exec`,
+      `echo 'x.py' | xargs python3 --version`,
+    ];
+    for (const CommandLine of blockedByGuardRuntimes) {
+      const res = runAdaptedHook("pre-tool-use", "guard-runtimes", {
+        cwd: "/tmp",
+        toolCall: { id: "xargs-rt-deny", name: "run_command", args: { CommandLine } },
+      });
+      expect(res.decision, CommandLine).toBe("deny");
+      expect(res.reason, CommandLine).toContain("guard-runtimes");
+      expect(res.overwrite, CommandLine).toBeUndefined();
+    }
+
+    // Non-opaque bare launcher and dynamic-sh xargs commands are denied specifically by guard-runtimes in the combined pipeline too.
+    for (const CommandLine of [
+      `printf 'python3\\n' | xargs sh -c '$0 -c 1'`,
+      `echo 'npm install' | xargs bunx`,
+      `cat pkg.txt | xargs bun x`,
+      `echo install | xargs vp`,
+      `echo 'node a.js' | xargs vp exec`,
+      `echo 'x.py' | xargs python3 --version`,
+    ]) {
+      const res = runAdaptedHook("pre-tool-use", combined, {
+        cwd: "/tmp",
+        toolCall: { id: "xargs-combined-deny", name: "run_command", args: { CommandLine } },
+      });
+      expect(res.decision, CommandLine).toBe("deny");
+      expect(res.reason, CommandLine).toContain("guard-runtimes");
+      expect(res.overwrite, CommandLine).toBeUndefined();
+    }
+
+    // Benign opaque xargs commands with unrelated substrings (svps, viewport, pipeline, node_modules) remain allowed by guard-runtimes.
+    for (const CommandLine of [
+      `echo "svps" | xargs -I{} sh -c "echo {}"`,
+      `echo "viewport" | xargs sh -c`,
+      `echo "pipeline" | xargs env`,
+      `echo "node_modules" | xargs -I{} sh -c "ls {}"`,
+      `echo "foo.ts" | xargs bunx tsc`,
+      `echo "foo.ts" | xargs vp test`,
+      `echo "foo.ts" | xargs vp exec eslint`,
+    ]) {
+      expect(
+        runAdaptedHook("pre-tool-use", "guard-runtimes", {
+          cwd: "/tmp",
+          toolCall: { id: "xargs-rt-allow", name: "run_command", args: { CommandLine } },
+        }),
+        CommandLine,
+      ).toEqual({ decision: "allow" });
+    }
+
+    // Benign non-opaque xargs commands remain allowed across the full combined pipeline.
+    for (const CommandLine of [
+      `echo "svps" | xargs echo`,
+      `echo "node_modules" | xargs ls`,
+      `echo "foo.ts" | xargs bunx tsc`,
+      `echo "foo.ts" | xargs vp test`,
+    ]) {
+      expect(
+        runAdaptedHook("pre-tool-use", combined, {
+          cwd: "/tmp",
+          toolCall: { id: "xargs-combined-allow", name: "run_command", args: { CommandLine } },
+        }),
+        CommandLine,
+      ).toEqual({ decision: "allow" });
+    }
+  });
 });

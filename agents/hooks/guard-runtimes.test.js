@@ -1064,3 +1064,151 @@ describe("line-continued prefilter and runtime/model blocking (dotfiles-944)", (
     }
   });
 });
+
+describe("opaque xargs, bare launcher xargs, and appended version probes (dotfiles-1175)", () => {
+  test.each([
+    // opaque xargs and dynamic command names under xargs mentioning banned runtimes, Codex, or disallowed models
+    `printf 'python3\\n' | xargs sh -c '$0 -c 1'`,
+    `printf "python3\\n" | xargs sh -c '$0 -c "print(1)"'`,
+    `echo "python3 -c 1" | xargs -I{} sh -c "{}"`,
+    `printf "codex\\n" | xargs -I{} sh -c "{} --help"`,
+    `printf "npm\\n" | xargs -I{} sh -c "{} install"`,
+    `printf "python3\\n" | xargs -I{} {} -c "print(1)"`,
+    `echo "pip install foo" | xargs sh -c`,
+    `echo python3 | xargs env`,
+    `printf "python3\\n" | xargs sudo`,
+    `printf "python3\\n" | xargs eval`,
+    `echo "python3 -c 1" | xargs ssh host true`,
+    `printf "python3\\0" | xargs -0 env`,
+    `echo py\\thon3 | xargs env`,
+    `printf "python3\\n" | xargs sh -c '"$1" -c 1' _`,
+    `printf "python3\\n" | xargs -I{} sh -c '"$1" -c 1' _ {}`,
+    `printf "python3\\n" | xargs sh -c 'exec "$@"' _`,
+    `printf "python3\\n" | xargs sh -c 'eval "$1"' _`,
+    `printf "sonnet\\n" | xargs -I{} sh -c "claude -p --model {} hi"`,
+    `printf "fable\\n" | xargs -I{} sh -c "claude -p --model {} hi"`,
+    `printf "sonnet\\n" | xargs claude -p --model`,
+    `printf "sonnet\\n" | xargs -I{} claude -p --model {} hi`,
+    `printf "fable\\n" | xargs sh -c 'claude -p --model "$0" hi'`,
+    // bare and dynamic launcher invocations under xargs
+    `echo "npm install" | xargs bunx`,
+    `echo "codex" | xargs bunx`,
+    `cat pkg.txt | xargs bunx`,
+    `echo "npm install" | xargs bunx --bun`,
+    `echo "npm install" | xargs bun x`,
+    `cat pkg.txt | xargs bun x`,
+    `echo "npm install" | xargs bun --bun x`,
+    `echo "npm install" | xargs vpx`,
+    `echo "npm install" | xargs vpx -c`,
+    `echo "npm install" | xargs -I{} vpx -c '{}'`,
+    `echo "install" | xargs vp`,
+    `echo "install" | xargs vp --silent`,
+    `echo "install" | xargs vite-plus`,
+    `echo "node app.js" | xargs vp exec`,
+    `echo "node app.js" | xargs vp exec --`,
+    `echo "exec node app.js" | xargs vp env`,
+    `echo "node app.js" | xargs vp env exec`,
+    `echo "node app.js" | xargs vp env exec --`,
+    `echo "install" | xargs bunx vp`,
+    `echo "node app.js" | xargs bunx vp exec`,
+    `echo "npm" | xargs -I{} bunx {}`,
+    `echo "install" | xargs -I{} vp {}`,
+    `echo "node" | xargs -I{} vp exec {} app.js`,
+    `echo "exec" | xargs -I{} vp env {} node app.js`,
+    `echo "npm" | xargs -I{} bun x {}`,
+    `echo "npm" | xargs -I{} vpx {}`,
+    `echo "npm" | xargs -I{} bunx -p {} tsc`,
+    `printf "npm\\n" | xargs sh -c 'bunx "$1"' _`,
+    `printf "install\\n" | xargs sh -c 'vp "$1"' _`,
+    `printf "node\\n" | xargs sh -c 'vp exec "$1" a.js' _`,
+    // versionProbe exemption does not apply when xargs appends arguments
+    `echo "x.py" | xargs python3 --version`,
+    `echo "-c 1" | xargs python3 -V`,
+    `echo "x.js" | xargs node -v`,
+  ])("blocks and does not rewrite %s", (command) => {
+    expect(verdict(command), command).toBeDefined();
+    expect(rewriteLocalBarePython(command, "/repo"), command).toBeNull();
+  });
+
+  test.each([
+    // benign opaque xargs with unrelated substrings (svps, viewport, pipeline, node_modules, etc.)
+    `echo "svps" | xargs -I{} sh -c "echo {}"`,
+    `echo "svps" | xargs sh -c`,
+    `echo "svps:" | xargs env`,
+    `echo "viewport" | xargs -I{} sh -c "echo {}"`,
+    `echo "viewport" | xargs sh -c`,
+    `echo "pipeline" | xargs env`,
+    `echo "pipeline" | xargs -I{} sh -c "echo {}"`,
+    `echo "node_modules" | xargs -I{} sh -c "ls {}"`,
+    `echo "node_modules" | xargs env`,
+    `echo "svps" | xargs sh -c '$0 --help'`,
+    `echo "node_modules" | xargs sh -c '$0 --help'`,
+    `echo "pipeline" | xargs sh -c '$0 --help'`,
+    `echo "pnpm-lock.yaml" | xargs -I{} sh -c "cat {}"`,
+    `echo "codex-skills" | xargs -I{} sh -c "echo {}"`,
+    `echo "pipx" | xargs -I{} sh -c "echo {}"`,
+    `echo "nodemon" | xargs -I{} sh -c "echo {}"`,
+    `echo "fabled" | xargs -I{} sh -c "echo {}"`,
+    `echo "claude-fable-5-2" | xargs -I{} sh -c "echo {}"`,
+    `echo "claude-haiku-5-5" | xargs -I{} claude -p --model {} hi`,
+    `echo "claude-fable-5-2" | xargs -I{} claude -p --model {} hi`,
+    // benign xargs invocations with explicit allowed launcher targets or safe argument passing
+    `echo "foo.ts" | xargs bunx tsc`,
+    `echo "foo.ts" | xargs bun x tsc`,
+    `echo "foo.ts" | xargs vpx tsc`,
+    `echo "foo.ts" | xargs vp test`,
+    `echo "foo.ts" | xargs vp check`,
+    `echo "foo.ts" | xargs vp lint`,
+    `echo "foo.ts" | xargs vp exec eslint`,
+    `echo "foo.ts" | xargs vp env exec eslint`,
+    `echo "24" | xargs vp env use`,
+    `echo "app" | xargs -I{} bunx --cwd {} tsc`,
+    `echo "foo.ts" | xargs -I{} vp test {}`,
+    `echo "foo.ts" | xargs -I{} vp exec eslint {}`,
+    `echo "foo.ts" | xargs bunx vp test`,
+    `echo "python3" | xargs echo`,
+    `echo "python3" | xargs sh -c 'echo "$1"' _`,
+    `echo "python3" | xargs -I{} sh -c 'echo "$1"' _ {}`,
+    `echo "a.py" | xargs sh -c 'uv run python "$1"' _`,
+    `find . -name "*.py" -exec uv run python {} +`,
+  ])("allows benign xargs %s", (command) => {
+    expect(verdict(command), command).toBeUndefined();
+  });
+
+  test("standalone hook CLI blocks opaque/bare-launcher xargs and allows benign substring xargs", () => {
+    const runBash = (command) => {
+      const result = Bun.spawnSync({
+        cmd: [process.execPath, HOOK],
+        stdin: Buffer.from(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, cwd: "/tmp" })),
+      });
+      return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+    };
+
+    for (const command of [
+      `printf 'python3\\n' | xargs sh -c '$0 -c 1'`,
+      `printf 'codex\\n' | xargs -I{} sh -c '{} --help'`,
+      `echo python3 | xargs env`,
+      `echo 'npm install' | xargs bunx`,
+      `cat pkg.txt | xargs bun x`,
+      `echo install | xargs vp`,
+      `echo 'node a.js' | xargs vp exec`,
+      `echo 'x.py' | xargs python3 --version`,
+    ]) {
+      const res = runBash(command);
+      expect(res.code, command).toBe(2);
+      expect(res.stdout, command).toBe("");
+      expect(res.stderr, command).toStartWith("Blocked by the guard-runtimes hook:");
+    }
+
+    for (const command of [
+      `echo "svps" | xargs -I{} sh -c "echo {}"`,
+      `echo "viewport" | xargs sh -c`,
+      `echo "pipeline" | xargs env`,
+      `echo "node_modules" | xargs -I{} sh -c "ls {}"`,
+      `echo "foo.ts" | xargs bunx tsc`,
+      `echo "foo.ts" | xargs vp test`,
+    ]) {
+      expect(runBash(command), command).toEqual({ code: 0, stdout: "", stderr: "" });
+    }
+  });
+});

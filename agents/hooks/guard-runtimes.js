@@ -21,7 +21,13 @@
 // words that only mention a runtime (`grep python`, `command -v node`, `ls ~/.codex`)
 // still run, and so does a bare version probe: argv of exactly `python3 --version` or `-V`
 // (also pypy, a path such as /usr/bin/python3, and node with `-v`), here or over ssh,
-// which runs no user code. A probe with any other word, or through a launcher, is blocked.
+// which runs no user code. A probe with any other word, through a launcher, or appended
+// to by `xargs` is blocked. Opaque `xargs` invocations (and dynamic command names inside
+// `xargs`/`find -exec`/`watch`, such as `xargs sh -c '$0 -c 1'`) are blocked when the
+// command contains a whole-token mention of a banned runtime, launcher, Codex CLI, or
+// disallowed Claude model, and bare launcher invocations whose target `xargs` supplies
+// (`xargs bunx`, `xargs bun x`, `xargs vpx`, `xargs vp`, `xargs vp exec`, `xargs vp env`,
+// `xargs vp env exec`) are blocked too.
 // Exit 2 blocks the command and shows stderr to the harness; a crash is a non-blocking hook
 // error, so the guard fails open. shell.js follows the shell syntax around a command
 // (wrappers, `sh -c`, `find -exec`, `ssh`) but cannot see into script files, package scripts
@@ -100,8 +106,32 @@ const versionProbe = (words) => words.length === 2 && (
   || (NODE.test(basename(words[0])) && ["--version", "-V", "-v"].includes(words[1])));
 // A cheap prefilter: commands that never name a runtime, launcher, or disallowed model,
 // even split by line continuations, quotes, or backslashes ("no"de, n\ode, py\<LF>thon3),
-// are not parsed.
-const MENTION = /python|pip|pypy|py\.?test|node|np[mx]|pnp|yarn|corepack|vp|vite-plus|codex|sonnet|fable/i;
+// are not parsed. `bunx` is included and `bun` with `xargs` passes so bare `xargs bunx` /
+// `xargs bun x` invocations are inspected even when the target package is piped from stdin.
+const MENTION = /python|pip|pypy|py\.?test|node|np[mx]|pnp|yarn|corepack|bunx|vp|vite-plus|codex|sonnet|fable/i;
+// Whole-token mention of a banned runtime, launcher, or Codex CLI for gating opaque `xargs`
+// commands without false positives on unrelated substrings (`svps`, `viewport`, `pipeline`,
+// `node_modules`).
+const OPAQUE_RUNTIME_TOKEN =
+  /(?<![a-z0-9_-])(?:(?:python|pip|pypy|ipython)(?:\d+(?:\.\d+)*)?|pytest|py\.test|node|nodejs|npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|bunx|vpx|vp|vite-plus|codex|bun(?:\s+--?[a-z0-9_=-]+)*\s+x)(?![a-z0-9_-])/i;
+const normalizePrefilter = (command) => command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, "");
+const normalizeOpaqueText = (command) =>
+  command
+    .replace(/\\\r?\n/g, "")
+    .replace(/\\(?:[nrt0]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})/g, " ")
+    .replace(/["'\\]/g, "");
+const hasDisallowedModelMention = (command) =>
+  DISALLOWED_MODEL.test(normalizeOpaqueText(command)) || DISALLOWED_MODEL.test(normalizePrefilter(command));
+const hasOpaqueRuntimeMention = (command) => {
+  const opaqueText = normalizeOpaqueText(command);
+  const plainText = normalizePrefilter(command);
+  return (
+    OPAQUE_RUNTIME_TOKEN.test(opaqueText)
+    || OPAQUE_RUNTIME_TOKEN.test(plainText)
+    || DISALLOWED_MODEL.test(opaqueText)
+    || DISALLOWED_MODEL.test(plainText)
+  );
+};
 // Options of bun and `bun x` that take the next word as their value.
 const BUN_VALUE_OPTIONS = new Set(["--cwd", "--env-file", "--registry", "--ca", "--cafile", "--minimum-release-age",
   "-c", "--config", "-r", "--preload", "--import", "--require", "--port", "--conditions", "-e", "--eval", "-p", "--print"]);
@@ -352,18 +382,115 @@ function formatModelViolation(denied, words) {
     + "`claude-fable-5-2`, and correct the brief if it named this model.";
 }
 
+function dynamicLauncher(words, { appended = false, repeating = false, xargsReplaceOnly = false } = {}) {
+  if (!appended && !repeating) return undefined;
+  let current = words;
+  for (let depth = 0; current.length > 0 && depth < 8; depth += 1) {
+    const name = basename(current[0]).toLowerCase();
+    if (VITE_PLUS.test(name)) {
+      let i = 1;
+      while (i < current.length && current[i].startsWith("-")) i += 1;
+      const sub = current[i]?.toLowerCase();
+      if (sub === undefined) return appended ? name : undefined;
+      if (expands(sub)) return name;
+      if (sub === "env") {
+        let j = i + 1;
+        while (j < current.length && current[j].startsWith("-")) j += 1;
+        const envSub = current[j]?.toLowerCase();
+        if (envSub === undefined) return appended ? `${name} env` : undefined;
+        if (expands(envSub)) return `${name} env`;
+      }
+    }
+    const next = handOff(current);
+    if (!next) return undefined;
+    if (next.packages.some(expands)) return next.via;
+    if (next.script !== undefined) {
+      if (appended && (!xargsReplaceOnly || next.script.trim() === "" || next.script.includes("${xargs}"))) {
+        return `${next.via} -c`;
+      }
+      return undefined;
+    }
+    if (next.words.length === 0) return appended ? next.via : undefined;
+    if (expands(next.words[0])) return next.via;
+    current = next.words;
+  }
+  return undefined;
+}
+
+function dynamicModelFlag(words, { appended = false, repeating = false } = {}) {
+  if (!appended && !repeating) return undefined;
+  const name = basename(words[0]).toLowerCase();
+  if (NON_MODEL_TOOLS.has(name) || isTestRunner(words)) return undefined;
+  for (let i = 1; i < words.length; i += 1) {
+    const word = words[i];
+    if (word === "--") break;
+    if (MODEL_OPTIONS.has(word)) {
+      const value = words[i + 1];
+      if ((value === undefined && appended) || (value !== undefined && expands(value))) return word;
+      i += 1;
+    } else {
+      const prefix = MODEL_OPTION_PREFIXES.find((p) => word.startsWith(p));
+      if (prefix && expands(word.slice(prefix.length))) return prefix.slice(0, -1);
+    }
+  }
+  return undefined;
+}
+
 /**
  * Why the command `words`, run in the directory `dir`, here or on another host when `remote`,
  * must not run, or undefined when it may.
  */
-export function runtimeViolation(words, dir, { remote = false, assignments = [] } = {}) {
-  if (versionProbe(words)) return undefined;
+export function runtimeViolation(
+  words,
+  dir,
+  {
+    remote = false,
+    assignments = [],
+    appended = false,
+    opaque = false,
+    repeating = false,
+    xargsReplaceOnly = false,
+    runtimeMention,
+    modelMention,
+  } = {},
+) {
+  if (opaque) {
+    const hasMention = runtimeMention ?? hasOpaqueRuntimeMention(words.join(" "));
+    if (!hasMention) return undefined;
+    return `\`${words.join(" ")}\`: xargs runs the words it reads as a command or script the guard cannot see, `
+      + "so it cannot verify whether it starts a banned runtime, package manager, Codex CLI, or disallowed Claude model. "
+      + 'Write the command out literally, pass each item as an argument (`xargs -I{} sh -c \'… "$1" …\' _ {}`), or loop with `while read`.';
+  }
+  if (words.length === 0) return undefined;
+  if (!appended && versionProbe(words)) return undefined;
   // node-repos.json names local checkouts, so a command on another host, even one that
   // `bun --cwd` moves to a path that exists here, gets no exception.
   const blocked = (remote ? blockedRuntime(words, undefined, () => false, { remote: true }) : blockedRuntime(words, dir)) ?? codexLaunch(words);
   if (!blocked) {
     const denied = disallowedModel(words, assignments);
-    return denied ? formatModelViolation(denied, words) : undefined;
+    if (denied) return formatModelViolation(denied, words);
+    const launcher = dynamicLauncher(words, { appended, repeating, xargsReplaceOnly });
+    if (launcher) {
+      return `\`${words.join(" ")}\`: xargs supplies the target for \`${launcher}\` dynamically, `
+        + "so the guard cannot verify whether it starts a banned runtime, package manager, Codex CLI, or Vite+ package-management command. "
+        + "Write the launcher target command explicitly.";
+    }
+    if (repeating && expands(words[0])) {
+      const hasMention = runtimeMention ?? hasOpaqueRuntimeMention(words.join(" "));
+      if (hasMention) {
+        return `\`${words.join(" ")}\`: the shell fills in the command name \`${words[0]}\` inside a repeating wrapper (such as \`xargs\`), `
+          + "so the guard cannot verify whether it starts a banned runtime, package manager, Codex CLI, or disallowed Claude model. "
+          + "Write the command name literally instead of expanding it from input.";
+      }
+    }
+    if ((appended || repeating) && (modelMention ?? hasDisallowedModelMention(words.join(" ")))) {
+      const flag = dynamicModelFlag(words, { appended, repeating });
+      if (flag) {
+        return `\`${words.join(" ")}\`: xargs supplies the value of \`${flag}\` dynamically in a command mentioning a disallowed Claude model. `
+          + "Pass an allowed model literally (`claude-opus-5-5`, `claude-haiku-5-5`, or `claude-fable-5-2`).";
+      }
+    }
+    return undefined;
   }
   const { tool, via } = blocked;
   const command = `\`${words.join(" ")}\``;
@@ -512,11 +639,20 @@ export function rewriteLocalBarePython(command, cwd) {
 }
 
 export function findRuntimeViolation(command, cwd) {
-  if (!MENTION.test(command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, ""))) return undefined;
-  return visitCommands(command, cwd, runtimeViolation, undefined, (assignments, _dir, { words }) => {
-    const denied = disallowedModelAssignment(assignments);
-    return denied ? formatModelViolation(denied, words) : undefined;
-  });
+  const unquoted = normalizePrefilter(command);
+  if (!MENTION.test(unquoted) && !(/\bbun\b/i.test(unquoted) && /xargs/i.test(unquoted))) return undefined;
+  const runtimeMention = hasOpaqueRuntimeMention(command);
+  const modelMention = hasDisallowedModelMention(command);
+  return visitCommands(
+    command,
+    cwd,
+    (words, dir, meta) => runtimeViolation(words, dir, { ...meta, runtimeMention, modelMention }),
+    undefined,
+    (assignments, _dir, { words }) => {
+      const denied = disallowedModelAssignment(assignments);
+      return denied ? formatModelViolation(denied, words) : undefined;
+    },
+  );
 }
 
 if (import.meta.main) {
