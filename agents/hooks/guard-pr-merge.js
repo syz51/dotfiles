@@ -52,7 +52,8 @@
 // GitHub's notices besides, counts as passed when a passing non-Actions check is named
 // "<context>: <job name>", such as "ci/circleci: build", or another passing Actions check on the
 // same head commit has the same workflow and job name; one GraphQL call reads those jobs'
-// steps and annotations, and only when every failed check is a failed Actions job. When a merge
+// steps and annotations along with the head commit's Actions check runs (such as workflow_dispatch
+// runs absent from statusCheckRollup), and only when every failed check is a failed Actions job. When a merge
 // relies on billing-skipped fallback checks (which test the head commit rather than GitHub's
 // synthetic merge commit) and checks otherwise pass, one REST call
 // (`repos/<owner>/<name>/compare/<head>...<base>?per_page=1`) verifies that the head commit
@@ -94,14 +95,20 @@ const BILLING_PREFIXES = [
   "The job was not started because recent account payments have failed or your spending limit",
   "The job was not started because an Actions budget is preventing further use.",
 ];
-// The failed check runs in the head commit's Actions suites, with their steps and annotations.
+// The failed check runs in the head commit's Actions suites (with their steps and annotations),
+// along with each suite's workflow name and check runs so head-commit Actions runs absent from
+// `gh pr view --json statusCheckRollup` (such as `workflow_dispatch` on Dependabot PRs) can
+// satisfy billing-skipped jobs while still failing closed when pending or failed.
 // 15368 is the github-actions app on github.com; on another host the call finds no suites, so
 // failed jobs stay failed. The page sizes keep the call at about 12 GraphQL rate-limit points.
 const FAILED_RUNS_QUERY = `query($owner: String!, $name: String!, $oid: GitObjectID!) {
   repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit {
     checkSuites(first: 20, filterBy: {appId: 15368}) { nodes { app { slug }
+      workflowRun { workflow { name } }
       checkRuns(first: 30, filterBy: {checkType: ALL, conclusions: [FAILURE]}) { nodes {
-        databaseId steps(first: 1) { totalCount } annotations(first: 10) { totalCount nodes { path message annotationLevel } } } } } } } } } }`;
+        databaseId steps(first: 1) { totalCount } annotations(first: 10) { totalCount nodes { path message annotationLevel } } } }
+      headRuns: checkRuns(first: 100, filterBy: {checkType: ALL}) { totalCount nodes {
+        databaseId name status conclusion detailsUrl startedAt } } } } } } } }`;
 // The CI configuration: each file in .github/workflows, with its text, at the head commit and on
 // the base branch, which pull_request_target runs its workflows from, and .circleci/config.yml
 // at the head commit with its text. `head` confirms the commit was found.
@@ -286,13 +293,14 @@ function hasPassingActionsTwin(check, checks) {
  * no un-resolvable failure (non-Actions check, status context, other conclusion, or CANCELLED job
  * without a passing twin) will refuse the merge regardless.
  */
-function needsActionsRuns(rollup) {
+function needsActionsRuns(rollup, billingSkipped = new Set()) {
   const checks = latestChecks(rollup);
   let hasCandidate = false;
   for (const check of checks) {
     if (check.__typename === "CheckRun") {
       if (!isFinished(check) || PASSED.has(check.conclusion)) continue;
       if (actionsRun(check) === undefined) return false;
+      if (check.conclusion === "FAILURE" && billingSkipped.has(actionsJob(check))) continue;
       if (check.conclusion === "CANCELLED") {
         if (!hasPassingActionsTwin(check, checks)) return false;
         hasCandidate = true;
@@ -441,16 +449,22 @@ function actionsRunsForCommit(query, dir, api, repo, oid) {
 }
 
 /**
- * The ids of the failed Actions jobs on the head commit that GitHub never started for billing: a FAILURE
- * check run of the github-actions app with no steps and all its annotations on path .github: exactly
- * one failure-level billing annotation, and only notices besides. A job with steps ran, so its
- * annotations may be its own output. A job with more annotations than the call read fails.
- * It reads them all in one GraphQL call on commit `oid` of `owner/name`.
+ * Reads the head commit's Actions check suites in one GraphQL call on commit `oid` of `owner/name`
+ * and returns `{ skipped, headChecks }`:
+ * - `skipped`: ids of failed Actions jobs that GitHub never started for billing (a FAILURE check
+ *   run of the github-actions app with no steps and all its annotations on path .github: exactly one
+ *   failure-level billing annotation, and only notices besides; a job with steps ran, and one with
+ *   more annotations than the call read fails).
+ * - `headChecks`: CheckRun objects for the Actions check runs on commit `oid` (including runs such
+ *   as `workflow_dispatch` absent from `gh pr view --json statusCheckRollup`). A suite whose
+ *   `headRuns` was truncated (`totalCount > nodes.length`) is skipped so it cannot hide a pending
+ *   or failing job beyond the returned page.
  */
 function billingSkippedJobs(query, dir, api, owner, name, oid) {
   const answer = query(dir, [...api, "graphql", "-f", `query=${FAILED_RUNS_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `oid=${oid}`],
     "read the failed Actions jobs' steps and annotations");
   const skipped = new Set();
+  const headChecks = [];
   for (const suite of answer?.data?.repository?.object?.checkSuites?.nodes ?? []) {
     if (suite?.app?.slug !== "github-actions") continue;
     for (const run of suite.checkRuns?.nodes ?? []) {
@@ -464,8 +478,28 @@ function billingSkippedJobs(query, dir, api, owner, name, oid) {
         skipped.add(String(run.databaseId));
       }
     }
+    const workflowName = suite?.workflowRun?.workflow?.name;
+    const headNodes = suite?.headRuns?.nodes;
+    if (typeof workflowName !== "string" || workflowName === "" || !Array.isArray(headNodes)) continue;
+    if (typeof suite.headRuns.totalCount === "number" && suite.headRuns.totalCount > headNodes.length) continue;
+    for (const run of headNodes) {
+      if (!run || typeof run.name !== "string" || run.name === "") continue;
+      const check = {
+        __typename: "CheckRun",
+        workflowName,
+        name: run.name,
+        status: run.status,
+        conclusion: run.conclusion ?? "",
+        detailsUrl: typeof run.detailsUrl === "string" ? run.detailsUrl : "",
+        startedAt: run.startedAt ?? null,
+      };
+      const jobId = actionsJob(check);
+      if (jobId === undefined) continue;
+      if (run.databaseId !== undefined && run.databaseId !== null && String(run.databaseId) !== jobId) continue;
+      headChecks.push(check);
+    }
   }
-  return skipped;
+  return { skipped, headChecks };
 }
 
 const escapeRegex = (text) => text.replace(REGEX_META, "\\$&");
@@ -979,16 +1013,41 @@ function judgePullRequest({ selector, repo: repoFlag, auto, autoLabel, matchHead
   const rollup = view.statusCheckRollup ?? [];
   let checks = classifyChecks(rollup);
   let actionsRuns = new Map();
+  let fetchedActionsRuns = false;
   if (checks.failed.length > 0 && needsActionsRuns(rollup)) {
     actionsRuns = actionsRunsForCommit(query, where, api, repo, head);
+    fetchedActionsRuns = true;
     checks = classifyChecks(rollup, undefined, actionsRuns);
   }
   // The GraphQL call costs time and rate-limit points, so it runs only when billing can decide
   // the merge: every remaining failed check is a failed Actions job.
   let billingSkipped = new Set();
   if (checks.failed.length > 0 && checks.failed.length === checks.actionsFailed) {
-    billingSkipped = billingSkippedJobs(query, where, api, owner, name, head);
-    checks = classifyChecks(rollup, billingSkipped, actionsRuns);
+    const billing = billingSkippedJobs(query, where, api, owner, name, head);
+    billingSkipped = billing.skipped;
+    const latestRollup = latestChecks(rollup);
+    const skippedWorkflows = new Set(
+      latestRollup
+        .filter((check) => check.__typename === "CheckRun" && isFinished(check) && check.conclusion === "FAILURE"
+          && billingSkipped.has(actionsJob(check)) && !isSuperseded(check, latestRollup, actionsRuns)
+          && typeof check.workflowName === "string" && check.workflowName !== "")
+        .map((check) => check.workflowName),
+    );
+    const seenJobs = new Set(rollup.map(actionsJob).filter((id) => id !== undefined));
+    const extraChecks = [];
+    for (const check of billing.headChecks) {
+      const jobId = actionsJob(check);
+      if (!skippedWorkflows.has(check.workflowName) || seenJobs.has(jobId)) continue;
+      seenJobs.add(jobId);
+      extraChecks.push(check);
+    }
+    const effectiveRollup = extraChecks.length > 0 ? [...rollup, ...extraChecks] : rollup;
+    checks = classifyChecks(effectiveRollup, billingSkipped, actionsRuns);
+    if (extraChecks.length > 0 && checks.failed.length > 0 && !fetchedActionsRuns && needsActionsRuns(effectiveRollup, billingSkipped)) {
+      actionsRuns = actionsRunsForCommit(query, where, api, repo, head);
+      fetchedActionsRuns = true;
+      checks = classifyChecks(effectiveRollup, billingSkipped, actionsRuns);
+    }
   }
   const { pending, failed } = checks;
   if (failed.length > 0) {

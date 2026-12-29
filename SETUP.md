@@ -365,9 +365,12 @@ these, and either another Actions check on the same head commit with the same wo
 name succeeded (such as a self-hosted `workflow_dispatch` fallback), or a non-Actions check named
 `<context>: <job name>`, such as `ci/circleci: build`, succeeded. A failed job with steps fails,
 even with that annotation, because a job's own output can write it. A non-Actions check cannot
-stand for a skipped job whose name a skipped job of another workflow shares. One GraphQL call reads the steps and annotations, only when every failed
-check is a failed Actions job. It adds about 0.75 seconds and costs about 12 GraphQL rate-limit
-points. It filters by github.com's Actions app, so on another host such jobs stay failed. When a
+stand for a skipped job whose name a skipped job of another workflow shares. One GraphQL call on
+`Commit.checkSuites` reads the steps and annotations along with the head commit's Actions check
+runs (including `workflow_dispatch` runs absent from `statusCheckRollup`, such as on Dependabot
+PRs), only when every failed check is a failed Actions job. It adds about 0.75 seconds and costs
+about 12 GraphQL rate-limit points. It filters by github.com's Actions app, so on another host
+such jobs stay failed. When a
 merge relies on billing-skipped fallback checks (which test the PR head commit rather than
 GitHub's synthetic merge commit with the base branch) and checks otherwise pass, one REST call
 (`repos/<owner>/<name>/compare/<head>...<base>?per_page=1`, with `<base>` URL-encoded) verifies

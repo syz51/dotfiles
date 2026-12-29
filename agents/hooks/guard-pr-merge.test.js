@@ -1169,6 +1169,289 @@ describe("an Actions job GitHub never started for billing", () => {
     });
   });
 
+  // Dependabot PRs on private repos omit workflow_dispatch runs from statusCheckRollup; the
+  // billing GraphQL query on Commit.checkSuites also reads head-commit Actions check runs (dotfiles-1173).
+  describe("head-commit workflow_dispatch checks absent from statusCheckRollup (dotfiles-1173)", () => {
+    const headNode = (name, id, conclusion = "SUCCESS", { runId = 8, status = "COMPLETED", startedAt = "2026-12-29T07:10:00Z", detailsUrl } = {}) => ({
+      databaseId: id,
+      name,
+      status,
+      conclusion,
+      detailsUrl: detailsUrl ?? `https://github.com/o/r/actions/runs/${runId}/job/${id}`,
+      startedAt,
+    });
+    const suite = (workflowName, { failed = [], head = [], slug = "github-actions", totalCount = head.length, workflowRun } = {}) => ({
+      app: { slug },
+      workflowRun: workflowRun === undefined ? { workflow: { name: workflowName } } : workflowRun,
+      checkRuns: { nodes: failed },
+      headRuns: { totalCount, nodes: head },
+    });
+    const suitesGraph = (...nodes) => ({ data: { repository: { object: { checkSuites: { nodes } } } } });
+    const compareCalls = (calls) => calls.filter((call) => typeof call.args[3] === "string" && call.args[3].includes("/compare/"));
+    const runsCalls = (calls) => calls.filter((call) => typeof call.args[3] === "string" && call.args[3].includes("/actions/runs"));
+    const protectionCalls = (calls) => calls.filter((call) => typeof call.args[3] === "string" && (call.args[3].includes("/branches/") || call.args[3].includes("/rules/branches/")));
+    const freeRepo403 = () => ({ code: 1, stdout: "", stderr: "gh: Upgrade to GitHub Pro or make this repository public to enable this feature (HTTP 403)" });
+
+    test("allows Bash and MCP merges when a passing head-commit workflow_dispatch suite matches a billing-skipped job absent from statusCheckRollup", () => {
+      // Mirrors Dependabot PR (e.g. kb-rag#194): PR suite has billing-skipped Gate + SKIPPED downstream jobs;
+      // passing workflow_dispatch suite exists only on Commit.checkSuites.
+      const gateFailed = run("Gate", "COMPLETED", "FAILURE", { workflowName: "CI", detailsUrl: "https://github.com/o/r/actions/runs/7/job/11" });
+      const backendSkipped = run("Backend", "COMPLETED", "SKIPPED", { workflowName: "CI", detailsUrl: "https://github.com/o/r/actions/runs/7/job/12" });
+      const prSuite = suite("CI", {
+        failed: [billingRun(11)],
+        head: [
+          headNode("Gate", 11, "FAILURE", { runId: 7 }),
+          headNode("Backend", 12, "SKIPPED", { runId: 7 }),
+        ],
+      });
+      const dispatchSuite = suite("CI", {
+        head: [
+          headNode("Gate", 21, "SUCCESS", { runId: 8 }),
+          headNode("Backend", 22, "SUCCESS", { runId: 8 }),
+          headNode("Build & Push", 23, "SKIPPED", { runId: 8 }),
+        ],
+      });
+      const bashCalls = [];
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [gateFailed, backendSkipped] },
+        graphql: suitesGraph(prSuite, dispatchSuite),
+        compare: { ahead_by: 0, behind_by: 1, status: "behind" },
+        calls: bashCalls,
+      })).toBeUndefined();
+      expect(graphCalls(bashCalls)).toHaveLength(1);
+      const query = graphCalls(bashCalls)[0].args.find((arg) => arg.startsWith("query="));
+      expect(query).toContain("workflowRun { workflow { name } }");
+      expect(query).toContain("headRuns: checkRuns(first: 100, filterBy: {checkType: ALL})");
+      expect(compareCalls(bashCalls)).toHaveLength(1);
+      expect(runsCalls(bashCalls)).toHaveLength(0);
+
+      // MCP pull_request_merge shares the same head-commit fallback check
+      const mcpCalls = [];
+      expect(findMcpMergeViolation(
+        { number: 12, expectedHeadSha: HEAD },
+        "/repo",
+        fakeGh({
+          view: { statusCheckRollup: [gateFailed, backendSkipped] },
+          graphql: suitesGraph(prSuite, dispatchSuite),
+          compare: { ahead_by: 0, behind_by: 0, status: "identical" },
+          calls: mcpCalls,
+        }),
+      )).toBeUndefined();
+      expect(compareCalls(mcpCalls)).toHaveLength(1);
+
+      // Stuck non-COMPLETED status with SUCCESS conclusion on the head-commit run passes too
+      const stuckDispatch = suite("CI", {
+        head: [headNode("Gate", 21, "SUCCESS", { runId: 8, status: "IN_PROGRESS" })],
+      });
+      expect(merge([gateFailed], suitesGraph(prSuite, stuckDispatch))).toBeUndefined();
+    });
+
+    test("preserves base-branch compare check and fails closed when head is behind base or compare fails", () => {
+      const gateFailed = run("Gate", "COMPLETED", "FAILURE", { workflowName: "CI", detailsUrl: "https://github.com/o/r/actions/runs/7/job/11" });
+      const gql = suitesGraph(
+        suite("CI", { failed: [billingRun(11)], head: [headNode("Gate", 11, "FAILURE", { runId: 7 })] }),
+        suite("CI", { head: [headNode("Gate", 21, "SUCCESS", { runId: 8 })] }),
+      );
+
+      // Unpinned Bash merge with ahead_by > 0 refuses behind-base before missing-pin without calling requiresChecks
+      const bashCalls = [];
+      const behind = verdict("gh pr merge 12 --squash", {
+        view: { statusCheckRollup: [gateFailed] },
+        graphql: gql,
+        compare: { ahead_by: 2, behind_by: 1, status: "diverged" },
+        branch: freeRepo403,
+        rules: freeRepo403,
+        calls: bashCalls,
+      });
+      expect(behind).toContain("is behind main");
+      expect(behind).toContain("billing-skipped fallback checks tested the head commit");
+      expect(behind).not.toContain("--match-head-commit");
+      expect(protectionCalls(bashCalls)).toHaveLength(0);
+
+      // MCP merge with ahead_by > 0 refuses behind-base
+      const mcpBehind = findMcpMergeViolation(
+        { number: 12, expectedHeadSha: HEAD },
+        "/repo",
+        fakeGh({
+          view: { statusCheckRollup: [gateFailed] },
+          graphql: gql,
+          compare: { ahead_by: 1, behind_by: 0, status: "ahead" },
+          branch: freeRepo403,
+          rules: freeRepo403,
+        }),
+      );
+      expect(mcpBehind).toContain("is behind main");
+      expect(mcpBehind).toContain("(1 commit ahead)");
+
+      // Compare error fails closed
+      const compareErr = verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [gateFailed] },
+        graphql: gql,
+        compare: () => ({ code: 1, stdout: "", stderr: "gh: Internal Server Error (HTTP 500)" }),
+      });
+      expect(compareErr).toContain("gh could not compare");
+    });
+
+    test("fails closed when the head-commit workflow_dispatch suite is pending, failed, non-SUCCESS, truncated, or untrusted", () => {
+      const gateFailed = run("Gate", "COMPLETED", "FAILURE", { workflowName: "CI", detailsUrl: "https://github.com/o/r/actions/runs/7/job/11" });
+      const prSuite = suite("CI", { failed: [billingRun(11)], head: [headNode("Gate", 11, "FAILURE", { runId: 7 })] });
+
+      // Pending matching job blocks with "still running"
+      for (const pending of [
+        headNode("Gate", 21, null, { runId: 8, status: "IN_PROGRESS" }),
+        headNode("Gate", 21, "", { runId: 8, status: "QUEUED" }),
+      ]) {
+        expect(merge([gateFailed], suitesGraph(prSuite, suite("CI", { head: [pending] }))))
+          .toContain("checks are still running on pull request #12's head commit: CI / Gate.");
+      }
+
+      // Matching job passed, but a sibling job in the same workflow_dispatch run is still running -> blocks
+      expect(merge([gateFailed], suitesGraph(prSuite, suite("CI", {
+        head: [
+          headNode("Gate", 21, "SUCCESS", { runId: 8 }),
+          headNode("Backend", 22, null, { runId: 8, status: "IN_PROGRESS" }),
+        ],
+      })))).toContain("checks are still running on pull request #12's head commit: CI / Backend.");
+
+      // Matching job passed, but a sibling job in the same workflow_dispatch run failed (real failure) -> blocks
+      expect(merge([gateFailed], suitesGraph(prSuite, suite("CI", {
+        failed: [graphRun(22, 4, [{ path: "src/main.rs", message: "test failed", annotationLevel: "FAILURE" }])],
+        head: [
+          headNode("Gate", 21, "SUCCESS", { runId: 8 }),
+          headNode("Backend", 22, "FAILURE", { runId: 8 }),
+        ],
+      })))).toContain("CI / Backend (FAILURE)");
+
+      // Matching job passed, but a sibling job in the same workflow_dispatch run was also billing-skipped -> blocks
+      expect(merge([gateFailed], suitesGraph(prSuite, suite("CI", {
+        failed: [billingRun(22)],
+        head: [
+          headNode("Gate", 21, "SUCCESS", { runId: 8 }),
+          headNode("Backend", 22, "FAILURE", { runId: 8 }),
+        ],
+      })))).toContain("CI / Backend (not started for billing");
+
+      // SKIPPED or NEUTRAL head-commit run does not satisfy a billing-skipped job
+      for (const conclusion of ["SKIPPED", "NEUTRAL"]) {
+        expect(merge([gateFailed], suitesGraph(prSuite, suite("CI", {
+          head: [headNode("Gate", 21, conclusion, { runId: 8 })],
+        })))).toContain("CI / Gate (not started for billing");
+      }
+
+      // Truncated headRuns (totalCount > nodes.length) is ignored so it cannot hide a failed/pending job
+      expect(merge([gateFailed], suitesGraph(prSuite, suite("CI", {
+        head: [headNode("Gate", 21, "SUCCESS", { runId: 8 })],
+        totalCount: 101,
+      })))).toContain("CI / Gate (not started for billing");
+
+      // Non-github-actions app slug, missing workflowRun, non-Actions detailsUrl, or mismatched databaseId -> ignored
+      for (const badSuite of [
+        suite("CI", { slug: "other-app", head: [headNode("Gate", 21, "SUCCESS", { runId: 8 })] }),
+        suite("CI", { workflowRun: null, head: [headNode("Gate", 21, "SUCCESS", { runId: 8 })] }),
+        suite("", { head: [headNode("Gate", 21, "SUCCESS", { runId: 8 })] }),
+        suite("CI", { head: [headNode("Gate", 21, "SUCCESS", { runId: 8, detailsUrl: "https://ci.example/job/21" })] }),
+        suite("CI", { head: [headNode("Gate", 999, "SUCCESS", { runId: 8, detailsUrl: "https://github.com/o/r/actions/runs/8/job/21" })] }),
+      ]) {
+        expect(merge([gateFailed], suitesGraph(prSuite, badSuite))).toContain("CI / Gate (not started for billing");
+      }
+    });
+
+    test("fails closed on mismatched workflow/job names and never excuses non-billing failures", () => {
+      const gateFailed = run("Gate", "COMPLETED", "FAILURE", { workflowName: "CI", detailsUrl: "https://github.com/o/r/actions/runs/7/job/11" });
+      const prSuite = suite("CI", { failed: [billingRun(11)], head: [headNode("Gate", 11, "FAILURE", { runId: 7 })] });
+
+      // Different workflowName or different job name stays refused
+      expect(merge([gateFailed], suitesGraph(prSuite, suite("Other Workflow", {
+        head: [headNode("Gate", 21, "SUCCESS", { runId: 8 })],
+      })))).toContain("CI / Gate (not started for billing");
+      expect(merge([gateFailed], suitesGraph(prSuite, suite("CI", {
+        head: [headNode("Lint", 21, "SUCCESS", { runId: 8 })],
+      })))).toContain("CI / Gate (not started for billing");
+
+      // Real failure (steps > 0) stays refused even with a matching passing head-commit workflow_dispatch suite
+      const realFailSuite = suite("CI", {
+        failed: [graphRun(11, 3, [BILLING])],
+        head: [headNode("Gate", 11, "FAILURE", { runId: 7 })],
+      });
+      const dispatchSuite = suite("CI", { head: [headNode("Gate", 21, "SUCCESS", { runId: 8 })] });
+      expect(merge([gateFailed], suitesGraph(realFailSuite, dispatchSuite))).toContain("CI / Gate (FAILURE)");
+
+      // Unrelated failing workflow_dispatch suite for a different workflow does not break a satisfied billing-skipped workflow
+      const unrelatedFail = suite("Nightly Benchmark", {
+        head: [headNode("bench", 31, "FAILURE", { runId: 9 })],
+      });
+      expect(merge([gateFailed], suitesGraph(prSuite, dispatchSuite, unrelatedFail))).toBeUndefined();
+    });
+
+    test("disambiguates shared job names across workflows and handles re-runs and superseded CANCELLED head-commit runs", () => {
+      // Shared job name across two billing-skipped workflows
+      const docsSkipped = run("build", "COMPLETED", "FAILURE", { workflowName: "Docs", detailsUrl: "https://github.com/o/r/actions/runs/9/job/15" });
+      const bothPr = [
+        suite("Checks", { failed: [billingRun(11)] }),
+        suite("Docs", { failed: [billingRun(15)] }),
+      ];
+      const checksDispatch = suite("Checks", { head: [headNode("build", 21, "SUCCESS", { runId: 10 })] });
+      const docsDispatch = suite("Docs", { head: [headNode("build", 22, "SUCCESS", { runId: 11 })] });
+      expect(merge([BUILD, docsSkipped], suitesGraph(...bothPr, checksDispatch, docsDispatch))).toBeUndefined();
+      const onlyChecks = merge([BUILD, docsSkipped], suitesGraph(...bothPr, checksDispatch));
+      expect(onlyChecks).toContain("Docs / build (not started for billing");
+      expect(onlyChecks).not.toContain("Checks / build");
+
+      // Re-run within the same head-commit workflow_dispatch run: latest attempt decides
+      const prSuite = suite("Checks", { failed: [billingRun(11)] });
+      expect(merge([BUILD], suitesGraph(prSuite, suite("Checks", {
+        head: [
+          headNode("build", 21, "FAILURE", { runId: 8, startedAt: "2026-12-29T07:00:00Z" }),
+          headNode("build", 22, "SUCCESS", { runId: 8, startedAt: "2026-12-29T07:05:00Z" }),
+        ],
+      })))).toBeUndefined();
+      expect(merge([BUILD], suitesGraph(prSuite, suite("Checks", {
+        head: [
+          headNode("build", 21, "SUCCESS", { runId: 8, startedAt: "2026-12-29T07:00:00Z" }),
+          headNode("build", 22, "FAILURE", { runId: 8, startedAt: "2026-12-29T07:05:00Z" }),
+        ],
+      })))).toContain("Checks / build (FAILURE)");
+
+      // Earlier CANCELLED workflow_dispatch run superseded by a later passing workflow_dispatch run on the same head commit
+      const calls = [];
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [BUILD] },
+        graphql: suitesGraph(
+          prSuite,
+          suite("Checks", { head: [headNode("build", 21, "CANCELLED", { runId: 8, startedAt: "2026-12-29T07:00:00Z" })] }),
+          suite("Checks", { head: [headNode("build", 22, "SUCCESS", { runId: 9, startedAt: "2026-12-29T07:05:00Z" })] }),
+        ),
+        actionsRuns: {
+          workflow_runs: [
+            { id: 8, head_sha: HEAD, event: "workflow_dispatch", run_started_at: "2026-12-29T07:00:00Z", workflow_id: 1, run_number: 1, html_url: "https://github.com/o/r/actions/runs/8" },
+            { id: 9, head_sha: HEAD, event: "workflow_dispatch", run_started_at: "2026-12-29T07:05:00Z", workflow_id: 1, run_number: 2, html_url: "https://github.com/o/r/actions/runs/9" },
+          ],
+        },
+        calls,
+      })).toBeUndefined();
+      expect(runsCalls(calls)).toHaveLength(1);
+
+      // Earlier real FAILURE workflow_dispatch run is NOT superseded by a later passing workflow_dispatch run
+      expect(verdict(pinned("gh pr merge 12 --squash"), {
+        view: { statusCheckRollup: [BUILD] },
+        graphql: suitesGraph(
+          prSuite,
+          suite("Checks", {
+            failed: [graphRun(21, 2, [{ path: "src/a.js", message: "test failed", annotationLevel: "FAILURE" }])],
+            head: [headNode("build", 21, "FAILURE", { runId: 8, startedAt: "2026-12-29T07:00:00Z" })],
+          }),
+          suite("Checks", { head: [headNode("build", 22, "SUCCESS", { runId: 9, startedAt: "2026-12-29T07:05:00Z" })] }),
+        ),
+        actionsRuns: {
+          workflow_runs: [
+            { id: 8, head_sha: HEAD, event: "workflow_dispatch", run_started_at: "2026-12-29T07:00:00Z", workflow_id: 1, run_number: 1, html_url: "https://github.com/o/r/actions/runs/8" },
+            { id: 9, head_sha: HEAD, event: "workflow_dispatch", run_started_at: "2026-12-29T07:05:00Z", workflow_id: 1, run_number: 2, html_url: "https://github.com/o/r/actions/runs/9" },
+          ],
+        },
+      })).toContain("Checks / build (FAILURE)");
+    });
+  });
+
   test("refuses a real failed Actions job next to a skipped one", () => {
     const violation = merge([BUILD, ...FALLBACKS, job("lint", 14)], graph([billingRun(11), graphRun(14, 5, [{ path: "src/a.js", message: "lint error" }])]));
     expect(violation).toContain("Checks / lint (FAILURE)");
