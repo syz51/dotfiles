@@ -632,6 +632,7 @@ repo-a\t M config.toml;
                 )
                 for secret_path in (
                     "~/.local/share/agent-board/token",
+                    "~/.config/gh/hosts.yml",
                     "~/Library/Application Support/orca/orca-e2ee-keypair.json",
                     "~/Library/Application Support/orca/agent-session-authority.key",
                 ):
@@ -1201,6 +1202,103 @@ repo-a\t M config.toml;
                 env={"HOME": str(root), "BOARD_HOME": str(custom_board)},
             )
             self.assertIn("~/.local/share/agent-board/token", loaded["project_backups"][0]["exclude"])
+
+    def test_cockpit_paths_protects_default_and_custom_gh_hosts_yml(self) -> None:
+        cp = fp._cockpit_paths
+        assert cp is not None
+        home = "/Users/alice"
+        default_hosts = Path("/Users/alice/.config/gh/hosts.yml")
+
+        # Default env includes ~/.config/gh/hosts.yml
+        default_excludes = cp.secret_exclude_paths(None, home=home, env={"HOME": home})
+        self.assertIn(default_hosts, default_excludes)
+
+        # Absolute and tilde GH_CONFIG_DIR / XDG_CONFIG_HOME cover default + custom hosts.yml without blocking siblings
+        for gh_dir, xdg_dir, expected_gh_hosts, expected_xdg_hosts in (
+            (
+                "/tmp/custom-gh",
+                "/tmp/custom-xdg",
+                Path("/tmp/custom-gh/hosts.yml"),
+                Path("/tmp/custom-xdg/gh/hosts.yml"),
+            ),
+            (
+                "~/custom-gh",
+                "~/custom-xdg",
+                Path("/Users/alice/custom-gh/hosts.yml"),
+                Path("/Users/alice/custom-xdg/gh/hosts.yml"),
+            ),
+        ):
+            env = {"HOME": home, "GH_CONFIG_DIR": gh_dir, "XDG_CONFIG_HOME": xdg_dir}
+            excludes = cp.secret_exclude_paths(None, home=home, env=env)
+            self.assertIn(default_hosts, excludes)
+            self.assertIn(expected_gh_hosts, excludes)
+            self.assertIn(expected_xdg_hosts, excludes)
+            self.assertNotIn(expected_gh_hosts.parent, excludes)
+            self.assertNotIn(expected_xdg_hosts.parent, excludes)
+            self.assertNotIn(expected_xdg_hosts.parent.parent, excludes)
+
+            for blocked in (
+                "~/.config/gh/hosts.yml",
+                "~/.config/gh/sub/../hosts.yml",
+                "~/.config/gh",
+                "~/.config",
+                str(default_hosts),
+                str(expected_gh_hosts),
+                str(expected_gh_hosts.parent),
+                str(expected_xdg_hosts),
+                str(expected_xdg_hosts.parent),
+                str(expected_xdg_hosts.parent.parent),
+            ):
+                self.assertTrue(cp._overlaps_secrets(blocked, home=home, env=env), f"{gh_dir}: {blocked}")
+
+            for allowed in (
+                "~/.config/nvim",
+                "~/.config/gh/config.yml",
+                "~/.config/gh/hosts.yml.bak",
+                str(expected_gh_hosts.parent / "config.yml"),
+                f"{expected_gh_hosts}.bak",
+                str(expected_xdg_hosts.parent / "config.yml"),
+                str(expected_xdg_hosts.parent.parent / "nvim"),
+            ):
+                self.assertFalse(cp._overlaps_secrets(allowed, home=home, env=env), f"{gh_dir}: {allowed}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            custom_gh = root / "custom-gh"
+            custom_xdg = root / "custom-xdg"
+            env = {"HOME": str(root), "GH_CONFIG_DIR": str(custom_gh), "XDG_CONFIG_HOME": str(custom_xdg)}
+            for slug, backup_root, allow in (
+                ("gh-hosts", custom_gh, "hosts.yml"),
+                ("xdg-hosts", custom_xdg, "gh/hosts.yml"),
+                ("default-hosts", root / ".config", "gh/hosts.yml"),
+            ):
+                bad_reg = root / f"bad-{slug}.toml"
+                bad_reg.write_text(
+                    'schema_version = 1\ncockpits = []\n[core]\n[[project_backups]]\nid = "gh-secret"\n'
+                    f'root = "{backup_root}"\nallowlist = ["{allow}"]\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(cp.CockpitPathsError, "agent-board secrets"):
+                    cp.load_cockpit_paths(
+                        config_path=bad_reg,
+                        disable_local=True,
+                        home=root,
+                        env=env,
+                    )
+
+            safe_reg = root / "safe-gh-siblings.toml"
+            safe_reg.write_text(
+                'schema_version = 1\ncockpits = []\n[core]\n[[project_backups]]\nid = "gh-siblings"\n'
+                f'root = "{custom_xdg}"\nallowlist = ["nvim", "gh/config.yml", "gh/hosts.yml.bak"]\n',
+                encoding="utf-8",
+            )
+            loaded = cp.load_cockpit_paths(
+                config_path=safe_reg,
+                disable_local=True,
+                home=root,
+                env=env,
+            )
+            self.assertIn("~/.config/gh/hosts.yml", loaded["project_backups"][0]["exclude"])
 
 
 if __name__ == "__main__":

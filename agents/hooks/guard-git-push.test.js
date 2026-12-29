@@ -379,11 +379,27 @@ describe("hook process", () => {
     ["[g]it --config-env=alias.p=V p --force origin main", "alias the guard cannot read"],
     ["[g]it $SUB --force origin main", "the shell fills in the git subcommand"],
     ["echo --force | xargs [g]it push origin main", "xargs adds arguments"],
+    ["git [p]ush --force origin main", "the shell fills in the git subcommand"],
+    ["git p?sh --force origin main", "the shell fills in the git subcommand"],
+    ["[g]it [p]ush --force origin main", "the shell fills in the git subcommand"],
+    ["git push --[f]orce origin main", "the shell fills in `--[f]orce`"],
+    ["git push --forc? origin main", "the shell fills in `--forc?`"],
+    ["git push -* origin main", "the shell fills in `-*`"],
+    ["git push --delete origin [m]ain", "deletes every branch, including the default branch"],
+    ["git push --delete origin mai?", "deletes every branch, including the default branch"],
+    ["git -c remote.origin.pus[h]=+HEAD:main push", "sets push configuration"],
   ])("blocks disguised globbed git command through prefilter: %s", (command, reason) => {
     const result = bash(command, join(root, "work"));
     expect(result.code).toBe(2);
     expect(result.stderr).toStartWith("Blocked by the guard-git-push hook:");
     expect(result.stderr).toContain(reason);
+  });
+
+  test("allows literal non-branch glob refspecs through prefilter (dotfiles-1185)", () => {
+    const work = join(root, "work");
+    git(work, "switch", "-q", "feature");
+    expect(bash("git push --force-with-lease=tags/v1:abc123 origin refs/tags/*:tags/*", work)).toEqual({ code: 0, stderr: "" });
+    expect(bash("git push --force-with-lease=x:abc123 origin refs/remotes/*:remotes/*", work)).toEqual({ code: 0, stderr: "" });
   });
 
   test("allows a push to a feature branch by another spelling of git", () => {
@@ -684,5 +700,65 @@ describe("DWIM ref prefixes in branchOf and push destinations (dotfiles-155)", (
     ["git push --force-with-lease=x:abc123 origin refs/remotes/*:remotes/*"],
   ])("allows %s", (command, repo = {}) => {
     expect(verdict(command, repo)).toBeUndefined();
+  });
+});
+
+describe("globbed subcommands, options, settings, remotes, and branch refspecs (dotfiles-1185)", () => {
+  const current = () => ({ name: "feature" });
+  const pushTarget = () => ({ name: "pushed" });
+
+  test.each([
+    ["[m]ain", { all: true }],
+    ["mai?", { all: true }],
+    ["refs/heads/[m]ain", { all: true }],
+    ["heads/mai?", { all: true }],
+    ["refs/[h]eads/main", { all: true }],
+    ["refs/*/main", { all: true }],
+    ["refs/tags/*", { other: true }],
+    ["tags/*", { other: true }],
+    ["refs/remotes/*", { other: true }],
+    ["remotes/*", { other: true }],
+  ])("branchOf(%s) -> %o", (target, expected) => {
+    expect(branchOf(target, current, pushTarget)).toEqual(expected);
+  });
+
+  test.each([
+    ["git [p]ush --force origin main", "the shell fills in the git subcommand `[p]ush`"],
+    ["git p?sh --force origin main", "the shell fills in the git subcommand `p?sh`"],
+    ["[g]it [p]ush --force origin main", "the shell fills in the git subcommand `[p]ush`"],
+    ["git push --[f]orce origin main", "the shell fills in `--[f]orce`"],
+    ["git push --forc? origin main", "the shell fills in `--forc?`"],
+    ["git push -* origin main", "the shell fills in `-*`"],
+    ["git push -[f] origin main", "the shell fills in `-[f]`"],
+    ["git push --dry-run --[n]o-dry-run --force origin main", "the shell fills in `--[n]o-dry-run`"],
+    ["git push --repo=[o]rigin", "the shell fills in `--repo=[o]rigin`"],
+    ["git push --repo [o]rigin", "the shell fills in `[o]rigin`"],
+    ["git push [o]rigin", "the shell fills in `[o]rigin`"],
+    ["git push origi? feature", "the shell fills in `origi?`"],
+    ["git push --delete origin [m]ain", "deletes every branch, including the default branch"],
+    ["git push --delete origin mai?", "deletes every branch, including the default branch"],
+    ["git push --delete origin refs/[h]eads/main", "deletes every branch, including the default branch"],
+    ["git push --force-with-lease=feature:abc123 origin HEAD:mai?", "force-pushes every branch, including the default branch"],
+    ["git push origin [+]HEAD:main", "the shell fills in `[+]HEAD:main`"],
+    ["git push origin [:]main", "the shell fills in `[:]main`"],
+    ["git push origin [-]f main", "the shell fills in `[-]f`"],
+    ["git -c remote.origin.pus[h]=+HEAD:main push", "sets push configuration"],
+    ["git --config-env=remote.origin.pus[h]=V push", "sets push configuration"],
+    ["git -[c] remote.origin.push=+HEAD:main push", "the shell fills in the git option `-[c]`"],
+    ["git -c alias.[p]=push p --force origin main", "alias the guard cannot read"],
+    ["git -c alias.p=status -c alias.[p]=push p --force origin main", "alias the guard cannot read"],
+  ])("blocks %s", (command, reason) => {
+    expect(verdict(command)).toContain(reason);
+  });
+
+  test.each([
+    ["git push --force-with-lease=tags/v1:abc123 origin refs/tags/*:tags/*"],
+    ["git push --force-with-lease=x:abc123 origin refs/remotes/*:remotes/*"],
+    ["git push origin refs/tags/*:tags/*"],
+    ["git push origin refs/remotes/*:remotes/*"],
+    ["git push -o ci.skip origin feature"],
+    ["git -c user.name='foo[bar]' status"],
+  ])("allows %s", (command) => {
+    expect(verdict(command)).toBeUndefined();
   });
 });

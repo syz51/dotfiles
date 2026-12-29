@@ -199,4 +199,136 @@ describe("guard-file-reads", () => {
     expect(findFileReadViolation({ toolName: "read_file", filePath: defaultToken, cwd: root }, tildeOpts)).toContain(defaultToken);
     expect(findFileReadViolation({ toolName: "read_file", filePath: tildeWorktreeFile, cwd: root }, tildeOpts)).toBeUndefined();
   });
+
+  test("denies read_file/Read on ~/.config/gh/hosts.yml, $GH_CONFIG_DIR/hosts.yml, and $XDG_CONFIG_HOME/gh/hosts.yml (direct, tilde, relative, .., symlinks) while allowing sibling ~/.config files", () => {
+    const defaultConfigDir = join(home, ".config");
+    const defaultGhDir = join(defaultConfigDir, "gh");
+    const defaultHosts = join(defaultGhDir, "hosts.yml");
+    const defaultGhConfig = join(defaultGhDir, "config.yml");
+    const defaultHostsBak = join(defaultGhDir, "hosts.yml.bak");
+    const siblingDotfile = join(defaultConfigDir, "nvim", "init.lua");
+    const linkToDefaultHosts = join(root, "link-default-gh-hosts.yml");
+    const linkToDefaultGhDir = join(root, "link-default-gh-dir");
+
+    const customGhDir = join(root, "custom-gh-config");
+    const customGhHosts = join(customGhDir, "hosts.yml");
+    const customGhConfig = join(customGhDir, "config.yml");
+    const linkToCustomGhHosts = join(root, "link-custom-gh-hosts.yml");
+    const linkToCustomGhDir = join(root, "link-custom-gh-dir");
+
+    const tildeGhDir = join(home, "tilde-gh-config");
+    const tildeGhHosts = join(tildeGhDir, "hosts.yml");
+    const tildeGhConfig = join(tildeGhDir, "config.yml");
+
+    const customXdgDir = join(root, "custom-xdg-config");
+    const customXdgGhDir = join(customXdgDir, "gh");
+    const customXdgHosts = join(customXdgGhDir, "hosts.yml");
+    const customXdgGhConfig = join(customXdgGhDir, "config.yml");
+    const customXdgSibling = join(customXdgDir, "other", "settings.toml");
+    const linkToCustomXdgHosts = join(root, "link-custom-xdg-hosts.yml");
+    const linkToCustomXdgGhDir = join(root, "link-custom-xdg-gh-dir");
+
+    const tildeXdgDir = join(home, "tilde-xdg-config");
+    const tildeXdgHosts = join(tildeXdgDir, "gh", "hosts.yml");
+    const tildeXdgSibling = join(tildeXdgDir, "gh", "config.yml");
+
+    mkdirSync(defaultGhDir, { recursive: true });
+    mkdirSync(join(defaultConfigDir, "nvim"), { recursive: true });
+    mkdirSync(customGhDir, { recursive: true });
+    mkdirSync(tildeGhDir, { recursive: true });
+    mkdirSync(customXdgGhDir, { recursive: true });
+    mkdirSync(join(customXdgDir, "other"), { recursive: true });
+    mkdirSync(join(tildeXdgDir, "gh"), { recursive: true });
+
+    writeFileSync(defaultHosts, "github.com:\n  oauth_token: gho_default\n", { mode: 0o600 });
+    writeFileSync(defaultGhConfig, "git_protocol: ssh\n");
+    writeFileSync(defaultHostsBak, "backup-note\n");
+    writeFileSync(siblingDotfile, "-- nvim config\n");
+    symlinkSync(defaultHosts, linkToDefaultHosts);
+    symlinkSync(defaultGhDir, linkToDefaultGhDir);
+
+    writeFileSync(customGhHosts, "github.com:\n  oauth_token: gho_custom\n", { mode: 0o600 });
+    writeFileSync(customGhConfig, "git_protocol: https\n");
+    symlinkSync(customGhHosts, linkToCustomGhHosts);
+    symlinkSync(customGhDir, linkToCustomGhDir);
+
+    writeFileSync(tildeGhHosts, "github.com:\n  oauth_token: gho_tilde\n", { mode: 0o600 });
+    writeFileSync(tildeGhConfig, "git_protocol: ssh\n");
+
+    writeFileSync(customXdgHosts, "github.com:\n  oauth_token: gho_xdg\n", { mode: 0o600 });
+    writeFileSync(customXdgGhConfig, "git_protocol: ssh\n");
+    writeFileSync(customXdgSibling, "ok = true\n");
+    symlinkSync(customXdgHosts, linkToCustomXdgHosts);
+    symlinkSync(customXdgGhDir, linkToCustomXdgGhDir);
+
+    writeFileSync(tildeXdgHosts, "github.com:\n  oauth_token: gho_tilde_xdg\n", { mode: 0o600 });
+    writeFileSync(tildeXdgSibling, "git_protocol: ssh\n");
+
+    const defaultOpts = { home, env: { HOME: home } };
+    for (const [toolName, filePath, cwd] of [
+      ["read_file", defaultHosts, root],
+      ["Read", "~/.config/gh/hosts.yml", root],
+      ["view_file", "../gh/hosts.yml", join(defaultConfigDir, "nvim")],
+      ["read_file", linkToDefaultHosts, root],
+      ["Read", join(linkToDefaultGhDir, "hosts.yml"), root],
+    ]) {
+      const reason = findFileReadViolation({ toolName, filePath, cwd }, defaultOpts);
+      expect(reason, `${toolName} ${filePath}`).toBeDefined();
+      expect(reason).toContain(defaultHosts);
+      expect(reason).toContain("matches protected secret path");
+      expect(reason).toContain("gh CLI hosts.yml");
+    }
+    expect(findFileReadViolation({ toolName: "read_file", filePath: defaultGhConfig, cwd: root }, defaultOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "Read", filePath: defaultHostsBak, cwd: root }, defaultOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: siblingDotfile, cwd: root }, defaultOpts)).toBeUndefined();
+
+    // Absolute GH_CONFIG_DIR + XDG_CONFIG_HOME deny their hosts.yml AND default ~/.config/gh/hosts.yml
+    const customOpts = {
+      home,
+      env: { HOME: home, GH_CONFIG_DIR: customGhDir, XDG_CONFIG_HOME: customXdgDir },
+    };
+    for (const [toolName, filePath, cwd, expectedReal] of [
+      ["read_file", customGhHosts, root, customGhHosts],
+      ["Read", "./hosts.yml", customGhDir, customGhHosts],
+      ["read_file", linkToCustomGhHosts, root, customGhHosts],
+      ["Read", join(linkToCustomGhDir, "hosts.yml"), root, customGhHosts],
+      ["read_file", customXdgHosts, root, customXdgHosts],
+      ["view_file", "../gh/hosts.yml", join(customXdgDir, "other"), customXdgHosts],
+      ["read_file", linkToCustomXdgHosts, root, customXdgHosts],
+      ["Read", join(linkToCustomXdgGhDir, "hosts.yml"), root, customXdgHosts],
+      ["read_file", defaultHosts, root, defaultHosts],
+      ["Read", "~/.config/gh/hosts.yml", root, defaultHosts],
+      ["read_file", linkToDefaultHosts, root, defaultHosts],
+    ]) {
+      const reason = findFileReadViolation({ toolName, filePath, cwd }, customOpts);
+      expect(reason, `custom env ${toolName} ${filePath}`).toBeDefined();
+      expect(reason).toContain(expectedReal);
+      expect(reason).toContain("matches protected secret path");
+    }
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customGhConfig, cwd: root }, customOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customXdgGhConfig, cwd: root }, customOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customXdgSibling, cwd: root }, customOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: siblingDotfile, cwd: root }, customOpts)).toBeUndefined();
+
+    // Relative GH_CONFIG_DIR and XDG_CONFIG_HOME resolve against cwd
+    const relOpts = {
+      home,
+      env: { HOME: home, GH_CONFIG_DIR: "custom-gh-config", XDG_CONFIG_HOME: "custom-xdg-config" },
+    };
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customGhHosts, cwd: root }, relOpts)).toContain(customGhHosts);
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customXdgHosts, cwd: root }, relOpts)).toContain(customXdgHosts);
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customGhConfig, cwd: root }, relOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customXdgSibling, cwd: root }, relOpts)).toBeUndefined();
+
+    // Tilde-prefixed GH_CONFIG_DIR and XDG_CONFIG_HOME
+    const tildeOpts = {
+      home,
+      env: { HOME: home, GH_CONFIG_DIR: "~/tilde-gh-config", XDG_CONFIG_HOME: "~/tilde-xdg-config" },
+    };
+    expect(findFileReadViolation({ toolName: "read_file", filePath: tildeGhHosts, cwd: root }, tildeOpts)).toContain(tildeGhHosts);
+    expect(findFileReadViolation({ toolName: "read_file", filePath: tildeXdgHosts, cwd: root }, tildeOpts)).toContain(tildeXdgHosts);
+    expect(findFileReadViolation({ toolName: "read_file", filePath: defaultHosts, cwd: root }, tildeOpts)).toContain(defaultHosts);
+    expect(findFileReadViolation({ toolName: "read_file", filePath: tildeGhConfig, cwd: root }, tildeOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: tildeXdgSibling, cwd: root }, tildeOpts)).toBeUndefined();
+  });
 });
