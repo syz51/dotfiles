@@ -4,12 +4,13 @@
 //
 // Blocks reading protected secret files and directories — including
 // `~/.local/state/agent-board/secrets/` (and `$XDG_STATE_HOME/agent-board/secrets/` when set),
+// `~/.local/share/agent-board/token` (and `$BOARD_HOME/token` when set),
 // `~/Library/Application Support/orca/antigravity-accounts/vault`,
 // `~/Library/Application Support/orca/orca-e2ee-keypair.json`,
 // `~/Library/Application Support/orca/agent-session-authority.key`, and any additional
 // `[core] exclude_paths` from `cockpit-paths.toml` — including through symlinks or relative
 // `..` traversals, so agents never load secret bytes into LLM context (agent-board-1065,
-// dotfiles-1096, dotfiles-1109).
+// dotfiles-1096, dotfiles-1109, dotfiles-1169).
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -58,6 +59,7 @@ export function resolveDeniedReadDirs({ home = homedir(), env = process.env, reg
   }
   const rawDirs = [
     join(home, ".local", "state", "agent-board", "secrets"),
+    join(home, ".local", "share", "agent-board", "token"),
     ...secretExcludePaths(reg, { home, env }),
   ];
   const out = [];
@@ -110,7 +112,7 @@ export function findFileReadViolation(
         : `lies inside protected secret path "${secretPath}"`;
       return (
         `reading "${filePath}" (resolves to "${realPath}") is denied because it ${relation} ` +
-        "(protected secret files/directories such as 0600 request_secret files and Orca vault/keys). " +
+        "(protected secret files/directories such as 0600 request_secret files, agent-board device token, and Orca vault/keys). " +
         "Never read secret bytes into LLM context; pass secret file paths directly to the consuming " +
         'command when needed (for example `sudo -S -p \'\' <cmd> < "$file"`).'
       );

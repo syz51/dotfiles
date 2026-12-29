@@ -8,6 +8,7 @@ import { isAbsolute, join, normalize, resolve } from "node:path";
 export const SCHEMA_VERSION = 1;
 export const MANDATORY_SECRET_EXCLUDES = Object.freeze([
   "~/.local/state/agent-board/secrets",
+  "~/.local/share/agent-board/token",
   "~/Library/Application Support/orca/antigravity-accounts/vault",
   "~/Library/Application Support/orca/orca-e2ee-keypair.json",
   "~/Library/Application Support/orca/agent-session-authority.key",
@@ -245,10 +246,17 @@ export function expandCockpitPath(rawPath, { home, env = process.env } = {}) {
 /** Returns all expanded mandatory + configured secret exclusion paths (files and directories). */
 export function secretExcludePaths(registry = null, { home, env = process.env } = {}) {
   const resolvedHome = resolveHome(home, env);
-  const raw = [...MANDATORY_SECRET_EXCLUDES];
+  const raw = [
+    ...MANDATORY_SECRET_EXCLUDES,
+    join(resolvedHome, ".local", "share", "agent-board", "token"),
+  ];
   if (typeof env?.XDG_STATE_HOME === "string" && env.XDG_STATE_HOME.trim()) {
     const xdgState = expandCockpitPath(env.XDG_STATE_HOME.trim(), { home: resolvedHome, env });
     if (xdgState) raw.push(join(xdgState, "agent-board", "secrets"));
+  }
+  if (typeof env?.BOARD_HOME === "string" && env.BOARD_HOME.trim()) {
+    const boardHome = stripTrailingSlashes(normalize(expandHomePrefix(env.BOARD_HOME.trim(), resolvedHome)));
+    if (boardHome) raw.push(join(boardHome, "token"));
   }
   if (Array.isArray(registry?.core?.exclude_paths)) {
     raw.push(...registry.core.exclude_paths);
@@ -270,6 +278,7 @@ function mandatorySecretDirs({ home, env = process.env } = {}) {
   const resolvedHome = resolveHome(home, env);
   const dirs = [
     stripTrailingSlashes(join(resolvedHome, ".local", "state", "agent-board", "secrets")),
+    stripTrailingSlashes(join(resolvedHome, ".local", "share", "agent-board", "token")),
     stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "antigravity-accounts", "vault")),
     stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "orca-e2ee-keypair.json")),
     stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "agent-session-authority.key")),
@@ -277,6 +286,10 @@ function mandatorySecretDirs({ home, env = process.env } = {}) {
   if (typeof env?.XDG_STATE_HOME === "string" && env.XDG_STATE_HOME.trim()) {
     const xdgState = expandCockpitPath(env.XDG_STATE_HOME.trim(), { home: resolvedHome, env });
     if (xdgState) dirs.push(stripTrailingSlashes(join(xdgState, "agent-board", "secrets")));
+  }
+  if (typeof env?.BOARD_HOME === "string" && env.BOARD_HOME.trim()) {
+    const boardHome = stripTrailingSlashes(normalize(expandHomePrefix(env.BOARD_HOME.trim(), resolvedHome)));
+    if (boardHome) dirs.push(stripTrailingSlashes(join(boardHome, "token")));
   }
   return dirs;
 }
@@ -1032,7 +1045,7 @@ function staticRootFromGlob(expandedPath, resolvedHome) {
  * (+ `-wal`/`-shm` and optional `sqlite_wal`), baseline Orca macOS/XDG state
  * directories (`~/Library/Application Support/orca` and `~/.orca`), and all
  * `secretExcludePaths()` entries (mandatory secret excludes, `$XDG_STATE_HOME/agent-board/secrets`,
- * and merged `[core].exclude_paths`).
+ * `$BOARD_HOME/token`, and merged `[core].exclude_paths`).
  *
  * Returns `{ dirs, files }` with deduplicated absolute paths so callers can emit
  * directory globs (`/**`) for `dirs` and exact file rules for `files`.

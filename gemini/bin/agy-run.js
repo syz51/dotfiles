@@ -785,7 +785,16 @@ export async function runAgyPrompt({
     const customT3Home = env.T3CODE_HOME?.trim()
       ? resolve(callerBase, expandHome(env.T3CODE_HOME.trim(), home))
       : null;
-    const cockpitDenyEnv = customT3Home ? { ...env, T3CODE_HOME: customT3Home } : env;
+    const customBoardHome = env.BOARD_HOME?.trim()
+      ? resolve(callerBase, expandHome(env.BOARD_HOME.trim(), home))
+      : null;
+    const cockpitDenyEnv = customT3Home || customBoardHome
+      ? {
+          ...env,
+          ...(customT3Home ? { T3CODE_HOME: customT3Home } : {}),
+          ...(customBoardHome ? { BOARD_HOME: customBoardHome } : {}),
+        }
+      : env;
     const cockpitDenies = cockpitReadDenyPaths(null, { home, env: cockpitDenyEnv });
 
     const internalDenyPaths = [
@@ -810,6 +819,8 @@ export async function runAgyPrompt({
         join(home, ".local", "share", "vps-infra", "secrets"),
         join(home, ".local", "state", "agent-board", "secrets"),
         ...(customBoardSecretsDir ? [customBoardSecretsDir] : []),
+        join(home, ".local", "share", "agent-board", "token"),
+        ...(customBoardHome ? [join(customBoardHome, "token")] : []),
       ]),
     ];
 
