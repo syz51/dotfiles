@@ -1070,5 +1070,579 @@ class PlanAndCliTests(unittest.TestCase):
         self.assertIn("Open items:", report_step)
 
 
+def make_actions_check(
+    name: str,
+    *,
+    workflow: str = "CI",
+    run_id: int = 7,
+    job_id: int = 11,
+    status: str = "COMPLETED",
+    conclusion: str = "FAILURE",
+    started_at: str | None = "2026-12-29T07:00:00Z",
+    completed_at: str | None = "2026-12-29T07:01:00Z",
+) -> dict:
+    return {
+        "__typename": "CheckRun",
+        "workflowName": workflow,
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "startedAt": started_at,
+        "completedAt": completed_at,
+        "detailsUrl": f"https://github.com/syz51/demo/actions/runs/{run_id}/job/{job_id}",
+    }
+
+
+def make_billing_failed_node(
+    job_id: int,
+    *,
+    prefix: str = ds.BILLING_PREFIXES[0],
+    steps: int = 0,
+    extra_annotations: list[dict] | None = None,
+    annotation_total: int | None = None,
+) -> dict:
+    annotations = [
+        {"path": ".github", "message": f"{prefix} (account billing)", "annotationLevel": "FAILURE"},
+        *(extra_annotations or []),
+    ]
+    return {
+        "databaseId": job_id,
+        "steps": {"totalCount": steps},
+        "annotations": {
+            "totalCount": len(annotations) if annotation_total is None else annotation_total,
+            "nodes": annotations,
+        },
+    }
+
+
+def make_head_run_node(
+    name: str,
+    job_id: int,
+    *,
+    run_id: int = 8,
+    status: str = "COMPLETED",
+    conclusion: str | None = "SUCCESS",
+    started_at: str | None = "2026-12-29T07:10:00Z",
+    details_url: str | None = None,
+    database_id: int | None = None,
+) -> dict:
+    return {
+        "databaseId": job_id if database_id is None else database_id,
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "detailsUrl": details_url or f"https://github.com/syz51/demo/actions/runs/{run_id}/job/{job_id}",
+        "startedAt": started_at,
+    }
+
+
+def make_check_suite(
+    workflow_name: str | None,
+    *,
+    failed: list[dict] | None = None,
+    head: list[dict] | None = None,
+    head_total: int | None = None,
+    slug: str = "github-actions",
+) -> dict:
+    head_nodes = head or []
+    return {
+        "app": {"slug": slug},
+        "workflowRun": {"workflow": {"name": workflow_name}} if workflow_name is not None else None,
+        "checkRuns": {"nodes": failed or []},
+        "headRuns": {
+            "totalCount": len(head_nodes) if head_total is None else head_total,
+            "nodes": head_nodes,
+        },
+    }
+
+
+def make_suites_graphql(*suites: dict) -> dict:
+    return {"data": {"repository": {"object": {"checkSuites": {"nodes": list(suites)}}}}}
+
+
+class BillingFallbackTests(unittest.TestCase):
+    def _run_plan_for_pr(
+        self,
+        pr: dict,
+        *,
+        graphql_response: dict | subprocess.CompletedProcess[str] | None = None,
+        compare_response: dict | subprocess.CompletedProcess[str] | None = None,
+        repo_meta: dict | None = None,
+        calls: list[list[str]] | None = None,
+    ) -> dict:
+        meta = repo_meta or make_repo("syz51/demo")
+        repo = meta["full_name"]
+        number = pr["number"]
+        recorded = calls if calls is not None else []
+
+        def fake_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+            recorded.append(cmd)
+            if cmd[:3] == ["gh", "search", "prs"]:
+                payload = [
+                    {
+                        "repository": {"nameWithOwner": repo},
+                        "number": number,
+                        "title": pr["title"],
+                        "url": pr["url"],
+                        "isDraft": pr["isDraft"],
+                    }
+                ]
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+            if cmd == ["gh", "api", f"repos/{repo}"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(meta), stderr="")
+            if cmd[:4] == ["gh", "pr", "view", str(number)]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(pr), stderr="")
+            if cmd[:2] == ["gh", "api"] and (
+                f"repos/{repo}/rules/branches/" in cmd[2] or f"repos/{repo}/branches/" in cmd[2]
+            ):
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 403")
+            if cmd[:3] == ["gh", "api", "graphql"]:
+                if graphql_response is None:
+                    raise AssertionError(f"Unexpected GraphQL call: {cmd}")
+                if isinstance(graphql_response, subprocess.CompletedProcess):
+                    return graphql_response
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(graphql_response), stderr="")
+            if cmd[:2] == ["gh", "api"] and f"repos/{repo}/compare/" in cmd[2]:
+                if compare_response is None:
+                    raise AssertionError(f"Unexpected compare call: {cmd}")
+                if isinstance(compare_response, subprocess.CompletedProcess):
+                    return compare_response
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(compare_response), stderr="")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        return ds.build_plan("syz51", runner=fake_runner, retry_delay=0)
+
+    def test_billing_skipped_with_passing_circleci_fallback_ready_and_behind(self):
+        actions_failed = make_actions_check("build", workflow="Checks", run_id=7, job_id=11)
+        circleci_status = {
+            "__typename": "StatusContext",
+            "context": "ci/circleci: build",
+            "state": "SUCCESS",
+            "targetUrl": "https://circleci.com/gh/syz51/demo/10",
+        }
+        circleci_check_run = {
+            "__typename": "CheckRun",
+            "workflowName": "",
+            "name": "ci/circleci: build",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "detailsUrl": "https://circleci.com/gh/syz51/demo/10",
+        }
+        for fallback, prefix, merge_state in (
+            (circleci_status, ds.BILLING_PREFIXES[0], "UNSTABLE"),
+            (circleci_check_run, ds.BILLING_PREFIXES[1], "CLEAN"),
+        ):
+            with self.subTest(kind=fallback["__typename"], merge_state=merge_state):
+                pr = make_pr(
+                    12,
+                    head="headsha123",
+                    merge_state=merge_state,
+                    checks=[actions_failed, fallback],
+                )
+                suites = make_suites_graphql(
+                    make_check_suite(
+                        "Checks",
+                        failed=[
+                            make_billing_failed_node(
+                                11,
+                                prefix=prefix,
+                                extra_annotations=[
+                                    {
+                                        "path": ".github",
+                                        "message": "ubuntu-22.04 migration notice",
+                                        "annotationLevel": "NOTICE",
+                                    }
+                                ],
+                            )
+                        ],
+                    )
+                )
+                calls: list[list[str]] = []
+                plan = self._run_plan_for_pr(
+                    pr,
+                    graphql_response=suites,
+                    compare_response={"ahead_by": 0, "behind_by": 1, "status": "behind"},
+                    calls=calls,
+                )
+                self.assertEqual(plan["errors"], [])
+                item = plan["prs"][0]
+                self.assertEqual(item["action"], "ready_to_merge")
+                self.assertEqual(item["checks"]["state"], "passed")
+                self.assertEqual(item["checks"]["billingFallbackCount"], 1)
+                self.assertEqual(ds.compact_plan(plan)["prs"][0]["checks"]["billingFallbackCount"], 1)
+                self.assertIn(
+                    ["gh", "api", "repos/syz51/demo/compare/headsha123...main?per_page=1"],
+                    calls,
+                )
+
+                # Same PR when base is ahead of head -> update_branch.
+                behind_plan = self._run_plan_for_pr(
+                    pr,
+                    graphql_response=suites,
+                    compare_response={"ahead_by": 2, "behind_by": 1, "status": "diverged"},
+                )
+                self.assertEqual(behind_plan["prs"][0]["action"], "update_branch")
+                self.assertIn("behind main by 2 commits", behind_plan["prs"][0]["reason"])
+
+    def test_billing_skipped_with_passing_head_workflow_dispatch_fallback(self):
+        gate_failed = make_actions_check("Gate", workflow="CI", run_id=7, job_id=11, conclusion="FAILURE")
+        backend_skipped = make_actions_check("Backend", workflow="CI", run_id=7, job_id=12, conclusion="SKIPPED")
+        pr = make_pr(
+            194,
+            head="deadbeef1234",
+            merge_state="UNSTABLE",
+            checks=[gate_failed, backend_skipped],
+        )
+        pr["baseRefName"] = "release/1.0"
+        pr_suite = make_check_suite(
+            "CI",
+            failed=[make_billing_failed_node(11)],
+            head=[
+                make_head_run_node("Gate", 11, run_id=7, conclusion="FAILURE"),
+                make_head_run_node("Backend", 12, run_id=7, conclusion="SKIPPED"),
+            ],
+        )
+        dispatch_suite = make_check_suite(
+            "CI",
+            head=[
+                make_head_run_node("Gate", 21, run_id=8, status="IN_PROGRESS", conclusion="SUCCESS"),
+                make_head_run_node("Backend", 22, run_id=8, conclusion="SUCCESS"),
+                make_head_run_node("Build & Push", 23, run_id=8, conclusion="SKIPPED"),
+            ],
+        )
+        unrelated_fail = make_check_suite(
+            "Nightly Benchmark",
+            head=[make_head_run_node("bench", 31, run_id=9, conclusion="FAILURE")],
+        )
+        calls: list[list[str]] = []
+        plan = self._run_plan_for_pr(
+            pr,
+            graphql_response=make_suites_graphql(pr_suite, dispatch_suite, unrelated_fail),
+            compare_response={"ahead_by": 0, "behind_by": 0, "status": "identical"},
+            calls=calls,
+        )
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual(plan["prs"][0]["action"], "ready_to_merge")
+        self.assertEqual(plan["prs"][0]["checks"]["passedCount"], 2)
+        self.assertEqual(plan["prs"][0]["checks"]["billingFallbackCount"], 1)
+        gql_calls = [c for c in calls if c[:3] == ["gh", "api", "graphql"]]
+        self.assertEqual(len(gql_calls), 1)
+        self.assertIn("headRuns: checkRuns(first: 100, filterBy: {checkType: ALL})", " ".join(gql_calls[0]))
+        self.assertIn(
+            ["gh", "api", "repos/syz51/demo/compare/deadbeef1234...release%2F1.0?per_page=1"],
+            calls,
+        )
+
+        # Behind base by 1 commit -> update_branch (singular wording).
+        behind = self._run_plan_for_pr(
+            pr,
+            graphql_response=make_suites_graphql(pr_suite, dispatch_suite),
+            compare_response={"ahead_by": 1, "behind_by": 1, "status": "diverged"},
+        )
+        self.assertEqual(behind["prs"][0]["action"], "update_branch")
+        self.assertIn("behind release/1.0 by 1 commit", behind["prs"][0]["reason"])
+
+    def test_head_workflow_dispatch_reruns_pending_failed_and_truncated_fail_closed(self):
+        gate_failed = make_actions_check("Gate", workflow="CI", run_id=7, job_id=11, conclusion="FAILURE")
+        pr = make_pr(20, head="headsha", merge_state="UNSTABLE", checks=[gate_failed])
+        pr_suite = make_check_suite("CI", failed=[make_billing_failed_node(11)])
+
+        # Pending matching headRun -> pending_checks (no compare call).
+        pending_match = self._run_plan_for_pr(
+            pr,
+            graphql_response=make_suites_graphql(
+                pr_suite,
+                make_check_suite("CI", head=[make_head_run_node("Gate", 21, run_id=8, status="IN_PROGRESS", conclusion=None)]),
+            ),
+        )
+        self.assertEqual(pending_match["prs"][0]["action"], "pending_checks")
+
+        # Passing matching headRun + pending sibling job -> pending_checks (no compare call).
+        pending_sibling = self._run_plan_for_pr(
+            pr,
+            graphql_response=make_suites_graphql(
+                pr_suite,
+                make_check_suite(
+                    "CI",
+                    head=[
+                        make_head_run_node("Gate", 21, run_id=8, conclusion="SUCCESS"),
+                        make_head_run_node("Backend", 22, run_id=8, status="QUEUED", conclusion=None),
+                    ],
+                ),
+            ),
+        )
+        self.assertEqual(pending_sibling["prs"][0]["action"], "pending_checks")
+
+        # Passing matching headRun + failing sibling job -> failing_checks.
+        failed_sibling = self._run_plan_for_pr(
+            pr,
+            graphql_response=make_suites_graphql(
+                pr_suite,
+                make_check_suite(
+                    "CI",
+                    head=[
+                        make_head_run_node("Gate", 21, run_id=8, conclusion="SUCCESS"),
+                        make_head_run_node("Backend", 22, run_id=8, conclusion="FAILURE"),
+                    ],
+                ),
+            ),
+        )
+        self.assertEqual(failed_sibling["prs"][0]["action"], "failing_checks")
+
+        # Truncated headRuns (totalCount > len(nodes)) -> skipped, stays failing_checks.
+        truncated = self._run_plan_for_pr(
+            pr,
+            graphql_response=make_suites_graphql(
+                pr_suite,
+                make_check_suite(
+                    "CI",
+                    head=[make_head_run_node("Gate", 21, run_id=8, conclusion="SUCCESS")],
+                    head_total=101,
+                ),
+            ),
+        )
+        self.assertEqual(truncated["prs"][0]["action"], "failing_checks")
+
+        # Mismatched databaseId vs detailsUrl job id -> ignored, stays failing_checks.
+        mismatched_id = self._run_plan_for_pr(
+            pr,
+            graphql_response=make_suites_graphql(
+                pr_suite,
+                make_check_suite(
+                    "CI",
+                    head=[make_head_run_node("Gate", 21, run_id=8, conclusion="SUCCESS", database_id=999)],
+                ),
+            ),
+        )
+        self.assertEqual(mismatched_id["prs"][0]["action"], "failing_checks")
+
+        # Re-run within the same headRun workflow_dispatch run: latest attempt decides.
+        rerun_passed = self._run_plan_for_pr(
+            pr,
+            graphql_response=make_suites_graphql(
+                pr_suite,
+                make_check_suite(
+                    "CI",
+                    head=[
+                        make_head_run_node("Gate", 21, run_id=8, conclusion="FAILURE", started_at="2026-12-29T07:00:00Z"),
+                        make_head_run_node("Gate", 22, run_id=8, conclusion="SUCCESS", started_at="2026-12-29T07:05:00Z"),
+                    ],
+                ),
+            ),
+            compare_response={"ahead_by": 0},
+        )
+        self.assertEqual(rerun_passed["prs"][0]["action"], "ready_to_merge")
+
+        rerun_failed = self._run_plan_for_pr(
+            pr,
+            graphql_response=make_suites_graphql(
+                pr_suite,
+                make_check_suite(
+                    "CI",
+                    head=[
+                        make_head_run_node("Gate", 21, run_id=8, conclusion="SUCCESS", started_at="2026-12-29T07:00:00Z"),
+                        make_head_run_node("Gate", 22, run_id=8, conclusion="FAILURE", started_at="2026-12-29T07:05:00Z"),
+                    ],
+                ),
+            ),
+        )
+        self.assertEqual(rerun_failed["prs"][0]["action"], "failing_checks")
+
+    def test_ambiguous_non_actions_and_disambiguated_actions_fallbacks(self):
+        checks_build = make_actions_check("build", workflow="Checks", run_id=7, job_id=11)
+        docs_build = make_actions_check("build", workflow="Docs", run_id=9, job_id=15)
+        circleci_build = {
+            "__typename": "StatusContext",
+            "context": "ci/circleci: build",
+            "state": "SUCCESS",
+        }
+        pr = make_pr(30, head="headsha", merge_state="UNSTABLE", checks=[checks_build, docs_build, circleci_build])
+        both_pr_suites = [
+            make_check_suite("Checks", failed=[make_billing_failed_node(11)]),
+            make_check_suite("Docs", failed=[make_billing_failed_node(15)]),
+        ]
+
+        # Non-Actions fallback cannot disambiguate shared job name across two skipped workflows.
+        ambiguous = self._run_plan_for_pr(pr, graphql_response=make_suites_graphql(*both_pr_suites))
+        self.assertEqual(ambiguous["prs"][0]["action"], "failing_checks")
+        self.assertEqual(len(ambiguous["prs"][0]["checks"]["failed"]), 2)
+
+        # Passing workflow_dispatch runs for both workflows satisfy both.
+        both_dispatched = self._run_plan_for_pr(
+            pr,
+            graphql_response=make_suites_graphql(
+                *both_pr_suites,
+                make_check_suite("Checks", head=[make_head_run_node("build", 21, run_id=10, conclusion="SUCCESS")]),
+                make_check_suite("Docs", head=[make_head_run_node("build", 22, run_id=11, conclusion="SUCCESS")]),
+            ),
+            compare_response={"ahead_by": 0},
+        )
+        self.assertEqual(both_dispatched["prs"][0]["action"], "ready_to_merge")
+
+        # Passing workflow_dispatch run for only one workflow leaves the other failing.
+        only_one = self._run_plan_for_pr(
+            pr,
+            graphql_response=make_suites_graphql(
+                *both_pr_suites,
+                make_check_suite("Checks", head=[make_head_run_node("build", 21, run_id=10, conclusion="SUCCESS")]),
+            ),
+        )
+        self.assertEqual(only_one["prs"][0]["action"], "failing_checks")
+        self.assertEqual(len(only_one["prs"][0]["checks"]["failed"]), 1)
+
+    def test_non_billing_failures_and_unqualified_fallbacks_stay_failing(self):
+        build_failed = make_actions_check("build", workflow="Checks", run_id=7, job_id=11)
+        circleci_ok = {"__typename": "StatusContext", "context": "ci/circleci: build", "state": "SUCCESS"}
+        pr = make_pr(40, head="headsha", merge_state="UNSTABLE", checks=[build_failed, circleci_ok])
+
+        # Each of these disqualifies billing-skipped detection.
+        bad_suites = [
+            ("steps > 0", make_check_suite("Checks", failed=[make_billing_failed_node(11, steps=1)])),
+            (
+                "non-.github annotation",
+                make_check_suite(
+                    "Checks",
+                    failed=[
+                        make_billing_failed_node(
+                            11,
+                            extra_annotations=[{"path": "src/a.py", "message": "x", "annotationLevel": "NOTICE"}],
+                        )
+                    ],
+                ),
+            ),
+            (
+                "warning annotation",
+                make_check_suite(
+                    "Checks",
+                    failed=[
+                        make_billing_failed_node(
+                            11,
+                            extra_annotations=[{"path": ".github", "message": "warn", "annotationLevel": "WARNING"}],
+                        )
+                    ],
+                ),
+            ),
+            (
+                "truncated annotations",
+                make_check_suite("Checks", failed=[make_billing_failed_node(11, annotation_total=11)]),
+            ),
+            (
+                "non-github-actions slug",
+                make_check_suite("Checks", failed=[make_billing_failed_node(11)], slug="other-app"),
+            ),
+        ]
+        for label, suite in bad_suites:
+            with self.subTest(case=label):
+                plan = self._run_plan_for_pr(pr, graphql_response=make_suites_graphql(suite))
+                self.assertEqual(plan["prs"][0]["action"], "failing_checks")
+
+        # Mixed non-Actions failure or CANCELLED Actions check skips GraphQL completely.
+        for extra_check in (
+            {"__typename": "StatusContext", "context": "ci/circleci: lint", "state": "FAILURE"},
+            make_actions_check("lint", workflow="Checks", run_id=7, job_id=12, conclusion="CANCELLED"),
+        ):
+            with self.subTest(extra=extra_check):
+                mixed_pr = make_pr(41, head="headsha", merge_state="UNSTABLE", checks=[build_failed, circleci_ok, extra_check])
+                plan = self._run_plan_for_pr(mixed_pr)  # graphql_response=None asserts no GraphQL call
+                self.assertEqual(plan["prs"][0]["action"], "failing_checks")
+
+        # Non-SUCCESS fallback (SKIPPED/NEUTRAL) or missing `<context>: ` prefix stays failing.
+        for bad_fallback in (
+            {"__typename": "CheckRun", "name": "ci/circleci: build", "status": "COMPLETED", "conclusion": "SKIPPED", "detailsUrl": "https://circleci.com/1"},
+            {"__typename": "StatusContext", "context": "build", "state": "SUCCESS"},
+            {"__typename": "StatusContext", "context": ": build", "state": "SUCCESS"},
+            make_actions_check("build", workflow="OtherWorkflow", run_id=9, job_id=25, conclusion="SUCCESS"),
+        ):
+            with self.subTest(fallback=bad_fallback):
+                unqualified_pr = make_pr(42, head="headsha", merge_state="UNSTABLE", checks=[build_failed, bad_fallback])
+                plan = self._run_plan_for_pr(
+                    unqualified_pr,
+                    graphql_response=make_suites_graphql(make_check_suite("Checks", failed=[make_billing_failed_node(11)])),
+                )
+                self.assertEqual(plan["prs"][0]["action"], "failing_checks")
+
+        # Pending non-Actions fallback -> pending_checks (no compare call).
+        pending_circleci = make_pr(
+            43,
+            head="headsha",
+            merge_state="UNSTABLE",
+            checks=[build_failed, {"__typename": "StatusContext", "context": "ci/circleci: build", "state": "PENDING"}],
+        )
+        pending_plan = self._run_plan_for_pr(
+            pending_circleci,
+            graphql_response=make_suites_graphql(make_check_suite("Checks", failed=[make_billing_failed_node(11)])),
+        )
+        self.assertEqual(pending_plan["prs"][0]["action"], "pending_checks")
+
+    def test_compare_and_graphql_errors_and_state_precedence_fail_closed(self):
+        build_failed = make_actions_check("build", workflow="Checks", run_id=7, job_id=11)
+        circleci_ok = {"__typename": "StatusContext", "context": "ci/circleci: build", "state": "SUCCESS"}
+        pr = make_pr(50, head="headsha", merge_state="UNSTABLE", checks=[build_failed, circleci_ok])
+        suites = make_suites_graphql(make_check_suite("Checks", failed=[make_billing_failed_node(11)]))
+
+        # Compare API error -> needs_review (fail closed, no top-level error).
+        compare_err = self._run_plan_for_pr(
+            pr,
+            graphql_response=suites,
+            compare_response=subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="HTTP 404 Not Found"),
+        )
+        self.assertEqual(compare_err["errors"], [])
+        self.assertEqual(compare_err["prs"][0]["action"], "needs_review")
+        self.assertIn("base ancestry verification failed", compare_err["prs"][0]["reason"])
+
+        # Invalid ahead_by payloads -> needs_review.
+        for bad_payload in (
+            {},
+            {"ahead_by": None},
+            {"ahead_by": -1},
+            {"ahead_by": "0"},
+            {"ahead_by": True},
+            {"ahead_by": False},
+            {"ahead_by": 1.5},
+        ):
+            with self.subTest(compare=bad_payload):
+                bad_plan = self._run_plan_for_pr(pr, graphql_response=suites, compare_response=bad_payload)
+                self.assertEqual(bad_plan["errors"], [])
+                self.assertEqual(bad_plan["prs"][0]["action"], "needs_review")
+
+        # Missing baseRefName -> fail closed to needs_review without calling compare.
+        no_base_pr = make_pr(51, head="headsha", merge_state="UNSTABLE", checks=[build_failed, circleci_ok])
+        no_base_pr["baseRefName"] = ""
+        no_base_plan = self._run_plan_for_pr(no_base_pr, graphql_response=suites)
+        self.assertEqual(no_base_plan["prs"][0]["action"], "needs_review")
+
+        # GraphQL failure -> fail closed to failing_checks.
+        for bad_gql in (
+            subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="GraphQL error"),
+            {"errors": [{"message": "forbidden"}]},
+        ):
+            with self.subTest(gql=bad_gql):
+                gql_err = self._run_plan_for_pr(pr, graphql_response=bad_gql)
+                self.assertEqual(gql_err["errors"], [])
+                self.assertEqual(gql_err["prs"][0]["action"], "failing_checks")
+
+        # Major bump, BEHIND, and BLOCKED keep precedence and skip compare.
+        major_pr = make_pr(
+            52,
+            title="Bump foo from 1.0.0 to 2.0.0",
+            head="headsha",
+            merge_state="UNSTABLE",
+            checks=[build_failed, circleci_ok],
+        )
+        self.assertEqual(self._run_plan_for_pr(major_pr, graphql_response=suites)["prs"][0]["action"], "major_bump")
+
+        behind_pr = make_pr(53, head="headsha", merge_state="BEHIND", checks=[build_failed, circleci_ok])
+        self.assertEqual(self._run_plan_for_pr(behind_pr, graphql_response=suites)["prs"][0]["action"], "update_branch")
+
+        blocked_pr = make_pr(54, head="headsha", merge_state="BLOCKED", checks=[build_failed, circleci_ok])
+        self.assertEqual(self._run_plan_for_pr(blocked_pr, graphql_response=suites)["prs"][0]["action"], "blocked")
+
+        # Non-billing UNSTABLE PR remains needs_review, and direct classify_pr without ahead_by fails closed.
+        non_billing_unstable = ds.classify_pr(make_pr(55, merge_state="UNSTABLE"), make_repo("syz51/demo"))
+        self.assertEqual(non_billing_unstable["action"], "needs_review")
+        unverified_direct = ds.classify_pr(pr, make_repo("syz51/demo"), billing_skipped={"11"})
+        self.assertEqual(unverified_direct["action"], "needs_review")
+
+
 if __name__ == "__main__":
     unittest.main()
