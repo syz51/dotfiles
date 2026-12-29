@@ -56,11 +56,43 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
-DEFAULT_DB = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+_AGENTS_LIB = Path(__file__).resolve().parent.parent / "agents" / "lib"
+if _AGENTS_LIB.is_dir() and str(_AGENTS_LIB) not in sys.path:
+    sys.path.insert(0, str(_AGENTS_LIB))
+try:
+    import cockpit_paths as _cockpit_paths  # type: ignore[import-not-found]
+except ImportError:
+    _cockpit_paths = None
+
+DEFAULT_T3_DB_RAW = "~/.t3/userdata/statev2.sqlite"
+
+
+def default_db_path(env: Mapping[str, str] | None = None) -> Path:
+    effective_env = os.environ if env is None else env
+    if _cockpit_paths is not None:
+        return _cockpit_paths.expand_cockpit_path(DEFAULT_T3_DB_RAW, env=effective_env)
+    env_home = (effective_env.get("HOME") or "").strip()
+    resolved_home = Path(env_home) if env_home else Path.home()
+    t3_home = (effective_env.get("T3CODE_HOME") or "").strip()
+    if t3_home:
+        if t3_home == "~":
+            base = resolved_home
+        elif t3_home.startswith("~/"):
+            rel = t3_home[2:].lstrip("/")
+            base = resolved_home / rel if rel else resolved_home
+        else:
+            base = Path(t3_home)
+    else:
+        base = resolved_home / ".t3"
+    return Path(os.path.normpath(str(base / "userdata" / "statev2.sqlite")))
+
+
+DEFAULT_DB = default_db_path()
 
 ACTIVE_RUN_STATUSES = ("queued", "preparing", "starting", "running", "waiting")
 
@@ -518,12 +550,13 @@ def append_log(log_path: Path, result: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="T3 state database")
+    parser.add_argument("--db", type=Path, default=None, help="T3 state database")
     parser.add_argument("--log", type=Path, help="append a JSON line per call to this file")
     parser.add_argument("--dry-run", action="store_true", help="list the branches without deleting them")
     args = parser.parse_args(argv)
 
-    result = prune(args.db, dry_run=args.dry_run)
+    db_path = args.db if args.db is not None else default_db_path()
+    result = prune(db_path, dry_run=args.dry_run)
     if args.log is not None:
         append_log(args.log, result)
     for entry in result["deleted"]:
