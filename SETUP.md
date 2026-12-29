@@ -207,10 +207,16 @@ Tailscale on macOS installs its CLI inside `/Applications/Tailscale.app/Contents
 which is not on `PATH` in non-interactive agent shells (`zsh -c`) or SSH sessions. A direct
 symlink into `~/.local/bin/tailscale` crashes on macOS (`Fatal error: The current
 bundleIdentifier is unknown to the registry`) because macOS resolves the app bundle from
-`argv[0]` without following symlinks. `shell/bin/tailscale` `exec`s the app bundle's binary
-at its bundle path (checking `/Applications/Tailscale.app` and `~/Applications/Tailscale.app`,
-then falling back to any other `tailscale` binary on `PATH`), and `config-sync` verifies the
-link whenever `Tailscale.app` is installed. Link it on each Mac:
+`argv[0]` without following symlinks. `shell/bin/tailscale` routes to the active daemon:
+when a listening `tailscale-proxy` daemon Unix socket is present (default
+`/var/run/tailscaled.socket`, override/disable with `TAILSCALE_PROXY_SOCKET`), it `exec`s a
+non-shim CLI binary (`TAILSCALE_PROXY_BIN` if set, otherwise `PATH` or Homebrew standard
+paths, skipping `Tailscale.app` wrappers such as `/usr/local/bin/tailscale`) with
+`--socket=<proxy_socket>` unless the caller already passed a root `--socket` flag; otherwise
+it `exec`s the app bundle's binary at its bundle path (checking `/Applications/Tailscale.app`
+and `~/Applications/Tailscale.app`, then falling back to any other `tailscale` binary on
+`PATH`), and `config-sync` verifies the link whenever `Tailscale.app` is installed. Link it
+on each Mac:
 
 ```sh
 mkdir -p "$HOME/.local/bin"

@@ -1,10 +1,149 @@
 #!/bin/sh
-# Runs the macOS Tailscale app's bundled CLI without crashing on BundleIdentifier lookup.
-# A direct symlink to /Applications/Tailscale.app/Contents/MacOS/Tailscale fails because
-# macOS resolves NSBundle from argv[0] without following symlinks out of ~/.local/bin.
+# Runs the active Tailscale CLI on macOS/Linux:
+# 1. When a listening tailscale-proxy daemon Unix socket is present (default
+#    /var/run/tailscaled.socket; override/disable with TAILSCALE_PROXY_SOCKET),
+#    exec a non-app CLI binary (TAILSCALE_PROXY_BIN if set, otherwise a non-shim
+#    tailscale binary on PATH or in TAILSCALE_PROXY_FALLBACK_DIRS) with
+#    --socket=<proxy_socket> unless the caller already passed a root --socket flag.
+# 2. Otherwise run the macOS Tailscale.app bundled CLI without crashing on
+#    NSBundle BundleIdentifier lookup (a direct symlink into ~/.local/bin fails
+#    because macOS resolves NSBundle from argv[0] without following symlinks).
+# 3. Otherwise fall back to another tailscale binary on PATH (excluding self).
 # Link it on each Mac:
 #   ln -sfn ~/.config/shell/bin/tailscale ~/.local/bin/tailscale
 set -eu
+
+realpath_cmd=$(command -v realpath 2>/dev/null || true)
+if [ -z "$realpath_cmd" ]; then
+  for p in /bin/realpath /usr/bin/realpath; do
+    if [ -x "$p" ]; then
+      realpath_cmd=$p
+      break
+    fi
+  done
+fi
+
+self=
+if [ -n "$realpath_cmd" ]; then
+  self=$("$realpath_cmd" -- "$0" 2>/dev/null || true)
+fi
+
+is_distinct_executable() {
+  candidate=$1
+  [ -n "$self" ] || return 1
+  [ -f "$candidate" ] && [ -x "$candidate" ] || return 1
+  resolved=$("$realpath_cmd" -- "$candidate" 2>/dev/null || true)
+  [ -n "$resolved" ] && [ "$resolved" != "$self" ] || return 1
+  return 0
+}
+
+is_app_shim() {
+  candidate=$1
+  resolved=$("$realpath_cmd" -- "$candidate" 2>/dev/null || true)
+  case "$resolved" in
+    *.app/Contents/MacOS/Tailscale) return 0 ;;
+  esac
+  # macOS Tailscale.app installs a 2-line /usr/local/bin/tailscale shell wrapper
+  # that invokes /Applications/Tailscale.app/Contents/MacOS/Tailscale "$@".
+  if [ "$(head -c 2 "$candidate" 2>/dev/null || true)" = '#!' ]; then
+    if head -c 512 "$candidate" 2>/dev/null | grep -q 'Tailscale\.app/Contents/MacOS/Tailscale' 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+socket_is_listening() {
+  sock=$1
+  [ -S "$sock" ] || return 1
+  perl_cmd=$(command -v perl 2>/dev/null || true)
+  if [ -z "$perl_cmd" ] && [ -x /usr/bin/perl ]; then
+    perl_cmd=/usr/bin/perl
+  fi
+  if [ -n "$perl_cmd" ]; then
+    "$perl_cmd" -e 'use Socket; my $s; exit((socket($s, PF_UNIX, SOCK_STREAM, 0) && connect($s, pack_sockaddr_un($ARGV[0]))) ? 0 : 1)' "$sock" 2>/dev/null
+    return $?
+  fi
+  return 0
+}
+
+find_in_dirs() {
+  dirs=$1
+  skip_shims=$2
+  [ -n "$self" ] || return 1
+  had_ifs=0
+  if [ "${IFS+set}" = set ]; then
+    had_ifs=1
+    old_ifs=$IFS
+  fi
+  IFS=:
+  set -f
+  found=
+  for dir in $dirs; do
+    [ -n "$dir" ] || continue
+    candidate="$dir/tailscale"
+    if ! is_distinct_executable "$candidate"; then
+      continue
+    fi
+    if [ "$skip_shims" -eq 1 ] && is_app_shim "$candidate"; then
+      continue
+    fi
+    found=$candidate
+    break
+  done
+  set +f
+  if [ "$had_ifs" -eq 1 ]; then
+    IFS=$old_ifs
+  else
+    unset IFS
+  fi
+  [ -n "$found" ] || return 1
+  printf '%s\n' "$found"
+}
+
+find_proxy_cli() {
+  if [ "${TAILSCALE_PROXY_BIN+set}" = set ]; then
+    [ -n "$TAILSCALE_PROXY_BIN" ] || return 1
+    if is_distinct_executable "$TAILSCALE_PROXY_BIN" && ! is_app_shim "$TAILSCALE_PROXY_BIN"; then
+      printf '%s\n' "$TAILSCALE_PROXY_BIN"
+      return 0
+    fi
+    return 1
+  fi
+  if cli=$(find_in_dirs "${PATH:-}" 1); then
+    printf '%s\n' "$cli"
+    return 0
+  fi
+  fallback_dirs=${TAILSCALE_PROXY_FALLBACK_DIRS-/opt/homebrew/bin:/usr/local/bin}
+  if [ -n "$fallback_dirs" ] && cli=$(find_in_dirs "$fallback_dirs" 1); then
+    printf '%s\n' "$cli"
+    return 0
+  fi
+  return 1
+}
+
+proxy_socket=${TAILSCALE_PROXY_SOCKET-/var/run/tailscaled.socket}
+if [ -n "$proxy_socket" ] && socket_is_listening "$proxy_socket"; then
+  if proxy_cli=$(find_proxy_cli); then
+    has_socket=0
+    for arg in "$@"; do
+      case "$arg" in
+        --) break ;;
+        --socket|--socket=*|-socket|-socket=*)
+          has_socket=1
+          break
+          ;;
+        -*) ;;
+        *) break ;;
+      esac
+    done
+    if [ "$has_socket" -eq 1 ]; then
+      exec "$proxy_cli" "$@"
+    else
+      exec "$proxy_cli" "--socket=$proxy_socket" "$@"
+    fi
+  fi
+fi
 
 app_dir=${TAILSCALE_APPLICATIONS_DIR-/Applications}
 if [ -n "$app_dir" ]; then
@@ -21,50 +160,8 @@ if [ -n "${HOME:-}" ]; then
   fi
 fi
 
-# Fall back to another tailscale binary on PATH (e.g. Homebrew), skipping ourselves.
-realpath_cmd=$(command -v realpath 2>/dev/null || true)
-if [ -z "$realpath_cmd" ]; then
-  for p in /bin/realpath /usr/bin/realpath; do
-    if [ -x "$p" ]; then
-      realpath_cmd=$p
-      break
-    fi
-  done
-fi
-
-self=
-if [ -n "$realpath_cmd" ]; then
-  self=$("$realpath_cmd" -- "$0" 2>/dev/null || true)
-fi
-
-if [ -n "$self" ]; then
-  had_ifs=0
-  if [ "${IFS+set}" = set ]; then
-    had_ifs=1
-    old_ifs=$IFS
-  fi
-  IFS=:
-  set -f
-  for dir in ${PATH:-}; do
-    [ -n "$dir" ] || continue
-    candidate="$dir/tailscale"
-    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
-    resolved=$("$realpath_cmd" -- "$candidate" 2>/dev/null || true)
-    if [ -z "$resolved" ] || [ "$resolved" = "$self" ]; then
-      continue
-    fi
-    if [ "$had_ifs" -eq 1 ]; then
-      IFS=$old_ifs
-    else
-      unset IFS
-    fi
-    exec "$candidate" "$@"
-  done
-  if [ "$had_ifs" -eq 1 ]; then
-    IFS=$old_ifs
-  else
-    unset IFS
-  fi
+if path_cli=$(find_in_dirs "${PATH:-}" 0); then
+  exec "$path_cli" "$@"
 fi
 
 if [ -n "$app_dir" ]; then
