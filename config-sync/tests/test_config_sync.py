@@ -70,6 +70,7 @@ class Sandbox(unittest.TestCase):
         git(root, "clone", str(self.origin), str(self.repo))
         # The installed links, pointing at the checkout as on a set-up Mac.
         self.home = root / "home"
+        (self.home / ".gitconfig").write_text("[user]\n\tname = Test\n\temail = test@example.com\n", encoding="utf-8")
         (self.home / ".codex").mkdir()
         (self.home / ".codex" / "AGENTS.md").symlink_to(self.repo / "codex" / "AGENTS.md")
         home_patcher = mock.patch.object(sync, "HOME", self.home)
@@ -2289,6 +2290,51 @@ class FetchBurstMitigationTests(Sandbox):
         state_repos = self.state_json()["repos"]
         self.assertIsNone(state_repos[sync.short(slate["checkout"])]["fetch_failing_since"])
         self.assertEqual(list(state_repos.keys()), [sync.short(item["checkout"]) for item in extras])
+
+
+class GitIdentityCheckTests(Sandbox):
+    def test_missing_global_git_identity_is_reported_without_blocking_pull(self):
+        (self.home / ".gitconfig").unlink()
+        target = self.advance()
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(self.head(), target)
+        self.assertEqual(len(runner.reports()), 1)
+        self.assertIn("git-identity", runner.reports()[0][-1])
+        self.assertIn("user.name and user.email", runner.reports()[0][-1])
+
+    def test_missing_only_user_email_is_reported_and_clears_when_configured(self):
+        (self.home / ".gitconfig").write_text("[user]\n\tname = Test\n", encoding="utf-8")
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(len(runner.reports()), 1)
+        report_body = runner.reports()[0][-1]
+        self.assertIn("user.email", report_body)
+        self.assertNotIn("user.name", report_body)
+
+        (self.home / ".gitconfig").write_text("[user]\n\tname = Test\n\temail = test@example.com\n", encoding="utf-8")
+        runner2 = Runner()
+        self.assertEqual(self.check(runner2), 0)
+        self.assertEqual(runner2.reports(), [])
+        self.assertEqual(self.state_json()["reported"], [])
+
+    def test_repo_local_git_identity_does_not_suppress_global_identity_check(self):
+        (self.home / ".gitconfig").unlink()
+        git(self.repo, "config", "user.name", "Local Only")
+        git(self.repo, "config", "user.email", "local@example.invalid")
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(len(runner.reports()), 1)
+        self.assertIn("git-identity", runner.reports()[0][-1])
+
+    def test_xdg_git_config_identity_satisfies_check(self):
+        (self.home / ".gitconfig").unlink()
+        xdg_git = self.home / ".config" / "git"
+        xdg_git.mkdir(parents=True, exist_ok=True)
+        (xdg_git / "config").write_text("[user]\n\tname = XDG Test\n\temail = xdg@example.invalid\n", encoding="utf-8")
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
 
 
 if __name__ == "__main__":

@@ -659,15 +659,23 @@ ln -sfn ~/.config/agents/skills/work-stages "${CODEX_HOME:-$HOME/.codex}/skills/
 this repository.
 
 Git reads `git/ignore` from `~/.config/git` on its own. Set shared Git defaults
-directly in `~/.gitconfig` (which keeps identity and credentials) rather than
-including a file under `~/.config/`: macOS read-only sandboxes (such as
-Antigravity's `research` subagent) allow reading `~/.gitconfig` while blocking
-`~/.config/`, so an `[include]` pointing into `~/.config/git/` makes `git` fail
-with exit 128 (`Operation not permitted`):
+and your author identity directly in `~/.gitconfig` (which keeps identity and credentials
+out of this public repository) rather than including a file under `~/.config/`: macOS
+read-only sandboxes (such as Antigravity's `research` subagent) allow reading `~/.gitconfig`
+while blocking `~/.config/`, so an `[include]` pointing into `~/.config/git/` makes `git`
+fail with exit 128 (`Operation not permitted`). Use `--file ~/.gitconfig` so Git writes to
+`~/.gitconfig` even on Linux/Omarchy hosts where `~/.config/git/config` already exists
+without `user.name`/`user.email`:
 
 ```sh
+git config --file ~/.gitconfig user.name "<Your Name>"
+git config --file ~/.gitconfig user.email "<your-email>"
 git config --global core.untrackedCache true
 ```
+
+Both `agent-board/check_host.py` and `config-sync` verify that global `user.name` and
+`user.email` are configured so bare `git commit` succeeds in managed worktrees without
+manual `-c` overrides.
 
 If an older setup still includes `~/.config/git/shared.gitconfig`, remove that
 include:
@@ -904,12 +912,17 @@ agents may not start the Codex CLI.
 Over SSH or from launchd the login Keychain is locked, so `board login` there stores the
 token in `~/.local/share/agent-board/token` (mode 0600) instead.
 
-Review-judge and worker Macs need three additional host prerequisites alongside `board watch`:
+Review-judge and worker hosts need four additional prerequisites alongside `board watch`:
 
 - **`gh` CLI with file-backed `0600` credentials:** headless `launchd` and SSH runs cannot
   unlock macOS `login.keychain-db`, so authenticate `gh` with
   `gh auth login --hostname github.com --git-protocol ssh --insecure-storage --with-token`
   and verify `gh auth status` succeeds without Keychain prompts.
+- **Global Git author identity (`user.name` and `user.email` in `~/.gitconfig`):** set via
+  `git config --file ~/.gitconfig user.name "<Your Name>"` and
+  `git config --file ~/.gitconfig user.email "<your-email>"` so bare `git commit` succeeds
+  in managed worktrees on macOS and Linux/Omarchy hosts without manual `-c` overrides
+  (verified by both `agent-board/check_host.py` and `config-sync`).
 - **`cargo-deny >= 0.19`:** required to parse RustSec CVSS:4.0 advisories (e.g.,
   `RUSTSEC-2026-0073`); on Intel Macs where Homebrew/GitHub releases lack x86_64 bottles,
   build with `cargo install --locked --force cargo-deny`.

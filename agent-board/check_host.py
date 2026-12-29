@@ -4,8 +4,10 @@
 Verifies the host tooling that headless `board watch` workers and review judges rely on:
   1. `gh` CLI authentication (`gh auth status`), plus file-backed `0600` `~/.config/gh/hosts.yml`
      token storage on macOS so headless SSH/`launchd` sessions do not fail on a locked Keychain.
-  2. `cargo-deny` version (`>= 0.19.0` by default) so RustSec CVSS:4.0 advisories parse cleanly.
-  3. Local Postgres reachability (default `127.0.0.1:54329`) for DB-backed test suites, or an
+  2. Global Git author identity (`user.name` and `user.email` in system/global git config) so
+     bare `git commit` succeeds in managed worktrees without manual `-c` overrides.
+  3. `cargo-deny` version (`>= 0.19.0` by default) so RustSec CVSS:4.0 advisories parse cleanly.
+  4. Local Postgres reachability (default `127.0.0.1:54329`) for DB-backed test suites, or an
      explicit opt-out via `--skip-postgres` on hosts that do not run Postgres tests.
 """
 
@@ -170,6 +172,66 @@ def check_gh_auth(
     return CheckResult(name="gh-auth", ok=True, detail="gh auth status succeeded")
 
 
+def _parse_global_git_config(output: str) -> dict[str, str]:
+    """Extract last-wins system/global keys from `git config --list --show-scope --includes`."""
+    values: dict[str, str] = {}
+    for raw_line in output.splitlines():
+        scope, sep, rest = raw_line.partition("\t")
+        if not sep or scope not in ("system", "global"):
+            continue
+        key, eq, val = rest.partition("=")
+        if not eq:
+            continue
+        values[key.lower()] = val.strip()
+    return values
+
+
+def check_git_identity(
+    *,
+    run: Runner = default_run,
+    which: WhichFn = shutil.which,
+) -> CheckResult:
+    fix = (
+        'Configure global git identity in ~/.gitconfig: '
+        'git config --file ~/.gitconfig user.name "<Your Name>" && '
+        'git config --file ~/.gitconfig user.email "<your-email>"'
+    )
+    git_bin = which("git")
+    if not git_bin:
+        return CheckResult(
+            name="git-identity",
+            ok=False,
+            detail="git not found on PATH",
+            fix=f"Install git and {fix[0].lower()}{fix[1:]}",
+        )
+
+    res = run([git_bin, "config", "--list", "--show-scope", "--includes"])
+    if res.returncode != 0:
+        summary = _first_nonempty_line(res.stderr, res.stdout) or f"exit {res.returncode}"
+        return CheckResult(
+            name="git-identity",
+            ok=False,
+            detail=f"git config --list --show-scope --includes failed ({summary})",
+            fix=fix,
+        )
+
+    values = _parse_global_git_config(res.stdout)
+    missing = [key for key in ("user.name", "user.email") if not values.get(key)]
+    if missing:
+        return CheckResult(
+            name="git-identity",
+            ok=False,
+            detail=f"global git {' and '.join(missing)} not configured (bare git commit fails in managed worktrees)",
+            fix=fix,
+        )
+
+    return CheckResult(
+        name="git-identity",
+        ok=True,
+        detail="global git user.name and user.email configured",
+    )
+
+
 def check_cargo_deny(
     *,
     run: Runner = default_run,
@@ -297,6 +359,7 @@ def run_checks(
             gh_hosts_path=gh_hosts_path,
             require_file_token=require_gh_file_token,
         ),
+        check_git_identity(run=run, which=which),
         check_cargo_deny(run=run, which=which, min_version=min_cargo_deny),
         check_postgres(
             run=run,
@@ -331,7 +394,7 @@ def _parse_port_arg(value: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Verify work-board review-judge / worker host tooling (gh auth, cargo-deny, Postgres 17)."
+        description="Verify work-board review-judge / worker host tooling (gh auth, git identity, cargo-deny, Postgres 17)."
     )
     parser.add_argument(
         "--min-cargo-deny",
