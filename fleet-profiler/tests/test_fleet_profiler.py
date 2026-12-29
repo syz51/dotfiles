@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 import plistlib
+import re
 import sqlite3
 import subprocess
 import sys
@@ -212,6 +213,104 @@ class TestFleetProfiler(unittest.TestCase):
             self.assertIn(("YELLOW", "scheduled_job_unhealthy"), codes)
             self.assertNotIn(("RED", "task_run_storm"), codes)
             self.assertAlmostEqual(derived["zero_token_gap_pct"], 41.7, places=1)
+
+    def test_board_db_sql_wraps_nested_json_subqueries_for_sqlite_354_plus(self) -> None:
+        # SQLite 3.54.1+ strips JSON subtypes across scalar subqueries; every nested
+        # json_object()/json_group_array() subquery in BOARD_DB_SQL must be wrapped in json(...).
+        outer_idx = fp.BOARD_DB_SQL.index("SELECT json_object(")
+        outer_body = fp.BOARD_DB_SQL[outer_idx + len("SELECT json_object(") :]
+        nested_matches = list(re.finditer(r"SELECT\s+(?:json_object|json_group_array)\b", outer_body))
+        self.assertEqual(len(nested_matches), 9)
+        for match in nested_matches:
+            prefix = outer_body[: match.start()]
+            self.assertRegex(
+                prefix,
+                r"json\(\s*(?:COALESCE\(\s*)?\(\s*$",
+                f"Nested JSON subquery must be wrapped directly in json(...): ...{prefix[-60:]!r}",
+            )
+
+        object_keys = ("runs_summary", "after_merge_llm")
+        array_keys = (
+            "failed_groups",
+            "top_workers",
+            "top_task_runs",
+            "usage_buckets",
+            "events_24h_top",
+            "holds_24h_top",
+            "failing_jobs",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "board.db"
+            con = sqlite3.connect(db)
+            con.executescript(BOARD_DDL)
+            con.commit()
+
+            # 1. Empty DB: every nested JSON field is decoded as a dict/list, never a JSON string
+            cfg = fp.ProfilerConfig(local_name="mac-1", board_db_path=str(db))
+            empty_res = fp.probe_board_db(cfg, fp.default_runner)
+            self.assertEqual(empty_res["status"], "ok")
+            for k in object_keys:
+                self.assertIsInstance(empty_res["data"][k], dict, f"empty {k} must be dict")
+            for k in array_keys:
+                self.assertEqual(empty_res["data"][k], [], f"empty {k} must be []")
+
+            # 2. Populated DB: every nested JSON field + Python sqlite3 execution returns structured objects
+            now_ms = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000)
+            con.execute(
+                "INSERT INTO runs VALUES ('run-fail-1', 'board-a-1', 'board-a', 'worker', 'managed', 'mac-1', 't3', NULL, 'failed', 'work', NULL, ?, ?, ?, ?)",
+                (now_ms - 5000, now_ms - 4000, now_ms - 1000, now_ms),
+            )
+            con.execute(
+                "INSERT INTO runs VALUES ('run-ok-1', 'board-a-2', 'board-a', 'worker', 'managed', 'mac-1', 't3', NULL, 'succeeded', 'work', NULL, ?, ?, ?, ?)",
+                (now_ms - 5000, now_ms - 4000, now_ms - 1000, now_ms),
+            )
+            con.execute(
+                "INSERT INTO run_outcomes VALUES ('run-ok-1', 'board-a', 'board-a-2', 'mac-1', 'worker', 'succeeded', 60, 1000, 100, 500, 50, ?)",
+                (now_ms,),
+            )
+            con.execute(
+                "INSERT INTO runs VALUES ('run-am-1', 'board-a-3', 'board-a', 'review', 'managed', 'mac-1', 't3', NULL, 'succeeded', 'after-merge board-a-3', NULL, ?, ?, ?, ?)",
+                (now_ms - 5000, now_ms - 4000, now_ms - 1000, now_ms),
+            )
+            con.execute(
+                "INSERT INTO usage_buckets VALUES ('antigravity', 'default', 10.0, ?, 20.0, ?, ?, 'mac-1', 5.0, ?, 15.0)",
+                (now_ms + 3_600_000, now_ms + 86_400_000, now_ms - 60_000, now_ms - 3_600_000),
+            )
+            con.execute(
+                "INSERT INTO usage_bucket_samples VALUES ('antigravity', 'default', ?, 15.0), ('antigravity', 'default', ?, 20.0)",
+                (now_ms - 7_200_000, now_ms - 60_000),
+            )
+            con.execute("INSERT INTO events (at, board, actor, type, task) VALUES (?, 'board-a', 'bot', 'task_claimed', 'board-a-1')", (now_ms - 1000,))
+            con.execute("INSERT INTO scheduler_holds (at, board, task_id, device, reason) VALUES (?, 'board-a', 'board-a-1', 'mac-1', 'quota')", (now_ms - 1000,))
+            con.execute(
+                "INSERT INTO scheduled_jobs VALUES ('h:l:bad', 'mac-1', 'launchd', 'bad', 'disk-daily', 'monitoring', 1, 'daily', 'daily', 'failing', 1, 'boom', ?, ?)",
+                (now_ms, now_ms),
+            )
+            con.commit()
+
+            # Verify both CLI sqlite3 (via probe_board_db) and Python's bundled sqlite3 module
+            pop_res = fp.probe_board_db(cfg, fp.default_runner)
+            self.assertEqual(pop_res["status"], "ok")
+            py_payload = json.loads(con.execute(fp.BOARD_DB_SQL).fetchone()[0])
+            con.close()
+
+            for label, payload in (("sqlite3-cli", pop_res["data"]), ("python-sqlite3", py_payload)):
+                for k in object_keys:
+                    self.assertIsInstance(payload[k], dict, f"{label} {k} must be dict")
+                for k in array_keys:
+                    self.assertIsInstance(payload[k], list, f"{label} {k} must be list")
+                    self.assertGreaterEqual(len(payload[k]), 1, f"{label} {k} expected >=1 item")
+                    for item in payload[k]:
+                        self.assertIsInstance(item, dict, f"{label} {k} item must be dict")
+                self.assertEqual(payload["runs_summary"]["llm_failed"], 1)
+                self.assertEqual(payload["failed_groups"][0]["count"], 1)
+                self.assertEqual(payload["after_merge_llm"]["runs"], 1)
+                self.assertEqual(payload["top_workers"][0]["task_id"], "board-a-2")
+                self.assertEqual(payload["usage_buckets"][0]["provider"], "antigravity")
+                self.assertEqual(payload["events_24h_top"][0]["type"], "task_claimed")
+                self.assertEqual(payload["holds_24h_top"][0]["reason"], "quota")
+                self.assertEqual(payload["failing_jobs"][0]["name"], "disk-daily")
 
     def test_pace_day_and_compute_pace_exact_match_and_stale_anchor_guard(self) -> None:
         # Mirror live antigravity reading: 7d resets in ~5.38 days -> ceil = 6 days
