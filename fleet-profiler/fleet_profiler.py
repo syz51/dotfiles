@@ -141,7 +141,7 @@ WITH
     GROUP BY reason
   )
 SELECT json_object(
-  'runs_summary', (
+  'runs_summary', json((
     SELECT json_object(
       'total', COUNT(*),
       'llm_total', COALESCE(SUM(CASE WHEN runner != 'deterministic' THEN 1 ELSE 0 END), 0),
@@ -158,8 +158,8 @@ SELECT json_object(
       'uncached_in', COALESCE(SUM(CASE WHEN COALESCE(tokens_in, 0) > COALESCE(cached_tokens, 0) THEN COALESCE(tokens_in, 0) - COALESCE(cached_tokens, 0) ELSE 0 END), 0),
       'max_merge_poll_count', COALESCE(MAX(CASE WHEN kind = 'merge' THEN CAST(json_extract(outcome_json, '$.poll_count') AS INTEGER) END), 0)
     ) FROM r24
-  ),
-  'failed_groups', COALESCE((
+  )),
+  'failed_groups', json(COALESCE((
     SELECT json_group_array(json_object('kind', kind, 'runner', runner, 'device', device, 'count', cnt))
     FROM (
       SELECT kind, runner, device, COUNT(*) AS cnt
@@ -169,8 +169,8 @@ SELECT json_object(
       ORDER BY cnt DESC
       LIMIT 5
     )
-  ), json('[]')),
-  'after_merge_llm', (
+  ), '[]')),
+  'after_merge_llm', json((
     SELECT json_object(
       'runs', COUNT(*),
       'tokens_in', COALESCE(SUM(COALESCE(tokens_in, 0)), 0),
@@ -182,8 +182,8 @@ SELECT json_object(
       AND runner != 'deterministic'
       AND state = 'succeeded'
       AND LOWER(COALESCE(title, '')) LIKE 'after-merge%'
-  ),
-  'top_workers', COALESCE((
+  )),
+  'top_workers', json(COALESCE((
     SELECT json_group_array(json_object(
       'task_id', task_id,
       'device', device,
@@ -200,8 +200,8 @@ SELECT json_object(
       ORDER BY tokens_in DESC
       LIMIT 5
     )
-  ), json('[]')),
-  'top_task_runs', COALESCE((
+  ), '[]')),
+  'top_task_runs', json(COALESCE((
     SELECT json_group_array(json_object('task_id', task_id, 'count', cnt))
     FROM (
       SELECT task_id, COUNT(*) AS cnt
@@ -211,8 +211,8 @@ SELECT json_object(
       ORDER BY cnt DESC
       LIMIT 5
     )
-  ), json('[]')),
-  'usage_buckets', COALESCE((
+  ), '[]')),
+  'usage_buckets', json(COALESCE((
     SELECT json_group_array(json_object(
       'provider', ub.provider,
       'account', ub.account,
@@ -231,18 +231,18 @@ SELECT json_object(
       ), 0.0)
     ))
     FROM usage_buckets ub
-  ), json('[]')),
+  ), '[]')),
   'events_24h_total', COALESCE((SELECT SUM(cnt) FROM ev24), 0),
-  'events_24h_top', COALESCE((
+  'events_24h_top', json(COALESCE((
     SELECT json_group_array(json_object('type', type, 'count', cnt))
     FROM (SELECT type, cnt FROM ev24 ORDER BY cnt DESC LIMIT 5)
-  ), json('[]')),
+  ), '[]')),
   'holds_24h_total', COALESCE((SELECT SUM(cnt) FROM holds24), 0),
-  'holds_24h_top', COALESCE((
+  'holds_24h_top', json(COALESCE((
     SELECT json_group_array(json_object('reason', reason, 'count', cnt))
     FROM (SELECT reason, cnt FROM holds24 ORDER BY cnt DESC LIMIT 3)
-  ), json('[]')),
-  'failing_jobs', COALESCE((
+  ), '[]')),
+  'failing_jobs', json(COALESCE((
     SELECT json_group_array(json_object(
       'host', host,
       'source', source,
@@ -255,7 +255,7 @@ SELECT json_object(
     WHERE enabled = 1
       AND (state IN ('failing', 'overdue') OR (last_exit_code IS NOT NULL AND last_exit_code != 0))
     ORDER BY host, name
-  ), json('[]'))
+  ), '[]'))
 );
 """.strip()
 
