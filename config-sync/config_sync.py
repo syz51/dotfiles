@@ -25,6 +25,9 @@ host-local entries without committing them or reporting link drift. When ~/.conf
 main and the fetch succeeded, it also checks whether `agents/skills/headless-browser`'s
 installed Playwright package and `chromium-headless-shell` binary match `package.json` and
 runs `agents/skills/headless-browser/scripts/setup.sh` when they drifted or are missing.
+It also verifies that global Git author identity (`user.name` and `user.email`) is configured
+so bare `git commit` succeeds in managed worktrees on every synced host without manual `-c`
+overrides.
 
 A host-local list at `~/.local/state/config-sync/repos.txt` (outside this public repository;
 one path per line, `#` comments and blank lines ignored; missing means none) names additional
@@ -75,6 +78,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 HOME = Path.home()
+_PROCESS_HOME = HOME
 LABEL = "com.syz51.config-sync"
 INTERVAL_SECONDS = 1800
 FETCH_GRACE = timedelta(hours=24)
@@ -127,6 +131,10 @@ Runner = Callable[[list], subprocess.CompletedProcess]
 def run_command(args: list) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    if HOME != _PROCESS_HOME:
+        env["HOME"] = str(HOME)
+        env["XDG_CONFIG_HOME"] = str(HOME / ".config")
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
     try:
         return subprocess.run(args, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SECONDS, check=False, env=env)
     except subprocess.TimeoutExpired:
@@ -869,6 +877,31 @@ def reconcile_gemini_mcp(
     return GeminiMcpResult(synced=summary, managed_servers=next_managed)
 
 
+def _check_git_identity(run: Runner) -> list[tuple[str, str]]:
+    """Verify global/system git user.name and user.email without reading repo-local config."""
+    res = run(["git", "config", "--list", "--show-scope", "--includes"])
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip().splitlines()[0][:200]
+        return [("git-identity", f"git config --list --show-scope --includes failed ({detail})")]
+    values: dict[str, str] = {}
+    for raw_line in res.stdout.splitlines():
+        scope, sep, rest = raw_line.partition("\t")
+        if not sep or scope not in ("system", "global"):
+            continue
+        key, eq, val = rest.partition("=")
+        if eq:
+            values[key.lower()] = val.strip()
+    missing = [key for key in ("user.name", "user.email") if not values.get(key)]
+    if missing:
+        return [
+            (
+                "git-identity",
+                f"global git {' and '.join(missing)} not configured; set them in ~/.gitconfig with git config --file ~/.gitconfig",
+            )
+        ]
+    return []
+
+
 def sync(
     repo: Path,
     run: Runner,
@@ -876,6 +909,7 @@ def sync(
     *,
     branch: Optional[str] = BRANCH,
     check_links: bool = True,
+    check_git_identity: bool = True,
     sync_headless_browser: bool = True,
     sync_gemini_mcp: bool = True,
     gemini_mcp_servers: Optional[list] = None,
@@ -981,6 +1015,8 @@ def sync(
                 else:
                     kind = "a copy" if link.exists() else "missing"
                 problems.append(("link", f"{short(link)} is {kind}, not a link to {short(target_path)}"))
+    if check_git_identity:
+        problems.extend(_check_git_identity(run))
     return Outcome(
         problems,
         pulled,
@@ -1021,6 +1057,7 @@ def sync_extra(
         run,
         branch=None,
         check_links=False,
+        check_git_identity=False,
         sync_headless_browser=False,
         sync_gemini_mcp=False,
         clock=clock,

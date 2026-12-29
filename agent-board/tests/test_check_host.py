@@ -97,6 +97,78 @@ class CheckGhAuthTests(unittest.TestCase):
             self.assertFalse(result.ok)
 
 
+class CheckGitIdentityTests(unittest.TestCase):
+    def test_missing_git_binary_fails(self):
+        result = check_host.check_git_identity(which=lambda _: None)
+        self.assertFalse(result.ok)
+        self.assertIn("not found", result.detail)
+
+    def test_git_config_error_fails(self):
+        result = check_host.check_git_identity(
+            run=lambda _: check_host.CommandOutput(128, "", "fatal: bad config line"),
+            which=lambda name: f"/usr/bin/{name}",
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("bad config line", result.detail)
+
+    def test_missing_both_name_and_email_fails_and_suggests_file_gitconfig(self):
+        result = check_host.check_git_identity(
+            run=lambda _: check_host.CommandOutput(0, "global\talias.st=status\n"),
+            which=lambda name: f"/usr/bin/{name}",
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("user.name and user.email", result.detail)
+        self.assertIn("git config --file ~/.gitconfig user.name", result.fix)
+        self.assertIn("git config --file ~/.gitconfig user.email", result.fix)
+
+    def test_missing_email_only_fails(self):
+        result = check_host.check_git_identity(
+            run=lambda _: check_host.CommandOutput(0, "global\tuser.name=Test User\n"),
+            which=lambda name: f"/usr/bin/{name}",
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("user.email", result.detail)
+        self.assertNotIn("user.name", result.detail)
+
+    def test_local_repo_only_identity_does_not_satisfy_global_check(self):
+        output = (
+            "local\tuser.name=Repo Local\n"
+            "local\tuser.email=local@example.invalid\n"
+            "worktree\tuser.name=Worktree Only\n"
+        )
+        result = check_host.check_git_identity(
+            run=lambda _: check_host.CommandOutput(0, output),
+            which=lambda name: f"/usr/bin/{name}",
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("user.name and user.email", result.detail)
+
+    def test_global_name_and_email_pass_without_echoing_email(self):
+        output = (
+            "global\tuser.name=Test User\n"
+            "global\tuser.email=test-user@example.invalid\n"
+        )
+        result = check_host.check_git_identity(
+            run=lambda _: check_host.CommandOutput(0, output),
+            which=lambda name: f"/usr/bin/{name}",
+        )
+        self.assertTrue(result.ok)
+        self.assertNotIn("test-user@example.invalid", result.detail)
+
+    def test_last_wins_empty_global_override_fails(self):
+        output = (
+            "global\tuser.name=Test User\n"
+            "global\tuser.email=test-user@example.invalid\n"
+            "global\tuser.email=\n"
+        )
+        result = check_host.check_git_identity(
+            run=lambda _: check_host.CommandOutput(0, output),
+            which=lambda name: f"/usr/bin/{name}",
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("user.email", result.detail)
+
+
 class CheckCargoDenyTests(unittest.TestCase):
     def test_missing_cargo_deny_fails(self):
         result = check_host.check_cargo_deny(which=lambda _: None)
@@ -194,6 +266,8 @@ class MainCliTests(unittest.TestCase):
             def fake_run(cmd):
                 if "gh" in cmd[0]:
                     return check_host.CommandOutput(0, "ok")
+                if cmd[0].endswith("/git") or cmd[0] == "git":
+                    return check_host.CommandOutput(0, "global\tuser.name=Test\nglobal\tuser.email=test@example.invalid\n")
                 if "cargo-deny" in cmd[0]:
                     return check_host.CommandOutput(0, "cargo-deny 0.22.3")
                 return check_host.CommandOutput(0, "accepting connections")
@@ -208,16 +282,22 @@ class MainCliTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             payload = json.loads(buf.getvalue())
             self.assertTrue(payload["ok"])
-            self.assertEqual([c["name"] for c in payload["checks"]], ["gh-auth", "cargo-deny", "postgres"])
+            self.assertEqual([c["name"] for c in payload["checks"]], ["gh-auth", "git-identity", "cargo-deny", "postgres"])
 
     def test_failing_check_returns_exit_1(self):
         buf = io.StringIO()
+
+        def fake_run(cmd):
+            if "cargo-deny" in cmd[0]:
+                return check_host.CommandOutput(0, "cargo-deny 0.18.5")
+            if cmd[0].endswith("/git") or cmd[0] == "git":
+                return check_host.CommandOutput(0, "global\tuser.name=Test\nglobal\tuser.email=test@example.invalid\n")
+            return check_host.CommandOutput(0, "ok")
+
         with contextlib.redirect_stdout(buf):
             rc = check_host.main(
                 ["--no-require-gh-file-token", "--skip-postgres"],
-                run=lambda cmd: check_host.CommandOutput(0, "cargo-deny 0.18.5")
-                if "cargo-deny" in cmd[0]
-                else check_host.CommandOutput(0, "ok"),
+                run=fake_run,
                 which=lambda name: f"/usr/local/bin/{name}",
             )
         self.assertEqual(rc, 1)
