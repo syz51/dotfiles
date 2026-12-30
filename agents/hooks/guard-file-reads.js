@@ -124,14 +124,38 @@ export function findFileReadViolation(
   return undefined;
 }
 
+export function evaluateFileReadCli(
+  raw,
+  { defaultCwd = process.cwd, evaluate = findFileReadViolation } = {},
+) {
+  try {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed) {
+      throw new Error("stdin hook payload is empty");
+    }
+    const input = JSON.parse(trimmed);
+    if (input === null || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("stdin hook payload is not a JSON object");
+    }
+    const toolName = input.tool_name ?? "";
+    const filePath = extractFilePathArg(input.tool_input);
+    const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : defaultCwd();
+    return evaluate({ toolName, filePath, cwd });
+  } catch (error) {
+    // A crash would be a non-blocking hook error and let the read through, so it blocks instead.
+    const message = error instanceof Error ? error.message : String(error);
+    return `the guard failed (${message}), so it cannot check this file read.`;
+  }
+}
+
 if (import.meta.main) {
-  const raw = readFileSync(0, "utf8").trim();
-  if (!raw) process.exit(0);
-  const input = JSON.parse(raw);
-  const toolName = input?.tool_name ?? "";
-  const filePath = extractFilePathArg(input?.tool_input);
-  const cwd = typeof input?.cwd === "string" && input.cwd ? input.cwd : process.cwd();
-  const violation = findFileReadViolation({ toolName, filePath, cwd });
+  let violation;
+  try {
+    violation = evaluateFileReadCli(readFileSync(0, "utf8"));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    violation = `the guard failed (${message}), so it cannot check this file read.`;
+  }
   if (violation) {
     process.stderr.write(`Blocked by the guard-file-reads hook: ${violation}\n`);
     process.exit(2);

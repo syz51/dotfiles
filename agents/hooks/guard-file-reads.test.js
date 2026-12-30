@@ -1,8 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findFileReadViolation, isReadFileTool } from "./guard-file-reads.js";
+import { evaluateFileReadCli, findFileReadViolation, isReadFileTool } from "./guard-file-reads.js";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "guard-file-reads-test-")));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -330,5 +331,75 @@ describe("guard-file-reads", () => {
     expect(findFileReadViolation({ toolName: "read_file", filePath: defaultHosts, cwd: root }, tildeOpts)).toContain(defaultHosts);
     expect(findFileReadViolation({ toolName: "read_file", filePath: tildeGhConfig, cwd: root }, tildeOpts)).toBeUndefined();
     expect(findFileReadViolation({ toolName: "read_file", filePath: tildeXdgSibling, cwd: root }, tildeOpts)).toBeUndefined();
+  });
+
+  test("CLI fails closed with exit 2 on empty, invalid, or non-object stdin JSON and thrown errors (dotfiles-1218)", () => {
+    const script = join(import.meta.dir, "guard-file-reads.js");
+    const runCli = (input, env = { ...process.env, HOME: home }) =>
+      spawnSync(process.execPath, [script], { input, encoding: "utf8", env });
+
+    for (const badInput of ["", "   \n", "{ not valid json", "null", "[]", '"str"', "42", "true"]) {
+      const res = runCli(badInput);
+      expect(res.status, JSON.stringify(badInput)).toBe(2);
+      expect(res.stderr, JSON.stringify(badInput)).toContain("Blocked by the guard-file-reads hook:");
+      expect(res.stderr, JSON.stringify(badInput)).toContain("the guard failed");
+    }
+
+    // Valid allowed read still exits 0 with empty stderr
+    const allowed = runCli(
+      JSON.stringify({ tool_name: "Read", tool_input: { file_path: normalFile }, cwd: root }),
+    );
+    expect(allowed.status).toBe(0);
+    expect(allowed.stderr).toBe("");
+
+    // Valid denied read still exits 2 with a Blocked by the guard-file-reads hook message
+    const denied = runCli(
+      JSON.stringify({ tool_name: "Read", tool_input: { file_path: guardedFile }, cwd: root }),
+    );
+    expect(denied.status).toBe(2);
+    expect(denied.stderr).toContain("Blocked by the guard-file-reads hook:");
+    expect(denied.stderr).toContain(guardedFile);
+
+    // Symlink loop fails closed via CLI with exit 2
+    const loopA = join(root, "loop-a");
+    const loopB = join(root, "loop-b");
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    const loopRes = runCli(
+      JSON.stringify({ tool_name: "Read", tool_input: { file_path: loopA }, cwd: root }),
+    );
+    expect(loopRes.status).toBe(2);
+    expect(loopRes.stderr).toContain("Blocked by the guard-file-reads hook:");
+
+    // Thrown errors inside evaluate / defaultCwd fail closed
+    const evalErr = evaluateFileReadCli(
+      JSON.stringify({ tool_name: "Read", tool_input: { file_path: normalFile }, cwd: root }),
+      {
+        evaluate: () => {
+          throw new Error("simulated guard crash");
+        },
+      },
+    );
+    expect(evalErr).toContain("the guard failed (simulated guard crash)");
+
+    const cwdErr = evaluateFileReadCli(
+      JSON.stringify({ tool_name: "Read", tool_input: { file_path: normalFile } }),
+      {
+        defaultCwd: () => {
+          throw new Error("ENOENT cwd");
+        },
+      },
+    );
+    expect(cwdErr).toContain("the guard failed (ENOENT cwd)");
+
+    const nonErrorThrow = evaluateFileReadCli(
+      JSON.stringify({ tool_name: "Read", tool_input: { file_path: normalFile }, cwd: root }),
+      {
+        evaluate: () => {
+          throw "string failure";
+        },
+      },
+    );
+    expect(nonErrorThrow).toContain("the guard failed (string failure)");
   });
 });
