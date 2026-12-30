@@ -1890,10 +1890,10 @@ if (import.meta.main) {
       }
     } else {
       const command = input?.tool_input?.command;
-      // A cheap prefilter. Without quotes and backslashes, m"erge" and m\erge read as merge; a
-      // command the shell fills in has $ or `, and one that a glob names, as in [g]h, has * ? or [;
-      // the parser refuses them when it reaches gh.
-      if (typeof command === "string" && /merge|gh|[$`*?[]/i.test(command.replace(/["'\\]/g, ""))) {
+      // A cheap prefilter. Without line continuations, quotes and backslashes, g\<newline>h and
+      // m"erge" / m\erge read as gh / merge; a command the shell fills in has $, ` or {, and one
+      // that a glob names, as in [g]h, has * ? or [; the parser refuses them when it reaches gh.
+      if (typeof command === "string" && /merge|gh|[$`*?[{]/i.test(command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, ""))) {
         violation = findMergeViolation(command, cwd, runGh);
       }
     }
