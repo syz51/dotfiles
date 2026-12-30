@@ -293,7 +293,7 @@ class BlockedTests(Sandbox):
         self.assertEqual(self.check(runner), 0)
         self.assertIn("AGENTS.md is a broken link, not a link to ", runner.reports()[0][12])
 
-    def test_chained_vp_and_vpr_launcher_symlinks_resolve_and_detect_missing(self):
+    def test_chained_vp_and_vpr_launcher_symlinks_resolve_auto_create_and_flag_dirty_missing(self):
         shell_bin = self.repo / "shell" / "bin"
         shell_bin.mkdir(parents=True)
         (shell_bin / "vp").write_text("#!/bin/sh\n")
@@ -315,11 +315,23 @@ class BlockedTests(Sandbox):
             self.assertEqual(self.check(runner), 0)
             self.assertEqual(runner.reports(), [])
 
+            # When checkout is dirty (allow_write=False), a missing link is reported and not created.
             (local_bin / "vpr").unlink()
+            (self.repo / "gemini" / "GEMINI.md").write_text("dirty\n")
             runner2 = Runner()
             self.assertEqual(self.check(runner2), 0)
+            self.assertFalse(os.path.lexists(local_bin / "vpr"))
             self.assertEqual(len(runner2.reports()), 1)
             self.assertIn("vpr is missing, not a link to ", runner2.reports()[0][12])
+
+            # When checkout is clean (allow_write=True), the missing chained symlink is auto-created.
+            git(self.repo, "checkout", "--", "gemini/GEMINI.md")
+            runner3 = Runner()
+            self.assertEqual(self.check(runner3), 0)
+            self.assertEqual(runner3.reports(), [])
+            self.assertTrue((local_bin / "vpr").is_symlink())
+            self.assertEqual(os.readlink(local_bin / "vpr"), str(shell_bin / "vpr"))
+            self.assertEqual((local_bin / "vpr").resolve(), (shell_bin / "vp").resolve())
 
 
 class ReportTests(Sandbox):
@@ -3207,6 +3219,221 @@ class LaunchAgentPlistPathReconcileTests(Sandbox):
         updated_entries = updated["EnvironmentVariables"]["PATH"].split(":")
         self.assertIn(str(self.home / ".bun" / "bin"), updated_entries)
         self.assertIn(str(self.home / ".blood" / "bin"), updated_entries)
+
+
+class ExpectedLinksReconcileTests(Sandbox):
+    def events(self):
+        path = self.state / "events.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def add_upstream_targets(self):
+        skill_dir = self.upstream / "agents" / "skills" / "project-bootstrap"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text("# project-bootstrap\n", encoding="utf-8")
+        bin_dir = self.upstream / "agents" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        hygiene = bin_dir / "check-public-hygiene"
+        hygiene.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(hygiene, 0o755)
+        git(self.upstream, "add", ".")
+        git(self.upstream, "commit", "-m", "add project-bootstrap and check-public-hygiene")
+        git(self.upstream, "push", "origin", "HEAD:main")
+        return git(self.upstream, "rev-parse", "HEAD")
+
+    def test_missing_expected_links_are_auto_created_with_missing_parent_dirs(self):
+        target_head = self.add_upstream_targets()
+        skill_link = self.home / ".gemini" / "config" / "skills" / "project-bootstrap"
+        bin_link = self.home / ".local" / "bin" / "check-public-hygiene"
+        self.assertFalse(os.path.lexists(skill_link.parent))
+        self.assertFalse(os.path.lexists(bin_link.parent))
+
+        with mock.patch.object(
+            sync,
+            "links",
+            side_effect=lambda repo: [
+                (skill_link, repo / "agents" / "skills" / "project-bootstrap"),
+                (bin_link, repo / "agents" / "bin" / "check-public-hygiene"),
+            ],
+        ):
+            runner = Runner()
+            self.assertEqual(self.check(runner), 0)
+            self.assertEqual(self.head(), target_head)
+            self.assertEqual(runner.reports(), [])
+            self.assertTrue(skill_link.is_symlink())
+            self.assertEqual(os.readlink(skill_link), str(self.repo / "agents" / "skills" / "project-bootstrap"))
+            self.assertTrue((skill_link / "SKILL.md").is_file())
+            self.assertTrue(bin_link.is_symlink())
+            self.assertEqual(os.readlink(bin_link), str(self.repo / "agents" / "bin" / "check-public-hygiene"))
+            self.assertIn("synced link (linked ~/.gemini/config/skills/project-bootstrap -> ~/.config/agents/skills/project-bootstrap)", self.stdout.getvalue())
+            self.assertIn("synced link (linked ~/.local/bin/check-public-hygiene -> ~/.config/agents/bin/check-public-hygiene)", self.stdout.getvalue())
+            events = self.events()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(
+                events[0]["links_synced"],
+                [
+                    "linked ~/.gemini/config/skills/project-bootstrap -> ~/.config/agents/skills/project-bootstrap",
+                    "linked ~/.local/bin/check-public-hygiene -> ~/.config/agents/bin/check-public-hygiene",
+                ],
+            )
+
+            # Second check is a clean no-op with no additional event or report.
+            runner2 = Runner()
+            self.assertEqual(self.check(runner2), 0)
+            self.assertEqual(runner2.reports(), [])
+            self.assertEqual(len(self.events()), 1)
+
+    def test_missing_target_in_repo_is_skipped_without_creating_link_or_parent(self):
+        missing_link = self.home / ".local" / "bin" / "nonexistent-tool"
+        with mock.patch.object(
+            sync,
+            "links",
+            side_effect=lambda repo: [(missing_link, repo / "agents" / "bin" / "nonexistent-tool")],
+        ):
+            runner = Runner()
+            self.assertEqual(self.check(runner), 0)
+            self.assertEqual(runner.reports(), [])
+            self.assertFalse(os.path.lexists(missing_link))
+            self.assertFalse(os.path.lexists(missing_link.parent))
+            self.assertEqual(self.events(), [])
+
+    def test_dirty_checkout_does_not_auto_create_missing_links_and_reports_them(self):
+        self.add_upstream_targets()
+        git(self.repo, "pull", "-q", "--ff-only")
+        (self.repo / "gemini" / "GEMINI.md").write_text("dirty\n", encoding="utf-8")
+        bin_link = self.home / ".local" / "bin" / "check-public-hygiene"
+
+        with mock.patch.object(
+            sync,
+            "links",
+            side_effect=lambda repo: [(bin_link, repo / "agents" / "bin" / "check-public-hygiene")],
+        ):
+            dirty_runner = Runner()
+            self.assertEqual(self.check(dirty_runner), 0)
+            self.assertFalse(os.path.lexists(bin_link))
+            self.assertFalse(os.path.lexists(bin_link.parent))
+            self.assertEqual(len(dirty_runner.reports()), 1)
+            body = dirty_runner.reports()[0][-1]
+            self.assertIn("dirty:", body)
+            self.assertIn("~/.local/bin/check-public-hygiene is missing, not a link to ~/.config/agents/bin/check-public-hygiene", body)
+
+            # Once clean, config-sync auto-creates the missing link and clears reported state.
+            git(self.repo, "checkout", "--", "gemini/GEMINI.md")
+            clean_runner = Runner()
+            self.assertEqual(self.check(clean_runner), 0)
+            self.assertEqual(clean_runner.reports(), [])
+            self.assertEqual(self.state_json()["reported"], [])
+            self.assertTrue(bin_link.is_symlink())
+            self.assertEqual(os.readlink(bin_link), str(self.repo / "agents" / "bin" / "check-public-hygiene"))
+
+    def test_conflicts_wrong_links_broken_links_and_copies_are_preserved_and_reported(self):
+        self.add_upstream_targets()
+        git(self.repo, "pull", "-q", "--ff-only")
+        skill_link = self.home / ".gemini" / "config" / "skills" / "project-bootstrap"
+        bin_link = self.home / ".local" / "bin" / "check-public-hygiene"
+        codex_link = self.home / ".codex" / "AGENTS.md"
+        broken_link = self.home / ".local" / "bin" / "broken-tool"
+        missing_link = self.home / ".local" / "bin" / "auto-created-tool"
+
+        # Directory copy for skill_link.
+        skill_link.mkdir(parents=True)
+        (skill_link / "SKILL.md").write_text("local copy\n", encoding="utf-8")
+        # Regular file copy for bin_link.
+        bin_link.parent.mkdir(parents=True, exist_ok=True)
+        bin_link.write_text("#!/bin/sh\necho local\n", encoding="utf-8")
+        # Wrong symlink for codex_link.
+        other = self.home / "other-agents.md"
+        other.write_text("other\n", encoding="utf-8")
+        codex_link.unlink()
+        codex_link.symlink_to(other)
+        # Broken symlink for broken_link.
+        broken_target = self.home / "nowhere-tool"
+        broken_link.symlink_to(broken_target)
+
+        with mock.patch.object(
+            sync,
+            "links",
+            side_effect=lambda repo: [
+                (skill_link, repo / "agents" / "skills" / "project-bootstrap"),
+                (bin_link, repo / "agents" / "bin" / "check-public-hygiene"),
+                (codex_link, repo / "codex" / "AGENTS.md"),
+                (broken_link, repo / "agents" / "bin" / "check-public-hygiene"),
+                (missing_link, repo / "agents" / "bin" / "check-public-hygiene"),
+            ],
+        ):
+            runner = Runner()
+            self.assertEqual(self.check(runner), 0)
+
+            # Missing link was created, while every conflict was left untouched and reported.
+            self.assertTrue(missing_link.is_symlink())
+            self.assertEqual(os.readlink(missing_link), str(self.repo / "agents" / "bin" / "check-public-hygiene"))
+            self.assertFalse(skill_link.is_symlink())
+            self.assertEqual((skill_link / "SKILL.md").read_text(encoding="utf-8"), "local copy\n")
+            self.assertFalse(bin_link.is_symlink())
+            self.assertEqual(bin_link.read_text(encoding="utf-8"), "#!/bin/sh\necho local\n")
+            self.assertTrue(codex_link.is_symlink())
+            self.assertEqual(os.readlink(codex_link), str(other))
+            self.assertTrue(broken_link.is_symlink())
+            self.assertEqual(os.readlink(broken_link), str(broken_target))
+
+            self.assertEqual(len(runner.reports()), 1)
+            body = runner.reports()[0][-1]
+            self.assertIn("project-bootstrap is a copy, not a link to ", body)
+            self.assertIn("check-public-hygiene is a copy, not a link to ", body)
+            self.assertIn("AGENTS.md is a wrong link, not a link to ", body)
+            self.assertIn("broken-tool is a broken link, not a link to ", body)
+            self.assertIn("Only 1 missing link was created;", body)
+
+    def test_parent_path_conflict_and_symlinked_repo_parent_are_handled_safely(self):
+        self.add_upstream_targets()
+        git(self.repo, "pull", "-q", "--ff-only")
+
+        # Case 1: parent path is a regular file (cannot mkdir); preserve file and report link error.
+        blocked_parent = self.home / ".local" / "bin"
+        blocked_parent.parent.mkdir(parents=True, exist_ok=True)
+        blocked_parent.write_text("not a directory\n", encoding="utf-8")
+        bin_link = blocked_parent / "check-public-hygiene"
+
+        # Case 2: parent directory resolves inside repo (~/.gemini/config -> ~/.config/gemini);
+        # refuse to write inside the git checkout and report missing link instead.
+        gemini_config = self.home / ".gemini" / "config"
+        gemini_config.parent.mkdir(parents=True, exist_ok=True)
+        gemini_config.symlink_to(self.repo / "gemini")
+        skill_link = gemini_config / "skills" / "project-bootstrap"
+
+        with mock.patch.object(
+            sync,
+            "links",
+            side_effect=lambda repo: [
+                (bin_link, repo / "agents" / "bin" / "check-public-hygiene"),
+                (skill_link, repo / "agents" / "skills" / "project-bootstrap"),
+            ],
+        ):
+            runner = Runner()
+            self.assertEqual(self.check(runner), 0)
+            self.assertEqual(blocked_parent.read_text(encoding="utf-8"), "not a directory\n")
+            self.assertFalse((self.repo / "gemini" / "skills").exists())
+            self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+            self.assertEqual(len(runner.reports()), 1)
+            body = runner.reports()[0][-1]
+            self.assertIn("could not link ~/.local/bin/check-public-hygiene to ~/.config/agents/bin/check-public-hygiene", body)
+            self.assertIn("~/.gemini/config/skills/project-bootstrap is missing, not a link to ~/.config/agents/skills/project-bootstrap", body)
+
+    def test_real_links_auto_creates_project_bootstrap_and_check_public_hygiene(self):
+        self.add_upstream_targets()
+        gemini_cfg = self.home / ".gemini" / "config"
+        gemini_cfg.mkdir(parents=True, exist_ok=True)
+        (gemini_cfg / "GEMINI.md").symlink_to(self.repo / "gemini" / "GEMINI.md")
+
+        with mock.patch.object(sync, "links", _REAL_LINKS):
+            runner = Runner()
+            self.assertEqual(self.check(runner), 0)
+            self.assertEqual(runner.reports(), [])
+            skill_link = gemini_cfg / "skills" / "project-bootstrap"
+            bin_link = self.home / ".local" / "bin" / "check-public-hygiene"
+            self.assertTrue(skill_link.is_symlink())
+            self.assertEqual(os.readlink(skill_link), str(self.repo / "agents" / "skills" / "project-bootstrap"))
+            self.assertTrue(bin_link.is_symlink())
+            self.assertEqual(os.readlink(bin_link), str(self.repo / "agents" / "bin" / "check-public-hygiene"))
 
 
 if __name__ == "__main__":
