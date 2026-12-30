@@ -736,27 +736,59 @@ export function printVerifyJudge(payload, { json = false, write = console.log } 
   const telemetry = [];
   if (typeof payload.durationMs === "number") telemetry.push(formatDuration(payload.durationMs));
   if (payload.usage) telemetry.push(formatTokens(payload.usage));
-  write(
-    `Judge verify (${payload.judge}): pairwise=${payload.orderFlip ? "tie(flip)" : payload.pairwiseVerdict}` +
-      ` (pass1=${payload.pass1Winner}, pass2=${payload.pass2Winner}) · jobChecks=${payload.candidatePassed}/${payload.totalChecks} · ${money(payload.costUSD)}` +
-      (telemetry.length ? ` · ${telemetry.join(" · ")}` : ""),
-  );
-  printJobChecks(payload.jobChecks, write);
+  const isText = payload.mode === "text-pairwise" || payload.mode === "metric+text-pairwise" || Array.isArray(payload.cases);
+  if (isText) {
+    write(
+      `Judge verify (${payload.judge}): pairwise=${payload.orderFlip ? "tie(flip)" : payload.pairwiseVerdict}` +
+        ` (cand=${payload.candidateWins}, champ=${payload.championWins}, tie=${payload.ties}, cases=${payload.totalCases}, calls=${payload.calls}) · ${money(payload.costUSD)}` +
+        (telemetry.length ? ` · ${telemetry.join(" · ")}` : ""),
+    );
+  } else {
+    write(
+      `Judge verify (${payload.judge}): pairwise=${payload.orderFlip ? "tie(flip)" : payload.pairwiseVerdict}` +
+        ` (pass1=${payload.pass1Winner}, pass2=${payload.pass2Winner}) · jobChecks=${payload.candidatePassed}/${payload.totalChecks} · ${money(payload.costUSD)}` +
+        (telemetry.length ? ` · ${telemetry.join(" · ")}` : ""),
+    );
+    printJobChecks(payload.jobChecks, write);
+  }
   if (payload.resultFile) write(`\nResult: ${payload.resultFile}`);
   if (!payload.ok) {
     write(`Warning: ${payload.warning || "judge did not call identical baseline copies a tie across swapped passes."}`);
   }
 }
 
-async function verifyJudgeCommand(config, values) {
+async function verifyJudgeCommand(config, values, { call = undefined } = {}) {
   if (values.compact) throw new UsageError("--compact is only supported with `report`");
+  if (config.mode === "metric") {
+    throw new UsageError('verify-judge is not supported for mode "metric" (0-LLM numeric climbs have no LLM judge)');
+  }
   const baselineArg = normalizeBaselineArg(values.baseline);
   const judge = resolveRoundJudge(config, { structural: Boolean(values.structural), effort: values.effort });
   const run = await openRun(config, { id: values.run, fresh: values["new-run"], baseline: baselineArg });
   const unlock = lockRun(run);
   try {
-    const need = 2 * config.budgetUsd.call;
-    if (spent(run) + need > config.budgetUsd.run) {
+    const configDir = dirname(config.file);
+    const hasUsdCap =
+      config.version === 2 ||
+      config.budgets?.perRound?.maxUsd != null ||
+      config.budgets?.perRun?.maxUsd != null;
+
+    const checkVerifyBudget = (neededCalls) => {
+      const needUsd = neededCalls * config.budgetUsd.call;
+      const runTotalsNow = ledgerTotals(run);
+      const quotaBudget = checkBudgets({
+        runTotals: runTotalsNow,
+        roundsCount: 0,
+        budgets: config.budgets,
+        budgetUsd: config.budgetUsd,
+        neededCalls,
+        neededUsd: hasUsdCap ? needUsd : 0,
+      });
+      const exceedsV2Run = config.version === 2 && spent(run) + needUsd > config.budgetUsd.run;
+      if (!exceedsV2Run && quotaBudget.ok) return null;
+      const reason = exceedsV2Run
+        ? `verify-judge needs up to ${money(needUsd)}; ${money(config.budgetUsd.run - spent(run))} left.`
+        : quotaBudget.reason;
       if (values.json) {
         console.log(
           JSON.stringify(
@@ -764,39 +796,118 @@ async function verifyJudgeCommand(config, values) {
               run: run.id,
               stage: "budget",
               ok: false,
-              neededUSD: need,
-              remainingUSD: config.budgetUsd.run - spent(run),
+              reason,
+              ...(hasUsdCap
+                ? { neededUSD: needUsd, remainingUSD: config.budgetUsd.run - spent(run) }
+                : {}),
+              neededCalls,
+              totals: runTotalsNow,
             },
             null,
             2,
           ),
         );
       } else {
-        console.log(`Budget check: verify-judge needs up to ${money(need)}; ${money(config.budgetUsd.run - spent(run))} left.`);
+        console.log(`Budget check: ${reason}`);
       }
       return 3;
-    }
-    const { baseline } = await baselineVersions(config, run, { log });
-    log(`Verifying judge ${judgeKey(judge)} on a baseline-vs-baseline swapped pair…`);
+    };
+
+    const preBudgetExit = checkVerifyBudget(2);
+    if (preBudgetExit !== null) return preBudgetExit;
+
+    const { baseline, baselineRound } = await baselineVersions(config, run, { log });
     let cost = 0;
-    const version = { key: "baseline", shots: baseline };
-    const result = await runSwappedPairwise({
-      judge,
-      championVersion: version,
-      candidateVersion: version,
-      config,
-      budgetUsd: config.budgetUsd.call,
-      shortCircuit: false,
-      room: () => config.budgetUsd.run - spent(run),
-      spend: (usd, telemetry) => {
-        cost += usd;
-        record(run, `verify-judge ${judgeKey(judge)}`, usd, telemetry);
-      },
-    });
+    let result;
+    const isTextMode = config.mode === "text-pairwise" || config.mode === "metric+text-pairwise";
+
+    if (isTextMode) {
+      let baseBundle = baselineRound?.blindBundle ?? { kind: "text", textCases: [] };
+      if (config.layer2?.zeroLeakScrubber?.enabled) {
+        try {
+          baseBundle = scrubBlindBundle(baseBundle, config.layer2.zeroLeakScrubber, { configDir }).bundle;
+        } catch (err) {
+          if (!(err instanceof LeakDetectedError)) throw err;
+          throw new RunError(err.message);
+        }
+      }
+      const textCases = baseBundle.textCases ?? [];
+      if (!textCases.length) {
+        throw new RunError(`baseline produced 0 textCases in blindBundle; cannot run verify-judge for mode "${config.mode}"`);
+      }
+      const baseSamples = Math.max(1, config.judge?.sampling?.samples ?? 1);
+      const exactNeededCalls = 2 * textCases.length * baseSamples;
+      if (exactNeededCalls > 2) {
+        const textBudgetExit = checkVerifyBudget(exactNeededCalls);
+        if (textBudgetExit !== null) return textBudgetExit;
+      }
+      log(`Verifying text judge ${judgeKey(judge)} on ${textCases.length} baseline-vs-baseline swapped case${textCases.length === 1 ? "" : "s"}…`);
+      result = await runTextPairwise({
+        judge,
+        championCases: textCases,
+        candidateCases: textCases,
+        config,
+        checkpointDir: null,
+        roundDir: null,
+        roundId: "verify-judge",
+        budgetUsd: config.budgetUsd.call,
+        shortCircuit: false,
+        room: () => (hasUsdCap ? config.budgetUsd.run - spent(run) : Infinity),
+        spend: (usd, telemetryUsage) => {
+          cost += usd;
+          record(run, `verify-judge ${judgeKey(judge)}`, usd, telemetryUsage);
+        },
+        ...(call ? { call } : {}),
+      });
+    } else {
+      let shots = baseline;
+      let telemetry = baselineRound?.blindBundle?.telemetry ?? {};
+      let referenceAssets = baselineRound?.blindBundle?.referenceAssets ?? [];
+
+      if (config.layer2?.zeroLeakScrubber?.enabled) {
+        try {
+          const scrubbed = scrubBlindBundle(
+            baselineRound?.blindBundle ?? { kind: "visual", assets: shots, referenceAssets, telemetry },
+            config.layer2.zeroLeakScrubber,
+            { configDir },
+          );
+          shots = scrubbed.bundle.assets ?? shots;
+          telemetry = scrubbed.bundle.telemetry ?? {};
+          referenceAssets = scrubbed.bundle.referenceAssets ?? referenceAssets;
+        } catch (err) {
+          if (!(err instanceof LeakDetectedError)) throw err;
+          throw new RunError(err.message);
+        }
+      }
+
+      if (!shots.length) {
+        throw new RunError("baseline produced 0 visual assets; cannot run verify-judge");
+      }
+
+      log(`Verifying judge ${judgeKey(judge)} on a baseline-vs-baseline swapped pair…`);
+      const version = { key: "baseline", shots, telemetry };
+      result = await runSwappedPairwise({
+        judge,
+        championVersion: version,
+        candidateVersion: version,
+        config,
+        budgetUsd: config.budgetUsd.call,
+        shortCircuit: false,
+        referenceAssets,
+        room: () => (hasUsdCap ? config.budgetUsd.run - spent(run) : Infinity),
+        spend: (usd, telemetryUsage) => {
+          cost += usd;
+          record(run, `verify-judge ${judgeKey(judge)}`, usd, telemetryUsage);
+        },
+        ...(call ? { call } : {}),
+      });
+    }
+
     const ok = result.pairwiseVerdict === "tie";
     const resultFile = join(run.dir, "verify-judge.json");
     const payload = {
       run: run.id,
+      ...(config.version === 3 ? { mode: config.mode } : {}),
       at: new Date().toISOString(),
       baseline: run.baseline,
       ...result,
@@ -2052,7 +2163,7 @@ export async function run(argv, { alias = "climb", call = undefined } = {}) {
     capture: captureCommand,
     round: (cfg, vals) => roundCommand(cfg, vals, { call }),
     tournament: (cfg, vals) => tournamentCommand(cfg, vals, { call }),
-    "verify-judge": verifyJudgeCommand,
+    "verify-judge": (cfg, vals) => verifyJudgeCommand(cfg, vals, { call }),
     status: statusCommand,
     report: reportCommand,
   };
