@@ -1,0 +1,386 @@
+// Outer-Agent-Driven Parallel Champion-Branching Tournament (`climb tournament --candidates <ref1,ref2,...>`):
+// Strictly NEVER spawns inner coding agents. Evaluates 2..maxTournamentBranches candidate git
+// refs produced by the outer agent in isolated extracted revisions with bounded concurrency:
+//   - Runs setup[], boundaryGuard, checks[], environmentFingerprint lock, and Layer 0/1 $0 hard gates.
+//   - In `metric` mode: ranks surviving candidates by primary_after (respecting direction) and tests top vs Champion.
+//   - In pairwise modes (`visual-pairwise`, `text-pairwise`, `metric+text-pairwise`): runs an O(N)
+//     single-elimination bracket among surviving candidates, then pits the bracket winner against Champion!
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { compareEnvFingerprints, runCustomAdapter } from "./adapter.js";
+import { repoRoot, resolveRev, runBoundaryGuard, runChecks } from "./capture.js";
+import { runSwappedPairwise } from "./council.js";
+import { evaluateGates } from "./gates.js";
+import { evaluateMetricRound } from "./metric.js";
+import {
+  candidateShots,
+  checkpointDirOf,
+  record,
+  spent,
+  versionDir,
+  withSource,
+} from "./run.js";
+import { scrubBlindBundle } from "./scrubber.js";
+import { runTextPairwise } from "./text-pairwise.js";
+import { dirname } from "node:path";
+import { writeJsonAtomic } from "../lib/state.js";
+
+export class TournamentError extends Error {}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+// Single-elimination O(N) bracket: pairs adjacent survivors until 1 remains (at most N-1 matches).
+export async function runSingleEliminationBracket(survivors, comparePair) {
+  if (!survivors.length) return { winner: null, matches: [] };
+  if (survivors.length === 1) return { winner: survivors[0], matches: [] };
+
+  let pool = [...survivors];
+  const matches = [];
+  let roundNum = 1;
+
+  while (pool.length > 1) {
+    const nextPool = [];
+    for (let i = 0; i < pool.length; i += 2) {
+      if (i + 1 >= pool.length) {
+        nextPool.push(pool[i]);
+        continue;
+      }
+      const left = pool[i];
+      const right = pool[i + 1];
+      const outcome = await comparePair(left, right, { bracketRound: roundNum, matchIndex: matches.length + 1 });
+      const winner = outcome.winner === "right" ? right : left;
+      matches.push({
+        bracketRound: roundNum,
+        matchIndex: matches.length + 1,
+        left: { ref: left.ref, sha: left.sha },
+        right: { ref: right.ref, sha: right.sha },
+        winner: { ref: winner.ref, sha: winner.sha },
+        verdict: outcome.verdict,
+        orderFlip: Boolean(outcome.orderFlip),
+        costUSD: outcome.costUSD ?? 0,
+      });
+      nextPool.push(winner);
+    }
+    pool = nextPool;
+    roundNum++;
+  }
+
+  return { winner: pool[0], matches };
+}
+
+export async function runTournament({
+  config,
+  run,
+  candidates,
+  champion,
+  championData,
+  baseline,
+  baselineRound,
+  baselineResultPath,
+  roundJudge,
+  concurrency,
+  call,
+  log = () => {},
+  tournamentId = "tournament-1",
+}) {
+  const maxBranches = config.plateau?.maxTournamentBranches ?? 4;
+  if (!Array.isArray(candidates) || candidates.length < 2) {
+    throw new TournamentError("tournament requires at least 2 candidate refs via --candidates <ref1,ref2,...>");
+  }
+  if (candidates.length > maxBranches) {
+    throw new TournamentError(
+      `tournament allows at most ${maxBranches} candidate branches (got ${candidates.length}; configure plateau.maxTournamentBranches to adjust)`,
+    );
+  }
+
+  const defaultConc = config.adapter?.serializeTournament ? 1 : 2;
+  const effConcurrency = Math.min(maxBranches, Math.max(1, concurrency ?? defaultConc));
+  const resolved = await Promise.all(
+    candidates.map(async (ref) => ({ ref, sha: await resolveRev(config.rootDir, ref) })),
+  );
+
+  const repo = await repoRoot(config.rootDir);
+  const configDir = dirname(config.file);
+  const ckDir = config.adapter?.checkpoint?.enabled ? checkpointDirOf(config, run) : null;
+
+  log(`Tournament ${tournamentId}: evaluating ${resolved.length} branches (concurrency=${effConcurrency})…`);
+
+  // Step 1: Evaluate all candidates through $0 gates (boundaryGuard, checks[], envFingerprint, L0/L1).
+  const evaluated = await mapWithConcurrency(resolved, effConcurrency, async (cand, idx) => {
+    const branchId = `${tournamentId}-b${idx + 1}`;
+    const outDir = versionDir(run, branchId);
+    rmSync(outDir, { recursive: true, force: true });
+
+    const bg = await runBoundaryGuard(config, config.rootDir, run.baseline.sha, run.baseline.rev, {
+      dirty: false,
+      headRef: cand.sha,
+    });
+    if (!bg.ok) {
+      return {
+        ...cand,
+        branchId,
+        ok: false,
+        verdict: "gate_fail",
+        gates: evaluateGates({ boundaryGuard: bg }),
+        note: `boundaryGuard: ${bg.violations[0]}`,
+      };
+    }
+
+    return withSource(config, { sha: cand.sha, forceExtract: true }, async (root) => {
+      const checks = await runChecks(config, root);
+      if (!checks.ok) {
+        return {
+          ...cand,
+          branchId,
+          ok: false,
+          verdict: "gate_fail",
+          gates: evaluateGates({ checks }),
+          note: checks.failed,
+        };
+      }
+
+      if (config.adapter?.driver === "custom") {
+        const { round: adapterRound, resultPath } = await runCustomAdapter(config, {
+          runId: run.id,
+          roundId: branchId,
+          role: "tournament-branch",
+          rev: cand.ref,
+          commit: cand.sha,
+          dirty: false,
+          workDir: root,
+          sourceRoot: config.rootDir,
+          outDir,
+          champion: championData?.resultPath
+            ? { roundId: champion.round === null ? "baseline" : `round-${champion.round}`, commit: champion.sha, resultPath: championData.resultPath }
+            : null,
+          baseline: baselineResultPath ? { commit: run.baseline.sha, resultPath: baselineResultPath } : null,
+          checkpointDir: ckDir,
+        });
+        writeJsonAtomic(resultPath, adapterRound);
+
+        if (config.metric?.requireEnvMatch && baselineRound?.environmentFingerprint) {
+          const fpCheck = compareEnvFingerprints(baselineRound.environmentFingerprint, adapterRound.environmentFingerprint);
+          if (!fpCheck.ok) {
+            return {
+              ...cand,
+              branchId,
+              ok: false,
+              verdict: "error",
+              gates: evaluateGates({ checks }),
+              note: `environmentFingerprint mismatch: ${fpCheck.diffs.join("; ")}`,
+            };
+          }
+        }
+
+        const gates = evaluateGates({
+          checks,
+          layer0: adapterRound.layer0,
+          layer0Enabled: Boolean(config.layer0?.enabled),
+          adapterLayer1: adapterRound.layer1,
+          metric: adapterRound.metric,
+          maxDefects: config.layer1?.maxDefects ?? 0,
+        });
+
+        if (!gates.ok) {
+          return {
+            ...cand,
+            branchId,
+            ok: false,
+            verdict: "gate_fail",
+            gates,
+            adapterRound,
+            resultPath,
+            note: gates.failures[0] ?? "gate failed",
+          };
+        }
+
+        let scrubbedBundle = adapterRound.blindBundle;
+        if (config.layer2?.zeroLeakScrubber?.enabled && scrubbedBundle) {
+          const scrubbed = scrubBlindBundle(scrubbedBundle, config.layer2.zeroLeakScrubber, { configDir });
+          scrubbedBundle = scrubbed.bundle;
+        }
+
+        return {
+          ...cand,
+          branchId,
+          ok: true,
+          gates,
+          adapterRound,
+          resultPath,
+          shots: scrubbedBundle?.assets ?? [],
+          referenceAssets: scrubbedBundle?.referenceAssets ?? [],
+          telemetry: scrubbedBundle?.telemetry ?? {},
+          textCases: scrubbedBundle?.textCases ?? [],
+          primaryMetric: adapterRound.metric?.primary ?? null,
+        };
+      }
+
+      const shots = await candidateShots(config, run, branchId, root);
+      const gates = evaluateGates({
+        checks,
+        candidate: shots,
+        baseline,
+        maxDefects: config.layer1?.maxDefects ?? 0,
+      });
+      return {
+        ...cand,
+        branchId,
+        ok: gates.ok,
+        verdict: gates.ok ? "candidate" : "gate_fail",
+        gates,
+        shots,
+        referenceAssets: [],
+        telemetry: {},
+        textCases: [],
+        primaryMetric: null,
+        note: gates.ok ? "gates passed" : (gates.failures[0] ?? "gate failed"),
+      };
+    });
+  });
+
+  const survivors = evaluated.filter((item) => item.ok);
+  if (!survivors.length) {
+    return {
+      tournamentId,
+      mode: config.mode,
+      branches: evaluated,
+      matches: [],
+      championMatch: null,
+      winner: null,
+      promoted: false,
+      costUSD: 0,
+      promoteCommand: null,
+    };
+  }
+
+  let totalCost = 0;
+
+  // Step 2: Mode-specific O(N) selection.
+  if (config.mode === "metric") {
+    const direction = config.metric?.direction ?? "higher";
+    const sorted = [...survivors].sort((a, b) => {
+      const av = a.primaryMetric?.value ?? (direction === "lower" ? Infinity : -Infinity);
+      const bv = b.primaryMetric?.value ?? (direction === "lower" ? Infinity : -Infinity);
+      return direction === "lower" ? av - bv : bv - av;
+    });
+    const best = sorted[0];
+    const champPrimary = championData?.primaryMetric ?? baselineRound?.metric?.primary;
+    const vsChamp = evaluateMetricRound({
+      candidate: best.primaryMetric,
+      champion: champPrimary,
+      metricConfig: config.metric,
+      eligible: true,
+    });
+    const promoted = vsChamp.promoteChampion;
+    return {
+      tournamentId,
+      mode: config.mode,
+      branches: evaluated,
+      ranked: sorted.map((b) => ({ ref: b.ref, sha: b.sha, value: b.primaryMetric?.value ?? null })),
+      matches: [],
+      championMatch: vsChamp,
+      winner: promoted ? { ref: best.ref, sha: best.sha, branchId: best.branchId, primaryMetric: best.primaryMetric } : null,
+      promoted,
+      costUSD: 0,
+      promoteCommand: promoted ? `git -C ${JSON.stringify(repo)} merge --ff-only ${best.sha} || git -C ${JSON.stringify(repo)} cherry-pick ${best.sha}` : null,
+    };
+  }
+
+  // Pairwise single-elimination O(N) bracket (visual-pairwise, text-pairwise, or metric+text-pairwise)
+  const comparePair = async (left, right, label) => {
+    let matchCost = 0;
+    const spendFn = (usd, telemetry) => {
+      matchCost += usd;
+      totalCost += usd;
+      record(run, `${tournamentId} ${label}`, usd, telemetry);
+    };
+    const roomFn = () => config.budgetUsd.run - spent(run);
+
+    if (config.mode === "text-pairwise" || config.mode === "metric+text-pairwise") {
+      const res = await runTextPairwise({
+        judge: roundJudge,
+        championCases: left.textCases ?? [],
+        candidateCases: right.textCases ?? [],
+        config,
+        checkpointDir: ckDir,
+        roundId: `${tournamentId}-${label}`,
+        budgetUsd: config.budgetUsd.call,
+        spend: spendFn,
+        room: roomFn,
+        ...(call ? { call } : {}),
+      });
+      return {
+        winner: res.pairwiseVerdict === "candidate" ? "right" : res.pairwiseVerdict === "champion" ? "left" : "tie",
+        verdict: res.pairwiseVerdict,
+        orderFlip: res.orderFlip,
+        costUSD: matchCost,
+        detail: res,
+      };
+    }
+
+    const res = await runSwappedPairwise({
+      judge: roundJudge,
+      championVersion: { key: left.ref, shots: left.shots, telemetry: left.telemetry },
+      candidateVersion: { key: right.ref, shots: right.shots, telemetry: right.telemetry },
+      config,
+      budgetUsd: config.budgetUsd.call,
+      spend: spendFn,
+      room: roomFn,
+      referenceAssets: right.referenceAssets?.length ? right.referenceAssets : left.referenceAssets ?? [],
+      ...(call ? { call } : {}),
+    });
+    return {
+      winner: res.pairwiseVerdict === "candidate" ? "right" : res.pairwiseVerdict === "champion" ? "left" : "tie",
+      verdict: res.pairwiseVerdict,
+      orderFlip: res.orderFlip,
+      costUSD: matchCost,
+      detail: res,
+    };
+  };
+
+  const { winner: bracketWinner, matches } = await runSingleEliminationBracket(survivors, (l, r, meta) =>
+    comparePair(l, r, `bracket-r${meta.bracketRound}-m${meta.matchIndex}`),
+  );
+
+  // Final match: bracketWinner vs current Champion
+  const champEntry = {
+    ref: champion.round === null ? "baseline" : `round-${champion.round}`,
+    sha: champion.sha,
+    shots: championData?.shots ?? baseline,
+    referenceAssets: championData?.referenceAssets ?? [],
+    telemetry: championData?.telemetry ?? {},
+    textCases: championData?.textCases ?? [],
+  };
+  const finalOutcome = await comparePair(champEntry, bracketWinner, "vs-champion");
+  const promoted = finalOutcome.winner === "right";
+
+  return {
+    tournamentId,
+    mode: config.mode,
+    branches: evaluated,
+    matches,
+    championMatch: {
+      champion: { ref: champEntry.ref, sha: champEntry.sha },
+      challenger: { ref: bracketWinner.ref, sha: bracketWinner.sha },
+      verdict: finalOutcome.verdict,
+      orderFlip: finalOutcome.orderFlip,
+      costUSD: finalOutcome.costUSD,
+      promoted,
+    },
+    winner: promoted ? { ref: bracketWinner.ref, sha: bracketWinner.sha, branchId: bracketWinner.branchId } : null,
+    promoted,
+    costUSD: totalCost,
+    promoteCommand: promoted ? `git -C ${JSON.stringify(repo)} merge --ff-only ${bracketWinner.sha} || git -C ${JSON.stringify(repo)} cherry-pick ${bracketWinner.sha}` : null,
+  };
+}

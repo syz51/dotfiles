@@ -1,12 +1,66 @@
-// The factory's state folder: reports, scores, benchmark results and proposal records.
-// It lives outside the repository, under XDG_DATA_HOME, or CLAUDE_FACTORY_STATE when set.
+// The factory's state folder: reports, scores, benchmark results, climb runs, and proposal records.
+// Lives outside the repository under XDG_DATA_HOME/agent-factory (or AGENT_FACTORY_STATE),
+// with automatic read-fallback to legacy XDG_DATA_HOME/claude-factory and legacy CLAUDE_FACTORY_STATE
+// support (deprecated).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-export function stateDir(env = process.env) {
-  if (env.CLAUDE_FACTORY_STATE) return env.CLAUDE_FACTORY_STATE;
-  return join(env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "claude-factory");
+export const STATE_DIR_NAME = "agent-factory";
+export const LEGACY_STATE_DIR_NAME = "claude-factory";
+
+let warnedLegacyStateEnv = false;
+
+export function resetLegacyStateWarning() {
+  warnedLegacyStateEnv = false;
+}
+
+export function legacyStateEnvNotice(env = process.env) {
+  if (env?.CLAUDE_FACTORY_STATE && !env?.AGENT_FACTORY_STATE) {
+    return "Deprecation notice: CLAUDE_FACTORY_STATE is deprecated; set AGENT_FACTORY_STATE instead.";
+  }
+  return null;
+}
+
+export function warnLegacyStateEnv(env = process.env, log = console.error) {
+  const notice = legacyStateEnvNotice(env);
+  if (!notice || warnedLegacyStateEnv) return null;
+  warnedLegacyStateEnv = true;
+  log(notice);
+  return notice;
+}
+
+function xdgDataHome(env = process.env) {
+  return env.XDG_DATA_HOME || join(homedir(), ".local", "share");
+}
+
+export function stateDir(env = process.env, { warn = false, log = console.error } = {}) {
+  if (env.AGENT_FACTORY_STATE) return env.AGENT_FACTORY_STATE;
+  if (env.CLAUDE_FACTORY_STATE) {
+    if (warn) warnLegacyStateEnv(env, log);
+    return env.CLAUDE_FACTORY_STATE;
+  }
+  return join(xdgDataHome(env), STATE_DIR_NAME);
+}
+
+// Legacy state folder (`~/.local/share/claude-factory`) used as an automatic read-fallback
+// when neither AGENT_FACTORY_STATE nor CLAUDE_FACTORY_STATE overrides the location.
+export function legacyStateDir(env = process.env) {
+  if (env.AGENT_FACTORY_STATE || env.CLAUDE_FACTORY_STATE) return null;
+  return join(xdgDataHome(env), LEGACY_STATE_DIR_NAME);
+}
+
+// Resolves an existing path under stateDir(), falling back to legacyStateDir() when the
+// new path does not exist yet on disk.
+export function stateReadPath(parts, env = process.env) {
+  const primary = join(stateDir(env), ...parts);
+  if (existsSync(primary)) return primary;
+  const legacy = legacyStateDir(env);
+  if (legacy) {
+    const candidate = join(legacy, ...parts);
+    if (existsSync(candidate)) return candidate;
+  }
+  return primary;
 }
 
 // A path inside the state folder, with its parent folder created.

@@ -11,7 +11,18 @@ import { AGY_RUN, ClaudeCallError, judge, runTask } from "./claude.js";
 import { hostId, sanitizeHost } from "./host.js";
 import { fromLitellm, litellmFetchedAt, LITELLM_FILE, LITELLM_URL, MAX_AGE_MS, refreshLitellm } from "./litellm.js";
 import { normalizeUsage, priceSource, requestCost } from "./pricing.js";
-import { appendJsonl, readJsonl, readJson, stateDir, statePath, writeJsonAtomic } from "./state.js";
+import {
+  appendJsonl,
+  legacyStateDir,
+  legacyStateEnvNotice,
+  readJsonl,
+  readJson,
+  resetLegacyStateWarning,
+  stateDir,
+  statePath,
+  stateReadPath,
+  writeJsonAtomic,
+} from "./state.js";
 import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns, conversationWorkspaces, extractAntigravityBranch, extractAntigravityCwd, extractAntigravityEntrypoint, extractAntigravityPrLinks, isAntigravityToolError, loadAntigravitySessions } from "./antigravity.js";
 import { sessionPrs } from "../metrics/prs.js";
 import { Transcript, usage, writeProjects } from "./testing/transcripts.js";
@@ -140,9 +151,29 @@ describe("LiteLLM fallback prices", () => {
 });
 
 describe("state", () => {
-  test("lives under CLAUDE_FACTORY_STATE, else XDG_DATA_HOME", () => {
-    expect(stateDir({ CLAUDE_FACTORY_STATE: "/x" })).toBe("/x");
-    expect(stateDir({ XDG_DATA_HOME: "/data" })).toBe("/data/claude-factory");
+  test("lives under AGENT_FACTORY_STATE, else CLAUDE_FACTORY_STATE (deprecated), else XDG_DATA_HOME/agent-factory with legacy fallback", () => {
+    resetLegacyStateWarning();
+    expect(stateDir({ AGENT_FACTORY_STATE: "/new", CLAUDE_FACTORY_STATE: "/old" })).toBe("/new");
+    const warnings = [];
+    expect(stateDir({ CLAUDE_FACTORY_STATE: "/x" }, { warn: true, log: (m) => warnings.push(m) })).toBe("/x");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("CLAUDE_FACTORY_STATE");
+    expect(warnings[0]).toContain("AGENT_FACTORY_STATE");
+    expect(legacyStateEnvNotice({ CLAUDE_FACTORY_STATE: "/x" })).toContain("deprecated");
+    expect(legacyStateEnvNotice({ AGENT_FACTORY_STATE: "/new", CLAUDE_FACTORY_STATE: "/x" })).toBeNull();
+    expect(stateDir({ XDG_DATA_HOME: "/data" })).toBe("/data/agent-factory");
+    expect(legacyStateDir({ XDG_DATA_HOME: "/data" })).toBe("/data/claude-factory");
+    expect(legacyStateDir({ AGENT_FACTORY_STATE: "/new" })).toBeNull();
+
+    const xdg = join(scratch, "xdg");
+    const legacyFile = join(xdg, "claude-factory", "ui", "demo", "run.json");
+    mkdirSync(join(xdg, "claude-factory", "ui", "demo"), { recursive: true });
+    writeFileSync(legacyFile, '{"legacy":true}\n');
+    expect(stateReadPath(["ui", "demo", "run.json"], { XDG_DATA_HOME: xdg })).toBe(legacyFile);
+    const primaryFile = join(xdg, "agent-factory", "ui", "demo", "run.json");
+    mkdirSync(join(xdg, "agent-factory", "ui", "demo"), { recursive: true });
+    writeFileSync(primaryFile, '{"primary":true}\n');
+    expect(stateReadPath(["ui", "demo", "run.json"], { XDG_DATA_HOME: xdg })).toBe(primaryFile);
   });
 
   test("JSON Lines and atomic JSON round-trip; damage fails with its location", () => {

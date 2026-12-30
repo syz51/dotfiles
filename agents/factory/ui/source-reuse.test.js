@@ -487,7 +487,7 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
       CLAUDE_FACTORY_BIN: FAKE,
       FAKE_CLAUDE_MODE: "script",
       FAKE_CLAUDE_SCRIPT: FAKE_JUDGE,
-      FAKE_UI_RUNS: join(xdg, "claude-factory", "ui", "native-reuse-app", "runs"),
+      FAKE_UI_RUNS: join(xdg, "agent-factory", "ui", "native-reuse-app", "runs"),
       FAKE_CLAUDE_COST: "0.02",
     };
     const runUi = (args, extraEnv = {}) =>
