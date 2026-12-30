@@ -29,7 +29,7 @@ const RESEARCH_FACTORY_TOOLS = new Set([
 const FLEET_HUB_TOOLS = new Set(["fleet-hub", "blood"]);
 const LOCAL_CHECKER_TOOLS = new Set(["oxlint", "eslint", "clippy", "ruff", "ast-grep", "hook", "shell", "file", "checker"]);
 const DETERMINISTIC_TOOLS = new Set([...RESEARCH_FACTORY_TOOLS, ...FLEET_HUB_TOOLS, ...LOCAL_CHECKER_TOOLS]);
-const COMPILE_INTENT = /\b(?:compile|stage\s*3|\$0|deterministic\s+(?:hook|check|checker|code|rule)|retire\s+prose)\b/i;
+export const COMPILE_INTENT = /(?:\b(?:compile|stage\s*3|deterministic\s+(?:hook|check|checker|code|rule)|retire\s+prose)\b|(?:^|[^\w$])\$0\b(?!\.\d))/i;
 
 function unquote(raw) {
   const value = raw.trim();
