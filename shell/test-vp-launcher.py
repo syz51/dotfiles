@@ -1,5 +1,6 @@
 """The vp/vpr launcher runs the nearest project's own Vite+ CLI, using fake projects."""
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +10,19 @@ LAUNCHERS = {
     'vp': BIN_DIR / 'vp',
     'vpr': BIN_DIR / 'vpr',
 }
+
+
+def make_isolated_bin(path: Path, tools: tuple[str, ...]) -> Path:
+    """Create a minimal bin directory symlinking only the requested system tools."""
+    path.mkdir(parents=True, exist_ok=True)
+    for name in tools:
+        target = shutil.which(name, path='/usr/bin:/bin')
+        if target is None:
+            raise AssertionError(f'required system tool {name!r} not found in /usr/bin:/bin')
+        link = path / name
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(target)
+    return path
 
 
 def fake_cli(
@@ -74,6 +88,10 @@ class VpLauncherTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(subprocess.run, ['rm', '-rf', str(self.root)])
+        self.no_node_bin = make_isolated_bin(
+            self.root / 'no-node-bin',
+            ('sh', 'env', 'basename', 'dirname', 'ps', 'tr'),
+        )
 
     def test_runs_the_nearest_project_cli_with_its_arguments_and_exit_code(self) -> None:
         for cmd in ('vp', 'vpr'):
@@ -185,7 +203,7 @@ class VpLauncherTest(unittest.TestCase):
 
     def minimal_env(self, home: Path, **extra: str) -> dict[str, str]:
         env = {
-            'PATH': '/usr/bin:/bin',
+            'PATH': str(self.no_node_bin),
             'HOME': str(home),
         }
         for key, value in extra.items():
@@ -215,7 +233,7 @@ class VpLauncherTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(f'node:{label} script={cmd} args=check --fix', result.stdout)
                     self.assertIn(f'which={node_exe}', result.stdout)
-                    self.assertIn(f'path=/usr/bin:/bin:{node_bin}', result.stdout)
+                    self.assertIn(f'path={self.no_node_bin}:{node_bin}', result.stdout)
 
     def test_preserves_existing_node_on_path_and_skips_unusable_fnm_candidates(self) -> None:
         fake_env_node_cli(self.root, 'vp')
@@ -226,11 +244,13 @@ class VpLauncherTest(unittest.TestCase):
         fnm_bin = home / '.local' / 'share' / 'fnm' / 'aliases' / 'default' / 'bin'
         fake_node(fnm_bin, 'fnm-default')
 
-        env = self.minimal_env(home)
-        env['PATH'] = f'{existing_bin}:/usr/bin:/bin'
+        env = self.minimal_env(home, PATH=f'{existing_bin}:{self.no_node_bin}')
         result = run(self.root, 'check', env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f'node:active script=vp args=check which={existing_node} path={existing_bin}:/usr/bin:/bin\n', result.stdout)
+        self.assertIn(
+            f'node:active script=vp args=check which={existing_node} path={existing_bin}:{self.no_node_bin}\n',
+            result.stdout,
+        )
 
         # Unusable higher-priority FNM_DIR (directory or non-executable node) falls through.
         for kind in ('dir', 'nonexec'):
