@@ -27,9 +27,10 @@ installed Playwright package and `chromium-headless-shell` binary match `package
 runs `agents/skills/headless-browser/scripts/setup.sh` when they drifted or are missing.
 When `~/.gemini/config` exists and the local Blood toolchain ships
 `~/.blood/default/share/skill/SKILL.md`, it also reconciles the
-`~/.gemini/config/skills/blood` symlink (creating it when `~/.config` is clean on main,
-removing a dangling link to `~/.blood/default/share/skill` if Blood is uninstalled, and
-reporting copies or wrong links without clobbering them).
+`~/.gemini/config/skills/blood` symlink (creating it or repairing a broken `~/.blood/...`
+symlink when `~/.config` is clean on main, removing a dangling link to
+`~/.blood/default/share/skill` if Blood is uninstalled, and reporting copies or wrong
+links without clobbering them).
 It also verifies that global Git author identity (`user.name` and `user.email`) is configured
 so bare `git commit` succeeds in managed worktrees on every synced host without manual `-c`
 overrides.
@@ -129,7 +130,7 @@ MAX_HOLD = timedelta(hours=3)
 # launchd's environment names no session, `script:*` registers without creating interactive
 # LLM runs on the board server, and each Mac keeps its own identity across device tokens.
 AGENT_PREFIX = "config-sync"
-SEARCH_PATH = f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:{HOME / '.bun' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+SEARCH_PATH = f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:{HOME / '.bun' / 'bin'}:{HOME / '.blood' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 Runner = Callable[[list], subprocess.CompletedProcess]
 
@@ -908,13 +909,34 @@ def _is_file_safe(path: Path) -> bool:
         return False
 
 
+def _is_broken_blood_managed_link(link: Path) -> bool:
+    if not (link.is_symlink() and not link.exists()):
+        return False
+    try:
+        raw_target = os.readlink(link)
+    except OSError:
+        return False
+    raw_path = Path(raw_target)
+    normalized_target = (
+        os.path.normpath(str(raw_path))
+        if raw_path.is_absolute()
+        else os.path.normpath(os.path.join(str(link.parent), raw_target))
+    )
+    blood_roots = {
+        os.path.normpath(str(HOME / ".blood")),
+        os.path.normpath(os.path.join(os.path.realpath(str(HOME)), ".blood")),
+    }
+    return any(normalized_target == root or normalized_target.startswith(root + os.sep) for root in blood_roots)
+
+
 def reconcile_blood_skill(*, allow_write: bool) -> BloodSkillResult:
     """Keep ~/.gemini/config/skills/blood linked to ~/.blood/default/share/skill when Blood is installed.
 
     When ~/.blood/default/share/skill/SKILL.md exists:
       - creates ~/.gemini/config/skills/blood -> ~/.blood/default/share/skill if missing (when allow_write)
+      - repairs a broken symlink pointing inside ~/.blood/ (when allow_write)
       - accepts an existing link resolving to ~/.blood/default/share/skill
-      - reports a copy, wrong link, or broken link without overwriting it
+      - reports a copy, wrong link, or unrelated broken link without overwriting it
     When Blood is absent, removes a dangling symlink pointing to ~/.blood/default/share/skill
     (when allow_write) and leaves unrelated files or links untouched.
     """
@@ -936,6 +958,22 @@ def reconcile_blood_skill(*, allow_write: bool) -> BloodSkillResult:
                 target_resolved = None
             if resolved is not None and target_resolved is not None and resolved == target_resolved:
                 return BloodSkillResult()
+            if _is_broken_blood_managed_link(link) and allow_write and gemini_config.is_dir():
+                staged = link.parent / f".{link.name}.config-sync.{os.getpid()}"
+                try:
+                    if os.path.lexists(staged):
+                        staged.unlink()
+                    os.symlink(str(blood_skill), staged)
+                    os.replace(staged, link)
+                except OSError as error:
+                    detail = error.strerror or str(error)
+                    return BloodSkillResult(
+                        problems=[("link", f"could not repair {short(link)} to {short(blood_skill)}: {detail}")]
+                    )
+                finally:
+                    if os.path.lexists(staged):
+                        staged.unlink(missing_ok=True)
+                return BloodSkillResult(synced=f"repaired {short(link)} -> {short(blood_skill)}")
             if link.is_symlink():
                 kind = "a wrong link" if resolved is not None and link.exists() else "a broken link"
             else:
