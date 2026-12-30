@@ -512,6 +512,33 @@ async function verifyJudgeCommand(config, values) {
   }
 }
 
+export async function verifyCleanTree(rootDir, expectedCommit) {
+  const after = await treeState(rootDir);
+  if (after.commit !== expectedCommit) {
+    throw new RunError(
+      `HEAD changed during round checks/capture (${short(expectedCommit)} -> ${short(after.commit)}); re-run on a stable commit`,
+    );
+  }
+  if (after.dirty) {
+    const status = await runProcess(["git", "-C", rootDir, "status", "--porcelain", "--untracked-files=normal"], {
+      cwd: rootDir,
+      env: process.env,
+      timeout: 60_000,
+    });
+    const lines = status.code === 0
+      ? status.stdout
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean)
+      : [];
+    const sample = lines.slice(0, 5).join(", ");
+    const more = lines.length > 5 ? ` (+${lines.length - 5} more)` : "";
+    throw new RunError(
+      `working tree became dirty during round checks/capture${sample ? ` (${sample}${more})` : ""}: keep setup/checks/capture read-only or gitignore build outputs, then re-run`,
+    );
+  }
+}
+
 async function roundCommand(config, values) {
   if (values.only !== undefined) throw new UsageError("--only is only supported with `ui capture`");
   if (values["skip-baseline"]) throw new UsageError("--skip-baseline is only supported with `ui capture`");
@@ -535,10 +562,14 @@ async function roundCommand(config, values) {
 
     const { baseline } = await baselineVersions(config, run, { log });
     log(`Round ${number}: Layer 1 checks & capture of ${short(tree.commit)}${tree.dirty ? " +dirty" : ""} ($0)…`);
+    // When HEAD is clean and non-sparse, prepareRevision reuses config.rootDir directly without
+    // git archive; re-verify treeState afterwards so mutations during checks/capture never taint
+    // a clean round or get overwritten by auto-revert.
     const { checks, shots } = await withSource(config, tree.dirty ? { root: config.rootDir } : { sha: tree.commit }, async (root) => {
       const checks = await runChecks(config, root);
       return { checks, shots: checks.ok ? await candidateShots(config, run, roundId, root) : [] };
     });
+    if (!tree.dirty) await verifyCleanTree(config.rootDir, tree.commit);
     const gates = evaluateGates({ checks, candidate: shots, baseline });
     const repo = await repoRoot(config.rootDir);
 

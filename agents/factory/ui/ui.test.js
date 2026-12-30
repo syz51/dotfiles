@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { runProcess } from "../../tests/lib/process.js";
@@ -4526,4 +4526,207 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     const webHtml = renderReport({ config: webCfg, run: runMeta, versions: { baseline: logicalRecords } });
     expect(webHtml).toContain("DOM telemetry");
   }, 30_000);
+
+  test("clean-HEAD ui round reuses config.rootDir while keeping baseline and --rev isolated, and rejects post-capture tree mutations", async () => {
+    const repo = mkdtempSync(join(scratch, "clean-head-repo-"));
+    const xdg = mkdtempSync(join(scratch, "clean-head-xdg-"));
+    const traceFile = join(xdg, "trace.jsonl");
+    const callsFile = join(xdg, "judge-calls.jsonl");
+    const pngHelper = join(import.meta.dir, "filmstrip.js");
+    const git = async (args) => {
+      const res = await runProcess(["git", "-C", repo, ...args], { cwd: repo, env: process.env });
+      expect(res.code, res.stderr).toBe(0);
+      return res;
+    };
+
+    await git(["init", "-b", "main"]);
+    await git(["config", "user.email", "test@example.com"]);
+    await git(["config", "user.name", "Test"]);
+    await git(["config", "commit.gpgsign", "false"]);
+
+    writeFileSync(join(repo, ".gitignore"), "target/\n");
+    writeFileSync(join(repo, "ui-brief.md"), "# Native Desktop UI Brief\nNorth Star: crisp studio.\n");
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [32, 36, 44] }, null, 2));
+    writeFileSync(
+      join(repo, "check.js"),
+      `import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+appendFileSync(process.env.TRACE_FILE, JSON.stringify({ kind: "check", cwd: process.cwd() }) + "\\n");
+if (process.env.WRITE_IGNORED === "1") {
+  mkdirSync(join(process.cwd(), "target"), { recursive: true });
+  writeFileSync(join(process.cwd(), "target", "fingerprint.stamp"), "cached\\n");
+}
+`,
+    );
+    writeFileSync(
+      join(repo, "capture-native.js"),
+      `import { appendFileSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { encodePng } from ${JSON.stringify(pngHelper)};
+const req = JSON.parse(readFileSync(process.env.UI_CLIMB_REQUEST, "utf8"));
+const theme = JSON.parse(readFileSync(join(req.root, "theme.json"), "utf8"));
+appendFileSync(
+  process.env.TRACE_FILE,
+  JSON.stringify({
+    kind: "capture",
+    cwd: process.cwd(),
+    root: req.root,
+    realRoot: realpathSync(req.root),
+    realSourceRoot: realpathSync(req.sourceRoot),
+    realEnvRoot: realpathSync(process.env.UI_CLIMB_ROOT),
+    outDir: req.outDir,
+  }) + "\\n",
+);
+const isCandidate = !req.outDir.endsWith("/baseline");
+if (isCandidate && process.env.MUTATE_MODE === "dirty") {
+  writeFileSync(join(req.root, "untracked-leak.txt"), "oops\\n");
+}
+if (isCandidate && process.env.MUTATE_MODE === "move-head") {
+  execFileSync("git", ["-C", req.root, "commit", "--allow-empty", "-m", "Concurrent commit"]);
+}
+const makePng = (w, h, rgb) => {
+  const data = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    data[i * 4] = rgb[0]; data[i * 4 + 1] = rgb[1]; data[i * 4 + 2] = rgb[2]; data[i * 4 + 3] = 255;
+  }
+  return encodePng({ width: w, height: h, data });
+};
+const shots = req.shots.map((shot) => {
+  writeFileSync(shot.out, makePng(120, 80, theme.bg));
+  return { id: shot.id, file: shot.out, checks: { overflowX: false }, runtimeErrors: [] };
+});
+writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots }, null, 2));
+`,
+    );
+    writeFileSync(
+      join(repo, "ui-climb.json"),
+      JSON.stringify(
+        {
+          version: 2,
+          name: "clean-head-app",
+          brief: "ui-brief.md",
+          root: ".",
+          checks: [["bun", "check.js"]],
+          capture: {
+            command: ["bun", "capture-native.js", "--request", "{request}", "--manifest", "{manifest}"],
+          },
+          viewports: { desktop: { width: 1280, height: 800 } },
+          screens: [{ id: "welcome", title: "Welcome", scene: "welcome", views: ["desktop-dark"] }],
+          journeys: [],
+          jobChecks: [{ id: "calm-chrome", screen: "welcome", assertion: "Calm native layout." }],
+          judge: { model: "gemini-4-neon", effort: "high" },
+          budgetUsd: { call: 1, round: 5, run: 20 },
+          baseline: "main",
+        },
+        null,
+        2,
+      ),
+    );
+    await git(["add", "."]);
+    await git(["commit", "-m", "Baseline fixture"]);
+
+    // Commit a candidate change on a branch so baseline (main) != HEAD.
+    await git(["checkout", "-b", "climb"]);
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [20, 48, 84] }, null, 2));
+    await git(["add", "theme.json"]);
+    await git(["commit", "-m", "Candidate theme change"]);
+
+    const env = {
+      ...process.env,
+      XDG_DATA_HOME: xdg,
+      CLAUDE_FACTORY_STATE: "",
+      CLIMB_HUB_CONFIG: join(xdg, "no-climb-hub.json"),
+      CLIMB_HUB_TARGET: "",
+      CLIMB_HUB_URL: "",
+      CLIMB_HUB_SYNC: "",
+      CLAUDE_FACTORY_BIN: FAKE,
+      FAKE_CLAUDE_MODE: "script",
+      FAKE_CLAUDE_SCRIPT: FAKE_JUDGE,
+      FAKE_UI_RUNS: join(xdg, "claude-factory", "ui", "clean-head-app", "runs"),
+      FAKE_UI_CALLS: callsFile,
+      FAKE_CLAUDE_COST: "0.02",
+      TRACE_FILE: traceFile,
+    };
+    const runUi = (args, extraEnv = {}) =>
+      runProcess(["bun", CLI, "ui", ...args, "--config", join(repo, "ui-climb.json"), "--no-sync"], {
+        cwd: repo,
+        env: { ...env, ...extraEnv },
+      });
+    const readTrace = () =>
+      readFileSync(traceFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    const realRepo = realpathSync(repo);
+
+    // 1. Clean-HEAD round with gitignored build output (target/fingerprint.stamp):
+    //    baseline runs in isolated /tmp/claude-factory-ui-*, candidate runs directly in config.rootDir.
+    const r1 = await runUi(["round", "-m", "Clean HEAD path reuse"], {
+      WRITE_IGNORED: "1",
+      FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
+    });
+    expect(r1.code, `${r1.stderr}\n${r1.stdout}`).toBe(0);
+    expect(r1.stdout).toContain("Champion updated: round-1");
+    expect(existsSync(join(repo, "target", "fingerprint.stamp"))).toBe(true);
+
+    const trace1 = readTrace();
+    const baselineCap = trace1.find((e) => e.kind === "capture" && e.outDir.endsWith("/baseline"));
+    const candCheck = trace1.find((e) => e.kind === "check");
+    const candCap = trace1.find((e) => e.kind === "capture" && e.outDir.endsWith("/round-1"));
+    expect(baselineCap).toBeDefined();
+    expect(baselineCap.realRoot).not.toBe(realRepo);
+    expect(baselineCap.root).toContain("claude-factory-ui-");
+    expect(baselineCap.realSourceRoot).toBe(realRepo);
+    expect(candCheck).toBeDefined();
+    expect(candCheck.cwd).toBe(realRepo);
+    expect(candCap).toBeDefined();
+    expect(candCap.cwd).toBe(realRepo);
+    expect(candCap.realRoot).toBe(realRepo);
+    expect(candCap.realEnvRoot).toBe(realRepo);
+
+    // 2. Non-HEAD `--rev main` capture still extracts into an isolated temp dir via prepareRevision.
+    const revCap = await runUi(["capture", "--rev", "main", "--skip-baseline"]);
+    expect(revCap.code, `${revCap.stderr}\n${revCap.stdout}`).toBe(0);
+    const traceAfterRev = readTrace();
+    const revEvent = traceAfterRev.at(-1);
+    expect(revEvent.kind).toBe("capture");
+    expect(revEvent.realRoot).not.toBe(realRepo);
+    expect(revEvent.root).toContain("claude-factory-ui-");
+
+    // 3. Working tree dirtied during clean-HEAD round -> rejected with exit 2, 0 new judge calls, no round logged.
+    const callsBeforeMutate = readFileSync(callsFile, "utf8").trim().split("\n").filter(Boolean).length;
+    const dirtyRes = await runUi(["round", "-m", "Dirty during capture"], {
+      MUTATE_MODE: "dirty",
+      FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
+    });
+    expect(dirtyRes.code).toBe(2);
+    expect(dirtyRes.stderr).toContain("working tree became dirty during round checks/capture");
+    expect(dirtyRes.stderr).toContain("untracked-leak.txt");
+    expect(readFileSync(callsFile, "utf8").trim().split("\n").filter(Boolean).length).toBe(callsBeforeMutate);
+    const stAfterDirty = JSON.parse((await runUi(["status", "--json"])).stdout);
+    expect(stAfterDirty.rounds).toHaveLength(1);
+    rmSync(join(repo, "untracked-leak.txt"), { force: true });
+
+    // 4. HEAD changed during clean-HEAD round -> rejected with exit 2, 0 new judge calls, no round logged.
+    const movedRes = await runUi(["round", "-m", "HEAD moved during capture"], {
+      MUTATE_MODE: "move-head",
+      FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
+    });
+    expect(movedRes.code).toBe(2);
+    expect(movedRes.stderr).toContain("HEAD changed during round checks/capture");
+    expect(readFileSync(callsFile, "utf8").trim().split("\n").filter(Boolean).length).toBe(callsBeforeMutate);
+    const stAfterMove = JSON.parse((await runUi(["status", "--json"])).stdout);
+    expect(stAfterMove.rounds).toHaveLength(1);
+
+    // 5. --allow-dirty still succeeds directly in config.rootDir even when uncommitted edits exist.
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [28, 72, 96] }, null, 2));
+    const allowDirtyRes = await runUi(["round", "--allow-dirty", "-m", "Dirty trial"], {
+      FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
+    });
+    expect(allowDirtyRes.code, `${allowDirtyRes.stderr}\n${allowDirtyRes.stdout}`).toBe(1); // dirty trial is ineligible for pass/promotion
+    const traceAfterDirty = readTrace();
+    expect(traceAfterDirty.at(-1).realRoot).toBe(realRepo);
+  }, 60_000);
 });
