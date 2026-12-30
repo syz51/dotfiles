@@ -1067,11 +1067,11 @@ def _check_git_identity(run: Runner) -> list[tuple[str, str]]:
 
 
 def _parse_github_https_credential_helpers(output: str) -> list[str]:
-    """Return effective system/global credential helpers for https://github.com in Git evaluation order."""
+    """Return effective built-in/system/global credential helpers for https://github.com in Git evaluation order."""
     helpers: list[str] = []
     for raw_line in output.splitlines():
         scope, sep, rest = raw_line.partition("\t")
-        if not sep or scope not in ("system", "global"):
+        if not sep or scope not in ("unknown", "system", "global"):
             continue
         key, eq, val = rest.partition("=")
         if not eq or key.lower() not in GITHUB_HTTPS_CREDENTIAL_KEYS:

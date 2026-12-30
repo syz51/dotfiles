@@ -227,6 +227,42 @@ class CheckGitCredentialTests(unittest.TestCase):
         self.assertIn("inherits credential helper", result.detail)
         self.assertIn("osxkeychain", result.detail)
 
+    def test_unknown_scope_osxkeychain_only_fails(self):
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, "unknown\tcredential.helper=osxkeychain\n"),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("osxkeychain", result.detail)
+
+    def test_gh_helper_without_empty_reset_after_unknown_scope_osxkeychain_fails(self):
+        output = (
+            "unknown\tcredential.helper=osxkeychain\n"
+            "global\tcredential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential\n"
+        )
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, output),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("inherits credential helper", result.detail)
+        self.assertIn("osxkeychain", result.detail)
+
+    def test_unknown_scope_osxkeychain_reset_by_global_empty_helper_passes(self):
+        output = (
+            "unknown\tcredential.helper=osxkeychain\n"
+            "global\tcredential.https://github.com.helper=\n"
+            "global\tcredential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential\n"
+        )
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, output),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertTrue(result.ok)
+
     def test_repo_local_only_helper_does_not_satisfy_global_check(self):
         output = (
             "local\tcredential.https://github.com.helper=\n"

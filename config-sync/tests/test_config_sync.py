@@ -2757,6 +2757,49 @@ class GitCredentialReconcileTests(Sandbox):
         self.assertEqual(runner.reports(), [])
         self.assertIn(["gh", "auth", "setup-git", "--hostname", "github.com"], runner.calls)
 
+    def test_unknown_scope_osxkeychain_shadowing_is_detected_and_reconciled(self):
+        unreset = (
+            "unknown\tcredential.helper=osxkeychain\n"
+            "global\tcredential.https://github.com.helper=!gh auth git-credential\n"
+        )
+        reset = (
+            "unknown\tcredential.helper=osxkeychain\n"
+            "global\tcredential.https://github.com.helper=\n"
+            "global\tcredential.https://github.com.helper=!gh auth git-credential\n"
+        )
+        self.assertEqual(
+            sync._parse_github_https_credential_helpers(unreset),
+            ["osxkeychain", "!gh auth git-credential"],
+        )
+        self.assertEqual(
+            sync._parse_github_https_credential_helpers(reset),
+            ["!gh auth git-credential"],
+        )
+
+        state = {"configured": False}
+        calls = []
+
+        def fake_run(args):
+            calls.append(args)
+            if args[:2] == ["git", "config"]:
+                return subprocess.CompletedProcess(args, 0, reset if state["configured"] else unreset, "")
+            if args == ["gh", "auth", "status", "--hostname", "github.com"]:
+                return subprocess.CompletedProcess(args, 0, "Logged in\n", "")
+            if args == ["gh", "auth", "setup-git", "--hostname", "github.com"]:
+                state["configured"] = True
+                return subprocess.CompletedProcess(args, 0, "", "")
+            raise AssertionError(f"unexpected command: {args}")
+
+        report_only = sync.reconcile_git_credential(fake_run, allow_write=False)
+        self.assertEqual(len(report_only.problems), 1)
+        self.assertEqual(report_only.problems[0][0], "git-credential")
+        self.assertIn("osxkeychain", report_only.problems[0][1])
+
+        reconciled = sync.reconcile_git_credential(fake_run, allow_write=True)
+        self.assertEqual(reconciled.problems, [])
+        self.assertIn("gh auth setup-git", reconciled.synced)
+        self.assertIn(["gh", "auth", "setup-git", "--hostname", "github.com"], calls)
+
     def test_missing_absolute_gh_binary_triggers_reconcile(self):
         (self.home / ".gitconfig").write_text(
             "[user]\n\tname = Test\n\temail = test@example.com\n"
