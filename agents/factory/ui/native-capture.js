@@ -14,8 +14,8 @@ import { compositeFilmstrip, decodePng } from "./filmstrip.js";
 export const NATIVE_REQUEST_VERSION = 1;
 export const NATIVE_MANIFEST_VERSION = 1;
 
+const MAX_SAMPLES = 8;
 const tail = (value, size = 1500) => (value.length > size ? `…${value.slice(-size)}` : value);
-
 const isPlainObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
 function normalizeCountBucket(raw, where, defaults = {}) {
@@ -26,6 +26,53 @@ function normalizeCountBucket(raw, where, defaults = {}) {
   const count = raw.count === undefined ? samples.length : raw.count;
   if (!Number.isInteger(count) || count < 0) throw new Error(`${where}.count must be a non-negative integer`);
   return { ...defaults, ...raw, count, samples };
+}
+
+function normalizeScroll(raw, where) {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) throw new Error(`${where} must be an object`);
+  const windowScrollY = raw.windowScrollY === undefined ? 0 : raw.windowScrollY;
+  if (typeof windowScrollY !== "number" || !Number.isFinite(windowScrollY)) {
+    throw new Error(`${where}.windowScrollY must be a finite number`);
+  }
+  const rawAnchors = raw.anchors === undefined ? [] : raw.anchors;
+  if (!Array.isArray(rawAnchors)) throw new Error(`${where}.anchors must be a list`);
+  const anchors = rawAnchors.map((anchor, idx) => {
+    if (!isPlainObject(anchor)) throw new Error(`${where}.anchors[${idx}] must be an object`);
+    if (typeof anchor.selector !== "string" || !anchor.selector.trim()) {
+      throw new Error(`${where}.anchors[${idx}].selector must be a non-empty string`);
+    }
+    if (typeof anchor.scrollTop !== "number" || !Number.isFinite(anchor.scrollTop)) {
+      throw new Error(`${where}.anchors[${idx}].scrollTop must be a finite number`);
+    }
+    return { selector: anchor.selector, scrollTop: anchor.scrollTop };
+  });
+  return { windowScrollY, anchors };
+}
+
+function mergeCountBuckets(buckets, { includeTested = false } = {}) {
+  const merged = { count: 0, samples: [], ...(includeTested ? { tested: false } : {}) };
+  for (const item of buckets) {
+    if (!item) continue;
+    const bucket = item.bucket ?? item;
+    const prefix = item.prefix ?? null;
+    if (!bucket) continue;
+    merged.count += bucket.count ?? 0;
+    if (includeTested && bucket.tested) merged.tested = true;
+    for (const sample of bucket.samples ?? []) {
+      if (merged.samples.length >= MAX_SAMPLES) break;
+      merged.samples.push(
+        prefix
+          ? typeof sample === "string"
+            ? `[${prefix}] ${sample}`
+            : isPlainObject(sample) && !sample.step
+              ? { step: prefix, ...sample }
+              : sample
+          : sample,
+      );
+    }
+  }
+  return merged;
 }
 
 // Normalizes and validates optional Layer-1 UX physics checks emitted by a native harness
@@ -81,11 +128,9 @@ export function normalizeNativeChecks(raw, where = "checks") {
     escRestore: normalizeCountBucket(raw.escRestore, `${where}.escRestore`, { tested: false }),
   };
   if (cls !== undefined) normalized.cls = cls;
-  if (raw.scroll !== undefined) {
-    if (!isPlainObject(raw.scroll)) throw new Error(`${where}.scroll must be an object`);
-    normalized.scroll = raw.scroll;
-  }
-  if (raw.url !== undefined) normalized.url = String(raw.url);
+  const scroll = normalizeScroll(raw.scroll, `${where}.scroll`);
+  if (scroll !== undefined) normalized.scroll = scroll;
+  if (raw.url !== undefined && raw.url !== null) normalized.url = String(raw.url);
   return normalized;
 }
 
@@ -184,7 +229,7 @@ function parseManifest(manifestPath, stdout, expectsManifestFile, reqShots, Erro
     if (!isPlainObject(parsed) || !Array.isArray(parsed.shots)) {
       throw new ErrorClass(`native capture manifest ${manifestPath} must hold { shots: [...] }`);
     }
-    return parsed;
+    return { manifest: parsed, explicit: true };
   }
   if (expectsManifestFile) {
     throw new ErrorClass(`capture.command references {manifest}, but ${manifestPath} was not written`);
@@ -193,18 +238,23 @@ function parseManifest(manifestPath, stdout, expectsManifestFile, reqShots, Erro
   if (trimmed.startsWith("{")) {
     try {
       const parsed = JSON.parse(trimmed);
-      if (isPlainObject(parsed) && Array.isArray(parsed.shots)) return parsed;
+      if (isPlainObject(parsed) && Array.isArray(parsed.shots)) {
+        return { manifest: parsed, explicit: true };
+      }
     } catch {
       // Ignore non-JSON stdout banners when convention PNG outputs are used.
     }
   }
   return {
-    version: NATIVE_MANIFEST_VERSION,
-    shots: reqShots.map((shot) =>
-      shot.kind === "journey"
-        ? { id: shot.id, steps: shot.steps.map((s) => ({ id: s.id, file: s.out })) }
-        : { id: shot.id, file: shot.out },
-    ),
+    manifest: {
+      version: NATIVE_MANIFEST_VERSION,
+      shots: reqShots.map((shot) =>
+        shot.kind === "journey"
+          ? { id: shot.id, steps: shot.steps.map((s) => ({ id: s.id, file: s.out })) }
+          : { id: shot.id, file: shot.out },
+      ),
+    },
+    explicit: false,
   };
 }
 
@@ -224,12 +274,43 @@ function resolveManifestFile(value, dir, fallback, where, ErrorClass) {
   return resolve(dir, value);
 }
 
-function matchManifestStep(entrySteps, stepDef, idx) {
-  if (!Array.isArray(entrySteps)) return null;
-  const byId = entrySteps.find((s) => isPlainObject(s) && s.id === stepDef.id);
-  if (byId) return byId;
-  const positional = entrySteps[idx];
-  return isPlainObject(positional) && positional.id === undefined ? positional : null;
+function indexManifestSteps(entrySteps, journeySteps, shotId, ErrorClass) {
+  if (entrySteps === undefined || entrySteps === null) return new Map();
+  if (!Array.isArray(entrySteps)) {
+    throw new ErrorClass(`${shotId}.steps must be a list`);
+  }
+  const expectedIds = new Set(journeySteps.map((s) => s.id));
+  const byId = new Map();
+  entrySteps.forEach((step, idx) => {
+    if (!isPlainObject(step)) {
+      throw new ErrorClass(`${shotId}.steps[${idx}] must be an object`);
+    }
+    let stepId;
+    if (step.id !== undefined) {
+      if (typeof step.id !== "string" || !step.id.trim()) {
+        throw new ErrorClass(`${shotId}.steps[${idx}].id must be a non-empty string`);
+      }
+      if (!expectedIds.has(step.id)) {
+        throw new ErrorClass(`${shotId}.steps contains unknown step id "${step.id}" (expected: ${[...expectedIds].join(", ")})`);
+      }
+      stepId = step.id;
+    } else {
+      if (idx >= journeySteps.length) {
+        throw new ErrorClass(`${shotId}.steps has ${entrySteps.length} entries, exceeding ${journeySteps.length} configured steps`);
+      }
+      stepId = journeySteps[idx].id;
+    }
+    if (byId.has(stepId)) {
+      throw new ErrorClass(`${shotId}.steps lists step "${stepId}" more than once`);
+    }
+    byId.set(stepId, step);
+  });
+  for (const stepDef of journeySteps) {
+    if (!byId.has(stepDef.id)) {
+      throw new ErrorClass(`${shotId}.steps is missing step "${stepDef.id}"`);
+    }
+  }
+  return byId;
 }
 
 function hasAnyChecks(stepRecords, entryChecks, scrollAnchor, focusRing, escRestore) {
@@ -266,8 +347,12 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
   try {
     result = await runProcess(argv, { cwd: root, env, timeout: config.capture.timeoutMs });
   } catch (err) {
-    writeFileSync(logFile, `${err.message}\n`, "utf8");
-    throw new ErrorClass(`native capture \`${argv.join(" ")}\` did not finish: ${err.message}`);
+    const captured = [err.stdout, err.stderr].filter(Boolean).join("\n").trim();
+    const logBody = [err.message, captured].filter(Boolean).join("\n");
+    writeFileSync(logFile, `${logBody}\n`, "utf8");
+    throw new ErrorClass(
+      `native capture \`${argv.join(" ")}\` did not finish (see ${logFile}): ${err.message}${captured ? `\n${tail(captured)}` : ""}`,
+    );
   }
   const combinedLog = [result.stdout, result.stderr].filter(Boolean).join("\n");
   writeFileSync(logFile, combinedLog, "utf8");
@@ -277,7 +362,8 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
     );
   }
 
-  const manifest = parseManifest(manifestPath, result.stdout, expectsManifestFile, request.shots, ErrorClass);
+  const { manifest, explicit } = parseManifest(manifestPath, result.stdout, expectsManifestFile, request.shots, ErrorClass);
+  const expectedShotIds = new Set(shots.map((s) => s.id));
   const byId = new Map();
   for (const item of manifest.shots) {
     if (!isPlainObject(item) || typeof item.id !== "string" || !item.id) {
@@ -286,7 +372,16 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
     if (byId.has(item.id)) {
       throw new ErrorClass(`native capture manifest lists shot "${item.id}" more than once`);
     }
+    if (explicit && !expectedShotIds.has(item.id)) {
+      throw new ErrorClass(`native capture manifest contains unknown shot id "${item.id}" (expected: ${[...expectedShotIds].join(", ")})`);
+    }
     byId.set(item.id, item);
+  }
+  if (explicit) {
+    const missing = shots.filter((s) => !byId.has(s.id)).map((s) => s.id);
+    if (missing.length) {
+      throw new ErrorClass(`native capture manifest is missing requested shot${missing.length === 1 ? "" : "s"}: ${missing.join(", ")}`);
+    }
   }
 
   const records = [];
@@ -308,6 +403,7 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
     }
 
     if (shot.kind === "journey") {
+      const manifestStepsById = entryError ? new Map() : indexManifestSteps(entry?.steps, shot.journeySteps, shot.id, ErrorClass);
       const stepRecords = [];
       const stepFiles = [];
       let stepError = null;
@@ -315,7 +411,7 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
       for (let idx = 0; idx < shot.journeySteps.length; idx++) {
         const stepDef = shot.journeySteps[idx];
         const reqStep = reqShot.steps[idx];
-        const mStep = matchManifestStep(entry?.steps, stepDef, idx);
+        const mStep = manifestStepsById.get(stepDef.id) ?? null;
         const file = resolveManifestFile(mStep?.file, dir, reqStep.out, `${shot.id}.steps[${idx}].file`, ErrorClass);
         let checks = null;
         if (!entryError && mStep?.checks !== undefined && mStep?.checks !== null) {
@@ -361,47 +457,58 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
       let checks = null;
       if (!error) {
         let entryChecks = null;
-        let focusRing = { tested: false, count: 0, samples: [] };
-        let escRestore = { tested: false, count: 0, samples: [] };
+        let entryFocusRing = null;
+        let entryEscRestore = null;
         try {
           if (entry?.checks !== undefined && entry?.checks !== null) {
             entryChecks = normalizeNativeChecks(entry.checks, `${shot.id}.checks`);
           }
           if (entry?.focusRing !== undefined && entry?.focusRing !== null) {
-            focusRing = normalizeCountBucket(entry.focusRing, `${shot.id}.focusRing`, { tested: false });
-          } else if (entryChecks?.focusRing) {
-            focusRing = entryChecks.focusRing;
+            entryFocusRing = normalizeCountBucket(entry.focusRing, `${shot.id}.focusRing`, { tested: false });
           }
           if (entry?.escRestore !== undefined && entry?.escRestore !== null) {
-            escRestore = normalizeCountBucket(entry.escRestore, `${shot.id}.escRestore`, { tested: false });
-          } else if (entryChecks?.escRestore) {
-            escRestore = entryChecks.escRestore;
+            entryEscRestore = normalizeCountBucket(entry.escRestore, `${shot.id}.escRestore`, { tested: false });
           }
         } catch (err) {
           throw new ErrorClass(err.message);
         }
 
-        const scrollAnchor = evaluateScrollStability(stepRecords, shot.journeySteps);
-        if (hasAnyChecks(stepRecords, entryChecks, scrollAnchor, focusRing, escRestore)) {
+        const autoScrollAnchor = evaluateScrollStability(stepRecords, shot.journeySteps);
+        const mergedScrollAnchor = mergeCountBuckets([
+          autoScrollAnchor,
+          ...stepRecords.map((s) => ({ bucket: s.checks?.scrollAnchor, prefix: s.id })),
+          entryChecks?.scrollAnchor,
+        ]);
+        const mergedFocusRing = mergeCountBuckets(
+          [
+            ...stepRecords.map((s) => ({ bucket: s.checks?.focusRing, prefix: s.id })),
+            entryChecks?.focusRing,
+            entryFocusRing,
+          ],
+          { includeTested: true },
+        );
+        const mergedEscRestore = mergeCountBuckets(
+          [
+            ...stepRecords.map((s) => ({ bucket: s.checks?.escRestore, prefix: s.id })),
+            entryChecks?.escRestore,
+            entryEscRestore,
+          ],
+          { includeTested: true },
+        );
+
+        if (hasAnyChecks(stepRecords, entryChecks, mergedScrollAnchor, mergedFocusRing, mergedEscRestore)) {
           if (entryChecks && !stepRecords.some((s) => Boolean(s.checks))) {
             checks = {
               ...entryChecks,
-              scrollAnchor: scrollAnchor.count > 0 ? scrollAnchor : entryChecks.scrollAnchor,
-              focusRing,
-              escRestore,
+              scrollAnchor: mergedScrollAnchor,
+              focusRing: mergedFocusRing,
+              escRestore: mergedEscRestore,
             };
           } else {
             const toAggregate = entryChecks
               ? [...stepRecords, { id: "journey", label: "journey", checks: entryChecks }]
               : stepRecords;
-            const mergedScroll =
-              entryChecks?.scrollAnchor?.count > 0
-                ? {
-                    count: scrollAnchor.count + entryChecks.scrollAnchor.count,
-                    samples: [...scrollAnchor.samples, ...entryChecks.scrollAnchor.samples],
-                  }
-                : scrollAnchor;
-            checks = aggregateJourneyChecks(toAggregate, mergedScroll, focusRing, escRestore);
+            checks = aggregateJourneyChecks(toAggregate, mergedScrollAnchor, mergedFocusRing, mergedEscRestore);
             if (!toAggregate.some((s) => s.checks?.cls !== undefined)) {
               delete checks.cls;
             }
@@ -426,11 +533,31 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
       const file = resolveManifestFile(entry?.file, dir, reqShot.out, `${shot.id}.file`, ErrorClass);
       const error = entryError ?? validatePngFile(file, shot.id);
       let checks = null;
-      if (!error && entry?.checks !== undefined && entry?.checks !== null) {
+      if (!error) {
+        let entryChecks = null;
+        let entryFocusRing = null;
+        let entryEscRestore = null;
         try {
-          checks = normalizeNativeChecks(entry.checks, `${shot.id}.checks`);
+          if (entry?.checks !== undefined && entry?.checks !== null) {
+            entryChecks = normalizeNativeChecks(entry.checks, `${shot.id}.checks`);
+          }
+          if (entry?.focusRing !== undefined && entry?.focusRing !== null) {
+            entryFocusRing = normalizeCountBucket(entry.focusRing, `${shot.id}.focusRing`, { tested: false });
+          }
+          if (entry?.escRestore !== undefined && entry?.escRestore !== null) {
+            entryEscRestore = normalizeCountBucket(entry.escRestore, `${shot.id}.escRestore`, { tested: false });
+          }
         } catch (err) {
           throw new ErrorClass(err.message);
+        }
+
+        if (entryChecks || entryFocusRing || entryEscRestore) {
+          const baseChecks = entryChecks ?? normalizeNativeChecks({}, `${shot.id}.checks`);
+          checks = {
+            ...baseChecks,
+            focusRing: mergeCountBuckets([baseChecks.focusRing, entryFocusRing], { includeTested: true }),
+            escRestore: mergeCountBuckets([baseChecks.escRestore, entryEscRestore], { includeTested: true }),
+          };
         }
       }
       records.push({
