@@ -11,10 +11,12 @@ import { compareEnvFingerprints, runCustomAdapter } from "./adapter.js";
 import { repoRoot, resolveRev, runBoundaryGuard, runChecks } from "./capture.js";
 import { runSwappedPairwise } from "./council.js";
 import { evaluateGates } from "./gates.js";
+import { checkBudgets } from "./ledger.js";
 import { evaluateMetricRound } from "./metric.js";
 import {
   candidateShots,
   checkpointDirOf,
+  ledgerTotals,
   record,
   spent,
   versionDir,
@@ -61,6 +63,14 @@ export async function runSingleEliminationBracket(survivors, comparePair) {
       const left = pool[i];
       const right = pool[i + 1];
       const outcome = await comparePair(left, right, { bracketRound: roundNum, matchIndex: matches.length + 1 });
+      if (outcome?.budgetExceeded) {
+        return {
+          winner: null,
+          matches,
+          budgetExceeded: true,
+          budgetReason: outcome.budgetReason ?? outcome.reason ?? "budget exhausted",
+        };
+      }
       const winner = outcome.winner === "right" ? right : left;
       matches.push({
         bracketRound: roundNum,
@@ -78,7 +88,7 @@ export async function runSingleEliminationBracket(survivors, comparePair) {
     roundNum++;
   }
 
-  return { winner: pool[0], matches };
+  return { winner: pool[0], matches, budgetExceeded: false, budgetReason: null };
 }
 
 export async function runTournament({
@@ -307,6 +317,8 @@ export async function runTournament({
     return {
       tournamentId,
       mode: config.mode,
+      stage: "gates",
+      budgetExceeded: false,
       branches: evaluated,
       matches: [],
       championMatch: null,
@@ -339,6 +351,8 @@ export async function runTournament({
     return {
       tournamentId,
       mode: config.mode,
+      stage: "metric",
+      budgetExceeded: false,
       branches: evaluated,
       ranked: sorted.map((b) => ({ ref: b.ref, sha: b.sha, value: b.primaryMetric?.value ?? null })),
       matches: [],
@@ -351,14 +365,72 @@ export async function runTournament({
   }
 
   // Pairwise single-elimination O(N) bracket (visual-pairwise, text-pairwise, or metric+text-pairwise)
+  const perRunBudgets = config.budgets?.perRun ?? {};
+  const runUsdCap =
+    perRunBudgets.maxUsd != null && config.budgetUsd?.run != null
+      ? Math.min(perRunBudgets.maxUsd, config.budgetUsd.run)
+      : (perRunBudgets.maxUsd ?? config.budgetUsd?.run ?? null);
+
+  const checkMatchBudget = () => {
+    const runTotals = ledgerTotals(run);
+    const neededCalls = 2;
+    const neededUsd = neededCalls * (config.budgetUsd?.call ?? 0);
+    const budgetCheck = checkBudgets({
+      runTotals,
+      budgets: { perRun: { ...perRunBudgets, ...(runUsdCap != null ? { maxUsd: runUsdCap } : {}) } },
+      budgetUsd: runUsdCap != null ? { run: runUsdCap } : null,
+      neededCalls,
+      neededUsd,
+    });
+    if (!budgetCheck.ok) return budgetCheck;
+    if (runUsdCap != null && runTotals.usd >= runUsdCap) {
+      return {
+        ok: false,
+        scope: "run",
+        reason: `budget spent ($${runTotals.usd.toFixed(2)} of $${runUsdCap.toFixed(2)})`,
+      };
+    }
+    return budgetCheck;
+  };
+
+  const budgetOutcome = (reason, completedMatches) => ({
+    tournamentId,
+    mode: config.mode,
+    stage: "budget",
+    budgetExceeded: true,
+    budgetReason: reason,
+    note: reason,
+    branches: evaluated,
+    matches: completedMatches,
+    championMatch: null,
+    winner: null,
+    promoted: false,
+    costUSD: totalCost,
+    promoteCommand: null,
+  });
+
   const comparePair = async (left, right, label) => {
+    const budgetCheck = checkMatchBudget();
+    if (!budgetCheck.ok) {
+      log(`Tournament ${tournamentId}: stopping before ${label} — ${budgetCheck.reason}`);
+      return {
+        budgetExceeded: true,
+        budgetReason: budgetCheck.reason,
+        winner: null,
+        verdict: "budget",
+        orderFlip: false,
+        costUSD: 0,
+        detail: null,
+      };
+    }
+
     let matchCost = 0;
     const spendFn = (usd, telemetry) => {
       matchCost += usd;
       totalCost += usd;
       record(run, `${tournamentId} ${label}`, usd, telemetry);
     };
-    const roomFn = () => config.budgetUsd.run - spent(run);
+    const roomFn = () => (runUsdCap != null ? runUsdCap - spent(run) : Infinity);
 
     if (config.mode === "text-pairwise" || config.mode === "metric+text-pairwise") {
       const res = await runTextPairwise({
@@ -402,9 +474,13 @@ export async function runTournament({
     };
   };
 
-  const { winner: bracketWinner, matches } = await runSingleEliminationBracket(survivors, (l, r, meta) =>
+  const bracket = await runSingleEliminationBracket(survivors, (l, r, meta) =>
     comparePair(l, r, `bracket-r${meta.bracketRound}-m${meta.matchIndex}`),
   );
+  if (bracket.budgetExceeded) {
+    return budgetOutcome(bracket.budgetReason, bracket.matches);
+  }
+  const { winner: bracketWinner, matches } = bracket;
 
   // Final match: bracketWinner vs current Champion
   const champEntry = {
@@ -416,11 +492,16 @@ export async function runTournament({
     textCases: championData?.textCases ?? [],
   };
   const finalOutcome = await comparePair(champEntry, bracketWinner, "vs-champion");
+  if (finalOutcome.budgetExceeded) {
+    return budgetOutcome(finalOutcome.budgetReason, matches);
+  }
   const promoted = finalOutcome.winner === "right";
 
   return {
     tournamentId,
     mode: config.mode,
+    stage: "judges",
+    budgetExceeded: false,
     branches: evaluated,
     matches,
     championMatch: {
