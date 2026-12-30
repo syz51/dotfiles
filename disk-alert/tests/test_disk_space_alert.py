@@ -57,7 +57,8 @@ class FakeRunner:
     def __init__(self, start_code=0, send_code=0, notify_code=0, start_stdout=None,
                  send_stdout=None, info_code=0, info_stdout=None, host_kind="t3",
                  start_stderr=None, send_stderr=None,
-                 ps="/sbin/launchd\n", lsof="p1\nn/\n", ps_code=0):
+                 ps="/sbin/launchd\n", lsof="p1\nn/\n", ps_code=0,
+                 ps_shells=None, ps_shells_code=None):
         self.calls = []
         self.start_code = start_code
         self.send_code = send_code
@@ -88,10 +89,20 @@ class FakeRunner:
         self.start_stderr = start_stderr
         self.send_stderr = send_stderr
         self.ps, self.lsof, self.ps_code = ps, lsof, ps_code
+        self.ps_shells, self.ps_shells_code = ps_shells, ps_shells_code
 
     def __call__(self, args, input_text):
         self.calls.append((list(args), input_text))
         if args[0] == "ps":
+            if "etime=" in args[-1]:
+                code = self.ps_code if self.ps_shells_code is None else self.ps_shells_code
+                if self.ps_shells is not None:
+                    out = self.ps_shells
+                elif self.ps == "":
+                    out = ""
+                else:
+                    out = "    1 10-00:00:00 /sbin/launchd\n"
+                return subprocess.CompletedProcess(args, code, out, "")
             return subprocess.CompletedProcess(args, self.ps_code, self.ps, "")
         if args[0] == "lsof":
             return subprocess.CompletedProcess(args, 1, self.lsof, "lsof: WARNING")
@@ -4425,6 +4436,148 @@ class FnmMultishellsSweepTest(unittest.TestCase):
         self.assertEqual([item.path for item in swept], [str(dead_link)])
         self.assertFalse(dead_link.is_symlink())
         self.assertTrue(open_dir.is_dir())
+
+    def test_preserves_idle_sip_shell_symlink_via_startup_window_while_pruning_same_day_dead(self):
+        # Simulate macOS SIP stripping env vars from /bin/zsh and /bin/bash in `ps -axEww`:
+        # neither shell's FNM_MULTISHELL_PATH appears in ps -axEww and both fnm subshell PIDs are dead.
+        zsh_start = self.now - timedelta(days=1, hours=2)  # etime = 01-02:00:00 (>24h idle)
+        bash_start = self.now - timedelta(days=1, hours=5, minutes=30)  # etime = 01-05:30:00
+
+        def make_link(pid: int, ts_dt: datetime) -> Path:
+            ts_ms = int(ts_dt.timestamp() * 1000)
+            link = self.fnm_root / f"{pid}_{ts_ms}"
+            link.symlink_to(self.node_target)
+            old_ts = ts_dt.timestamp()
+            os.utime(link, (old_ts, old_ts), follow_symlinks=False)
+            return link
+
+        # Active idle login -zsh: symlink created 0.4s after shell start (exact macOS fnm env behavior).
+        zsh_active = make_link(62246, zsh_start + timedelta(milliseconds=400))
+        # Active idle -zsh rounding edge: symlink timestamp 2s before estimated start (within -5s margin).
+        zsh_rounding = make_link(62247, zsh_start - timedelta(seconds=2))
+        # Active idle /bin/bash: slow rc took 45s before `eval "$(fnm env)"` (within +120s margin).
+        bash_active = make_link(71002, bash_start + timedelta(seconds=45))
+
+        # Unrelated dead symlinks from the SAME day outside the startup windows MUST still be pruned.
+        dead_before_zsh = make_link(61900, zsh_start - timedelta(minutes=5))
+        dead_after_zsh = make_link(62900, zsh_start + timedelta(minutes=3))
+        dead_same_day = make_link(55000, self.now - timedelta(days=1, hours=10))
+
+        # SIP-stripped ps -axEww output: zero FNM_MULTISHELL_PATH / PATH env vars for /bin/zsh or /bin/bash.
+        ps_env = "/sbin/launchd\n-zsh\n/bin/bash\n"
+        ps_shells = (
+            "    1 15-04:29:00 /sbin/launchd\n"
+            "62227 01-02:00:00 -zsh\n"
+            "71000 01-05:30:00 /bin/bash\n"
+            "90000 01-10:00:00 /System/Library/CoreServices/ReportCrash\n"
+        )
+        runner = FakeRunner(ps=ps_env, ps_shells=ps_shells)
+        expected_pruned = sorted([str(dead_before_zsh), str(dead_after_zsh), str(dead_same_day)])
+
+        with mock.patch.object(alert, "pid_is_alive", return_value=False):
+            swept = alert.sweep_fnm_multishells(self.config, runner, self.now, dry_run=False)
+
+        self.assertIn(["ps", "-axww", "-o", "pid=,etime=,comm="], [c[0] for c in runner.calls])
+        self.assertEqual(sorted(item.path for item in swept), expected_pruned)
+        self.assertTrue(all(item.error is None and item.kind == "fnm_multishell" for item in swept))
+        for kept in (zsh_active, zsh_rounding, bash_active):
+            self.assertTrue(kept.is_symlink(), f"expected active SIP shell symlink {kept} preserved")
+        for gone in (dead_before_zsh, dead_after_zsh, dead_same_day):
+            self.assertFalse(gone.exists() or gone.is_symlink(), f"expected dead symlink {gone} pruned")
+
+    def test_fails_closed_when_shell_ps_unreadable_or_malformed(self):
+        dead_link = self.fnm_root / "90020_1798000000020"
+        dead_link.symlink_to(self.node_target)
+
+        with mock.patch.object(alert, "pid_is_alive", return_value=False):
+            # Non-zero exit from shell ps -> fail closed.
+            self.assertEqual(
+                alert.sweep_fnm_multishells(
+                    self.config, FakeRunner(ps_shells_code=1), self.now, dry_run=False
+                ),
+                [],
+            )
+            # Empty or unparseable output -> fail closed.
+            self.assertEqual(
+                alert.sweep_fnm_multishells(
+                    self.config, FakeRunner(ps_shells="not a process table\n"), self.now, dry_run=False
+                ),
+                [],
+            )
+            # Live shell row with unparseable etime -> fail closed.
+            self.assertEqual(
+                alert.sweep_fnm_multishells(
+                    self.config,
+                    FakeRunner(ps_shells="    1 10-00:00:00 /sbin/launchd\n62227 ?? -zsh\n"),
+                    self.now,
+                    dry_run=False,
+                ),
+                [],
+            )
+        self.assertTrue(dead_link.is_symlink())
+
+    def test_parse_ps_etime_and_timestamp_units(self):
+        self.assertEqual(alert.parse_ps_etime("00:17"), 17)
+        self.assertEqual(alert.parse_ps_etime("22:15:51"), 22 * 3600 + 15 * 60 + 51)
+        self.assertEqual(alert.parse_ps_etime("01-00:43:45"), 86400 + 43 * 60 + 45)
+        self.assertIsNone(alert.parse_ps_etime("15-29:00"))
+        self.assertIsNone(alert.parse_ps_etime("-"))
+        self.assertIsNone(alert.parse_ps_etime(""))
+
+        self.assertAlmostEqual(alert._fnm_entry_timestamp_seconds(1798543284381), 1798543284.381)
+        self.assertAlmostEqual(alert._fnm_entry_timestamp_seconds(1798543284), 1798543284.0)
+        self.assertAlmostEqual(alert._fnm_entry_timestamp_seconds(1798543284381000), 1798543284.381)
+        self.assertAlmostEqual(alert._fnm_entry_timestamp_seconds(1798543284381000000), 1798543284.381)
+        self.assertIsNone(alert._fnm_entry_timestamp_seconds(1000))
+
+    def test_daily_advances_now_for_fnm_shell_etime_after_slow_earlier_steps(self):
+        # Earlier daily steps take 5 minutes (300s) before sweep_fnm_multishells runs.
+        # Live -zsh started 26h before daily start, so at +300s its ps etime is 01-02:05:00.
+        zsh_start = self.now - timedelta(days=1, hours=2)
+        ts_ms = int((zsh_start + timedelta(seconds=1)).timestamp() * 1000)
+        active_link = self.fnm_root / f"62246_{ts_ms}"
+        active_link.symlink_to(self.node_target)
+        old_ts = zsh_start.timestamp()
+        os.utime(active_link, (old_ts, old_ts), follow_symlinks=False)
+
+        dead_ts = int((zsh_start - timedelta(hours=2)).timestamp() * 1000)
+        dead_link = self.fnm_root / f"60000_{dead_ts}"
+        dead_link.symlink_to(self.node_target)
+        os.utime(dead_link, (old_ts - 7200, old_ts - 7200), follow_symlinks=False)
+
+        now_clock = [1000.0]
+
+        def fake_clock() -> float:
+            return now_clock[0]
+
+        def slow_sweep(*_args, **_kwargs):
+            now_clock[0] += 300.0  # 5 minutes elapsed before fnm sweep runs
+            return [], [], None
+
+        runner = FakeRunner(
+            ps="/sbin/launchd\n-zsh\n",
+            ps_shells="    1 15-04:29:00 /sbin/launchd\n62227 01-02:05:00 -zsh\n",
+        )
+        cfg = replace(
+            self.config,
+            sweep_minutes=alert.DEFAULT_DAILY_SWEEP_MINUTES,
+            prune_worktrees=False,
+            prune_branches=False,
+            playwright_cache=None,
+            bun_cache=None,
+            sai_storage_dir=None,
+            search_path="",
+        )
+        out = io.StringIO()
+        with mock.patch.object(alert, "sweep", side_effect=slow_sweep), \
+                mock.patch.object(alert, "pid_is_alive", return_value=False), \
+                contextlib.redirect_stdout(out):
+            rc = alert.run_daily(cfg, runner, self.now, dry_run=False, clock=fake_clock)
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual([item["path"] for item in payload["fnm_multishells"]], [str(dead_link)])
+        self.assertTrue(active_link.is_symlink())
+        self.assertFalse(dead_link.is_symlink())
 
 
 class SaiStorageBackupSweepTest(unittest.TestCase):
