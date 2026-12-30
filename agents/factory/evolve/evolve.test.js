@@ -7,6 +7,7 @@ import {
   AGENT as COMPILE_AGENT,
   buildCompilationTask,
   classifyDeterministicPredicate,
+  COMPILE_INTENT,
   compilationSummaryLines,
   compileKey,
   findExistingCompilationTask,
@@ -850,6 +851,34 @@ Body text.
     const sameRule = { id: "dotfiles-3", title: "Compile package-runner into $0 hook", status: "done", body: "Metric: factory:package-runner" };
     expect(findExistingCompilationTask([sameRule], { lessonId: "l099-other", metric: "factory:package-runner" })).toBe(sameRule);
     expect(compileKey("l001")).toBe("stage3-compile:l001");
+  });
+
+  test("COMPILE_INTENT matches $0 manual tasks regardless of leading boundary and rejects unrelated text", () => {
+    expect(COMPILE_INTENT.test("Add $0 hook for l002-runtime-uv-bun")).toBe(true);
+    expect(COMPILE_INTENT.test("$0 hook for l002-runtime-uv-bun")).toBe(true);
+    expect(COMPILE_INTENT.test("Add `$0` check for l002-runtime-uv-bun")).toBe(true);
+    expect(COMPILE_INTENT.test("Enforce l002-runtime-uv-bun at $0.")).toBe(true);
+    expect(COMPILE_INTENT.test("Fix l002-runtime-uv-bun parser edge case")).toBe(false);
+    expect(COMPILE_INTENT.test("Reduce cost to $0.50 for l002-runtime-uv-bun")).toBe(false);
+    expect(COMPILE_INTENT.test("Check $00 token in l002-runtime-uv-bun")).toBe(false);
+    expect(COMPILE_INTENT.test("Inspect foo$0 variable in l002-runtime-uv-bun")).toBe(false);
+    expect(COMPILE_INTENT.test("Shell $$0 expansion in l002-runtime-uv-bun")).toBe(false);
+
+    const candidate = { lessonId: "l002-runtime-uv-bun", metric: "factory:package-runner" };
+    const manualZeroDollar = {
+      id: "dotfiles-4",
+      title: "Add $0 hook for l002-runtime-uv-bun",
+      status: "open",
+      body: "Enforce uv run and bun via pre-tool hook.",
+    };
+    const unrelated = {
+      id: "dotfiles-5",
+      title: "Update docs for l002-runtime-uv-bun",
+      status: "open",
+      body: "Clarify wording and keep cost under $0.50.",
+    };
+    expect(findExistingCompilationTask([unrelated], candidate)).toBeNull();
+    expect(findExistingCompilationTask([unrelated, manualZeroDollar], candidate)).toBe(manualZeroDollar);
   });
 
   test("factory propose remains strictly prose-only (never allows hooks or code edits)", () => {
