@@ -804,5 +804,190 @@ class ZshenvBloodPathTests(ScratchTest):
         self.assertIn('blood:existing check\n', present.stdout)
 
 
+OMARCHY_BASHRC = '''# fleet-env
+export BUN_OPTIONS=--bun
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
+
+# Omarchy environment
+[[ -r /usr/share/omarchy/default/bash/env-bootstrap ]] && source /usr/share/omarchy/default/bash/env-bootstrap
+
+# If not running interactively, don't do anything else (leave this above the rc source)
+[[ $- != *i* ]] && return
+
+alias v=nvim
+'''
+LINUX_BASHRC_BLOCK = '''# Fleet toolchains (~/.cargo/bin, ~/.blood/bin) for non-interactive and interactive shells.
+for _fleet_bin in "$HOME/.cargo/bin" "$HOME/.blood/bin"; do
+  if [ -n "${HOME:-}" ] && [ -d "$_fleet_bin" ]; then
+    case ":${PATH:-}:" in
+      *":$_fleet_bin:"*) ;;
+      *) export PATH="${PATH:+$PATH:}$_fleet_bin" ;;
+    esac
+  fi
+done
+unset _fleet_bin
+'''
+LINUX_ENV_D_EXPECTED = (
+    '# Fleet toolchain PATH for systemd --user services and non-interactive Linux sessions.\n'
+    'PATH=${PATH:+$PATH:}$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/.blood/bin\n'
+)
+
+
+class LinuxEnvInstallerTests(ScratchTest):
+    """apply-startup-fixes.py --linux aligns environment.d, .bashrc, and ~/.local/bin links."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.root / 'linux-home'
+        self.home.mkdir()
+        self.bashrc = self.home / '.bashrc'
+        self.bashrc.write_text(OMARCHY_BASHRC)
+        self.bashrc.chmod(0o640)
+
+    def make_tool(self, rel_path: str, label: str) -> Path:
+        path = self.home / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'#!/bin/sh\nprintf "{label}:%s\\n" "$*"\n')
+        path.chmod(0o755)
+        return path
+
+    def install(self, *args, succeeds=True):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / 'apply-startup-fixes.py'),
+             '--linux', '--target-dir', str(self.home), *args],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+        return result
+
+    def test_dry_run_apply_idempotence_and_noninteractive_bash_resolution(self):
+        for tool in ('cargo', 'rustc', 'rustup', 'board', 'agentprof'):
+            self.make_tool(f'.cargo/bin/{tool}', tool)
+        self.make_tool('.blood/bin/blood', 'blood')
+
+        dry = self.install()
+        self.assertIn('Dry run', dry.stdout)
+        self.assertIn('.config/environment.d/10-fleet-path.conf', dry.stdout)
+        self.assertIn('.bashrc', dry.stdout)
+        self.assertIn('.local/bin/cargo', dry.stdout)
+        self.assertFalse((self.home / '.config' / 'environment.d').exists())
+        self.assertFalse((self.home / '.local' / 'bin').exists())
+        self.assertEqual(self.bashrc.read_text(), OMARCHY_BASHRC)
+
+        applied = self.install('--apply')
+        self.assertIn('Created .config/environment.d/10-fleet-path.conf', applied.stdout)
+        self.assertIn('Updated .bashrc', applied.stdout)
+        self.assertIn('Linked .local/bin/cargo', applied.stdout)
+        self.assertIn('Linked .local/bin/blood', applied.stdout)
+
+        env_d = self.home / '.config' / 'environment.d' / '10-fleet-path.conf'
+        self.assertEqual(env_d.read_text(), LINUX_ENV_D_EXPECTED)
+        self.assertEqual(stat.S_IMODE(env_d.stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(self.bashrc.stat().st_mode), 0o640)
+
+        bashrc_text = self.bashrc.read_text()
+        self.assertIn(LINUX_BASHRC_BLOCK, bashrc_text)
+        self.assertLess(
+            bashrc_text.index(LINUX_BASHRC_BLOCK),
+            bashrc_text.index('# If not running interactively'),
+        )
+        backups = list(self.home.glob('.bashrc.startup-backup-*'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(), OMARCHY_BASHRC)
+
+        # Second apply is a clean no-op.
+        again = self.install('--apply')
+        self.assertIn('already installed', again.stdout)
+        self.assertEqual(len(list(self.home.glob('.bashrc.startup-backup-*'))), 1)
+
+        # Non-interactive bash -c with PAM-style ~/.local/bin PATH resolves all 5 tools.
+        pam_env = {
+            'HOME': str(self.home),
+            'PATH': f'{self.home / ".local" / "bin"}:/usr/bin:/bin',
+            'TMPDIR': str(self.root),
+        }
+        res = subprocess.run(
+            ['/bin/bash', '-c',
+             'for t in cargo rustc board agentprof blood; do printf "%s=%s\\n" "$t" "$(command -v "$t")"; done; '
+             'cargo --version; rustc --version; board --version; agentprof --version; blood --version'],
+            env=pam_env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for tool in ('cargo', 'rustc', 'board', 'agentprof', 'blood'):
+            self.assertIn(f'{tool}={self.home / ".local" / "bin" / tool}\n', res.stdout)
+            self.assertIn(f'{tool}:--version\n', res.stdout)
+
+        # Non-interactive bash sourcing .bashrc gets ~/.cargo/bin and ~/.blood/bin before early return.
+        src_res = subprocess.run(
+            ['/bin/bash', '-c',
+             'source "$HOME/.bashrc"; printf "path:%s\\n" "$PATH"; '
+             'command -v cargo; command -v blood'],
+            env={'HOME': str(self.home), 'PATH': '/usr/bin:/bin', 'TMPDIR': str(self.root)},
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(src_res.returncode, 0, src_res.stderr)
+        path_line = next(line[5:] for line in src_res.stdout.splitlines() if line.startswith('path:'))
+        self.assertEqual(path_line.split(':').count(str(self.home / '.cargo' / 'bin')), 1)
+        self.assertEqual(path_line.split(':').count(str(self.home / '.blood' / 'bin')), 1)
+
+    def test_edge_layouts_missing_bashrc_and_broken_managed_symlink_repair(self):
+        self.make_tool('.cargo/bin/cargo', 'cargo')
+        self.make_tool('.blood/bin/blood', 'blood')
+        local_bin = self.home / '.local' / 'bin'
+        local_bin.mkdir(parents=True)
+        # Broken symlink into ~/.cargo/bin is repaired atomically.
+        (local_bin / 'cargo').symlink_to(self.home / '.cargo' / 'bin' / 'old-cargo')
+        # Missing .bashrc is allowed on Linux; environment.d and links still install.
+        self.bashrc.unlink()
+        res = self.install('--apply')
+        self.assertIn('Linked .local/bin/cargo', res.stdout)
+        self.assertEqual(os.readlink(local_bin / 'cargo'), str(self.home / '.cargo' / 'bin' / 'cargo'))
+        self.assertEqual(os.readlink(local_bin / 'blood'), str(self.home / '.blood' / 'bin' / 'blood'))
+        self.assertFalse((local_bin / 'rustc').exists())
+
+        # .bashrc without interactive guard gets the block appended cleanly.
+        self.bashrc.write_text('export FOO=bar\n')
+        self.install('--apply')
+        self.assertEqual(self.bashrc.read_text(), 'export FOO=bar\n\n' + LINUX_BASHRC_BLOCK)
+
+    def test_conflicts_and_drift_refuse_all_writes(self):
+        self.make_tool('.cargo/bin/cargo', 'cargo')
+        self.make_tool('.blood/bin/blood', 'blood')
+
+        # Existing regular file in ~/.local/bin/cargo refuses all writes.
+        local_bin = self.home / '.local' / 'bin'
+        local_bin.mkdir(parents=True)
+        (local_bin / 'cargo').write_text('#!/bin/sh\n')
+        res = self.install('--apply', succeeds=False)
+        self.assertIn('non-symlink', res.stderr)
+        self.assertFalse((self.home / '.config' / 'environment.d').exists())
+        self.assertEqual(self.bashrc.read_text(), OMARCHY_BASHRC)
+        (local_bin / 'cargo').unlink()
+
+        # Existing wrong symlink in ~/.local/bin/blood refuses all writes.
+        other = self.root / 'other-blood'
+        other.write_text('#!/bin/sh\n')
+        (local_bin / 'blood').symlink_to(other)
+        res = self.install('--apply', succeeds=False)
+        self.assertIn('existing symlink', res.stderr)
+        self.assertFalse((self.home / '.config' / 'environment.d').exists())
+        (local_bin / 'blood').unlink()
+
+        # Custom .blood/bin line in .bashrc refuses as drift.
+        self.bashrc.write_text(OMARCHY_BASHRC + 'export PATH="$HOME/.blood/bin:$PATH"\n')
+        res = self.install('--apply', succeeds=False)
+        self.assertIn('drift', res.stderr)
+        self.assertFalse((self.home / '.config' / 'environment.d').exists())
+
+        # Symlink target for 10-fleet-path.conf refuses all writes.
+        self.bashrc.write_text(OMARCHY_BASHRC)
+        env_d_dir = self.home / '.config' / 'environment.d'
+        env_d_dir.mkdir(parents=True)
+        (env_d_dir / '10-fleet-path.conf').symlink_to(self.root / 'real.conf')
+        res = self.install('--apply', succeeds=False)
+        self.assertIn('non-regular or symlink', res.stderr)
+        self.assertEqual(self.bashrc.read_text(), OMARCHY_BASHRC)
+
+
 if __name__ == '__main__':
     unittest.main()

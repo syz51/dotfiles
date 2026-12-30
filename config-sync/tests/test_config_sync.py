@@ -17,6 +17,7 @@ spec = importlib.util.spec_from_file_location("config_sync", SCRIPT)
 sync = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = sync
 spec.loader.exec_module(sync)
+_REAL_LINKS = sync.links
 
 NOW = datetime(2026, 11, 7, 12, 0, tzinfo=timezone.utc)
 GIT_ENV = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"]
@@ -2762,6 +2763,105 @@ class BloodSkillReconcileTests(Sandbox):
         self.assertEqual(runner2.reports(), [])
         self.assertTrue(self.skill_link.is_symlink())
         self.assertEqual(os.readlink(self.skill_link), str(unrelated))
+
+    def test_broken_managed_blood_link_is_repaired_when_clean_and_unrelated_broken_link_is_reported(self):
+        self.install_blood_toolchain("v0.0.27")
+        self.skill_link.parent.mkdir(parents=True, exist_ok=True)
+        stale_version = self.home / ".blood" / "toolchains" / "v0.0.26" / "share" / "skill"
+        self.skill_link.symlink_to(stale_version)
+
+        # Dirty checkout refuses to overwrite and reports the broken link.
+        (self.repo / "gemini" / "GEMINI.md").write_text("dirty\n", encoding="utf-8")
+        dirty_runner = Runner()
+        self.assertEqual(self.check(dirty_runner), 0)
+        self.assertEqual(os.readlink(self.skill_link), str(stale_version))
+        self.assertIn("is a broken link", dirty_runner.reports()[0][-1])
+
+        # Clean checkout repairs the broken ~/.blood/... symlink to ~/.blood/default/share/skill.
+        git(self.repo, "checkout", "--", "gemini/GEMINI.md")
+        clean_runner = Runner()
+        self.assertEqual(self.check(clean_runner), 0)
+        self.assertEqual(clean_runner.reports(), [])
+        self.assertEqual(os.readlink(self.skill_link), str(self.blood_default_skill))
+        self.assertIn("Blood v0.0.27", (self.skill_link / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertEqual(
+            self.events()[-1]["blood_skill_synced"],
+            "repaired ~/.gemini/config/skills/blood -> ~/.blood/default/share/skill",
+        )
+
+        # Unrelated broken symlink outside ~/.blood is reported without clobbering.
+        self.skill_link.unlink()
+        unrelated = self.home / "nowhere-skill"
+        self.skill_link.symlink_to(unrelated)
+        unrelated_runner = Runner()
+        self.assertEqual(self.check(unrelated_runner), 0)
+        self.assertEqual(len(unrelated_runner.reports()), 1)
+        self.assertIn("is a broken link", unrelated_runner.reports()[0][-1])
+        self.assertEqual(os.readlink(self.skill_link), str(unrelated))
+
+    def test_linux_omarchy_layout_reconciles_blood_skill(self):
+        # Linux Omarchy hosts keep dotfiles at ~/Developer/dotfiles with ~/.config/{agents,gemini,shell}
+        # symlinked into the checkout instead of making ~/.config the git repo itself.
+        linux_repo = self.home / "Developer" / "dotfiles"
+        linux_repo.parent.mkdir(parents=True, exist_ok=True)
+        git(self.home / "Developer", "clone", str(self.origin), str(linux_repo))
+        for rel in (
+            "gemini/SKILLS_CATALOG.md",
+            "gemini/hooks.json",
+            "gemini/mcp_config.json",
+        ):
+            target = linux_repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('{"mcpServers": {}}\n' if rel.endswith(".json") else "doc\n", encoding="utf-8")
+        dotfiles_skills = ("cheat-sheets", "diff-review", "full-stop", "headless-browser", "ui-climb", "work-stages")
+        for skill in dotfiles_skills:
+            skill_dir = linux_repo / "agents" / "skills" / skill
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            (skill_dir / "SKILL.md").write_text(f"# {skill}\n", encoding="utf-8")
+        git(linux_repo, "add", ".")
+        git(linux_repo, "commit", "-q", "-m", "add linux layout fixtures")
+        git(linux_repo, "push", "-q", "origin", "HEAD:main")
+
+        # Replace ~/.config with an Omarchy-style directory holding symlinks to ~/Developer/dotfiles/*.
+        omarchy_config = self.home / ".config-omarchy"
+        omarchy_config.mkdir()
+        for sub in ("agents", "gemini"):
+            (omarchy_config / sub).symlink_to(linux_repo / sub)
+
+        gemini_cfg = self.home / ".gemini" / "config"
+        for name in ("GEMINI.md", "SKILLS_CATALOG.md", "hooks.json", "mcp_config.json"):
+            (gemini_cfg / name).symlink_to(omarchy_config / "gemini" / name)
+        (gemini_cfg / "skills").mkdir(exist_ok=True)
+        for skill in dotfiles_skills:
+            (gemini_cfg / "skills" / skill).symlink_to(omarchy_config / "agents" / "skills" / skill)
+        (self.home / ".codex" / "AGENTS.md").unlink()
+        (self.home / ".codex" / "AGENTS.md").symlink_to(linux_repo / "codex" / "AGENTS.md")
+
+        self.install_blood_toolchain("v0.0.27")
+        # Restore the real links() helper from the module definition (bypassing Sandbox's mock).
+        with mock.patch.object(sync, "links", _REAL_LINKS), mock.patch.object(sys, "platform", "linux"):
+            self.repo = linux_repo
+            runner = Runner()
+            self.assertEqual(self.check(runner, host="intel-mbp"), 0)
+            self.assertEqual(runner.reports(), [])
+            self.assertTrue(self.skill_link.is_symlink())
+            self.assertEqual(os.readlink(self.skill_link), str(self.blood_default_skill))
+            self.assertIn("Blood v0.0.27", (self.skill_link / "SKILL.md").read_text(encoding="utf-8"))
+
+            # Broken ~/.blood/... symlink is repaired cleanly on Linux as well.
+            self.skill_link.unlink()
+            self.skill_link.symlink_to(self.home / ".blood" / "toolchains" / "v0.0.26" / "share" / "skill")
+            runner2 = Runner()
+            self.assertEqual(self.check(runner2, host="intel-mbp"), 0)
+            self.assertEqual(runner2.reports(), [])
+            self.assertEqual(os.readlink(self.skill_link), str(self.blood_default_skill))
+
+            # Uninstalling Blood prunes the stale managed link on Linux.
+            (self.home / ".blood" / "default").unlink()
+            runner3 = Runner()
+            self.assertEqual(self.check(runner3, host="intel-mbp"), 0)
+            self.assertEqual(runner3.reports(), [])
+            self.assertFalse(os.path.lexists(self.skill_link))
 
     def test_sync_extra_does_not_reconcile_blood_skill(self):
         self.install_blood_toolchain("v0.0.27")

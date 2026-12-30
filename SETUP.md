@@ -62,9 +62,10 @@ clean on `main` and the fetch succeeded, it also checks whether
 `agents/skills/headless-browser/scripts/setup.sh` if they drifted or are missing. When
 `~/.gemini/config` exists and the local Blood toolchain ships
 `~/.blood/default/share/skill/SKILL.md`, `config-sync` also reconciles
-`~/.gemini/config/skills/blood` -> `~/.blood/default/share/skill` (creating it when clean on
-`main`, removing a dangling link if Blood is uninstalled, and reporting copies or wrong
-links without clobbering them). A Mac
+`~/.gemini/config/skills/blood` -> `~/.blood/default/share/skill` on both macOS and Linux
+(creating it or repairing a broken `~/.blood/...` link when clean on `main`, removing a
+dangling link if Blood is uninstalled, and reporting copies or wrong links without
+clobbering them). A Mac
 without the `codex` command (and no `$CODEX_HOME` / `~/.codex`) needs no Codex `AGENTS.md`
 link. It uses plain `board feedback` where the installed CLI lacks `--about`, and a macOS
 notification when the board is unreachable.
@@ -250,6 +251,22 @@ Review and apply the targeted startup changes to `~/.zshrc`, `~/.bashrc`, and `~
 uv run --no-project ~/.config/shell/apply-startup-fixes.py
 uv run --no-project ~/.config/shell/apply-startup-fixes.py --apply
 ```
+
+On Linux runner hosts (such as Arch/Omarchy `intel-mbp`, where non-interactive `bash -c`
+over SSH uses PAM's `~/.local/bin` `PATH` and `systemd --user` reads
+`~/.config/environment.d/`), review and apply the Linux environment alignment with:
+
+```sh
+uv run --no-project ~/.config/shell/apply-startup-fixes.py --linux
+uv run --no-project ~/.config/shell/apply-startup-fixes.py --linux --apply
+```
+
+This writes `~/.config/environment.d/10-fleet-path.conf` (`~/.local/bin`, `~/.bun/bin`,
+`~/.cargo/bin`, and `~/.blood/bin`), ensures `~/.bashrc` exports `~/.cargo/bin` and
+`~/.blood/bin` before any interactive-only early return, and symlinks installed Rust/Blood
+toolchain executables (`cargo`, `rustc`, `rustup`, `board`, `agentprof`, `rustfmt`,
+`cargo-fmt`, `cargo-clippy`, `rustdoc`, `blood`) into `~/.local/bin` so non-interactive
+`bash -c` resolves them consistently.
 
 The installer checks the expected configuration and shell syntax before writing,
 keeps private backups beside `~/.zshrc` and `~/.bashrc`, and leaves an already
