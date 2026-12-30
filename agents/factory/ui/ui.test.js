@@ -751,6 +751,40 @@ describe("Layer 3 binary jobChecks + 2-pass swapped pairwise A/B", () => {
     expect(formatTokens(claudeAgg)).toContain("3.0k tok");
     expect(formatTokens(claudeAgg)).toContain("2.0k cached");
 
+    // Antigravity / reasoning usage shape with thinking_tokens: preserved in sum & formatted in display without double-counting total_tokens.
+    const thinkingAgg = sumTokenUsage([
+      { input_tokens: 40_000, output_tokens: 19_500, thinking_tokens: 15_600, cache_read_tokens: 10_000, total_tokens: 59_500 },
+      { input_tokens: 41_400, output_tokens: 19_600, thinking_tokens: 15_700, cache_read_tokens: 12_000, total_tokens: 61_000 },
+    ]);
+    expect(thinkingAgg).toEqual({
+      input_tokens: 81_400,
+      output_tokens: 39_100,
+      thinking_tokens: 31_300,
+      cache_read_tokens: 22_000,
+      total_tokens: 120_500,
+    });
+    expect(sumTokenUsage([thinkingAgg, thinkingAgg])).toEqual({
+      input_tokens: 162_800,
+      output_tokens: 78_200,
+      thinking_tokens: 62_600,
+      cache_read_tokens: 44_000,
+      total_tokens: 241_000,
+    });
+    expect(formatTokens(thinkingAgg)).toBe("120.5k tok (81.4k in / 39.1k out / 31.3k thinking / 22.0k cached)");
+    // Without total_tokens, thinking_tokens does not double-count output_tokens, and reasoning/thoughts aliases map to thinking_tokens.
+    expect(sumTokenUsage([{ input_tokens: 1000, output_tokens: 500, reasoning_tokens: 400 }])).toEqual({
+      input_tokens: 1000,
+      output_tokens: 500,
+      thinking_tokens: 400,
+      total_tokens: 1500,
+    });
+    expect(sumTokenUsage([{ thoughts_tokens: 250 }])).toEqual({
+      input_tokens: 0,
+      output_tokens: 0,
+      thinking_tokens: 250,
+      total_tokens: 250,
+    });
+
     const imgA = join(scratch, "tel-a.png");
     const imgB = join(scratch, "tel-b.png");
     writeFileSync(imgA, makeSolidPng(8, 8, [10, 20, 30]));
@@ -772,7 +806,13 @@ describe("Layer 3 binary jobChecks + 2-pass swapped pairwise A/B", () => {
         return {
           costUSD: 0,
           durationMs: idx === 1 ? 1200 : 1500,
-          usage: { input_tokens: 10_000 * idx, output_tokens: 250 * idx, cache_read_tokens: 1000, total_tokens: 10_250 * idx },
+          usage: {
+            input_tokens: 10_000 * idx,
+            output_tokens: 1000 * idx,
+            thinking_tokens: 800 * idx,
+            cache_read_tokens: 1000,
+            total_tokens: 11_000 * idx,
+          },
           output: {
             winner: "tie",
             confidence: "clear",
@@ -790,9 +830,28 @@ describe("Layer 3 binary jobChecks + 2-pass swapped pairwise A/B", () => {
     expect(res.durationMs).toBeGreaterThanOrEqual(1500);
     expect(res.passes[0].durationMs).toBe(1200);
     expect(res.passes[1].durationMs).toBe(1500);
-    expect(res.passes[0].usage).toEqual({ input_tokens: 10_000, output_tokens: 250, cache_read_tokens: 1000, total_tokens: 10_250 });
-    expect(res.passes[1].usage).toEqual({ input_tokens: 20_000, output_tokens: 500, cache_read_tokens: 1000, total_tokens: 20_500 });
-    expect(res.usage).toEqual({ input_tokens: 30_000, output_tokens: 750, cache_read_tokens: 2000, total_tokens: 30_750 });
+    expect(res.passes[0].usage).toEqual({
+      input_tokens: 10_000,
+      output_tokens: 1000,
+      thinking_tokens: 800,
+      cache_read_tokens: 1000,
+      total_tokens: 11_000,
+    });
+    expect(res.passes[1].usage).toEqual({
+      input_tokens: 20_000,
+      output_tokens: 2000,
+      thinking_tokens: 1600,
+      cache_read_tokens: 1000,
+      total_tokens: 22_000,
+    });
+    expect(res.usage).toEqual({
+      input_tokens: 30_000,
+      output_tokens: 3000,
+      thinking_tokens: 2400,
+      cache_read_tokens: 2000,
+      total_tokens: 33_000,
+    });
+    expect(formatTokens(res.usage)).toContain("2.4k thinking");
   });
 
   test("checkRequestSize rejects oversized single image or total payload and shotCaption omits steps on single screens", () => {
@@ -1572,6 +1631,121 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
     expect(champOnly.length).toBeLessThan(fullAuto.length);
   });
 
+  test("renderReport --champions-only omits redundant individual step frames when composited filmstrips are embedded and falls back when filmstrip is missing", () => {
+    const dir = mkdtempSync(join(scratch, "report-steps-omit-"));
+    const makeSteps = (prefix, seedBase) => {
+      const files = [1, 2, 3].map((idx) => {
+        const f = join(dir, `${prefix}-step-${idx}.png`);
+        writeFileSync(f, makeTexturedPng(360, 220, seedBase + idx * 17));
+        return f;
+      });
+      const strip = join(dir, `${prefix}-strip.png`);
+      compositeFilmstrip(files, strip);
+      return {
+        strip,
+        steps: files.map((file, idx) => ({
+          id: `step-${idx + 1}`,
+          label: `Step ${idx + 1} label`,
+          file,
+          checks: { overflowX: false },
+        })),
+      };
+    };
+
+    const baseFlow = makeSteps("base", 10);
+    const champFlow = makeSteps("champ", 100);
+    const config = validateConfig(base(), FILE, { briefText: BRIEF });
+    const round1 = {
+      round: 1,
+      id: "round-1",
+      sha: "111111111111",
+      hypothesis: "Champion journey polish",
+      verdict: "pass",
+      pass: true,
+      champion: { promoted: true },
+      gates: { ok: true, physicsDefects: 0, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } },
+      pairwise: {
+        pairwiseVerdict: "candidate",
+        orderFlip: false,
+        pass1Winner: "candidate",
+        pass2Winner: "candidate",
+        candidatePassed: 2,
+        championPassed: 0,
+        totalChecks: 2,
+        durationMs: 4200,
+        // Legacy round shape: round-level usage omitted thinking_tokens, while passes[].usage retains it.
+        usage: { input_tokens: 20_000, output_tokens: 10_000, total_tokens: 30_000 },
+        passes: [
+          { pass: 1, rationale: "P1", usage: { input_tokens: 10_000, output_tokens: 5_000, thinking_tokens: 4_000, total_tokens: 15_000 } },
+          { pass: 2, rationale: "P2", usage: { input_tokens: 10_000, output_tokens: 5_000, thinking_tokens: 4_000, total_tokens: 15_000 } },
+        ],
+      },
+    };
+    const reportArgs = {
+      config,
+      run: { id: "r-steps", baseline: { rev: "origin/main", sha: "000000000000" }, council: "c1" },
+      champion: { round: 1, sha: "111111111111" },
+      spentUSD: 0.04,
+      decisions: [],
+      rounds: [round1],
+      versions: {
+        baseline: [{ id: "flow.desktop-light", kind: "journey", file: baseFlow.strip, steps: baseFlow.steps }],
+        "round-1": [{ id: "flow.desktop-light", kind: "journey", file: champFlow.strip, steps: champFlow.steps }],
+      },
+      encoder: "none",
+    };
+
+    const parsePayload = (html) => {
+      const m = html.match(/<script id="observatory-data" type="application\/json">([\s\S]*?)<\/script>/);
+      expect(m).toBeTruthy();
+      return JSON.parse(m[1]);
+    };
+
+    const fullHtml = renderReport(reportArgs);
+    const fullPayload = parsePayload(fullHtml);
+    // Full report embeds 2 filmstrips + 6 individual step frames = 8 inline assets.
+    expect(Object.keys(fullPayload.assets)).toHaveLength(8);
+    expect(fullPayload.entries.baseline.shots[0].stepsOmitted).toBeUndefined();
+    expect(fullPayload.entries.baseline.shots[0].steps.every((s) => Boolean(s.assetKey))).toBe(true);
+    expect(fullHtml).toContain("step frames (3)");
+    // Re-summed passes[].usage surfaces thinking_tokens even on legacy round JSONs.
+    expect(fullHtml).toContain("8.0k thinking");
+
+    const champHtml = renderReport({ ...reportArgs, championsOnly: true });
+    const champPayload = parsePayload(champHtml);
+    // --champions-only embeds only the 2 composited filmstrips (omitting all 6 redundant step frames).
+    expect(Object.keys(champPayload.assets)).toHaveLength(2);
+    expect(champPayload.entries.baseline.shots[0].assetKey).toBeTruthy();
+    expect(champPayload.entries["round-1"].shots[0].assetKey).toBeTruthy();
+    expect(champPayload.entries.baseline.shots[0].stepsOmitted).toBe(true);
+    expect(champPayload.entries["round-1"].shots[0].stepsOmitted).toBe(true);
+    expect(champPayload.entries.baseline.shots[0].steps.every((s) => s.assetKey === null)).toBe(true);
+    const champBody = champHtml.split('<script id="observatory-data"')[0];
+    expect(champBody).toContain('data-steps-omitted="true"');
+    expect(champBody).toContain("frames in filmstrip above");
+    expect(champBody).toContain("Step 1 label");
+    expect(champBody).toContain("0 defects");
+    expect(champBody).not.toContain("<p class=\"muted\">missing</p>");
+    expect(champBody).not.toContain('data-lb-kind="step"');
+    expect(champHtml.length).toBeLessThan(fullHtml.length * 0.65);
+
+    // Fallback: when a journey's composited filmstrip is missing, --champions-only still embeds its step frames.
+    const missingStripHtml = renderReport({
+      ...reportArgs,
+      championsOnly: true,
+      versions: {
+        baseline: [{ id: "flow.desktop-light", kind: "journey", file: join(dir, "missing-strip.png"), steps: baseFlow.steps }],
+        "round-1": [{ id: "flow.desktop-light", kind: "journey", file: champFlow.strip, steps: champFlow.steps }],
+      },
+    });
+    const missingPayload = parsePayload(missingStripHtml);
+    // 3 baseline step frames (fallback) + 1 round-1 filmstrip = 4 assets.
+    expect(Object.keys(missingPayload.assets)).toHaveLength(4);
+    expect(missingPayload.entries.baseline.shots[0].stepsOmitted).toBeUndefined();
+    expect(missingPayload.entries.baseline.shots[0].steps.every((s) => Boolean(s.assetKey))).toBe(true);
+    expect(missingPayload.entries["round-1"].shots[0].stepsOmitted).toBe(true);
+  });
+
   test("printVerifyJudge formats failing jobChecks, result path, non-tie warning, and --json output", () => {
     const sample = {
       run: "20261225-010000",
@@ -2169,6 +2343,7 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(champHtml).not.toContain('data-round-key="round-1"');
     expect(champHtml).not.toContain('data-round-key="round-3"');
     expect(champHtml).not.toContain('data-round-key="round-4"');
+    expect(champHtml).toContain('data-steps-omitted="true"');
     expect(champHtml.length).toBeLessThan(html.length);
 
     // Verify 100% pixel-identical round short-circuits with 0 judge calls ($0)!
@@ -4307,7 +4482,13 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [24, 30, 42], defect: false }, null, 2));
     await git(["add", "theme.json"]);
     await git(["commit", "-m", "Refine native studio surface"]);
-    const sampleUsage = { input_tokens: 12_000, output_tokens: 250, cache_read_tokens: 3000, total_tokens: 12_250 };
+    const sampleUsage = {
+      input_tokens: 12_000,
+      output_tokens: 2_000,
+      thinking_tokens: 1_600,
+      cache_read_tokens: 3000,
+      total_tokens: 14_000,
+    };
     const r2 = await runUi(["round", "-m", "refine surface"], {
       FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
       FAKE_UI_USAGE: JSON.stringify(sampleUsage),
@@ -4315,7 +4496,8 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     expect(r2.code).toBe(0);
     expect(r2.stdout).toContain("Champion updated: round-2");
     expect(r2.stdout).toContain("Judge telemetry:");
-    expect(r2.stdout).toContain("24.5k tok");
+    expect(r2.stdout).toContain("28.0k tok");
+    expect(r2.stdout).toContain("3.2k thinking");
 
     const runsDir = join(xdg, "claude-factory", "ui", "native-e2e-app", "runs");
     const runId = readdirSync(runsDir).sort().at(-1);
@@ -4324,9 +4506,10 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     expect(round2Json.pairwise.durationMs).toBeGreaterThanOrEqual(0);
     expect(round2Json.pairwise.usage).toEqual({
       input_tokens: 24_000,
-      output_tokens: 500,
+      output_tokens: 4_000,
+      thinking_tokens: 3_200,
       cache_read_tokens: 6000,
-      total_tokens: 24_500,
+      total_tokens: 28_000,
     });
     expect(round2Json.pairwise.passes).toHaveLength(2);
     for (const pass of round2Json.pairwise.passes) {
@@ -4337,7 +4520,8 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
 
     const stText = await runUi(["status"]);
     expect(stText.code).toBe(0);
-    expect(stText.stdout).toContain("24.5k tok");
+    expect(stText.stdout).toContain("28.0k tok");
+    expect(stText.stdout).toContain("3.2k thinking");
     expect(stText.stdout).toMatch(/judge \d+/);
 
     const stJsonRes = await runUi(["status", "--json"]);
@@ -4346,9 +4530,10 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     expect(typeof stJson.judgeDurationMs).toBe("number");
     expect(stJson.judgeUsage).toEqual({
       input_tokens: 24_000,
-      output_tokens: 500,
+      output_tokens: 4_000,
+      thinking_tokens: 3_200,
       cache_read_tokens: 6000,
-      total_tokens: 24_500,
+      total_tokens: 28_000,
     });
 
     // 4. Round 3 regresses -> auto-reverts to round-2 Champion while preserving ui-climb.json.
@@ -4372,7 +4557,18 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     expect(html).toContain("layout telemetry");
     expect(html).not.toContain("DOM telemetry");
     expect(html).toContain("Judge telemetry:");
-    expect(html).toContain("24.5k tok");
+    expect(html).toContain("28.0k tok");
+    expect(html).toContain("3.2k thinking");
+
+    // 6. --champions-only omits redundant individual step frames while preserving composited filmstrips and step telemetry.
+    const champReportOut = join(repo, "native-report-champions.html");
+    const champRep = await runUi(["report", "--champions-only", "--out", champReportOut]);
+    expect(champRep.code).toBe(0);
+    const champHtml = readFileSync(champReportOut, "utf8");
+    expect(champHtml).toContain('data-steps-omitted="true"');
+    expect(champHtml).toContain("layout telemetry");
+    expect(champHtml).toContain("3.2k thinking");
+    expect(champHtml.length).toBeLessThan(html.length);
   }, 60_000);
 
   test("native Retina downscaling + compact 2x2 filmstrips shrink judge payloads and standalone HTML reports >50%", async () => {

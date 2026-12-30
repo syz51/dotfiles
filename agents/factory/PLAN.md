@@ -854,3 +854,17 @@ coordination). This file keeps the goal, evidence, decisions and log.
   builds from re-fingerprinting and re-linking on every clean `ui round`. Added unit and
   end-to-end native `ui round` / `ui capture` regression tests in
   `agents/factory/ui/source-reuse.test.js`.
+- 2026-12-30: Fix remaining UI Hill-Climb v2 telemetry, capture env, and report size gaps
+  (`dotfiles-1215`, from `board-feedback-1862`): `agents/factory/ui/council.js`
+  `sumTokenUsage()` now preserves and sums `thinking_tokens` (and reasoning/thoughts token
+  aliases) into round-level usage without double-counting `total_tokens` or changing
+  `councilVersion()` (`2d6a2519519d`), and `formatTokens()` displays `<N> thinking` in
+  `ui round`, `ui verify-judge`, `ui status`, and HTML reports (`ui/cli.js` and `ui/report.js`
+  also re-sum `pairwise.passes[].usage` when present so older runs surface `thinking_tokens`);
+  `agents/factory/ui/capture.js` adds `stepEnv(config, root)` so `runSetup` and `runChecks`
+  export `UI_CLIMB_SOURCE_ROOT`, `UI_CLIMB_ROOT`, and `capture.env` (preventing Cargo cold
+  compiles when `prepareRevision` extracts to `/tmp`); and `agents/factory/ui/report.js`
+  omits redundant individual journey step frame data URIs under `--champions-only` whenever
+  the composited filmstrip is embedded (retaining step labels/telemetry in a compact list and
+  falling back to step frames when a filmstrip is missing). Added unit and E2E regression
+  tests in `agents/factory/ui/ui.test.js` and `agents/factory/ui/source-reuse.test.js`.

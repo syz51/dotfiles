@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runProcess } from "../../tests/lib/process.js";
-import { CaptureError, prepareRevision } from "./capture.js";
+import { CaptureError, prepareRevision, runChecks, runSetup, stepEnv } from "./capture.js";
 import { withSource } from "./run.js";
 
 const CLI = join(import.meta.dir, "..", "cli.js");
@@ -286,6 +286,105 @@ describe("prepareRevision clean-HEAD checkout reuse", () => {
     });
     expect(existsSync(extractedDuringFn)).toBe(false);
   });
+
+  test("runSetup and runChecks export UI_CLIMB_SOURCE_ROOT, UI_CLIMB_ROOT, and capture.env across reused and /tmp-extracted revisions", async () => {
+    const { repo, git } = await initRepo("step-env-");
+    writeFileSync(join(repo, "app.txt"), "v1\n");
+    await git(["add", "."]);
+    await git(["commit", "-m", "v1"]);
+    const baseSha = await git(["rev-parse", "HEAD"]);
+
+    writeFileSync(join(repo, "app.txt"), "v2\n");
+    await git(["add", "."]);
+    await git(["commit", "-m", "v2"]);
+    const headSha = await git(["rev-parse", "HEAD"]);
+
+    const envLog = join(scratch, "step-env-log.jsonl");
+    const sharedTarget = join(repo, "target-shared");
+    const dumpEnv = (kind) => [
+      "bun",
+      "-e",
+      `require("node:fs").appendFileSync(${JSON.stringify(envLog)}, JSON.stringify({
+        kind: ${JSON.stringify(kind)},
+        cwd: process.cwd(),
+        sourceRoot: process.env.UI_CLIMB_SOURCE_ROOT,
+        root: process.env.UI_CLIMB_ROOT,
+        cargoTarget: process.env.CARGO_TARGET_DIR,
+        customFlag: process.env.CUSTOM_NATIVE_FLAG,
+      }) + "\\n")`,
+    ];
+
+    const config = {
+      rootDir: repo,
+      setup: [dumpEnv("setup")],
+      checks: [dumpEnv("check")],
+      capture: {
+        env: {
+          CARGO_TARGET_DIR: sharedTarget,
+          CUSTOM_NATIVE_FLAG: "enabled",
+          // UI_CLIMB_SOURCE_ROOT / UI_CLIMB_ROOT always win over stale overrides in capture.env.
+          UI_CLIMB_SOURCE_ROOT: "/stale/override",
+        },
+      },
+    };
+
+    // Direct stepEnv check for native and web configs.
+    const computed = stepEnv(config, "/tmp/extracted-dir");
+    expect(computed.UI_CLIMB_SOURCE_ROOT).toBe(repo);
+    expect(computed.UI_CLIMB_ROOT).toBe("/tmp/extracted-dir");
+    expect(computed.CARGO_TARGET_DIR).toBe(sharedTarget);
+    expect(computed.CUSTOM_NATIVE_FLAG).toBe("enabled");
+
+    const webComputed = stepEnv({ rootDir: repo, capture: null }, "/tmp/web-dir");
+    expect(webComputed.UI_CLIMB_SOURCE_ROOT).toBe(repo);
+    expect(webComputed.UI_CLIMB_ROOT).toBe("/tmp/web-dir");
+
+    // 1. Non-HEAD revision extracted to /tmp: setup & checks still receive UI_CLIMB_SOURCE_ROOT === repo & capture.env.
+    const extracted = await prepareRevision(config, baseSha);
+    try {
+      expect(extracted.reused).toBe(false);
+      const checkRes = await runChecks(config, extracted.root);
+      expect(checkRes.ok).toBe(true);
+    } finally {
+      extracted.dispose();
+    }
+
+    // 2. Clean HEAD revision reused in place: setup & checks receive UI_CLIMB_SOURCE_ROOT === UI_CLIMB_ROOT === repo & capture.env.
+    const reused = await prepareRevision(config, headSha);
+    try {
+      expect(reused.reused).toBe(true);
+      const checkRes = await runChecks(config, reused.root);
+      expect(checkRes.ok).toBe(true);
+    } finally {
+      reused.dispose();
+    }
+
+    // 3. Direct runSetup without prepareRevision.
+    const directSetup = await runSetup(config, repo);
+    expect(directSetup.ok).toBe(true);
+
+    const rows = readFileSync(envLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(rows).toHaveLength(5);
+
+    const [extSetup, extCheck, reusedSetup, reusedCheck, directRow] = rows;
+    for (const row of rows) {
+      expect(realpathSync(row.sourceRoot)).toBe(realpathSync(repo));
+      expect(row.cargoTarget).toBe(sharedTarget);
+      expect(row.customFlag).toBe("enabled");
+    }
+    expect(extSetup.kind).toBe("setup");
+    expect(extCheck.kind).toBe("check");
+    expect(extSetup.root).toBe(extCheck.root);
+    expect(extSetup.root).toContain("claude-factory-ui-");
+    expect(reusedSetup.kind).toBe("setup");
+    expect(reusedCheck.kind).toBe("check");
+    expect(realpathSync(reusedSetup.root)).toBe(realpathSync(repo));
+    expect(realpathSync(reusedCheck.root)).toBe(realpathSync(repo));
+    expect(directRow.kind).toBe("setup");
+  });
 });
 
 describe("ui round and ui capture end-to-end source reuse", () => {
@@ -334,15 +433,23 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
           name: "native-reuse-app",
           brief: "ui-brief.md",
           root: ".",
+          setup: [
+            [
+              "bun",
+              "-e",
+              `require("node:fs").appendFileSync(process.env.TRACE_FILE, JSON.stringify({ kind: "setup", cwd: process.cwd(), envRoot: process.env.UI_CLIMB_ROOT, envSourceRoot: process.env.UI_CLIMB_SOURCE_ROOT, cargoTarget: process.env.CARGO_TARGET_DIR }) + "\\n")`,
+            ],
+          ],
           checks: [
             [
               "bun",
               "-e",
-              `require("node:fs").appendFileSync(process.env.TRACE_FILE, JSON.stringify({ kind: "check", cwd: process.cwd() }) + "\\n")`,
+              `require("node:fs").appendFileSync(process.env.TRACE_FILE, JSON.stringify({ kind: "check", cwd: process.cwd(), envRoot: process.env.UI_CLIMB_ROOT, envSourceRoot: process.env.UI_CLIMB_SOURCE_ROOT, cargoTarget: process.env.CARGO_TARGET_DIR }) + "\\n")`,
             ],
           ],
           capture: {
             command: ["bun", "capture-native.js", "--request", "{request}", "--manifest", "{manifest}"],
+            env: { CARGO_TARGET_DIR: "/shared/cargo-target-cache" },
           },
           viewports: { desktop: { width: 1280, height: 800 } },
           screens: [{ id: "home", title: "Home", scene: "home", views: ["desktop-dark"] }],
@@ -400,10 +507,15 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    expect(entries).toHaveLength(3);
+    expect(entries).toHaveLength(5);
 
-    const [baselineCap, candidateCheck, candidateCap] = entries;
-    // Baseline (main != HEAD) MUST be extracted into a fresh temp dir without target/, then cleaned up.
+    const [baselineSetup, baselineCap, candidateSetup, candidateCheck, candidateCap] = entries;
+    // Baseline setup & capture (main != HEAD) run in isolated temp dir, while still receiving UI_CLIMB_SOURCE_ROOT and capture.env!
+    expect(baselineSetup.kind).toBe("setup");
+    expect(baselineSetup.cwd).toContain("claude-factory-ui-");
+    expect(realpathSync(baselineSetup.envSourceRoot)).toBe(realpathSync(repo));
+    expect(baselineSetup.cargoTarget).toBe("/shared/cargo-target-cache");
+
     expect(baselineCap.kind).toBe("capture");
     expect(baselineCap.root).not.toBe(repo);
     expect(baselineCap.root).not.toBe(realpathSync(repo));
@@ -411,9 +523,16 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     expect(baselineCap.hasCargoTarget).toBe(false);
     expect(baselineCap.bg).toEqual([40, 40, 46]);
 
-    // Candidate checks + capture (clean HEAD) MUST run directly in repo with target/ intact.
+    // Candidate setup, checks + capture (clean HEAD) MUST run directly in repo with target/ intact and env exported.
+    expect(candidateSetup.kind).toBe("setup");
+    expect(realpathSync(candidateSetup.cwd)).toBe(realpathSync(repo));
+    expect(realpathSync(candidateSetup.envSourceRoot)).toBe(realpathSync(repo));
+    expect(candidateSetup.cargoTarget).toBe("/shared/cargo-target-cache");
+
     expect(candidateCheck.kind).toBe("check");
     expect(realpathSync(candidateCheck.cwd)).toBe(realpathSync(repo));
+    expect(realpathSync(candidateCheck.envSourceRoot)).toBe(realpathSync(repo));
+    expect(candidateCheck.cargoTarget).toBe("/shared/cargo-target-cache");
 
     expect(candidateCap.kind).toBe("capture");
     expect(realpathSync(candidateCap.cwd)).toBe(realpathSync(repo));
@@ -426,16 +545,24 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     // Ignored Cargo build cache must survive the round intact.
     expect(existsSync(join(repo, "target", "debug", "kb-desktop-app"))).toBe(true);
 
-    // 2. Dirty working tree + `ui capture --rev HEAD`: must isolate via git archive (not leak uncommitted edit).
+    // 2. Dirty working tree + `ui capture --rev HEAD --checks`: extracts to /tmp while checks[] still gets UI_CLIMB_SOURCE_ROOT & capture.env!
     writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [250, 0, 0] }));
-    const revRes = await runUi(["capture", "--skip-baseline", "--rev", "HEAD"]);
+    const revRes = await runUi(["capture", "--skip-baseline", "--rev", "HEAD", "--checks"]);
     expect(revRes.code).toBe(0);
 
     const allEntries = readFileSync(traceFile, "utf8")
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    const dirtyRevCap = allEntries.at(-1);
+    const [dirtyRevSetup, dirtyRevCheck, dirtyRevCap] = allEntries.slice(-3);
+    expect(dirtyRevSetup.kind).toBe("setup");
+    expect(dirtyRevSetup.cwd).toContain("claude-factory-ui-");
+    expect(realpathSync(dirtyRevSetup.envSourceRoot)).toBe(realpathSync(repo));
+    expect(dirtyRevSetup.cargoTarget).toBe("/shared/cargo-target-cache");
+    expect(dirtyRevCheck.kind).toBe("check");
+    expect(dirtyRevCheck.cwd).toContain("claude-factory-ui-");
+    expect(realpathSync(dirtyRevCheck.envSourceRoot)).toBe(realpathSync(repo));
+    expect(dirtyRevCheck.cargoTarget).toBe("/shared/cargo-target-cache");
     expect(dirtyRevCap.kind).toBe("capture");
     expect(dirtyRevCap.root).not.toBe(repo);
     expect(dirtyRevCap.root).not.toBe(realpathSync(repo));

@@ -69,11 +69,20 @@ export async function treeState(dir) {
   return { commit, dirty: status.length > 0 };
 }
 
-async function runSteps(commands, cwd, what, timeout = 900_000) {
+export function stepEnv(config, root) {
+  return {
+    ...childEnv(process.env),
+    ...(config?.capture?.env ?? {}),
+    ...(root ? { UI_CLIMB_ROOT: root } : {}),
+    ...(config?.rootDir ? { UI_CLIMB_SOURCE_ROOT: config.rootDir } : {}),
+  };
+}
+
+async function runSteps(commands, cwd, what, { env = childEnv(process.env), timeout = 900_000 } = {}) {
   const results = [];
   for (const argv of commands) {
     const started = Date.now();
-    const result = await runProcess(argv, { cwd, env: childEnv(process.env), timeout }).catch((error) => ({
+    const result = await runProcess(argv, { cwd, env, timeout }).catch((error) => ({
       code: null,
       stdout: "",
       stderr: error.message,
@@ -85,8 +94,8 @@ async function runSteps(commands, cwd, what, timeout = 900_000) {
   return { ok: true, results };
 }
 
-export const runSetup = (config, root) => runSteps(config.setup, root, "setup");
-export const runChecks = (config, root = config.rootDir) => runSteps(config.checks, root, "check");
+export const runSetup = (config, root) => runSteps(config.setup, root, "setup", { env: stepEnv(config, root) });
+export const runChecks = (config, root = config.rootDir) => runSteps(config.checks, root, "check", { env: stepEnv(config, root) });
 
 export async function prepareRevision(config, sha) {
   const [top, prefix, resolvedSha, tree, sparse] = await Promise.all([
