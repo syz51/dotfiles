@@ -3,7 +3,19 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkTasks, report, run, summaryLines } from "./cli.js";
+import {
+  AGENT as COMPILE_AGENT,
+  buildCompilationTask,
+  classifyDeterministicPredicate,
+  compilationSummaryLines,
+  compileKey,
+  findExistingCompilationTask,
+  parseLessonFrontmatter,
+  resolveOwningBoard,
+  selectCompilationCandidates,
+} from "./compile.js";
 import { DEFAULT_LESSONS_DIR, evaluateLessons, exportScoresForLab, labBin, parseLabEvaluations } from "./evaluate.js";
+import { allowedPath as proposeAllowedPath } from "../scoring/propose.js";
 
 const NOW = Date.parse("2026-11-09T12:00:00Z");
 const ago = (hours) => new Date(NOW - hours * 3_600_000).toISOString();
@@ -111,19 +123,41 @@ describe("evolve command", () => {
 
   beforeEach(() => {
     scratch = mkdtempSync(join(tmpdir(), "claude-factory-evolve-test-"));
-    // A fake `board`: ls prints FAKE_BOARD_LS(_FILE) with --after and --limit paging;
-    // show prints the owner from FAKE_BOARD_OWNERS and fails for an id it lacks.
+    // A fake `board`: ls prints FAKE_BOARD_LS(_FILE) or per-board FAKE_BOARD_LS_BY_BOARD
+    // with --after and --limit paging; show prints the owner from FAKE_BOARD_OWNERS;
+    // boards prints FAKE_BOARD_BOARDS; add records filed tasks and returns synthetic ids.
     const board = join(scratch, "board");
     writeFileSync(board, `#!/usr/bin/env bun
 import { appendFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 appendFileSync(process.env.FAKE_BOARD_LOG, JSON.stringify(args) + "\\n");
+const opt = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
 if (args[0] === "ls") {
-  const raw = process.env.FAKE_BOARD_LS_FILE ? readFileSync(process.env.FAKE_BOARD_LS_FILE, "utf8") : process.env.FAKE_BOARD_LS;
+  const boardSlug = opt("--board") ?? "board-feedback";
+  const icebox = args.includes("--icebox");
+  if (icebox && process.env.FAKE_BOARD_NO_ICEBOX === "1") {
+    console.error("error: unexpected argument '--icebox' found");
+    process.exit(2);
+  }
+  if (process.env.FAKE_BOARD_LS_FAIL_BOARD === boardSlug) {
+    console.error("error: board " + boardSlug + " unreachable");
+    process.exit(1);
+  }
+  let raw;
+  if (icebox) {
+    const byBoard = process.env.FAKE_BOARD_ICEBOX_BY_BOARD ? JSON.parse(process.env.FAKE_BOARD_ICEBOX_BY_BOARD) : {};
+    raw = JSON.stringify(byBoard[boardSlug] ?? []);
+  } else if (boardSlug !== "board-feedback" && process.env.FAKE_BOARD_LS_BY_BOARD) {
+    const byBoard = JSON.parse(process.env.FAKE_BOARD_LS_BY_BOARD);
+    raw = JSON.stringify(byBoard[boardSlug] ?? []);
+  } else if (boardSlug !== "board-feedback") {
+    raw = "[]";
+  } else {
+    raw = process.env.FAKE_BOARD_LS_FILE ? readFileSync(process.env.FAKE_BOARD_LS_FILE, "utf8") : process.env.FAKE_BOARD_LS;
+  }
   let parsed;
   try { parsed = JSON.parse(raw); } catch { console.log(raw); process.exit(0); }
   if (!Array.isArray(parsed)) { console.log(raw); process.exit(0); }
-  const opt = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
   let list = parsed;
   const after = opt("--after");
   if (after && !process.env.FAKE_BOARD_IGNORE_AFTER) {
@@ -136,10 +170,45 @@ if (args[0] === "ls") {
   const task = JSON.parse(process.env.FAKE_BOARD_OWNERS)[args[1]];
   if (!task) { console.error("error: no such task " + args[1]); process.exit(1); }
   console.log(JSON.stringify({ task: { id: args[1], ...task }, notes: [], evidence: [], blocks: [], children: [], history: [] }));
+} else if (args[0] === "boards") {
+  const raw = process.env.FAKE_BOARD_BOARDS ?? JSON.stringify([
+    { slug: "dotfiles", repos: ["github.com/syz51/dotfiles"] },
+    { slug: "research-factory", repos: ["github.com/syz51/research-factory"] },
+    { slug: "fleet-hub", repos: ["github.com/syz51/fleet-hub"] },
+    { slug: "t3code", repos: ["github.com/syz51/t3code"] },
+  ]);
+  console.log(raw);
+} else if (args[0] === "add") {
+  if (process.env.FAKE_BOARD_NO_REGISTER === "1" && args.includes("--register")) {
+    console.error("error: unexpected argument '--register' found");
+    process.exit(2);
+  }
+  const boardSlug = opt("--board") ?? "dotfiles";
+  if (process.env.FAKE_BOARD_ADD_FAIL_BOARD === boardSlug) {
+    console.error("error: failed to add task on " + boardSlug);
+    process.exit(1);
+  }
+  const lines = readFileSync(process.env.FAKE_BOARD_LOG, "utf8").trim().split("\\n");
+  const count = lines.filter((line) => line.startsWith('["add"') && !(process.env.FAKE_BOARD_NO_REGISTER === "1" && line.includes('"--register"'))).length;
+  console.log(JSON.stringify({ id: boardSlug + "-" + (900 + count), title: args[1], status: "open" }));
 } else process.exit(2);
 `);
     chmodSync(board, 0o755);
-    setEnv({ CLAUDE_FACTORY_BOARD: board, FAKE_BOARD_LOG: join(scratch, "board.jsonl"), FAKE_BOARD_LS: JSON.stringify(TASKS), FAKE_BOARD_LS_FILE: undefined, FAKE_BOARD_IGNORE_AFTER: undefined, FAKE_BOARD_OWNERS: JSON.stringify(OWNERS) });
+    setEnv({
+      CLAUDE_FACTORY_BOARD: board,
+      FAKE_BOARD_LOG: join(scratch, "board.jsonl"),
+      FAKE_BOARD_LS: JSON.stringify(TASKS),
+      FAKE_BOARD_LS_FILE: undefined,
+      FAKE_BOARD_LS_BY_BOARD: undefined,
+      FAKE_BOARD_ICEBOX_BY_BOARD: undefined,
+      FAKE_BOARD_LS_FAIL_BOARD: undefined,
+      FAKE_BOARD_BOARDS: undefined,
+      FAKE_BOARD_NO_REGISTER: undefined,
+      FAKE_BOARD_NO_ICEBOX: undefined,
+      FAKE_BOARD_ADD_FAIL_BOARD: undefined,
+      FAKE_BOARD_IGNORE_AFTER: undefined,
+      FAKE_BOARD_OWNERS: JSON.stringify(OWNERS),
+    });
     output = [];
     spyOn(console, "log").mockImplementation((line) => output.push(String(line)));
     spyOn(console, "error").mockImplementation((line) => output.push(String(line)));
@@ -192,6 +261,8 @@ if (args[0] === "ls") {
     expect(await run(["--json"])).toBe(1);
     expect(JSON.parse(output[0])).toMatchObject({ totals: null, setups: null, errors: ["board ls: f1 has an unreadable feedback record"] });
     expect(await run(["--days", "0"])).toBe(2);
+    expect(await run(["--max-compile", "-1"])).toBe(2);
+    expect(await run(["--recurrence", "0"])).toBe(2);
     expect(await run(["--bogus"])).toBe(2);
     output.length = 0;
     expect(await run(["--help"])).toBe(0);
@@ -391,6 +462,16 @@ for (const file of files) {
         verdict: "improved",
         metric: "factory:package-runner",
       });
+      expect(parsed.compilation.eligible).toBe(1);
+      expect(parsed.compilation.filed).toHaveLength(1);
+      expect(parsed.compilation.filed[0]).toMatchObject({
+        lesson: "test-rule",
+        board: "dotfiles",
+        metric: "factory:package-runner",
+        triggers: ["verified"],
+        priority: "p3",
+        dryRun: false,
+      });
 
       // Also verify tracked dotfiles/lessons/*.md parse cleanly through lab evaluate.
       const trackedEval = await evaluateLessons({ scoresPath, lessonsDir: DEFAULT_LESSONS_DIR, minSessions: 10 });
@@ -411,4 +492,390 @@ for (const file of files) {
 
     expect(parseLabEvaluations(JSON.stringify([{ lesson: "a", verdict: "collecting" }]))).toEqual([{ lesson: "a", verdict: "collecting" }]);
   }, EVOLVE_TIMEOUT);
+
+  test("auto-files Stage 3 compilation tasks for verified and >=3x recurring rules with dedup, owning-board routing, and per-run cap", async () => {
+    const scoresPath = join(scratch, "scores.jsonl");
+    const lessonsDir = join(scratch, "lessons");
+    mkdirSync(lessonsDir, { recursive: true });
+
+    // 1. Recurring >= 3x post-adoption on dotfiles (collecting verdict from lab, 4 failures post-adoption)
+    writeFileSync(join(lessonsDir, "r001-recurring-force-push.md"), `---
+id: r001-recurring-force-push
+title: Block unsafe force-push flags
+kind: bad
+status: adopted
+scope: instruction
+rule: Never force-push without explicit --force-with-lease=<ref>:<sha>.
+metric:
+  tool: factory
+  rule: force-push
+adopted: "2026-12-15T00:00:00Z"
+---
+`);
+    // 2. Statistically verified (improved) on dotfiles -> already tracked by a CLOSED (done) task -> deduplicated!
+    writeFileSync(join(lessonsDir, "r002-verified-dup-done.md"), `---
+id: r002-verified-dup-done
+title: Stop package-runner drift
+kind: bad
+status: adopted
+scope: instruction
+rule: Always use uv run and bun.
+metric:
+  tool: factory
+  rule: package-runner
+adopted: "2026-12-15T00:00:00Z"
+---
+`);
+    // 3. Verified lesson owned by research-factory (lab check) -> eligible
+    writeFileSync(join(lessonsDir, "r003-lab-citation.md"), `---
+id: r003-lab-citation
+title: Reject uncited numeric claims
+kind: bad
+status: verified
+scope: instruction
+rule: Every numeric claim in a report must cite a verified source.
+metric:
+  tool: lab
+  rule: missing-citation
+adopted: "2026-12-10T00:00:00Z"
+---
+`);
+    // 4. Verified lesson owned by fleet-hub (Blood rule) -> eligible, deferred by cap=2
+    writeFileSync(join(lessonsDir, "r004-blood-heartbeat.md"), `---
+id: r004-blood-heartbeat
+title: Detect stale worker heartbeat
+kind: bad
+status: verified
+scope: instruction
+rule: Alert when a worker heartbeat is older than 5 minutes.
+metric:
+  tool: fleet-hub
+  rule: stale-heartbeat
+adopted: "2026-12-10T00:00:00Z"
+---
+`);
+    // 5. Verified lesson owned by target repo via repo: (oxlint) -> deduplicated by open manual task
+    writeFileSync(join(lessonsDir, "r005-t3-oxlint.md"), `---
+id: r005-t3-oxlint
+title: Ban raw SQL string interpolation
+kind: bad
+status: verified
+scope: instruction
+rule: Never interpolate variables into SQL strings.
+repo: github.com/syz51/t3code
+metric:
+  tool: oxlint
+  rule: no-raw-sql
+adopted: "2026-12-10T00:00:00Z"
+---
+`);
+    // 6. Verified lesson on dotfiles that is judge-only (untracked-work, no deterministic predicate) -> skipped!
+    writeFileSync(join(lessonsDir, "r006-judge-only.md"), `---
+id: r006-judge-only
+title: Keep work tracked on board
+kind: bad
+status: verified
+scope: instruction
+rule: File remaining work on the board.
+metric:
+  tool: factory
+  rule: untracked-work
+adopted: "2026-12-10T00:00:00Z"
+---
+`);
+    // 7. Regressive rule (verdict: worse) -> skipped even if recurring!
+    writeFileSync(join(lessonsDir, "r007-regressed.md"), `---
+id: r007-regressed
+title: Bad rule that regressed
+kind: bad
+status: adopted
+scope: instruction
+rule: Bad rule.
+metric:
+  tool: factory
+  rule: shell-file-edit
+adopted: "2026-12-15T00:00:00Z"
+---
+`);
+    // 8. Retired lesson -> skipped!
+    writeFileSync(join(lessonsDir, "r008-retired.md"), `---
+id: r008-retired
+title: Already retired
+kind: bad
+status: retired
+scope: instruction
+rule: Already retired.
+metric:
+  tool: factory
+  rule: ai-attribution
+adopted: "2026-12-01T00:00:00Z"
+---
+`);
+    // 9. Iceboxed duplicate on fleet-hub -> deduplicated!
+    writeFileSync(join(lessonsDir, "r009-iceboxed-dup.md"), `---
+id: r009-iceboxed-dup
+title: Iceboxed blood check
+kind: bad
+status: verified
+scope: instruction
+rule: Check something in Blood.
+metric:
+  tool: blood
+  rule: iceboxed-check
+adopted: "2026-12-10T00:00:00Z"
+---
+`);
+
+    // Fixture scores.jsonl:
+    // - force-push fails in 4 sessions AFTER 2026-12-15 (triggers >=3x recurrence!)
+    // - shell-file-edit fails 3x after 2026-12-15 (but fake lab marks it verdict: worse -> skipped!)
+    const records = [];
+    for (let i = 1; i <= 4; i++) {
+      const day = String(16 + i).padStart(2, "0");
+      records.push({
+        sessionId: `after-${i}`,
+        harness: "antigravity",
+        role: "main",
+        startedAt: `2026-12-${day}T10:00:00Z`,
+        endedAt: `2026-12-${day}T10:15:00Z`,
+        scoredAt: `2026-12-${day}T11:00:00Z`,
+        detectors: {
+          "force-push": { verdict: "fail", hits: [{ evidence: "git push --force origin feat" }] },
+          "shell-file-edit": i <= 3 ? { verdict: "fail", hits: [{ evidence: "sed -i" }] } : { verdict: "pass", hits: [] },
+        },
+        dimensions: null,
+        error: null,
+      });
+    }
+    writeFileSync(scoresPath, records.map((row) => `${JSON.stringify(row)}\n`).join(""));
+
+    const fakeLab = join(scratch, "fake-lab-stage3");
+    writeFileSync(fakeLab, `#!/usr/bin/env bun
+console.log(JSON.stringify({ schema: "rf.evaluation/2", lesson: "r001-recurring-force-push", lesson_status: "adopted", metric: "factory:force-push", verdict: "collecting", before: { n: 2, positives: 1, rate: 0.5 }, after: { n: 4, positives: 4, rate: 1.0 } }));
+console.log(JSON.stringify({ schema: "rf.evaluation/2", lesson: "r002-verified-dup-done", lesson_status: "adopted", metric: "factory:package-runner", verdict: "improved", before: { n: 12, positives: 10, rate: 0.833 }, after: { n: 12, positives: 0, rate: 0 }, p_lower: 0.0002 }));
+console.log(JSON.stringify({ schema: "rf.evaluation/2", lesson: "r007-regressed", lesson_status: "adopted", metric: "factory:shell-file-edit", verdict: "worse", before: { n: 10, positives: 1, rate: 0.1 }, after: { n: 10, positives: 6, rate: 0.6 }, p_lower: 0.99 }));
+`);
+    chmodSync(fakeLab, 0o755);
+
+    setEnv({
+      CLAUDE_FACTORY_LAB_BIN: fakeLab,
+      FAKE_BOARD_LS_BY_BOARD: JSON.stringify({
+        dotfiles: [
+          // Unrelated task mentioning force-push without compile intent must NOT suppress r001!
+          { id: "dotfiles-100", title: "Fix force-push detector parser edge case", status: "open", body: "Handle quoted refs in detectors.js." },
+          // Existing CLOSED (done) compilation task for r002 must deduplicate!
+          { id: "dotfiles-200", title: "Compile Stop package-runner drift into $0 check", status: "done", body: "Compile-Key: stage3-compile:r002-verified-dup-done\nLesson-ID: r002-verified-dup-done" },
+        ],
+        "research-factory": [],
+        "fleet-hub": [],
+        t3code: [
+          // Manually filed open compilation task referencing lesson ID r005-t3-oxlint must deduplicate!
+          { id: "t3code-50", title: "Compile r005-t3-oxlint into $0 oxlint rule", status: "open", body: "Add oxlint rule and retire prose." },
+        ],
+      }),
+      FAKE_BOARD_ICEBOX_BY_BOARD: JSON.stringify({
+        "fleet-hub": [
+          { id: "fleet-hub-77", title: "Old iceboxed compilation task", status: "open", body: "Lesson-ID: r009-iceboxed-dup" },
+        ],
+      }),
+    });
+
+    // Run with --max-compile 2:
+    // 5 eligible deterministic rules: r001 (dotfiles, recurring), r002 (dotfiles, dup done),
+    // r003 (research-factory, verified), r004 (fleet-hub, verified), r005 (t3code, dup open),
+    // r009 (fleet-hub, dup icebox) -> total 6 eligible; 3 duplicates do NOT consume the cap,
+    // 2 filed (r001 on dotfiles, r003 on research-factory), 1 capped (r004 on fleet-hub).
+    output.length = 0;
+    expect(await run(["--evaluate", "--scores", scoresPath, "--lessons", lessonsDir, "--max-compile", "2", "--json"])).toBe(0);
+    const parsed = JSON.parse(output[0]);
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.compilation.eligible).toBe(6);
+    expect(parsed.compilation.maxTasks).toBe(2);
+    expect(parsed.compilation.filed.map((f) => [f.lesson, f.board, f.priority, f.triggers])).toEqual([
+      ["r001-recurring-force-push", "dotfiles", "p2", ["recurring"]],
+      ["r003-lab-citation", "research-factory", "p3", ["verified"]],
+    ]);
+    expect(parsed.compilation.duplicates.map((d) => [d.lesson, d.existingTask, d.existingStatus]).sort()).toEqual([
+      ["r002-verified-dup-done", "dotfiles-200", "done"],
+      ["r005-t3-oxlint", "t3code-50", "open"],
+      ["r009-iceboxed-dup", "fleet-hub-77", "open"],
+    ]);
+    expect(parsed.compilation.capped.map((c) => [c.lesson, c.board])).toEqual([
+      ["r004-blood-heartbeat", "fleet-hub"],
+    ]);
+    expect(parsed.compilation.skipped.map((s) => s.lesson).sort()).toEqual([
+      "r006-judge-only",
+      "r007-regressed",
+      "r008-retired",
+    ]);
+
+    // Inspect the exact `board add` calls for r001 and r003.
+    const adds = calls().filter((args) => args[0] === "add");
+    expect(adds).toHaveLength(2);
+    const opt = (args, flag) => args[args.indexOf(flag) + 1];
+    expect(opt(adds[0], "--board")).toBe("dotfiles");
+    expect(opt(adds[0], "--priority")).toBe("p2");
+    expect(opt(adds[0], "--agent")).toBe(COMPILE_AGENT);
+    expect(adds[0]).toContain("--register");
+    expect(opt(adds[0], "--body")).toContain("r001-recurring-force-push");
+    expect(opt(adds[0], "--body")).toContain("Compile-Key: stage3-compile:r001-recurring-force-push");
+    expect(opt(adds[0], "--body")).toContain("same PR");
+    expect(opt(adds[0], "--body")).toContain("globalContextBudget.json");
+    expect(opt(adds[0], "--body")).not.toContain("git push --force origin feat"); // never leaks private session hits
+    expect(opt(adds[0], "--accept")).toContain("Superseded prose rule compressed or retired in the same PR");
+    expect(opt(adds[1], "--board")).toBe("research-factory");
+    expect(opt(adds[1], "--priority")).toBe("p3");
+    expect(opt(adds[1], "--body")).toContain("lab check rule");
+    expect(opt(adds[1], "--body")).toContain("r003-lab-citation");
+
+    // Verify --dry-run does not call `board add` and reports would-file lines cleanly.
+    const addsBeforeDryRun = calls().filter((args) => args[0] === "add").length;
+    output.length = 0;
+    expect(await run(["--evaluate", "--dry-run", "--scores", scoresPath, "--lessons", lessonsDir, "--max-compile", "2"])).toBe(0);
+    expect(calls().filter((args) => args[0] === "add").length).toBe(addsBeforeDryRun);
+    const text = output.join("\n");
+    expect(text).toContain("Stage 3 compilation candidates: 6 eligible (2 would file, 3 duplicate, 1 capped; limit 2)");
+    expect(text).toContain("- Would file [dotfiles] r001-recurring-force-push (recurring):");
+    expect(text).toContain("- Duplicate [dotfiles] r002-verified-dup-done: already tracked by dotfiles-200 (done)");
+    expect(text).toContain("- Capped [fleet-hub] r004-blood-heartbeat (verified): deferred by per-run limit (2)");
+
+    // Verify --max-compile 0 files nothing and defers all non-duplicate candidates.
+    output.length = 0;
+    expect(await run(["--evaluate", "--scores", scoresPath, "--lessons", lessonsDir, "--max-compile", "0", "--json"])).toBe(0);
+    const zeroCap = JSON.parse(output[0]);
+    expect(zeroCap.compilation.filed).toEqual([]);
+    expect(zeroCap.compilation.duplicates).toHaveLength(3);
+    expect(zeroCap.compilation.capped).toHaveLength(3);
+    expect(calls().filter((args) => args[0] === "add").length).toBe(addsBeforeDryRun);
+  }, EVOLVE_TIMEOUT);
+
+  test("fails closed when owning-board dedup listing fails and falls back cleanly without --register or --icebox", async () => {
+    const scoresPath = join(scratch, "scores.jsonl");
+    const lessonsDir = join(scratch, "lessons");
+    mkdirSync(lessonsDir, { recursive: true });
+    writeFileSync(scoresPath, "");
+    writeFileSync(join(lessonsDir, "v001-dotfiles.md"), `---
+id: v001-dotfiles
+title: Verified dotfiles hook rule
+kind: bad
+status: verified
+rule: Enforce dotfiles rule.
+metric:
+  tool: factory
+  rule: package-runner
+adopted: "2026-12-10T00:00:00Z"
+---
+`);
+    writeFileSync(join(lessonsDir, "v002-lab.md"), `---
+id: v002-lab
+title: Verified lab rule
+kind: bad
+status: verified
+rule: Enforce lab rule.
+metric:
+  tool: lab
+  rule: missing-citation
+adopted: "2026-12-10T00:00:00Z"
+---
+`);
+    const fakeLab = join(scratch, "fake-lab-empty");
+    writeFileSync(fakeLab, "#!/usr/bin/env bun\n");
+    chmodSync(fakeLab, 0o755);
+
+    // 1. Fail closed on dotfiles board ls failure: never files on dotfiles, still files on research-factory, exits 1.
+    setEnv({
+      CLAUDE_FACTORY_LAB_BIN: fakeLab,
+      FAKE_BOARD_LS_FAIL_BOARD: "dotfiles",
+      FAKE_BOARD_NO_REGISTER: "1",
+      FAKE_BOARD_NO_ICEBOX: "1",
+    });
+    output.length = 0;
+    expect(await run(["--evaluate", "--scores", scoresPath, "--lessons", lessonsDir, "--json"])).toBe(1);
+    const parsed = JSON.parse(output[0]);
+    expect(parsed.compilation.filed.map((f) => [f.lesson, f.board])).toEqual([["v002-lab", "research-factory"]]);
+    expect(parsed.compilation.skipped).toContainEqual({ lesson: "v001-dotfiles", reason: "dedup check failed for board dotfiles" });
+    expect(parsed.errors.some((err) => err.includes("compile: dotfiles:"))).toBe(true);
+    // Verify --register fallback worked cleanly (first attempt with --register failed exit 2, second succeeded).
+    const adds = calls().filter((args) => args[0] === "add");
+    expect(adds).toHaveLength(2);
+    expect(adds[0]).toContain("--register");
+    expect(adds[1]).not.toContain("--register");
+  }, EVOLVE_TIMEOUT);
+});
+
+describe("compile helpers and safety rails", () => {
+  test("parses frontmatter with nested maps, lists, booleans, and opt-out flags", () => {
+    const lesson = parseLessonFrontmatter(`---
+id: l099-custom
+title: "Compile: enforce custom rule"
+status: verified
+deterministic: false
+tags:
+  - hooks
+  - budget
+compile:
+  board: fleet-hub
+  target: rules/check.blood
+  predicate: blood
+metric:
+  tool: fleet-hub
+  rule: custom-check
+---
+
+Body text.
+`, { file: "l099-custom.md" });
+    expect(lesson).toMatchObject({
+      id: "l099-custom",
+      title: "Compile: enforce custom rule",
+      status: "verified",
+      deterministic: false,
+      tags: ["hooks", "budget"],
+      compile: { board: "fleet-hub", target: "rules/check.blood", predicate: "blood" },
+      metric: { tool: "fleet-hub", rule: "custom-check" },
+      file: "l099-custom.md",
+      body: "Body text.",
+    });
+    // Explicit deterministic: false overrides compile block.
+    expect(classifyDeterministicPredicate(lesson).deterministic).toBe(false);
+    expect(resolveOwningBoard(lesson)).toEqual({ board: "fleet-hub", targetHint: "rules/check.blood" });
+  });
+
+  test("dedup token boundaries avoid partial-ID collisions and catch dropped compilation tasks", () => {
+    const candidate = { lessonId: "l001", metric: "factory:package-runner" };
+    expect(findExistingCompilationTask([
+      { id: "dotfiles-1", title: "Compile l0010 into $0 hook", status: "done", body: "Compile-Key: stage3-compile:l0010" },
+    ], candidate)).toBeNull();
+    const dropped = { id: "dotfiles-2", title: "Stage 3 compile l001", status: "dropped", body: "Retire prose rule for l001." };
+    expect(findExistingCompilationTask([dropped], candidate)).toBe(dropped);
+    const sameRule = { id: "dotfiles-3", title: "Compile package-runner into $0 hook", status: "done", body: "Metric: factory:package-runner" };
+    expect(findExistingCompilationTask([sameRule], { lessonId: "l099-other", metric: "factory:package-runner" })).toBe(sameRule);
+    expect(compileKey("l001")).toBe("stage3-compile:l001");
+  });
+
+  test("factory propose remains strictly prose-only (never allows hooks or code edits)", () => {
+    expect(proposeAllowedPath("gemini/GEMINI.md")).toBe(true);
+    expect(proposeAllowedPath("agents/hooks/guard-runtimes.js")).toBe(false);
+    expect(proposeAllowedPath("agents/factory/evolve/compile.js")).toBe(false);
+  });
+
+  test("buildCompilationTask and compilationSummaryLines produce bounded structured output", () => {
+    const { candidates } = selectCompilationCandidates({
+      lessons: [{
+        id: "l002-runtime-uv-bun",
+        file: "l002-runtime-uv-bun.md",
+        title: "Enforce uv and bun",
+        status: "verified",
+        rule: "Use uv run and bun.",
+        metric: { tool: "factory", rule: "package-runner" },
+      }],
+    });
+    expect(candidates).toHaveLength(1);
+    const spec = buildCompilationTask(candidates[0]);
+    expect(spec.title.length).toBeLessThanOrEqual(72);
+    expect(spec.body).toContain("Compile-Key: stage3-compile:l002-runtime-uv-bun");
+    expect(spec.body).toContain("globalContextBudget.json");
+    expect(spec.accept).toContain("same PR");
+    expect(compilationSummaryLines({ dryRun: false, maxTasks: 3, eligible: 1, filed: [], duplicates: [], capped: [] }))
+      .toEqual(["Stage 3 compilation candidates: 1 eligible (0 filed, 0 duplicate, 0 capped; limit 3)"]);
+  });
 });

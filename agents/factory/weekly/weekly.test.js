@@ -97,6 +97,7 @@ describe("steps", () => {
     expect(all.map(([name]) => name)).toEqual(["metrics", "audit", "score", "board", "evolve", "review", "propose"]);
     expect(all[3][1]).toEqual(["board", "--days", "7", "--json", "--out", "/s/board.json"]);
     expect(all[4][1]).toEqual(["evolve", "--days", "7", "--evaluate", "--json"]);
+    expect(steps({ pr: false })[4][1]).toEqual(["evolve", "--days", "7", "--evaluate", "--dry-run", "--json"]);
     // The review of main files its confirmed findings, except in a dry run.
     expect(all[5][1]).toEqual(["review", "--json"]);
     expect(steps({ pr: false })[5][1]).toEqual(["review", "--json", "--dry-run"]);
@@ -122,6 +123,7 @@ describe("runWeekly", () => {
   test("runs every step in order and writes a summary with the highlights", async () => {
     expect(await runWeekly({ pr: false })).toBe(0);
     expect(calls().map(([command]) => command)).toEqual(["metrics", "audit", "score", "board", "evolve", "review", "propose"]);
+    expect(calls()[4]).toEqual(["evolve", "--days", "7", "--evaluate", "--dry-run", "--json"]);
     expect(calls()[5]).toEqual(["review", "--json", "--dry-run"]);
     expect(calls()[6]).toContain("--dry-run");
     const last = JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8"));

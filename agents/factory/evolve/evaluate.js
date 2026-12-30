@@ -32,7 +32,7 @@ function normalizeSource(record) {
   return "claude";
 }
 
-function latestBySession(records) {
+export function latestBySession(records) {
   const bySession = new Map();
   for (const record of records) {
     if (!record || typeof record.sessionId !== "string" || !record.sessionId) continue;

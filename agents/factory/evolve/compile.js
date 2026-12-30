@@ -1,0 +1,632 @@
+// Stage 3 Escalation & Compression Ladder: detects verified or recurring (>= 3x
+// post-adoption) rules with deterministic predicates from `lessons/*.md` +
+// `scores.jsonl` + `lab evaluate`, and files deduplicated, bounded compilation tasks
+// on each rule's owning board requiring `$0` deterministic enforcement + prose
+// compression/retirement in the same PR.
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { call, listTasks } from "../board/cli.js";
+import { clip } from "../lib/proposal.js";
+import { readJsonl } from "../lib/state.js";
+import { detectorDimensions } from "../scoring/rubric.js";
+import { scoresFile } from "../scoring/score.js";
+import { DEFAULT_LESSONS_DIR, latestBySession } from "./evaluate.js";
+
+export const AGENT = "script:factory-evolve";
+export const DEFAULT_MAX_COMPILE_TASKS = 3;
+export const DEFAULT_RECURRENCE_THRESHOLD = 3;
+export const DEFAULT_BOARD = "dotfiles";
+
+const UNKNOWN_REGISTER_FLAG = /(?:unexpected|unknown|unrecognized)\s+(?:argument|option|flag)\s+['"`]?--register\b|found argument\s+['"`]?--register\b.*wasn't expected/i;
+const UNKNOWN_ICEBOX_FLAG = /(?:unexpected|unknown|unrecognized)\s+(?:argument|option|flag)\s+['"`]?--icebox\b|found argument\s+['"`]?--icebox\b.*wasn't expected/i;
+
+const ACTIVE_STATUSES = new Set(["adopted", "verified"]);
+const DETECTOR_IDS = new Set(detectorDimensions().map((dimension) => dimension.id));
+
+const RESEARCH_FACTORY_TOOLS = new Set([
+  "lab", "lab-check", "research-factory", "claimcheck", "papers", "prov", "ireval", "agentprof",
+]);
+const FLEET_HUB_TOOLS = new Set(["fleet-hub", "blood"]);
+const LOCAL_CHECKER_TOOLS = new Set(["oxlint", "eslint", "clippy", "ruff", "ast-grep", "hook", "shell", "file", "checker"]);
+const DETERMINISTIC_TOOLS = new Set([...RESEARCH_FACTORY_TOOLS, ...FLEET_HUB_TOOLS, ...LOCAL_CHECKER_TOOLS]);
+const COMPILE_INTENT = /\b(?:compile|stage\s*3|\$0|deterministic\s+(?:hook|check|checker|code|rule)|retire\s+prose)\b/i;
+
+function unquote(raw) {
+  const value = raw.trim();
+  if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+    const inner = value.slice(1, -1);
+    return value.startsWith('"') ? inner.replace(/\\(["\\])/g, "$1") : inner;
+  }
+  return value;
+}
+
+function parseScalar(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (trimmed === "null" || trimmed === "~") return null;
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const inner = trimmed.slice(1, -1).trim();
+    return inner ? inner.split(",").map((part) => unquote(part)).filter(Boolean) : [];
+  }
+  return unquote(trimmed);
+}
+
+/**
+ * Parses YAML frontmatter from a `lessons/*.md` file (scalars, lists, and one-level
+ * nested maps like `metric:` and `compile:`). Returns null if frontmatter is absent.
+ */
+export function parseLessonFrontmatter(text, { file = null, path = null } = {}) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/.exec(String(text ?? ""));
+  if (!match) return null;
+  const [, block, body] = match;
+  const data = {};
+  let currentKey = null;
+
+  for (const rawLine of block.split(/\r?\n/)) {
+    if (!rawLine.trim() || /^\s*#/.test(rawLine)) continue;
+    const listMatch = /^\s+-\s+(.*)$/.exec(rawLine);
+    if (listMatch && currentKey) {
+      if (!Array.isArray(data[currentKey])) data[currentKey] = [];
+      data[currentKey].push(parseScalar(listMatch[1]));
+      continue;
+    }
+    const nestedMatch = /^(\s+)([A-Za-z0-9_-]+):\s*(.*)$/.exec(rawLine);
+    if (nestedMatch && currentKey) {
+      if (!data[currentKey] || typeof data[currentKey] !== "object" || Array.isArray(data[currentKey])) {
+        data[currentKey] = {};
+      }
+      data[currentKey][nestedMatch[2]] = parseScalar(nestedMatch[3]);
+      continue;
+    }
+    const topMatch = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(rawLine);
+    if (!topMatch) continue;
+    const [, key, rest] = topMatch;
+    if (rest.trim() === "") {
+      currentKey = key;
+      data[key] = null;
+    } else {
+      currentKey = null;
+      data[key] = parseScalar(rest);
+    }
+  }
+
+  const fallbackId = file ? basename(file, ".md") : null;
+  return {
+    ...data,
+    id: typeof data.id === "string" && data.id.trim() ? data.id.trim() : fallbackId,
+    file: file ?? (path ? basename(path) : null),
+    path,
+    body: body.trim(),
+  };
+}
+
+/**
+ * Loads all tracked `*.md` lesson files with valid frontmatter from `lessonsDir`.
+ */
+export function loadLessons(lessonsDir = DEFAULT_LESSONS_DIR) {
+  if (!lessonsDir || !existsSync(lessonsDir)) return [];
+  const lessons = [];
+  for (const entry of readdirSync(lessonsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+    const fullPath = join(lessonsDir, entry.name);
+    const parsed = parseLessonFrontmatter(readFileSync(fullPath, "utf8"), { file: entry.name, path: fullPath });
+    if (parsed?.id) lessons.push(parsed);
+  }
+  return lessons;
+}
+
+/**
+ * Counts distinct failing sessions in `scores.jsonl` occurring at or after `lesson.adopted`
+ * for `factory:<rule>` metrics.
+ */
+export function countPostAdoptionFailures(records, lesson) {
+  const tool = typeof lesson?.metric?.tool === "string" ? lesson.metric.tool.trim().toLowerCase() : null;
+  const rule = typeof lesson?.metric?.rule === "string" ? lesson.metric.rule.trim() : null;
+  if (tool !== "factory" || !rule) return 0;
+  const cutoff = typeof lesson?.adopted === "string" ? Date.parse(lesson.adopted) : NaN;
+  if (Number.isNaN(cutoff)) return 0;
+
+  let count = 0;
+  for (const { latest, latestJudged } of latestBySession(records).values()) {
+    const stamp = Date.parse(latest.startedAt ?? latest.endedAt ?? latest.scoredAt ?? "");
+    if (Number.isNaN(stamp) || stamp < cutoff) continue;
+    const detectorFail = latest.detectors?.[rule]?.verdict === "fail";
+    const judgeFail = latestJudged?.dimensions?.[rule]?.verdict === "fail";
+    if (detectorFail || judgeFail) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Checks whether a lesson has a deterministic AST/shell/file/checker predicate
+ * eligible for Stage 3 `$0` code compilation.
+ */
+export function classifyDeterministicPredicate(lesson) {
+  if (lesson?.compile === false || lesson?.compile?.enabled === false || lesson?.deterministic === false || lesson?.compilable === false) {
+    return { deterministic: false, predicate: null, reason: "compilation disabled in frontmatter" };
+  }
+  const explicitPredicate = (typeof lesson?.compile?.predicate === "string" && lesson.compile.predicate.trim())
+    || (typeof lesson?.predicate === "string" && lesson.predicate.trim())
+    || null;
+  if (explicitPredicate) {
+    return { deterministic: true, predicate: explicitPredicate, reason: null };
+  }
+  const compileObj = lesson?.compile && typeof lesson.compile === "object" && !Array.isArray(lesson.compile) ? lesson.compile : null;
+  if (compileObj && (compileObj.target || compileObj.board || compileObj.repo || compileObj.enabled === true)) {
+    return { deterministic: true, predicate: "checker", reason: null };
+  }
+  if (lesson?.deterministic === true || lesson?.compilable === true) {
+    return { deterministic: true, predicate: "checker", reason: null };
+  }
+
+  const tool = typeof lesson?.metric?.tool === "string" ? lesson.metric.tool.trim().toLowerCase() : null;
+  const rule = typeof lesson?.metric?.rule === "string" ? lesson.metric.rule.trim() : null;
+  if (tool === "factory") {
+    if (rule && DETECTOR_IDS.has(rule)) {
+      return { deterministic: true, predicate: "detector", reason: null };
+    }
+    return { deterministic: false, predicate: null, reason: `factory:${rule ?? "?"} is not a deterministic detector and declares no compile predicate` };
+  }
+  if (tool && DETERMINISTIC_TOOLS.has(tool)) {
+    return { deterministic: true, predicate: tool, reason: null };
+  }
+  return { deterministic: false, predicate: null, reason: "no deterministic predicate" };
+}
+
+function explicitBoard(lesson) {
+  for (const value of [lesson?.compile?.board, lesson?.owning_board, lesson?.target_board, lesson?.board]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+function explicitRepo(lesson) {
+  for (const value of [lesson?.compile?.repo, lesson?.repo]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+function boardFromRepo(repo, boards) {
+  const normalized = repo.replace(/^https?:\/\//, "").replace(/\.git$/, "").trim();
+  if (Array.isArray(boards)) {
+    for (const entry of boards) {
+      if (!entry?.slug || !Array.isArray(entry.repos)) continue;
+      if (entry.repos.some((r) => r === normalized || r.endsWith(`/${normalized}`))) return entry.slug;
+    }
+  }
+  const tail = normalized.split("/").filter(Boolean).at(-1);
+  return tail || null;
+}
+
+/**
+ * Resolves the owning board slug and target checker hint for a Stage 3 compilation candidate.
+ */
+export function resolveOwningBoard(lesson, { defaultBoard = DEFAULT_BOARD, boards = null } = {}) {
+  const tool = typeof lesson?.metric?.tool === "string" ? lesson.metric.tool.trim().toLowerCase() : "";
+  const predicate = (typeof lesson?.compile?.predicate === "string" ? lesson.compile.predicate : typeof lesson?.predicate === "string" ? lesson.predicate : "").trim().toLowerCase();
+  const explicitTarget = (typeof lesson?.compile?.target === "string" && lesson.compile.target.trim())
+    || (typeof lesson?.target === "string" && lesson.target.trim())
+    || null;
+
+  let board = explicitBoard(lesson);
+  if (!board) {
+    const repo = explicitRepo(lesson);
+    if (repo) board = boardFromRepo(repo, boards);
+  }
+  if (!board) {
+    if (RESEARCH_FACTORY_TOOLS.has(tool) || predicate === "lab-check" || /\b(?:lab check|research-factory)\b/i.test(explicitTarget ?? "")) {
+      board = "research-factory";
+    } else if (FLEET_HUB_TOOLS.has(tool) || predicate === "blood" || /\b(?:fleet-hub|\.blood|blood)\b/i.test(explicitTarget ?? "")) {
+      board = "fleet-hub";
+    } else if (tool === "factory" || /\bagents\/hooks\b/i.test(explicitTarget ?? "")) {
+      board = "dotfiles";
+    } else {
+      board = defaultBoard;
+    }
+  }
+
+  let targetHint = explicitTarget;
+  if (!targetHint) {
+    if (board === "research-factory" || RESEARCH_FACTORY_TOOLS.has(tool)) targetHint = "lab check rule";
+    else if (board === "fleet-hub" || FLEET_HUB_TOOLS.has(tool) || predicate === "blood") targetHint = "fleet-hub Blood rule";
+    else if (["oxlint", "eslint", "clippy", "ruff", "ast-grep"].includes(tool)) targetHint = `${tool} / local checker`;
+    else if (board === "dotfiles" || tool === "factory" || predicate === "hook" || predicate === "shell") targetHint = "agents/hooks/ $0 hook";
+    else targetHint = "$0 deterministic checker";
+  }
+
+  return { board, targetHint };
+}
+
+/**
+ * Selects Stage 3 compilation candidates from parsed lessons, `lab evaluate` verdicts,
+ * and `scores.jsonl` records.
+ */
+export function selectCompilationCandidates({
+  lessons = [],
+  evaluations = [],
+  records = [],
+  recurrenceThreshold = DEFAULT_RECURRENCE_THRESHOLD,
+  defaultBoard = DEFAULT_BOARD,
+  boards = null,
+} = {}) {
+  const evalByLesson = new Map();
+  for (const row of evaluations ?? []) {
+    if (typeof row?.lesson === "string" && row.lesson) evalByLesson.set(row.lesson, row);
+  }
+
+  const candidates = [];
+  const skipped = [];
+
+  for (const lesson of lessons) {
+    const status = typeof lesson.status === "string" ? lesson.status.trim().toLowerCase() : "";
+    if (!ACTIVE_STATUSES.has(status)) {
+      skipped.push({ lesson: lesson.id, reason: `status is ${status || "missing"}` });
+      continue;
+    }
+
+    const evalRow = evalByLesson.get(lesson.id) ?? null;
+    if (evalRow?.verdict === "worse") {
+      skipped.push({ lesson: lesson.id, reason: "regression (verdict: worse)" });
+      continue;
+    }
+
+    const evalAfterPositives = typeof evalRow?.after?.positives === "number" ? evalRow.after.positives : 0;
+    const scoresAfterPositives = countPostAdoptionFailures(records, lesson);
+    const postAdoptionFailures = Math.max(evalAfterPositives, scoresAfterPositives);
+
+    const isVerified = status === "verified" || evalRow?.verdict === "improved";
+    const isRecurring = postAdoptionFailures >= recurrenceThreshold;
+    if (!isVerified && !isRecurring) {
+      skipped.push({
+        lesson: lesson.id,
+        reason: `not verified (${evalRow?.verdict ?? status}) and post-adoption failures ${postAdoptionFailures} < ${recurrenceThreshold}`,
+      });
+      continue;
+    }
+
+    const det = classifyDeterministicPredicate(lesson);
+    if (!det.deterministic) {
+      skipped.push({ lesson: lesson.id, reason: det.reason });
+      continue;
+    }
+
+    const { board, targetHint } = resolveOwningBoard(lesson, { defaultBoard, boards });
+    const metric = lesson.metric?.tool && lesson.metric?.rule
+      ? `${lesson.metric.tool}:${lesson.metric.rule}`
+      : (typeof evalRow?.metric === "string" ? evalRow.metric : null);
+    const triggers = [
+      ...(isVerified ? ["verified"] : []),
+      ...(isRecurring ? ["recurring"] : []),
+    ];
+
+    candidates.push({
+      lesson,
+      lessonId: lesson.id,
+      metric,
+      predicate: det.predicate,
+      board,
+      targetHint,
+      triggers,
+      postAdoptionFailures,
+      evaluation: evalRow,
+      priority: isRecurring ? "p2" : "p3",
+    });
+  }
+
+  // Recurring rules (>= 3x post-adoption) first (most failures first), then verified
+  // rules (strongest p_lower first), then lexicographical lesson ID for determinism.
+  candidates.sort((a, b) => {
+    const aRec = a.triggers.includes("recurring") ? 1 : 0;
+    const bRec = b.triggers.includes("recurring") ? 1 : 0;
+    if (aRec !== bRec) return bRec - aRec;
+    if (a.postAdoptionFailures !== b.postAdoptionFailures) return b.postAdoptionFailures - a.postAdoptionFailures;
+    const aP = typeof a.evaluation?.p_lower === "number" ? a.evaluation.p_lower : 1;
+    const bP = typeof b.evaluation?.p_lower === "number" ? b.evaluation.p_lower : 1;
+    if (aP !== bP) return aP - bP;
+    return a.lessonId.localeCompare(b.lessonId);
+  });
+
+  return { candidates, skipped };
+}
+
+export const compileKey = (lessonId) => `stage3-compile:${lessonId}`;
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function containsToken(text, token) {
+  if (!text || !token) return false;
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_-])${escapeRegex(token)}(?:$|[^A-Za-z0-9_-])`, "i");
+  return re.test(text);
+}
+
+/**
+ * Finds an existing open, closed, or icebox compilation task for the same rule/lesson ID.
+ */
+export function findExistingCompilationTask(tasks, candidate) {
+  const key = compileKey(candidate.lessonId);
+  const keyPattern = new RegExp(`Compile-Key:\\s*\`?${escapeRegex(key)}\`?(?=$|[^A-Za-z0-9_-])`, "i");
+  const lessonIdPattern = new RegExp(`Lesson-ID:\\s*\`?${escapeRegex(candidate.lessonId)}\`?(?=$|[^A-Za-z0-9_-])`, "i");
+  const metricPattern = candidate.metric
+    ? new RegExp(`Metric:\\s*\`?${escapeRegex(candidate.metric)}\`?(?=$|[^A-Za-z0-9_:-])`, "i")
+    : null;
+
+  for (const task of tasks ?? []) {
+    const title = typeof task?.title === "string" ? task.title : "";
+    const body = typeof task?.body === "string" ? task.body : "";
+    if (keyPattern.test(body) || lessonIdPattern.test(body)) return task;
+
+    const combined = `${title}\n${body}`;
+    if (!COMPILE_INTENT.test(combined)) continue;
+    if (containsToken(combined, candidate.lessonId)) return task;
+    if (metricPattern && metricPattern.test(body)) return task;
+    if (candidate.metric && combined.includes(`\`${candidate.metric}\``)) return task;
+  }
+  return null;
+}
+
+const pct = (value) => (typeof value === "number" ? `${(value * 100).toFixed(1)}%` : "n/a");
+
+/**
+ * Builds the title, body, acceptance checks, priority, and size for a Stage 3
+ * compilation board task. Never includes raw private transcript quotes.
+ */
+export function buildCompilationTask(candidate) {
+  const { lesson, lessonId, metric, predicate, board, targetHint, triggers, postAdoptionFailures, evaluation, priority } = candidate;
+  const label = lesson.title || lesson.metric?.rule || lessonId;
+  const title = clip(`Compile ${label} into $0 deterministic check`, 72);
+
+  const evidenceLines = [];
+  if (evaluation) {
+    const before = evaluation.before ? `${evaluation.before.positives ?? "?"}/${evaluation.before.n} (${pct(evaluation.before.rate)})` : "n/a";
+    const after = evaluation.after ? `${evaluation.after.positives ?? "?"}/${evaluation.after.n} (${pct(evaluation.after.rate)})` : "n/a";
+    const pStr = typeof evaluation.p_lower === "number" ? `, p_lower=${evaluation.p_lower.toFixed(4)}` : "";
+    evidenceLines.push(`- \`lab evaluate\` verdict: \`${evaluation.verdict}\` (before ${before} -> after ${after}${pStr})`);
+  }
+  if (triggers.includes("recurring")) {
+    evidenceLines.push(`- Post-adoption recurrences: ${postAdoptionFailures} failing sessions after adoption (${lesson.adopted ?? "unknown date"})`);
+  }
+  if (lesson.status === "verified") {
+    evidenceLines.push(`- Lesson status: \`verified\``);
+  }
+
+  const bodyLines = [
+    `Stage 3 Escalation & Compression Ladder compilation task for rule/lesson \`${lessonId}\`.`,
+    "",
+    "## Rule & Lesson",
+    `- Lesson: \`${lessonId}\`${lesson.file ? ` (\`lessons/${lesson.file}\`)` : ""}`,
+    ...(lesson.rule ? [`- Prose rule: ${lesson.rule}`] : []),
+    ...(metric ? [`- Metric: \`${metric}\` (predicate: \`${predicate}\`)`] : [`- Predicate: \`${predicate}\``]),
+    `- Owning board / target: \`${board}\` (\`${targetHint}\`)`,
+    `- Trigger: ${triggers.join(" + ")}`,
+    "",
+    "## Evidence (aggregate)",
+    ...(evidenceLines.length ? evidenceLines : ["- Qualified via Stage 2 verification"]),
+    "",
+    "## Required Changes (same PR)",
+    `1. Implement and unit-test a \`$0\` deterministic check (\`${targetHint}\`) enforcing this rule.`,
+    `2. Compress or retire the superseded prose rule (and update \`lessons/${lesson.file ?? `${lessonId}.md`}\` status) in the **same PR**, ensuring \`globalContextBudget.json\` stays within cap.`,
+    "",
+    "## Metadata",
+    `Compile-Key: ${compileKey(lessonId)}`,
+    `Lesson-ID: ${lessonId}`,
+    ...(metric ? [`Metric: ${metric}`] : []),
+    "Filed-By: factory evolve --evaluate",
+  ];
+  const rawBody = bodyLines.join("\n");
+  const body = rawBody.length > 4000 ? `${rawBody.slice(0, 3999)}…` : rawBody;
+
+  const accept = [
+    `Implemented and unit-tested $0 deterministic check (${targetHint}) for ${lessonId}${metric ? ` (${metric})` : ""}`,
+    `Superseded prose rule compressed or retired in the same PR with lesson ${lessonId} updated`,
+    "globalContextBudget.json check passes (for dotfiles context changes) and owning repo test suite exits 0",
+  ].join("\n");
+
+  return { title, body, accept, priority, size: "s" };
+}
+
+async function listBoardTasksAllStatuses(board) {
+  const activeAndClosed = await listTasks(["--board", board, "--detailed", "--fields", "id,title,status,body"]);
+  let icebox = [];
+  try {
+    icebox = await listTasks(["--board", board, "--icebox", "--detailed", "--fields", "id,title,status,body"]);
+  } catch (error) {
+    if (!UNKNOWN_ICEBOX_FLAG.test(String(error?.message ?? ""))) throw error;
+  }
+  const seen = new Set();
+  const combined = [];
+  for (const task of [...activeAndClosed, ...icebox]) {
+    if (typeof task?.id === "string") {
+      if (seen.has(task.id)) continue;
+      seen.add(task.id);
+    }
+    combined.push(task);
+  }
+  return combined;
+}
+
+/**
+ * Evaluates Stage 3 compilation candidates and files deduplicated, bounded tasks on
+ * each candidate's owning board (or reports them without mutating in `dryRun` mode).
+ */
+export async function fileCompilationTasks({
+  evaluation = null,
+  scoresPath = scoresFile(),
+  lessonsDir = DEFAULT_LESSONS_DIR,
+  maxTasks = DEFAULT_MAX_COMPILE_TASKS,
+  recurrenceThreshold = DEFAULT_RECURRENCE_THRESHOLD,
+  dryRun = false,
+  defaultBoard = DEFAULT_BOARD,
+} = {}) {
+  const lessons = loadLessons(lessonsDir);
+  const records = scoresPath && existsSync(scoresPath) ? readJsonl(scoresPath) : [];
+  const needsBoardLookup = lessons.some((lesson) => !explicitBoard(lesson) && explicitRepo(lesson));
+  const errors = [];
+  let boards = null;
+  if (needsBoardLookup) {
+    try {
+      boards = await call(["boards", "--json"]);
+    } catch (error) {
+      errors.push(`board boards: ${error.message}`);
+    }
+  }
+
+  const { candidates, skipped } = selectCompilationCandidates({
+    lessons,
+    evaluations: evaluation?.evaluations ?? [],
+    records,
+    recurrenceThreshold,
+    defaultBoard,
+    boards,
+  });
+
+  const result = {
+    dryRun,
+    maxTasks,
+    recurrenceThreshold,
+    eligible: candidates.length,
+    filed: [],
+    duplicates: [],
+    capped: [],
+    skipped,
+    errors,
+  };
+
+  if (candidates.length === 0) return result;
+
+  const boardTasks = new Map();
+  const boardErrors = new Map();
+  for (const board of new Set(candidates.map((candidate) => candidate.board))) {
+    try {
+      boardTasks.set(board, await listBoardTasksAllStatuses(board));
+    } catch (error) {
+      const msg = `${board}: ${error.message}`;
+      boardErrors.set(board, msg);
+      result.errors.push(msg);
+    }
+  }
+
+  const seenInRun = new Set();
+  let passRegister = true;
+
+  for (const candidate of candidates) {
+    if (seenInRun.has(candidate.lessonId)) {
+      result.duplicates.push({
+        lesson: candidate.lessonId,
+        board: candidate.board,
+        metric: candidate.metric,
+        existingTask: null,
+        existingStatus: "same-run",
+      });
+      continue;
+    }
+    seenInRun.add(candidate.lessonId);
+
+    if (boardErrors.has(candidate.board)) {
+      result.skipped.push({
+        lesson: candidate.lessonId,
+        reason: `dedup check failed for board ${candidate.board}`,
+      });
+      continue;
+    }
+
+    const existing = findExistingCompilationTask(boardTasks.get(candidate.board), candidate);
+    if (existing) {
+      result.duplicates.push({
+        lesson: candidate.lessonId,
+        board: candidate.board,
+        metric: candidate.metric,
+        existingTask: existing.id ?? null,
+        existingStatus: existing.status ?? "unknown",
+      });
+      continue;
+    }
+
+    if (result.filed.length >= maxTasks) {
+      result.capped.push({
+        lesson: candidate.lessonId,
+        board: candidate.board,
+        metric: candidate.metric,
+        triggers: candidate.triggers,
+      });
+      continue;
+    }
+
+    const spec = buildCompilationTask(candidate);
+    if (dryRun) {
+      result.filed.push({
+        lesson: candidate.lessonId,
+        board: candidate.board,
+        metric: candidate.metric,
+        triggers: candidate.triggers,
+        priority: spec.priority,
+        title: spec.title,
+        task: null,
+        dryRun: true,
+      });
+      continue;
+    }
+
+    const baseArgs = [
+      "add", spec.title,
+      "--board", candidate.board,
+      "--priority", spec.priority,
+      "--size", spec.size,
+      "--body", spec.body,
+      "--accept", spec.accept,
+      "--agent", AGENT,
+    ];
+    try {
+      let added;
+      try {
+        added = await call([...baseArgs, ...(passRegister ? ["--register"] : []), "--json"], {
+          what: `board add on ${candidate.board}`,
+        });
+      } catch (error) {
+        if (!passRegister || !UNKNOWN_REGISTER_FLAG.test(String(error?.message ?? ""))) throw error;
+        passRegister = false;
+        added = await call([...baseArgs, "--json"], { what: `board add on ${candidate.board}` });
+      }
+      const entry = {
+        lesson: candidate.lessonId,
+        board: candidate.board,
+        metric: candidate.metric,
+        triggers: candidate.triggers,
+        priority: spec.priority,
+        title: spec.title,
+        task: added?.id ?? null,
+        dryRun: false,
+      };
+      result.filed.push(entry);
+      // Record in local board cache so subsequent candidates in this run see it too.
+      boardTasks.get(candidate.board).push({ id: added?.id, title: spec.title, status: "open", body: spec.body });
+    } catch (error) {
+      result.errors.push(`${candidate.lessonId} (${candidate.board}): ${error.message}`);
+    }
+  }
+
+  return result;
+}
+
+export function compilationSummaryLines(compilation) {
+  if (!compilation) return [];
+  const verb = compilation.dryRun ? "would file" : "filed";
+  const lines = [
+    `Stage 3 compilation candidates: ${compilation.eligible} eligible (${compilation.filed.length} ${verb}, ${compilation.duplicates.length} duplicate, ${compilation.capped.length} capped; limit ${compilation.maxTasks})`,
+  ];
+  for (const item of compilation.filed) {
+    const tag = item.dryRun ? "Would file" : `Filed ${item.task ?? "(unknown id)"}`;
+    lines.push(`- ${tag} [${item.board}] ${item.lesson} (${item.triggers.join("+")}): ${item.title}`);
+  }
+  for (const item of compilation.duplicates) {
+    lines.push(`- Duplicate [${item.board}] ${item.lesson}: already tracked by ${item.existingTask ?? "earlier candidate"} (${item.existingStatus})`);
+  }
+  for (const item of compilation.capped) {
+    lines.push(`- Capped [${item.board}] ${item.lesson} (${item.triggers.join("+")}): deferred by per-run limit (${compilation.maxTasks})`);
+  }
+  return lines;
+}

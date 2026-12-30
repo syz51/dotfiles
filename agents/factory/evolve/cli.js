@@ -9,6 +9,7 @@ import { parseArgs } from "node:util";
 import { call, FEEDBACK_BOARD, listTasks } from "../board/cli.js";
 import { clip } from "../lib/proposal.js";
 import { loadSetups } from "../setups/cli.js";
+import { compilationSummaryLines, DEFAULT_MAX_COMPILE_TASKS, DEFAULT_RECURRENCE_THRESHOLD, fileCompilationTasks } from "./compile.js";
 import { DEFAULT_LESSONS_DIR, evaluateLessons, evaluationSummaryLines } from "./evaluate.js";
 
 const USAGE = `Usage: bun ~/.config/agents/factory/cli.js evolve [options]
@@ -16,13 +17,17 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js evolve [options]
 Reports the feedback loop per setup: items and reports in the window, untriaged items,
 routed items whose owner task is still open, items fixed, recurrences and declined items
 that kept getting reports. With --evaluate, also runs \`lab evaluate\` on scores.jsonl and
-tracked dotfiles/lessons/*.md for statistical before/after verdicts.
+tracked dotfiles/lessons/*.md for statistical before/after verdicts and automatically
+files deduplicated, bounded Stage 3 $0 code compilation tasks on owning boards.
 
   --days N           window in days (default 7)
-  --evaluate         run statistical lesson evaluation via \`lab evaluate\`
+  --evaluate         run statistical lesson evaluation via \`lab evaluate\` and auto-file Stage 3 tasks
   --scores PATH      scores.jsonl path for --evaluate (default state/scores.jsonl)
   --lessons DIR      lessons directory for --evaluate (default ${DEFAULT_LESSONS_DIR})
   --min-sessions N   minimum sessions per side for --evaluate (default 10)
+  --max-compile N    max Stage 3 compilation tasks to file per run (default ${DEFAULT_MAX_COMPILE_TASKS}; 0 disables)
+  --recurrence N     post-adoption failing sessions to trigger Stage 3 escalation (default ${DEFAULT_RECURRENCE_THRESHOLD})
+  --dry-run          report Stage 3 compilation candidates without filing tasks
   --json             print the report as JSON
   --help`;
 
@@ -182,6 +187,7 @@ export function summaryLines(result) {
     if (result.legacy) lines.push(`Tasks without a feedback record (filed before the server kept them): ${result.legacy}`);
   }
   if (result.evaluation) lines.push(...evaluationSummaryLines(result.evaluation));
+  if (result.compilation) lines.push(...compilationSummaryLines(result.compilation));
   for (const error of result.errors ?? []) lines.push(`Failed: ${error}`);
   return lines;
 }
@@ -195,6 +201,9 @@ export async function run(argv) {
       scores: { type: "string" },
       lessons: { type: "string" },
       "min-sessions": { type: "string", default: "10" },
+      "max-compile": { type: "string", default: String(DEFAULT_MAX_COMPILE_TASKS) },
+      recurrence: { type: "string", default: String(DEFAULT_RECURRENCE_THRESHOLD) },
+      "dry-run": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     } }));
@@ -216,6 +225,16 @@ export async function run(argv) {
     console.error("--min-sessions must be a positive whole number");
     return 2;
   }
+  const maxCompile = Number(values["max-compile"]);
+  if (!Number.isInteger(maxCompile) || maxCompile < 0) {
+    console.error("--max-compile must be a non-negative whole number");
+    return 2;
+  }
+  const recurrence = Number(values.recurrence);
+  if (!Number.isInteger(recurrence) || recurrence < 1) {
+    console.error("--recurrence must be a positive whole number");
+    return 2;
+  }
   const result = await collect({ days });
   if (values.evaluate) {
     result.evaluation = await evaluateLessons({
@@ -223,7 +242,19 @@ export async function run(argv) {
       ...(values.lessons ? { lessonsDir: values.lessons } : {}),
       minSessions,
     });
-    if (result.evaluation.error) result.errors.push(`evaluate: ${result.evaluation.error}`);
+    if (result.evaluation.error) {
+      result.errors.push(`evaluate: ${result.evaluation.error}`);
+    } else {
+      result.compilation = await fileCompilationTasks({
+        evaluation: result.evaluation,
+        ...(values.scores ? { scoresPath: values.scores } : {}),
+        ...(values.lessons ? { lessonsDir: values.lessons } : {}),
+        maxTasks: maxCompile,
+        recurrenceThreshold: recurrence,
+        dryRun: values["dry-run"],
+      });
+      for (const error of result.compilation.errors) result.errors.push(`compile: ${error}`);
+    }
   }
   if (values.json) console.log(JSON.stringify(result));
   else console.log(summaryLines(result).join("\n"));
