@@ -53,6 +53,45 @@ const T3_DELEGATE_TOOLS = new Set([
 ]);
 const T3_TOOL_PREFIX = /^mcp_{1,2}t3[-_]code_{1,2}/;
 const MAX_MCP_PROXY_DEPTH = 4;
+const AGY_FILE_PATH_KEYS = ["Path", "path", "file_path", "TargetFile", "AbsolutePath", "target_file"];
+const AGY_SED_TEXT_KEYS = [
+  "Script",
+  "script",
+  "Expression",
+  "expression",
+  "Expressions",
+  "expressions",
+  "Commands",
+  "commands",
+  "Command",
+  "command",
+  "Replacement",
+  "replacement",
+  "ReplacementContent",
+  "new_string",
+];
+
+function firstStringArg(args, keys) {
+  for (const key of keys) {
+    if (typeof args[key] === "string" && args[key].trim()) return args[key];
+  }
+  return undefined;
+}
+
+function sedReplacementText(args) {
+  let emptySeen = false;
+  for (const key of AGY_SED_TEXT_KEYS) {
+    const value = args[key];
+    if (typeof value === "string") {
+      if (value.trim()) return value;
+      emptySeen = true;
+    } else if (Array.isArray(value)) {
+      const parts = value.filter((item) => typeof item === "string" && item.trim());
+      if (parts.length) return parts.join("\n");
+    }
+  }
+  return emptySeen ? "" : undefined;
+}
 
 function isAntigravityReviewSubagent(args) {
   if (String(args.TypeName ?? "").toLowerCase() === "reviewer") return true;
@@ -148,14 +187,29 @@ export function normalizeAntigravityCall(rawName, rawArgs, { decoded = false } =
       cwd: explicitCwd,
     };
   }
+  if (rawName === "sed_file") {
+    return {
+      name: "Edit",
+      input: {
+        file_path: firstStringArg(args, AGY_FILE_PATH_KEYS),
+        new_string: sedReplacementText(args),
+      },
+      cwd: explicitCwd,
+    };
+  }
   if (rawName === "write_file") {
     return { name: "Write", input: { file_path: args.Path, content: args.Content }, cwd: explicitCwd };
   }
   if (rawName === "write_to_file") {
     return { name: "Write", input: { file_path: args.TargetFile, content: args.CodeContent }, cwd: explicitCwd };
   }
-  if (rawName === "read_file" || rawName === "view_file") {
-    return { name: "Read", input: { file_path: args.Path ?? args.AbsolutePath }, cwd: explicitCwd };
+  if (
+    rawName === "read_file"
+    || rawName === "view_file"
+    || rawName === "view_file_outline"
+    || rawName === "view_code_item"
+  ) {
+    return { name: "Read", input: { file_path: firstStringArg(args, AGY_FILE_PATH_KEYS) }, cwd: explicitCwd };
   }
   if (rawName === "invoke_subagent") {
     return {

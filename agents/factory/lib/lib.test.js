@@ -1275,6 +1275,32 @@ describe("antigravity brain roots and deduplication", () => {
     expect(extractAntigravityCwd([{ type: "USER_INPUT", content: "Command Working Directory:\n/Users/test/cli-repo\n" }])).toBe("/Users/test/cli-repo");
     expect(extractAntigravityCwd([{ type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"ls"', Cwd: '"/Users/test/explicit"' } }] }])).toBe("/Users/test/explicit");
     expect(extractAntigravityCwd([{ type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: { Path: '"/Users/test/.local/share/agent-board/worktrees/github.com-syz51-vps/run-123/infra/a.yml"' } }] }])).toBe("/Users/test/.local/share/agent-board/worktrees/github.com-syz51-vps/run-123");
+    // CWD inference from sed_file, view_file_outline, and view_code_item (including path and target_file keys, skipping noise paths).
+    const sedFilePath = join(realRepo, "src", "app.js");
+    for (const [tool, key] of [
+      ["sed_file", "Path"],
+      ["sed_file", "path"],
+      ["sed_file", "target_file"],
+      ["view_file_outline", "AbsolutePath"],
+      ["view_file_outline", "path"],
+      ["view_code_item", "AbsolutePath"],
+      ["view_code_item", "target_file"],
+    ]) {
+      expect(
+        extractAntigravityCwd([{
+          type: "PLANNER_RESPONSE",
+          tool_calls: [
+            { name: tool, args: { [key]: JSON.stringify("/Users/test/.gemini/config/skills/diff-review/SKILL.md") } },
+            { name: tool, args: { [key]: JSON.stringify(sedFilePath) } },
+          ],
+        }]),
+        `${tool}:${key}`,
+      ).toBe(realRepo);
+    }
+    expect(extractAntigravityCwd([{
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "sed_file", args: { target_file: '"/Users/test/.local/share/agent-board/worktrees/github.com-syz51-dotfiles/run-99/agents/x.js"' } }],
+    }])).toBe("/Users/test/.local/share/agent-board/worktrees/github.com-syz51-dotfiles/run-99");
     expect(extractAntigravityBranch([{ type: "SYSTEM_MESSAGE", content: '<board>\nyou: t3:1 antigravity · github.com/o/r · main · doing none\n</board>' }])).toBe("main");
     expect(isAntigravityToolError({ type: "GENERIC", status: "DONE", exit_code: 1, content: "" })).toBe(true);
     expect(isAntigravityToolError({ type: "GENERIC", status: "DONE", exit_code: 0, content: "ok" })).toBe(false);
