@@ -2983,6 +2983,12 @@ describe("the hook", () => {
     ["a brace-expanded command name", "{g,x}h pr merge 12", "the shell fills in the command name"],
     ["a brace-expanded subcommand", "gh pr {m,v}erge 12", "the shell fills in the gh pr subcommand"],
     ["an opaque xargs brace-placeholder command", "printf 'foo\\n' | xargs -I{} {}", "xargs runs the words it reads"],
+    ["an opaque xargs command without gh or metacharacters", "xargs sudo < cmds", "xargs runs the words it reads"],
+    ["an opaque xargs command via env -S without space", "env -Sxargs sudo < cmds", "xargs runs the words it reads"],
+    ["an opaque xargs command via env -S with escaped space", "env -S 'xargs\\_sudo' < cmds", "xargs runs the words it reads"],
+    ["an opaque xargs command split by a line continuation", "x\\\nargs sudo < cmds", "xargs runs the words it reads"],
+    ["an opaque xargs command with quotes inside xargs", 'x"a"rgs sudo < cmds', "xargs runs the words it reads"],
+    ["an opaque xargs command with a backslash inside xargs", "x\\args sudo < cmds", "xargs runs the words it reads"],
     ["a subcommand the shell fills in mid-word", "gh pr mer${E}ge 12 --admin", "the shell fills in"],
     ["a subcommand from a command substitution", "gh pr \"$(printf m)erge\" 12", "the shell fills in"],
     ["an ANSI-C quoted subcommand", "gh pr $'\\x6derge' 12", "the shell fills in"],
@@ -2992,8 +2998,16 @@ describe("the hook", () => {
     expect(result.stderr).toContain(reason);
   });
 
-  test("allows benign brace-expanded commands through the prefilter", () => {
-    expect(bash("echo {a,b}")).toEqual({ code: 0, stdout: "", stderr: "" });
+  test("allows benign brace-expanded and xargs commands through the prefilter", () => {
+    for (const command of [
+      "echo {a,b}",
+      "find . | xargs grep foo",
+      "ls | xargs rm -f",
+      "git ls-files | xargs wc -l",
+      "xargs < cmds",
+    ]) {
+      expect(bash(command), command).toEqual({ code: 0, stdout: "", stderr: "" });
+    }
   });
 
   test("enforces active main-merge sentinel leases end-to-end via BOARD_BIN (dotfiles-1070)", () => {
