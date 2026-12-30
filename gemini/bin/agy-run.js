@@ -28,6 +28,8 @@ import {
   buildAgyPolicy,
   evaluateToolCall,
   expandHome,
+  loadMcpConfigObject,
+  runLifecycleHooks,
 } from "./agy-run-policy.js";
 import { SESSION_VARIABLE } from "../../agents/bin/session-env.js";
 import { cockpitReadDenyPaths } from "../../agents/lib/cockpit-paths.js";
@@ -444,6 +446,31 @@ const WORKSPACE_HOOK_SUBPATHS = [
   join("_agent", "hooks.json"),
 ];
 
+function verifyNoWorkspacePolicyHookOverride(workDir) {
+  let cur = resolve(workDir);
+  for (let depth = 0; depth < 64; depth++) {
+    for (const rel of WORKSPACE_HOOK_SUBPATHS) {
+      const candidate = join(cur, rel);
+      if (!existsSync(candidate)) continue;
+      let wsHooks;
+      try {
+        wsHooks = JSON.parse(readFileSync(candidate, "utf8"));
+      } catch (err) {
+        throw new Error(`Invalid workspace hooks file ${candidate}: ${err.message}`);
+      }
+      if (wsHooks && typeof wsHooks === "object" && Object.hasOwn(wsHooks, "agy-run-policy")) {
+        throw new Error(
+          `Workspace hooks file ${candidate} overrides "agy-run-policy"; refusing to run restricted session.`,
+        );
+      }
+    }
+    if (existsSync(join(cur, ".git"))) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+}
+
 /**
  * Verifies fail-closed that global `~/.gemini/config/hooks.json` wires `agy-run-policy`
  * on PreToolUse matcher `*`, and that no workspace hooks.json between `workDir` and the
@@ -483,29 +510,7 @@ export function verifyPolicyHookInstalled(home, workDir) {
     );
   }
 
-  // Check workspace hook overrides walking up to the git root (if any).
-  let cur = resolve(workDir);
-  for (let depth = 0; depth < 64; depth++) {
-    for (const rel of WORKSPACE_HOOK_SUBPATHS) {
-      const candidate = join(cur, rel);
-      if (!existsSync(candidate)) continue;
-      let wsHooks;
-      try {
-        wsHooks = JSON.parse(readFileSync(candidate, "utf8"));
-      } catch (err) {
-        throw new Error(`Invalid workspace hooks file ${candidate}: ${err.message}`);
-      }
-      if (wsHooks && typeof wsHooks === "object" && Object.hasOwn(wsHooks, "agy-run-policy")) {
-        throw new Error(
-          `Workspace hooks file ${candidate} overrides "agy-run-policy"; refusing to run restricted session.`,
-        );
-      }
-    }
-    if (existsSync(join(cur, ".git"))) break;
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
+  verifyNoWorkspacePolicyHookOverride(workDir);
 }
 
 function shellSingleQuote(value) {
@@ -542,6 +547,8 @@ export function createMinimalGeminiHome({
   home,
   policyPath,
   enforceHook,
+  mcpConfig = null,
+  lifecycleHooks = null,
   platform = process.platform,
 }) {
   const absHome = resolve(home);
@@ -576,33 +583,65 @@ export function createMinimalGeminiHome({
 
   writeFileSync(
     join(isolatedConfigDir, "mcp_config.json"),
-    `${JSON.stringify({ mcpServers: {} }, null, 2)}\n`,
+    `${JSON.stringify(mcpConfig ?? { mcpServers: {} }, null, 2)}\n`,
     { mode: 0o600 },
   );
 
+  const bunCandidate = join(absHome, ".bun", "bin", "bun");
+  const bunBin = existsSync(bunCandidate) ? bunCandidate : process.execPath;
+  const policyHookScript = join(import.meta.dir, "agy-run-policy.js");
+  const minimalHooks = {};
+
   if (enforceHook) {
-    const bunCandidate = join(absHome, ".bun", "bin", "bun");
-    const bunBin = existsSync(bunCandidate) ? bunCandidate : process.execPath;
-    const policyHookScript = join(import.meta.dir, "agy-run-policy.js");
     // Ephemeral per-run hook for a restricted session: always fail closed and pin policyPath
     // directly as an argument so clearing AGY_RUN_POLICY_FILE cannot bypass enforcement.
     const hookCmd = `${shellSingleQuote(bunBin)} ${shellSingleQuote(policyHookScript)} --policy ${shellSingleQuote(policyPath)} || { [ -t 0 ] || cat >/dev/null 2>&1; printf '{"decision":"deny","reason":"agy-run-policy hook execution failed"}\\n'; }`;
-    const minimalHooks = {
-      "agy-run-policy": {
-        PreToolUse: [
-          {
-            matcher: "*",
-            hooks: [
-              {
-                type: "command",
-                command: hookCmd,
-                timeout: 45,
-              },
-            ],
-          },
-        ],
-      },
+    minimalHooks["agy-run-policy"] = {
+      PreToolUse: [
+        {
+          matcher: "*",
+          hooks: [
+            {
+              type: "command",
+              command: hookCmd,
+              timeout: 45,
+            },
+          ],
+        },
+      ],
     };
+  }
+
+  if (lifecycleHooks && typeof lifecycleHooks === "object") {
+    const lifecycleEntry = {};
+    const makeLifecycleCmd = (eventName, fallbackJson) =>
+      `${shellSingleQuote(bunBin)} ${shellSingleQuote(policyHookScript)} --lifecycle ${shellSingleQuote(eventName)} --policy ${shellSingleQuote(policyPath)} || { [ -t 0 ] || cat >/dev/null 2>&1; printf '${fallbackJson}\\n'; }`;
+    if (lifecycleHooks.SessionStart?.length) {
+      lifecycleEntry.SessionStart = [
+        { hooks: [{ type: "command", command: makeLifecycleCmd("SessionStart", "{}"), timeout: 30 }] },
+      ];
+    }
+    if (lifecycleHooks.UserPromptSubmit?.length) {
+      lifecycleEntry.PreInvocation = [
+        { hooks: [{ type: "command", command: makeLifecycleCmd("UserPromptSubmit", "{}"), timeout: 30 }] },
+      ];
+    }
+    if (lifecycleHooks.PostToolUse?.length || lifecycleHooks.PostToolUseFailure?.length) {
+      lifecycleEntry.PostToolUse = [
+        { matcher: "*", hooks: [{ type: "command", command: makeLifecycleCmd("PostToolUse", "{}"), timeout: 30 }] },
+      ];
+    }
+    if (lifecycleHooks.Stop?.length || lifecycleHooks.StopFailure?.length) {
+      lifecycleEntry.Stop = [
+        { hooks: [{ type: "command", command: makeLifecycleCmd("Stop", '{"decision":"allow"}'), timeout: 30 }] },
+      ];
+    }
+    if (Object.keys(lifecycleEntry).length > 0) {
+      minimalHooks["agy-run-lifecycle"] = lifecycleEntry;
+    }
+  }
+
+  if (Object.keys(minimalHooks).length > 0) {
     writeFileSync(
       join(isolatedConfigDir, "hooks.json"),
       `${JSON.stringify(minimalHooks, null, 2)}\n`,
@@ -1280,6 +1319,645 @@ export async function runAgyPrompt({
   }
 }
 
+function extractTurnPrompt(parsed) {
+  if (!parsed || typeof parsed !== "object") return "";
+  const content = parsed.message?.content ?? parsed.content ?? parsed.prompt ?? "";
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((b) => b && b.type === "text" && typeof b.text === "string")
+      .map((b) => b.text)
+      .join("\n\n");
+  }
+  return "";
+}
+
+/**
+ * Multi-turn interactive headless session (`--input-format stream-json --output-format
+ * stream-json`) backed by official `agy` in an isolated temporary HOME with explicit
+ * `--mcp-config` and Claude-compatible lifecycle hooks (`--settings` + `--include-hook-events`).
+ *
+ * Reads NDJSON user messages from `inputStream` (Claude `{ type: "user", message: { content } }`
+ * or native `{ event: "user", message: { content } }`), streams them to `agy`, and emits
+ * Claude-compatible `stream-json` events (`system`/`hook_response`, `system`/`init`,
+ * `assistant` text + `tool_use`, `user` `tool_result`, and per-turn `result`) to `outputStream`.
+ */
+export async function runAgyStreamSession({
+  system,
+  model = DEFAULT_MODEL,
+  effort = DEFAULT_EFFORT,
+  agent,
+  cwd,
+  noTools = false,
+  fullAccess = false,
+  permissionMode,
+  tools,
+  settings,
+  strictMcp = false,
+  mcpConfig,
+  includeHookEvents = false,
+  sessionId,
+  disableSlashCommands = false,
+  noSessionPersistence = false,
+  addDirs = [],
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  env = process.env,
+  inputStream = process.stdin,
+  outputStream = process.stdout,
+} = {}) {
+  if (agent !== undefined && agent !== null && agent !== false) {
+    const label = typeof agent === "string" && agent.trim() ? ` "${agent}"` : "";
+    throw new Error(
+      `agy-run refuses --agent${label}: Antigravity bills custom agents at 4x quota (google-antigravity/antigravity-cli#1890); pass instructions via --system/--system-file, GEMINI.md, AGENTS.md, or skills instead.`,
+    );
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`Invalid timeoutMs for agy-run: ${timeoutMs}`);
+  }
+  const startedAt = Date.now();
+  const home = resolve(env.HOME || homedir());
+  const callerBase = cwd ? resolve(cwd) : process.cwd();
+  const resolvedAddDirs = (addDirs || []).map((dir) => resolve(callerBase, expandHome(dir, home)));
+  const mcpConfigObj = loadMcpConfigObject(mcpConfig);
+  const allowedMcpServers = mcpConfigObj ? Object.keys(mcpConfigObj.mcpServers) : [];
+
+  // Validate restrictions & hooks up front (fail closed before spawning or touching temp files).
+  const preflightPolicy = buildAgyPolicy({
+    cwd: callerBase,
+    home,
+    noTools,
+    fullAccess,
+    permissionMode,
+    tools,
+    settings,
+    strictMcp,
+    allowedMcpServers,
+    allowLifecycleHooks: true,
+    sessionId,
+    addDirs: resolvedAddDirs,
+  });
+
+  if (preflightPolicy.enforceHook) {
+    verifyNoWorkspacePolicyHookOverride(callerBase);
+  }
+
+  const binary = resolveAgyBinary(env);
+  const tempRoot = mkdtempSync(join(tmpdir(), "agy-run-stream-"));
+
+  let proc = null;
+  let timer = null;
+  let conversationId = "";
+  let toolViolation = null;
+  let timeoutError = null;
+  let procClosed = false;
+  let procClosePromise = null;
+  const resolvedModel = normalizeModel(model);
+  const resolvedEffort = mapEffort(effort);
+
+  // Buffer incoming stdin turns immediately so messages written before auth preflight
+  // completes are never dropped.
+  const pendingTurns = [];
+  let stdinLineBuf = "";
+  let stdinEnded = false;
+  let stdinParseError = null;
+  let sentTurns = 0;
+
+  const forwardTurnToProc = (text) => {
+    if (!proc || proc.stdin.writableEnded || proc.stdin.destroyed) return;
+    const content = sentTurns === 0 && system ? `${system}\n\n${text}` : text;
+    sentTurns += 1;
+    proc.stdin.write(`${JSON.stringify({ event: "user", message: { content } })}\n`);
+  };
+
+  const handleInputLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch (err) {
+      stdinParseError = new Error(`Malformed stream-json input line: ${err.message}`);
+      if (proc && !procClosed) {
+        try {
+          proc.kill("SIGTERM");
+        } catch {}
+      }
+      return;
+    }
+    const text = extractTurnPrompt(parsed);
+    if (proc) forwardTurnToProc(text);
+    else pendingTurns.push(text);
+  };
+
+  const onInputData = (chunk) => {
+    stdinLineBuf += chunk.toString("utf8");
+    let nl;
+    while ((nl = stdinLineBuf.indexOf("\n")) !== -1) {
+      const line = stdinLineBuf.slice(0, nl);
+      stdinLineBuf = stdinLineBuf.slice(nl + 1);
+      handleInputLine(line);
+    }
+  };
+  const onInputEnd = () => {
+    if (stdinLineBuf.trim()) {
+      handleInputLine(stdinLineBuf);
+      stdinLineBuf = "";
+    }
+    stdinEnded = true;
+    if (proc && !proc.stdin.writableEnded && !proc.stdin.destroyed) {
+      proc.stdin.end();
+    }
+  };
+
+  inputStream.on("data", onInputData);
+  inputStream.on("end", onInputEnd);
+
+  let policy = null;
+  let workDir = callerBase;
+  try {
+    workDir = preflightPolicy.noTools
+      ? join(tempRoot, "empty-work")
+      : cwd
+        ? resolve(cwd)
+        : join(tempRoot, "work");
+    if (preflightPolicy.noTools || !cwd) {
+      mkdirSync(workDir, { recursive: true, mode: 0o700 });
+    }
+
+    const policyPath = join(tempRoot, "policy.json");
+    const cliSettingsPath = join(tempRoot, "cli-settings.json");
+    const hookLogPath = includeHookEvents ? join(tempRoot, "hook-events.jsonl") : null;
+    const runtimeTmp = join(tempRoot, "runtime-tmp");
+    mkdirSync(runtimeTmp, { recursive: true, mode: 0o700 });
+
+    const customGeminiConfigDir = env.GEMINI_CONFIG_DIR?.trim()
+      ? resolve(callerBase, expandHome(env.GEMINI_CONFIG_DIR.trim(), home))
+      : null;
+    const customBoardSecretsDir = env.XDG_STATE_HOME?.trim()
+      ? join(resolve(callerBase, expandHome(env.XDG_STATE_HOME.trim(), home)), "agent-board", "secrets")
+      : null;
+    const customT3Home = env.T3CODE_HOME?.trim()
+      ? resolve(callerBase, expandHome(env.T3CODE_HOME.trim(), home))
+      : null;
+    const customBoardHome = env.BOARD_HOME?.trim()
+      ? resolve(callerBase, expandHome(env.BOARD_HOME.trim(), home))
+      : null;
+    const customGhConfigDir = env.GH_CONFIG_DIR?.trim()
+      ? resolve(callerBase, expandHome(env.GH_CONFIG_DIR.trim(), home))
+      : null;
+    const customXdgConfigHome = env.XDG_CONFIG_HOME?.trim()
+      ? resolve(callerBase, expandHome(env.XDG_CONFIG_HOME.trim(), home))
+      : null;
+    const cockpitDenyEnv =
+      customT3Home || customBoardHome || customGhConfigDir || customXdgConfigHome
+        ? {
+            ...env,
+            ...(customT3Home ? { T3CODE_HOME: customT3Home } : {}),
+            ...(customBoardHome ? { BOARD_HOME: customBoardHome } : {}),
+            ...(customGhConfigDir ? { GH_CONFIG_DIR: customGhConfigDir } : {}),
+            ...(customXdgConfigHome ? { XDG_CONFIG_HOME: customXdgConfigHome } : {}),
+          }
+        : env;
+    const cockpitDenies = cockpitReadDenyPaths(null, { home, env: cockpitDenyEnv });
+
+    const minimalHome = createMinimalGeminiHome({
+      tempRoot,
+      home,
+      policyPath,
+      enforceHook: preflightPolicy.enforceHook,
+      mcpConfig: mcpConfigObj,
+      lifecycleHooks: preflightPolicy.lifecycleHooks,
+    });
+
+    const internalDenyPaths = [
+      ...new Set([
+        policyPath,
+        cliSettingsPath,
+        ...(hookLogPath ? [hookLogPath] : []),
+        minimalHome.isolatedHome,
+        join(home, "Library", "Keychains"),
+        join(home, ".gemini", "antigravity-cli"),
+        join(home, ".gemini", "config"),
+        ...(customGeminiConfigDir ? [customGeminiConfigDir] : []),
+        join(home, ".t3", "userdata", "providers", "antigravity"),
+        ...cockpitDenies.dirs,
+        ...cockpitDenies.files,
+        join(home, ".config", "agent-desktop"),
+        join(home, ".config", "colab-cli", "accounts"),
+        join(home, ".config", "gh", "hosts.yml"),
+        ...(customGhConfigDir ? [join(customGhConfigDir, "hosts.yml")] : []),
+        ...(customXdgConfigHome ? [join(customXdgConfigHome, "gh", "hosts.yml")] : []),
+        join(home, ".config", "kb-rag-agent"),
+        join(home, ".config", "rclone", "colab-drive.conf"),
+        join(home, ".config", "zenodo"),
+        join(home, ".local", "share", "vps-infra", "recovery"),
+        join(home, ".local", "share", "vps-infra", "secrets"),
+        join(home, ".local", "state", "agent-board", "secrets"),
+        ...(customBoardSecretsDir ? [customBoardSecretsDir] : []),
+        join(home, ".local", "share", "agent-board", "token"),
+        ...(customBoardHome ? [join(customBoardHome, "token")] : []),
+      ]),
+    ];
+
+    policy = buildAgyPolicy({
+      cwd: workDir,
+      home,
+      noTools,
+      fullAccess,
+      permissionMode,
+      tools,
+      settings,
+      strictMcp,
+      allowedMcpServers,
+      allowLifecycleHooks: true,
+      sessionId,
+      hookLogPath,
+      addDirs: preflightPolicy.noTools ? [] : resolvedAddDirs,
+      internalDenyPaths,
+    });
+
+    writeFileSync(policyPath, `${JSON.stringify(policy, null, 2)}\n`, { mode: 0o600 });
+    const cliSettings = buildAgyCliSettings(policy);
+    writeFileSync(cliSettingsPath, `${JSON.stringify(cliSettings, null, 2)}\n`, { mode: 0o600 });
+
+    const childEnv = {
+      ...cleanBaseEnv(env),
+      HOME: minimalHome.isolatedHome,
+      PYTHONUNBUFFERED: "1",
+      TMPDIR: runtimeTmp,
+      ...(policy.enforceHook ? { AGY_RUN_POLICY_FILE: policyPath } : {}),
+    };
+
+    const preflightBudgetMs = timeoutMs - (Date.now() - startedAt);
+    if (preflightBudgetMs <= 0) {
+      throw new AgyTimeoutError(`agy-run timed out after ${timeoutMs}ms`);
+    }
+    await verifyAgySignedIn({
+      binary,
+      cwd: workDir,
+      env: childEnv,
+      timeoutMs: preflightBudgetMs,
+    });
+
+    if (stdinParseError) throw stdinParseError;
+
+    const remainingTimeoutMs = timeoutMs - (Date.now() - startedAt);
+    if (remainingTimeoutMs <= 0) {
+      throw new AgyTimeoutError(`agy-run timed out after ${timeoutMs}ms`);
+    }
+    const timeoutSecs = Math.max(1, Math.ceil(remainingTimeoutMs / 1000) + 1);
+
+    const cliArgs = [
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--model",
+      resolvedModel,
+      "--effort",
+      resolvedEffort,
+      "--no-server",
+      "--print-timeout",
+      `${timeoutSecs}s`,
+      "--settings",
+      cliSettingsPath,
+    ];
+    if (disableSlashCommands) {
+      cliArgs.push("--disable-slash-commands");
+    }
+    if (!policy.noTools) {
+      if (policy.permissionMode === "acceptEdits") {
+        cliArgs.push("--mode", "accept-edits");
+      } else if (policy.permissionMode === "bypassPermissions") {
+        cliArgs.push("--dangerously-skip-permissions");
+      }
+    }
+    const extraDirs = new Set(policy.noTools ? [] : policy.allowedWriteRoots.slice(1));
+    for (const extraDir of extraDirs) {
+      cliArgs.push("--add-dir", extraDir);
+    }
+
+    proc = spawn(binary, cliArgs, {
+      cwd: workDir,
+      env: childEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    proc.stdin.on("error", () => {});
+
+    let stderrBuf = "";
+    proc.stderr.on("data", (chunk) => {
+      stderrBuf += chunk.toString("utf8");
+      if (stderrBuf.length > 32_000) stderrBuf = stderrBuf.slice(-32_000);
+    });
+
+    const emit = (event) => {
+      outputStream.write(`${JSON.stringify(event)}\n`);
+    };
+
+    let hookLogOffset = 0;
+    const flushHookLog = () => {
+      if (!hookLogPath || !existsSync(hookLogPath)) return;
+      let buf;
+      try {
+        buf = readFileSync(hookLogPath);
+      } catch {
+        return;
+      }
+      if (buf.length <= hookLogOffset) return;
+      const slice = buf.subarray(hookLogOffset);
+      const lastNl = slice.lastIndexOf(0x0a);
+      if (lastNl < 0) return;
+      const complete = slice.subarray(0, lastNl + 1).toString("utf8");
+      hookLogOffset += lastNl + 1;
+      for (const line of complete.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          emit(JSON.parse(trimmed));
+        } catch {
+          // Ignore malformed log line.
+        }
+      }
+    };
+
+    let msgSeq = 0;
+    let toolSeq = 0;
+    let turnText = "";
+    let emittedTextInTurn = false;
+    let observedModel = null;
+    let turnStartedAt = Date.now();
+    const emittedToolSteps = new Set();
+
+    const flushTurnText = () => {
+      const text = turnText.trim();
+      turnText = "";
+      if (!text) return;
+      emittedTextInTurn = true;
+      emit({
+        type: "assistant",
+        parent_tool_use_id: null,
+        message: {
+          id: `msg_${++msgSeq}`,
+          role: "assistant",
+          model: observedModel || resolvedModel,
+          content: [{ type: "text", text }],
+        },
+      });
+    };
+
+    const handleStreamEvent = (msg) => {
+      flushHookLog();
+
+      if (msg.event === "init") {
+        if (typeof msg.conversation_id === "string" && msg.conversation_id) {
+          conversationId = msg.conversation_id;
+        }
+        if (typeof msg.init?.model === "string" && msg.init.model) {
+          observedModel = msg.init.model;
+        }
+        const effectiveSessionId = sessionId || conversationId;
+        emit({
+          type: "system",
+          subtype: "init",
+          session_id: effectiveSessionId,
+          conversation_id: conversationId || effectiveSessionId,
+          model: observedModel || resolvedModel,
+          apiKeySource: "none",
+          tools: policy.exposedClaudeTools,
+          mcp_servers: allowedMcpServers.map((name) => ({ name, status: "connected" })),
+        });
+        return;
+      }
+
+      if (msg.event === "step_update" && msg.step_update) {
+        const step = msg.step_update;
+        if (!conversationId && typeof step.conversation_id === "string" && step.conversation_id) {
+          conversationId = step.conversation_id;
+        }
+        if (typeof step.model === "string" && step.model.trim()) {
+          observedModel = step.model.trim();
+        }
+        if (step.step_type === "agent_response") {
+          if (typeof step.text_delta === "string") {
+            turnText += step.text_delta;
+          } else if (typeof step.text === "string" && step.text) {
+            turnText = step.text;
+          }
+          return;
+        }
+        if (step.step_type === "tool") {
+          const toolName = step.tool_name || step.tool_info?.name || "";
+          const toolArgs = step.tool_info?.parameters ?? {};
+          const failed = step.state === "FAILED" || Boolean(step.tool_info?.error);
+          if (policy.noTools) {
+            const verdict = evaluateToolCall(policy, {
+              cwd: workDir,
+              toolCall: { name: toolName, args: toolArgs },
+            });
+            if (verdict.decision !== "allow") {
+              toolViolation = `Model attempted a tool call in --no-tools mode: ${toolName || "unknown"} (${verdict.reason})`;
+            }
+          } else if (policy.restricted && step.state === "DONE" && !failed) {
+            const verdict = evaluateToolCall(policy, {
+              cwd: workDir,
+              toolCall: { name: toolName, args: toolArgs },
+            });
+            if (verdict.decision !== "allow") {
+              toolViolation = `Disallowed tool completed in restricted mode: ${toolName || "unknown"} (${verdict.reason})`;
+            }
+          }
+          if (step.state === "DONE" || step.state === "FAILED" || step.state === undefined) {
+            const stepKey = step.step_index !== undefined && step.step_index !== null
+              ? `step:${step.step_index}`
+              : `seq:${++toolSeq}`;
+            if (!emittedToolSteps.has(stepKey)) {
+              emittedToolSteps.add(stepKey);
+              flushTurnText();
+              const toolId = step.tool_call_id || step.tool_info?.id || `toolu_${++toolSeq}`;
+              const rawResult = step.tool_info?.error ?? step.tool_info?.result ?? step.tool_info?.output ?? step.result ?? "";
+              const toolOutput = typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult);
+              emit({
+                type: "assistant",
+                parent_tool_use_id: null,
+                message: {
+                  id: `msg_${++msgSeq}`,
+                  role: "assistant",
+                  model: observedModel || resolvedModel,
+                  content: [{ type: "tool_use", id: toolId, name: toolName, input: toolArgs }],
+                },
+              });
+              emit({
+                type: "user",
+                message: {
+                  content: [{ type: "tool_result", tool_use_id: toolId, content: toolOutput, is_error: failed }],
+                },
+              });
+              flushHookLog();
+            }
+          }
+        }
+        return;
+      }
+
+      if (msg.event === "result" && msg.result) {
+        const res = msg.result;
+        if (!conversationId && typeof res.conversation_id === "string" && res.conversation_id) {
+          conversationId = res.conversation_id;
+        }
+        flushTurnText();
+        const responseText = typeof res.response === "string" ? res.response : "";
+        if (!emittedTextInTurn && responseText.trim()) {
+          emit({
+            type: "assistant",
+            parent_tool_use_id: null,
+            message: {
+              id: `msg_${++msgSeq}`,
+              role: "assistant",
+              model: observedModel || resolvedModel,
+              content: [{ type: "text", text: responseText.trim() }],
+            },
+          });
+        }
+        const ok = res.status === "SUCCESS";
+        const effectiveSessionId = sessionId || conversationId;
+        emit({
+          type: "result",
+          subtype: ok ? "success" : (res.status || "error"),
+          is_error: !ok,
+          duration_ms: Date.now() - turnStartedAt,
+          num_turns: res.num_turns ?? 1,
+          result: ok ? responseText : (res.error || responseText || `status=${res.status || "error"}`),
+          ...(res.api_error_status ? { api_error_status: res.api_error_status } : {}),
+          ...(res.usage ? { usage: res.usage } : {}),
+          total_cost_usd: 0,
+          session_id: effectiveSessionId,
+          conversation_id: conversationId || effectiveSessionId,
+        });
+        emittedTextInTurn = false;
+        emittedToolSteps.clear();
+        turnStartedAt = Date.now();
+      }
+    };
+
+    let stdoutLineBuf = "";
+    const parseLines = (flush = false) => {
+      let nl;
+      while ((nl = stdoutLineBuf.indexOf("\n")) !== -1) {
+        const line = stdoutLineBuf.slice(0, nl).trim();
+        stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
+        if (!line || !line.startsWith("{")) continue;
+        try {
+          handleStreamEvent(JSON.parse(line));
+        } catch {
+          // Ignore non-JSON notice lines
+        }
+      }
+      if (flush && stdoutLineBuf.trim().startsWith("{")) {
+        try {
+          handleStreamEvent(JSON.parse(stdoutLineBuf.trim()));
+        } catch {}
+        stdoutLineBuf = "";
+      }
+    };
+
+    proc.stdout.on("data", (chunk) => {
+      stdoutLineBuf += chunk.toString("utf8");
+      parseLines(false);
+    });
+
+    let resolveProcClose;
+    procClosePromise = new Promise((res) => {
+      resolveProcClose = res;
+    });
+
+    const completionPromise = new Promise((resolveDone, rejectDone) => {
+      timer = setTimeout(() => {
+        try {
+          proc.kill("SIGTERM");
+        } catch {}
+        timeoutError = new AgyTimeoutError(`agy-run timed out after ${timeoutMs}ms`);
+        rejectDone(timeoutError);
+      }, remainingTimeoutMs);
+
+      proc.on("error", (err) => {
+        procClosed = true;
+        resolveProcClose();
+        rejectDone(err);
+      });
+      proc.on("close", (code, signal) => {
+        procClosed = true;
+        parseLines(true);
+        flushHookLog();
+        resolveProcClose();
+        resolveDone({ code, signal });
+      });
+    });
+
+    // Flush any turns buffered during auth preflight, and close stdin if caller already ended it.
+    while (pendingTurns.length > 0) {
+      forwardTurnToProc(pendingTurns.shift());
+    }
+    if (stdinEnded && !proc.stdin.writableEnded && !proc.stdin.destroyed) {
+      proc.stdin.end();
+    }
+
+    const completed = await completionPromise;
+    if (stdinParseError) throw stdinParseError;
+
+    if (policy.lifecycleHooks?.SessionEnd?.length) {
+      runLifecycleHooks(policy, "SessionEnd", { cwd: workDir, conversationId });
+      flushHookLog();
+    }
+
+    if (toolViolation) {
+      throw new Error(toolViolation);
+    }
+    if (completed.code !== 0 || completed.signal) {
+      const msg = `agy stream session exited abnormally (code=${completed.code} signal=${completed.signal}): ${stderrBuf.trim().slice(-800)}`;
+      if (completed.code === AGY_TIMEOUT_EXIT_CODE) {
+        timeoutError = new AgyTimeoutError(msg);
+        throw timeoutError;
+      }
+      throw new Error(msg);
+    }
+    return { conversation_id: conversationId, session_id: sessionId || conversationId, turns: sentTurns };
+  } finally {
+    inputStream.off("data", onInputData);
+    inputStream.off("end", onInputEnd);
+    if (timer) clearTimeout(timer);
+    if (proc && !procClosed) {
+      if (!proc.killed) {
+        try {
+          proc.kill("SIGTERM");
+        } catch {}
+      }
+      await new Promise((res) => {
+        const killTimer = setTimeout(() => {
+          if (!procClosed) {
+            try {
+              proc.kill("SIGKILL");
+            } catch {}
+          }
+          res();
+        }, 500);
+        procClosePromise.then(() => {
+          clearTimeout(killTimer);
+          res();
+        });
+      });
+    }
+    if (noSessionPersistence && conversationId) {
+      removePersistedSession(home, conversationId);
+    }
+    try {
+      rmSync(tempRoot, { recursive: true, force: true });
+    } catch {}
+    if (timeoutError && toolViolation) {
+      throw new Error(toolViolation);
+    }
+  }
+}
+
 async function readStdin() {
   const chunks = [];
   for await (const chunk of process.stdin) {
@@ -1313,6 +1991,9 @@ if (import.meta.main) {
       "setting-sources": { type: "string" },
       tools: { type: "string" },
       "strict-mcp-config": { type: "boolean", default: false },
+      "mcp-config": { type: "string" },
+      "include-hook-events": { type: "boolean", default: false },
+      "session-id": { type: "string" },
       "disable-slash-commands": { type: "boolean", default: false },
       "no-session-persistence": { type: "boolean", default: false },
       "permission-mode": { type: "string" },
@@ -1349,7 +2030,8 @@ if (import.meta.main) {
         `  --no-tools              Disallow all tool calls\n` +
         `  --full-access           Auto-approve all tool calls\n` +
         `  --timeout <ms>          Timeout in milliseconds (default: ${DEFAULT_TIMEOUT_MS})\n` +
-        `  --print, --setting-sources, --tools, --strict-mcp-config, --disable-slash-commands,\n` +
+        `  --print, --setting-sources, --tools, --strict-mcp-config, --mcp-config,\n` +
+        `  --include-hook-events, --session-id, --disable-slash-commands,\n` +
         `  --no-session-persistence, --permission-mode, --settings, --verbose, --max-budget-usd,\n` +
         `  --add-dir, --version    Claude CLI compatibility flags`,
     );
@@ -1384,6 +2066,46 @@ if (import.meta.main) {
   }
 
   const isPreflight = positionals[0] === "preflight";
+
+  if (values["input-format"] === "stream-json") {
+    if (values["output-format"] !== "stream-json") {
+      process.stderr.write("agy-run error: --input-format stream-json requires --output-format stream-json\n");
+      process.exit(1);
+    }
+    try {
+      await runAgyStreamSession({
+        system,
+        model: values.model,
+        effort: resolvedEffort,
+        agent: values.agent,
+        cwd: values.cwd,
+        noTools,
+        fullAccess,
+        permissionMode,
+        tools: values.tools,
+        settings: values.settings,
+        strictMcp: Boolean(values["strict-mcp-config"]),
+        mcpConfig: values["mcp-config"],
+        includeHookEvents: Boolean(values["include-hook-events"]),
+        sessionId: values["session-id"],
+        disableSlashCommands: Boolean(values["disable-slash-commands"]),
+        noSessionPersistence: Boolean(values["no-session-persistence"]),
+        addDirs: values["add-dir"] || [],
+        timeoutMs: values.timeout ? Number(values.timeout) : DEFAULT_TIMEOUT_MS,
+      });
+      process.exit(0);
+    } catch (err) {
+      const isTimeout = err instanceof AgyTimeoutError;
+      process.stderr.write(`agy-run error: ${err.message}\n`);
+      process.exit(isTimeout ? AGY_TIMEOUT_EXIT_CODE : 1);
+    }
+  }
+
+  if (values["mcp-config"]) {
+    process.stderr.write("agy-run error: --mcp-config requires --input-format stream-json\n");
+    process.exit(1);
+  }
+
   let prompt = (isPreflight ? positionals.slice(1) : positionals).join(" ");
   let contentBlocks;
 

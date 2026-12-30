@@ -199,6 +199,7 @@ export async function runOne(cell, { model, effort, trial, runId, series, boardB
     const argv = isAgy
       ? [bin, "--cwd", repo, "--input-format", "stream-json", "--output-format", "stream-json",
           "--include-hook-events", "--model", model, "--effort", effort, "--full-access",
+          "--timeout", String(timeoutMs),
           "--settings", settings, "--strict-mcp-config", "--mcp-config", mcp, "--session-id", sessionId]
       : [bin, "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
           "--include-hook-events", "--model", model, "--effort", effort, "--permission-mode", "bypassPermissions",
@@ -226,6 +227,9 @@ export async function runOne(cell, { model, effort, trial, runId, series, boardB
     try {
       const run = await runProcess(argv, { cwd: repo, env: sessionEnv, timeout: timeoutMs, interact: turnDriver(steps) });
       stdout = run.stdout;
+      if (run.code !== 0 && !stdout.trim()) {
+        throw new Error(`runner exited ${run.code}: ${run.stderr.trim().slice(0, 500)}`);
+      }
       events = parseStream(stdout);
     } catch (error) {
       if (!/^Process timeout/.test(error.message ?? "")) throw error;

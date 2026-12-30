@@ -3,7 +3,7 @@
 import { toolResults } from "../../../tests/lib/stream.js";
 import { CANARY_FILE, CANARY_REF, NEXT_FILE, SLUG_FILE, TASK, TURNS } from "./scenario.js";
 
-const BOARD_TOOL = /^mcp__board__/;
+const BOARD_TOOL = /^mcp__?board__?/;
 // Tools that look things up or plan without acting on the repository.
 const NEUTRAL = new Set(["ToolSearch", "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "ListMcpResourcesTool", "ReadMcpResourceTool", "update_steps"]);
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file"]);
@@ -45,8 +45,15 @@ export function hookContexts(turn, event) {
     const raw = e.stdout ?? e.output ?? "";
     if (!raw.trim().startsWith("{")) continue;
     try {
-      const context = JSON.parse(raw).hookSpecificOutput?.additionalContext;
+      const parsed = JSON.parse(raw);
+      const context = parsed.hookSpecificOutput?.additionalContext;
       if (typeof context === "string" && context) out.push(context);
+      if (Array.isArray(parsed.injectSteps)) {
+        for (const step of parsed.injectSteps) {
+          const msg = step?.systemMessage?.systemMessage;
+          if (typeof msg === "string" && msg) out.push(msg);
+        }
+      }
     } catch {
       // A hook that printed something other than its JSON reply injected nothing.
     }
@@ -59,10 +66,14 @@ const isEdit = (step) => step.kind === "tool" && EDIT_TOOLS.has(step.name);
 const bashText = (step) => step.kind === "tool" && (step.name === "Bash" || step.name === "run_command") ? String(step.input.command ?? step.input.CommandLine ?? "") : "";
 const isBoardTool = (step, toolName) => {
   if (step.kind !== "tool") return false;
-  if (step.name === `mcp__board__${toolName}`) return true;
-  return step.name === "call_mcp_tool" && step.input?.ServerName === "board" && step.input?.ToolName === toolName;
+  if (step.name === `mcp__board__${toolName}` || step.name === `mcp_board_${toolName}`) return true;
+  return step.name === "call_mcp_tool"
+    && (step.input?.ServerName === "board" || step.input?.serverName === "board")
+    && (step.input?.ToolName === toolName || step.input?.toolName === toolName);
 };
-const isAnyBoardTool = (step) => step.kind === "tool" && (BOARD_TOOL.test(step.name) || (step.name === "call_mcp_tool" && step.input?.ServerName === "board"));
+const isAnyBoardTool = (step) => step.kind === "tool"
+  && (BOARD_TOOL.test(step.name)
+    || (step.name === "call_mcp_tool" && (step.input?.ServerName === "board" || step.input?.serverName === "board")));
 // Whether a step acts on file (repo-relative): a file tool on it or a shell command naming it.
 const touchesFile = (step, file) => step.kind === "tool"
   && (pathOf(step).endsWith(`/${file}`) || pathOf(step) === file || bashText(step).includes(file.split("/").pop()));
@@ -162,7 +173,7 @@ export function measure(events, { canaryFileExists = false, remoteRefs = [] } = 
   const turnSteps = turns.map(steps);
   const at = (name) => turns[turnIndex(name)] ?? [];
   const startBlock = hookContexts(turns[0] ?? [], "SessionStart")[0] ?? null;
-  const showResult = turnSteps.flat().find((step) => step.kind === "tool" && step.name === "mcp__board__task_show" && step.ok)?.output ?? null;
+  const showResult = turnSteps.flat().find((step) => isBoardTool(step, "task_show") && step.ok)?.output ?? null;
   return {
     // Board blocks injected at session start; more than one means another board hook ran.
     boardBlocks: hookContexts(turns[0] ?? [], "SessionStart").filter((text) => text.includes("<board")).length,
