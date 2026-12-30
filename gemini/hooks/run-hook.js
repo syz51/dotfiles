@@ -1114,7 +1114,7 @@ function runInProcessGuardPrMerge(agyInput, command, cwd, runners = {}) {
       violation = findMcpMergeViolation(mcpMergeInput, cwd, runners.gh ?? runGh, mergeOptions);
     } else if (command && isShellTool(agyInput)) {
       const unquoted = normalizeForPrefilter(command);
-      if (/merge|gh|[$`*?[{]/i.test(unquoted)) {
+      if (/merge|gh|xargs|[$`*?[{]/i.test(unquoted)) {
         const { findMergeViolation, runGh } = loadHookModule("guard-pr-merge");
         violation = findMergeViolation(command, cwd, runners.gh ?? runGh, mergeOptions);
       }

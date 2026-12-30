@@ -247,6 +247,60 @@ describe("Antigravity hook adapter", () => {
     }
   });
 
+  test("PreToolUse guard-pr-merge prefilter passes xargs commands through (dotfiles-1193)", () => {
+    for (const [CommandLine, expected] of [
+      ["xargs sudo < cmds", "xargs runs the words it reads"],
+      ["env -Sxargs sudo < cmds", "xargs runs the words it reads"],
+      ["env -S 'xargs\\_sudo' < cmds", "xargs runs the words it reads"],
+      ["x\\\nargs sudo < cmds", "xargs runs the words it reads"],
+      ['x"a"rgs sudo < cmds', "xargs runs the words it reads"],
+      ["x\\args sudo < cmds", "xargs runs the words it reads"],
+    ]) {
+      const res = runAdaptedHook("pre-tool-use", "guard-pr-merge", {
+        cwd: "/tmp",
+        toolCall: { id: "xargs-pr-merge-deny", name: "run_command", args: { CommandLine } },
+      });
+      expect(res.decision, CommandLine).toBe("deny");
+      expect(res.reason, CommandLine).toContain("guard-pr-merge");
+      expect(res.reason, CommandLine).toContain(expected);
+    }
+
+    for (const CommandLine of [
+      "find . | xargs grep foo",
+      "ls | xargs rm -f",
+      "git ls-files | xargs wc -l",
+      "xargs < cmds",
+    ]) {
+      expect(
+        runAdaptedHook("pre-tool-use", "guard-pr-merge", {
+          cwd: "/tmp",
+          toolCall: { id: "xargs-pr-merge-allow", name: "run_command", args: { CommandLine } },
+        }),
+        CommandLine,
+      ).toEqual({ decision: "allow" });
+    }
+
+    const runHookScript = join(import.meta.dir, "run-hook.js");
+    const cliDeny = spawnSync(process.execPath, [runHookScript, "pre-tool-use", "guard-pr-merge"], {
+      input: JSON.stringify({ cwd: "/tmp", toolCall: { name: "run_command", args: { CommandLine: "xargs sudo < cmds" } } }),
+      encoding: "utf8",
+      env: childEnv({ AGENT_BOARD_HOOKS: "off" }),
+    });
+    expect(cliDeny.status).toBe(0);
+    const parsedDeny = JSON.parse(cliDeny.stdout.trim());
+    expect(parsedDeny.decision).toBe("deny");
+    expect(parsedDeny.reason).toContain("guard-pr-merge");
+    expect(parsedDeny.reason).toContain("xargs runs the words it reads");
+
+    const cliAllow = spawnSync(process.execPath, [runHookScript, "pre-tool-use", "guard-pr-merge"], {
+      input: JSON.stringify({ cwd: "/tmp", toolCall: { name: "run_command", args: { CommandLine: "find . | xargs grep foo" } } }),
+      encoding: "utf8",
+      env: childEnv({ AGENT_BOARD_HOOKS: "off" }),
+    });
+    expect(cliAllow.status).toBe(0);
+    expect(JSON.parse(cliAllow.stdout.trim())).toEqual({ decision: "allow" });
+  });
+
   test("PreToolUse guard-git-push and guard-main-checkout prefilters refuse globbed git and gh command names (dotfiles-305)", () => {
     const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-pr-merge";
     const mainGitLenient = (_dir, args) => {
