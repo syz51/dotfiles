@@ -428,14 +428,6 @@ function validateV2Config(raw, file, { briefText: providedBrief, only } = {}) {
             : fail(file, `judge.structuralEffort must be one of ${EFFORTS.join(", ")}`),
         }
       : {}),
-    promptMode: "unrestricted-ui",
-    rubricAxes: [],
-    pairwiseSwap: true,
-    hardReject: false,
-    verbosityBiasCheck: false,
-    settledFixes: true,
-    blindHumanExport: false,
-    sampling: { samples: 1, tieBreaker: false, failRateThreshold: 0.5 },
   };
 
   const budget = raw.budgetUsd ?? {};

@@ -760,9 +760,10 @@ export async function runSwappedPairwise({
   env = process.env,
   spawn = Bun.spawnSync,
   maxTransientRetries = 3,
-  retryBaseDelayMs = 250,
+  retryBaseDelayMs,
   sleep,
 }) {
+  const effectiveRetryDelayMs = retryBaseDelayMs ?? (call === callJudge ? 250 : 10);
   const hardReject = Boolean(config?.judge?.hardReject);
   const plan = shortCircuit
     ? planPairwiseDiff(championVersion, candidateVersion, config, championJobChecks)
@@ -900,14 +901,13 @@ export async function runSwappedPairwise({
           () => invokeOnce(spec, content),
           {
             maxRetries: maxTransientRetries,
-            baseDelayMs: retryBaseDelayMs,
+            baseDelayMs: effectiveRetryDelayMs,
             sleep,
             canRetry: () => room() >= (running + 1) * budgetUsd,
           },
         );
       } catch (error) {
-        lastError = error;
-        continue;
+        throw new JudgeFailedError(`${judgeKey(judge)} pass ${spec.index} failed: ${error.message}`);
       }
       passDurationMs += invoked.attemptMs;
       try {

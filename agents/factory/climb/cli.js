@@ -1796,7 +1796,8 @@ function printRound(result, config, run, json, pub = null) {
     }
   } else if (result.verdict === "revert" || result.reverted) {
     if (result.reverted) {
-      console.log(`\nREVERTED: ${result.verdict} vs ${championName(result.champion)} was auto-reverted in commit ${short(result.revertSha)}.`);
+      const reasonWord = result.verdict === "revert" ? "regression" : result.verdict;
+      console.log(`\nREVERTED: ${reasonWord} vs ${championName(result.champion)} was auto-reverted in commit ${short(result.revertSha)}.`);
     } else {
       if (result.revertError) {
         console.log(`\nAuto-revert skipped: ${result.revertError}`);

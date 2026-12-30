@@ -177,10 +177,11 @@ export async function runTextPairwise({
   room = () => Infinity,
   call = callJudge,
   maxTransientRetries = 3,
-  retryBaseDelayMs = 250,
+  retryBaseDelayMs,
   sleep,
   flipFn,
 }) {
+  const effectiveRetryDelayMs = retryBaseDelayMs ?? (call === callJudge ? 250 : 10);
   // 1. Hard guard protection (t3code bad/guard/control taxonomy):
   // Any kind === "guard" with hardPass === false -> immediate revert, 0 LLM calls!
   const failedGuards = candidateCases.filter((tc) => tc.kind === "guard" && tc.hardPass === false);
@@ -265,14 +266,13 @@ export async function runTextPairwise({
           },
           {
             maxRetries: maxTransientRetries,
-            baseDelayMs: retryBaseDelayMs,
+            baseDelayMs: effectiveRetryDelayMs,
             sleep,
             canRetry: () => room() >= budgetUsd,
           },
         );
       } catch (err) {
-        lastError = err;
-        continue;
+        throw new JudgeFailedError(`${judgeKey(judge)} text pass failed: ${err.message}`);
       }
       if (result?.usage) usages.push(result.usage);
       try {

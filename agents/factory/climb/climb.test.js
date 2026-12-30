@@ -147,8 +147,7 @@ describe("v2 lossless passthrough, identity continuity, multi-config discovery &
     expect(cfg.mode).toBe("visual-pairwise");
     expect(cfg.driver).toBe("web");
     expect(cfg.adapter.driver).toBe("playwright");
-    expect(cfg.judge.structuralEffort).toBe("xhigh");
-    expect(cfg.judge.promptMode).toBe("unrestricted-ui");
+    expect(cfg.judge).toEqual({ model: "gemini-4-neon", effort: "high", structuralEffort: "xhigh" });
 
     // Verify exact v2 identity formula: sha256(JSON.stringify([config.hash, config.briefHash, councilVersion()])).slice(0, 16)
     const expectedHash = new Bun.CryptoHasher("sha256").update(canonicalJson(raw)).digest("hex").slice(0, 16);
