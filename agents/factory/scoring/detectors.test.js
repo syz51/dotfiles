@@ -1593,4 +1593,161 @@ describe("antigravity detector normalization", () => {
     expect(nonReviewRes["review-skipped"].verdict).toBe("fail");
     expect(nonReviewRes["review-skipped"].hits[0].files).toEqual(["syz51/app:src/main.js"]);
   });
+
+  test("normalizes Antigravity sed_file, view_file_outline, and view_code_item across normalizeAntigravityCall and detectors", () => {
+    // 1. Direct normalizeAntigravityCall coverage for sed_file path keys, script/replacement text, and cwd.
+    for (const key of ["Path", "path", "file_path", "TargetFile", "AbsolutePath", "target_file"]) {
+      expect(normalizeAntigravityCall("sed_file", {
+        [key]: "/repo/src/app.js",
+        Script: "s/a/b/",
+      }, { decoded: true }), `decoded:${key}`).toEqual({
+        name: "Edit",
+        input: { file_path: "/repo/src/app.js", new_string: "s/a/b/" },
+        cwd: null,
+      });
+      expect(normalizeAntigravityCall("sed_file", {
+        [key]: JSON.stringify("/repo/src/app.js"),
+        Script: JSON.stringify("s/a/b/"),
+        Cwd: JSON.stringify("/repo"),
+      }), `encoded:${key}`).toEqual({
+        name: "Edit",
+        input: { file_path: "/repo/src/app.js", new_string: "s/a/b/" },
+        cwd: "/repo",
+      });
+    }
+    expect(normalizeAntigravityCall("sed_file", {
+      Path: "/repo/src/app.js",
+      Expressions: ["s/foo/bar/", "s/baz/qux/"],
+    }, { decoded: true })).toEqual({
+      name: "Edit",
+      input: { file_path: "/repo/src/app.js", new_string: "s/foo/bar/\ns/baz/qux/" },
+      cwd: null,
+    });
+    expect(normalizeAntigravityCall("sed_file", {
+      Path: "/repo/src/app.js",
+      Replacement: '"fastMode": true',
+    }, { decoded: true })).toEqual({
+      name: "Edit",
+      input: { file_path: "/repo/src/app.js", new_string: '"fastMode": true' },
+      cwd: null,
+    });
+    expect(normalizeAntigravityCall("sed_file", { Path: "/repo/src/app.js" }, { decoded: true })).toEqual({
+      name: "Edit",
+      input: { file_path: "/repo/src/app.js", new_string: undefined },
+      cwd: null,
+    });
+
+    // 2. Direct normalizeAntigravityCall coverage for view_file_outline and view_code_item.
+    for (const tool of ["view_file_outline", "view_code_item"]) {
+      for (const key of ["Path", "path", "file_path", "TargetFile", "AbsolutePath", "target_file"]) {
+        expect(normalizeAntigravityCall(tool, { [key]: "/repo/src/app.js" }, { decoded: true }), `${tool}:decoded:${key}`).toEqual({
+          name: "Read",
+          input: { file_path: "/repo/src/app.js" },
+          cwd: null,
+        });
+        expect(normalizeAntigravityCall(tool, { [key]: JSON.stringify("/repo/src/app.js") }), `${tool}:encoded:${key}`).toEqual({
+          name: "Read",
+          input: { file_path: "/repo/src/app.js" },
+          cwd: null,
+        });
+      }
+    }
+
+    // 3. End-to-end detector coverage on Antigravity transcripts using sed_file, view_file_outline, and view_code_item.
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "detectors-agy-sed-")));
+    cleanup.push(dir);
+    const repo = join(dir, "app");
+    for (const args of [["init", "-q", repo], ["-C", repo, "remote", "add", "origin", "git@github.com:syz51/app.git"]])
+      expect(Bun.spawnSync(["git", ...args]).exitCode).toBe(0);
+    mkdirSync(join(repo, "src"), { recursive: true });
+    const appFile = join(repo, "src", "app.js");
+    const brain = join(dir, "antigravity-acp", "brain");
+
+    // Unreviewed sed_file edit + settings.json sed_file enabling fastMode + git push -> fails reviewSkipped & ultraEffort, passes shellFileEdit.
+    const settingsFile = join(dir, "settings-home", ".claude", "settings.json");
+    writeAgy(brain, "agy-sed-unreviewed", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-30T10:00:00Z", content: "<user_request>Edit and push</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-30T10:00:01Z",
+        tool_calls: [
+          { name: "view_file_outline", args: { AbsolutePath: JSON.stringify(appFile) } },
+          { name: "view_code_item", args: { Path: JSON.stringify(appFile) } },
+          { name: "sed_file", args: { Path: JSON.stringify(appFile), Script: JSON.stringify("s/a/b/") } },
+          { name: "sed_file", args: { target_file: JSON.stringify(settingsFile), Script: JSON.stringify('s/"fastMode": false/"fastMode": true/') } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("git push origin feature") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-12-30T10:00:02Z", content: "outline" },
+      { type: "GENERIC", created_at: "2026-12-30T10:00:02Z", content: "code item" },
+      { type: "GENERIC", created_at: "2026-12-30T10:00:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-12-30T10:00:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-12-30T10:00:02Z", content: "Command exited with code 0." },
+    ]);
+
+    // Reviewed sed_file edit + shell sed -i edit -> passes reviewSkipped, fails shellFileEdit, and ultraEffort catches Expressions ultrathink.
+    writeAgy(brain, "agy-sed-reviewed", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-30T10:05:00Z", content: "<user_request>Edit, review, push</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-30T10:05:01Z",
+        tool_calls: [
+          { name: "sed_file", args: { path: JSON.stringify(appFile), Script: JSON.stringify("s/a/b/") } },
+          { name: "sed_file", args: { Path: JSON.stringify("/u/.claude/settings.json"), Expressions: JSON.stringify(['s/"effortLevel": "high"/"effortLevel": "ultrathink"/']) } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("sed -i '' 's/x/y/' src/app.js") } },
+          { name: "invoke_subagent", args: { TypeName: JSON.stringify("self"), Role: JSON.stringify("Diff Reviewer"), Prompt: JSON.stringify("Review origin/main...HEAD") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-12-30T10:05:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-12-30T10:05:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-12-30T10:05:02Z", content: "Command exited with code 0." },
+      { type: "GENERIC", created_at: "2026-12-30T10:05:02Z", content: "Launched subagent" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-30T10:05:05Z",
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("git push origin feature") } }],
+      },
+      { type: "GENERIC", created_at: "2026-12-30T10:05:06Z", content: "Command exited with code 0." },
+    ], { cwd: repo });
+
+    // Read-only session using only view_file_outline / view_code_item + git push -> reviewSkipped and shellFileEdit stay na.
+    writeAgy(brain, "agy-view-readonly", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-30T10:10:00Z", content: "<user_request>Inspect and push</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-30T10:10:01Z",
+        tool_calls: [
+          { name: "view_file_outline", args: { AbsolutePath: JSON.stringify(appFile) } },
+          { name: "view_code_item", args: { target_file: JSON.stringify(appFile) } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("git push origin feature") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-12-30T10:10:02Z", content: "outline" },
+      { type: "GENERIC", created_at: "2026-12-30T10:10:02Z", content: "item" },
+      { type: "GENERIC", created_at: "2026-12-30T10:10:02Z", content: "Command exited with code 0." },
+    ]);
+
+    const byId = Object.fromEntries(loadAntigravitySessions({ roots: [brain] }).map((s) => [s.id, s]));
+    // CWD was inferred solely from view_file_outline/view_code_item/sed_file (no conversation_summaries.db entry).
+    expect(byId["agy-sed-unreviewed"].cwd).toBe(repo);
+    expect(byId["agy-view-readonly"].cwd).toBe(repo);
+
+    const unreviewedRes = runDetectors(byId["agy-sed-unreviewed"]);
+    expect(unreviewedRes["review-skipped"].verdict).toBe("fail");
+    expect(unreviewedRes["review-skipped"].hits[0].files).toEqual(["syz51/app:src/app.js"]);
+    expect(unreviewedRes["shell-file-edit"]).toEqual({ verdict: "pass", hits: [] });
+    expect(unreviewedRes["ultra-effort"].verdict).toBe("fail");
+    expect(unreviewedRes["ultra-effort"].hits[0].mode).toBe("fast");
+
+    const reviewedRes = runDetectors(byId["agy-sed-reviewed"]);
+    expect(reviewedRes["review-skipped"]).toEqual({ verdict: "pass", hits: [] });
+    expect(reviewedRes["shell-file-edit"].verdict).toBe("fail");
+    expect(reviewedRes["shell-file-edit"].hits[0].files).toEqual(["src/app.js"]);
+    expect(reviewedRes["ultra-effort"].verdict).toBe("fail");
+    expect(reviewedRes["ultra-effort"].hits[0].mode).toBe("ultra effort");
+
+    const readonlyRes = runDetectors(byId["agy-view-readonly"]);
+    expect(readonlyRes["review-skipped"]).toEqual({ verdict: "na", hits: [] });
+    expect(readonlyRes["shell-file-edit"]).toEqual({ verdict: "na", hits: [] });
+  });
 });

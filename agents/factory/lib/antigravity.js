@@ -29,9 +29,10 @@ const CWD_PATTERNS = [
 ];
 const FILE_TOOLS = new Set([
   "read_file", "edit_file", "write_file", "write_to_file", "replace_file_content",
-  "multi_replace_file_content", "view_file", "list_dir", "find_by_name", "grep_search",
+  "multi_replace_file_content", "sed_file", "view_file", "view_file_outline",
+  "view_code_item", "list_dir", "find_by_name", "grep_search",
 ]);
-const FILE_PATH_KEYS = ["Path", "TargetFile", "AbsolutePath", "DirectoryPath", "SearchPath", "file_path"];
+const FILE_PATH_KEYS = ["Path", "path", "TargetFile", "target_file", "AbsolutePath", "DirectoryPath", "SearchPath", "file_path"];
 const PR_URL = /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)(?!\d)/g;
 const PR_LINK_TOOL = /(?:^|[_.:/-])link_pull_requests?$/;
 const T3_PROXY_TOOLS = new Set(["mcp_t3-code_tool_call", "mcp__t3-code__tool_call", "mcp_t3_code_tool_call", "mcp__t3_code__tool_call"]);
