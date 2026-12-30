@@ -1475,13 +1475,299 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
       { ref: "b3", sha: "333", score: 20 },
       { ref: "b4", sha: "444", score: 40 },
     ];
-    const { winner, matches } = await runSingleEliminationBracket(survivors, async (l, r) => {
+    const { winner, matches, budgetExceeded } = await runSingleEliminationBracket(survivors, async (l, r) => {
       matchesRun++;
       return { winner: r.score > l.score ? "right" : "left", verdict: r.score > l.score ? "candidate" : "champion", costUSD: 0 };
     });
     expect(matchesRun).toBe(3); // N - 1 = 3 matches for 4 candidates
     expect(matches).toHaveLength(3);
     expect(winner.ref).toBe("b4");
+    expect(budgetExceeded).toBe(false);
+
+    // Budget stop halts bracket immediately without invoking remaining matches
+    let stopMatchesRun = 0;
+    const stopped = await runSingleEliminationBracket(survivors, async (l, r) => {
+      stopMatchesRun++;
+      if (stopMatchesRun === 2) {
+        return { budgetExceeded: true, budgetReason: "per-run judge call cap reached (4 > 2)" };
+      }
+      return { winner: r.score > l.score ? "right" : "left", verdict: "candidate", costUSD: 0 };
+    });
+    expect(stopMatchesRun).toBe(2);
+    expect(stopped.budgetExceeded).toBe(true);
+    expect(stopped.budgetReason).toContain("judge call cap");
+    expect(stopped.winner).toBeNull();
+    expect(stopped.matches).toHaveLength(1);
+  });
+
+  test("climb tournament enforces perRun quota budgets and budgetUsd.run before each pairwise match and exits 3", async () => {
+    const setupTextTournamentRepo = (name, configExtra) => {
+      const repo = join(scratch, `${name}-repo`);
+      const state = join(scratch, `${name}-state`);
+      setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+      initGitRepo(repo);
+      writeFileSync(
+        join(repo, "text-adapter.js"),
+        `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "answers.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  blindBundle: {
+    kind: "text",
+    referenceAssets: [],
+    assets: [],
+    telemetry: {},
+    textCases: [{ caseId: "t1", kind: "bad", prompt: "Q", output: data.text, hardPass: true }]
+  }
+}));
+`,
+      );
+      writeFileSync(join(repo, "answers.json"), JSON.stringify({ text: "Baseline answer" }));
+      const configPath = join(repo, "climb.json");
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          version: 3,
+          name,
+          mode: "text-pairwise",
+          baseline: "HEAD",
+          adapter: { driver: "custom", command: ["bun", "text-adapter.js"] },
+          judge: { model: "gemini-4-neon", effort: "high", promptMode: "behavioral-qa" },
+          hub: { kind: "eval", autoPublish: false },
+          ...configExtra,
+        }),
+      );
+      git(repo, "add", ".");
+      git(repo, "commit", "-m", "baseline");
+      const baseSha = git(repo, "rev-parse", "HEAD");
+
+      git(repo, "checkout", "-b", "cand-a", baseSha);
+      writeFileSync(join(repo, "answers.json"), JSON.stringify({ text: "Candidate A answer" }));
+      git(repo, "add", "answers.json");
+      git(repo, "commit", "-m", "cand a");
+
+      git(repo, "checkout", "-b", "cand-b", baseSha);
+      writeFileSync(join(repo, "answers.json"), JSON.stringify({ text: "Candidate B better answer" }));
+      git(repo, "add", "answers.json");
+      git(repo, "commit", "-m", "cand b");
+
+      git(repo, "checkout", "-b", "cand-c", baseSha);
+      writeFileSync(join(repo, "answers.json"), JSON.stringify({ text: "Candidate C answer" }));
+      git(repo, "add", "answers.json");
+      git(repo, "commit", "-m", "cand c");
+
+      git(repo, "checkout", "main");
+      return { repo, configPath, baseSha };
+    };
+
+    const runCaptured = async (args, call) => {
+      const out = [];
+      const origLog = console.log;
+      console.log = (...a) => out.push(a.join(" "));
+      try {
+        const code = await climbCliRun(args, { call });
+        return { code, text: out.join("\n") };
+      } finally {
+        console.log = origLog;
+      }
+    };
+
+    const makeTextJudge = ({ costUSD = 0, usage = { input_tokens: 50, output_tokens: 10 }, durationMs = 10 } = {}) => {
+      let calls = 0;
+      const call = async ({ prompt }) => {
+        calls++;
+        const aPart = prompt.split("--- Response B ---")[0];
+        const winner = aPart.includes("Candidate B better answer") ? "A" : "B";
+        return { output: { winner, confidence: "clear", rationale: "better" }, costUSD, usage, durationMs };
+      };
+      return { call, getCalls: () => calls };
+    };
+
+    // 1. Pre-exhausted maxJudgeCalls (cap=1 < neededCalls=2): 0 LLM calls and exit 3
+    {
+      const { configPath, baseSha } = setupTextTournamentRepo("t-calls-pre", {
+        budgets: { perRun: { maxJudgeCalls: 1 } },
+      });
+      const judge = makeTextJudge();
+      const { code, text } = await runCaptured(
+        ["tournament", "--config", configPath, "--baseline", baseSha, "--candidates", "cand-a,cand-b", "--no-sync", "--json"],
+        judge.call,
+      );
+      expect(code).toBe(3);
+      expect(judge.getCalls()).toBe(0);
+      const parsed = JSON.parse(text);
+      expect(parsed.stage).toBe("budget");
+      expect(parsed.budgetExceeded).toBe(true);
+      expect(parsed.budgetReason).toContain("judge call cap");
+      expect(parsed.matches).toHaveLength(0);
+      expect(parsed.promoted).toBe(false);
+      const runObj = findRun(loadConfig(configPath));
+      const rows = readDecisions(join(runObj.dir, "decision.tsv"));
+      expect(rows.every((r) => r.verdict === "budget")).toBe(true);
+    }
+
+    // 2. Mid-bracket maxJudgeCalls (3 candidates, cap=2 -> match 1 runs 2 calls, stops before bracket-r2-m2 & skips vs-champion): 2 LLM calls and exit 3
+    {
+      const { configPath, baseSha } = setupTextTournamentRepo("t-calls-mid", {
+        budgets: { perRun: { maxJudgeCalls: 2 } },
+      });
+      const judge = makeTextJudge();
+      const { code, text } = await runCaptured(
+        ["tournament", "--config", configPath, "--baseline", baseSha, "--candidates", "cand-a,cand-b,cand-c", "--no-sync", "--json"],
+        judge.call,
+      );
+      expect(code).toBe(3);
+      expect(judge.getCalls()).toBe(2);
+      const parsed = JSON.parse(text);
+      expect(parsed.stage).toBe("budget");
+      expect(parsed.budgetExceeded).toBe(true);
+      expect(parsed.matches).toHaveLength(1);
+      expect(parsed.championMatch).toBeNull();
+      expect(parsed.promoted).toBe(false);
+      const runObj = findRun(loadConfig(configPath));
+      const rows = readDecisions(join(runObj.dir, "decision.tsv"));
+      expect(rows.find((r) => r.hypothesis.includes("cand-a")).verdict).toBe("tie");
+      expect(rows.find((r) => r.hypothesis.includes("cand-b")).verdict).toBe("budget");
+      expect(rows.find((r) => r.hypothesis.includes("cand-c")).verdict).toBe("budget");
+    }
+
+    // 3. Mid-tournament maxUncachedInputTokens, maxOutputTokens, and maxWallMs caps
+    for (const [tag, perRun, judgeOpts, expectedSnippet] of [
+      ["t-tok-in", { maxUncachedInputTokens: 100 }, { usage: { input_tokens: 60, output_tokens: 10 } }, "uncached input token cap"],
+      ["t-tok-out", { maxOutputTokens: 20 }, { usage: { input_tokens: 40, output_tokens: 15 } }, "output token cap"],
+      ["t-wall", { maxWallMs: 1000 }, { durationMs: 600 }, "wall-time cap"],
+    ]) {
+      const { configPath, baseSha } = setupTextTournamentRepo(tag, { budgets: { perRun } });
+      const judge = makeTextJudge(judgeOpts);
+      const { code, text } = await runCaptured(
+        ["tournament", "--config", configPath, "--baseline", baseSha, "--candidates", "cand-a,cand-b", "--no-sync"],
+        judge.call,
+      );
+      expect(code).toBe(3);
+      expect(judge.getCalls()).toBe(2); // Match 1 ran; vs-champion stopped cleanly
+      expect(text).toContain("Budget exhausted:");
+      expect(text).toContain(expectedSnippet);
+    }
+
+    // 4. Pre-exhausted budgetUsd.run (need 2*2=4 > 3): 0 LLM calls and exit 3
+    {
+      const { configPath, baseSha } = setupTextTournamentRepo("t-usd-pre", {
+        budgetUsd: { call: 2, round: 10, run: 3 },
+      });
+      const judge = makeTextJudge({ costUSD: 2 });
+      const { code, text } = await runCaptured(
+        ["tournament", "--config", configPath, "--baseline", baseSha, "--candidates", "cand-a,cand-b", "--no-sync", "--json"],
+        judge.call,
+      );
+      expect(code).toBe(3);
+      expect(judge.getCalls()).toBe(0);
+      const parsed = JSON.parse(text);
+      expect(parsed.stage).toBe("budget");
+      expect(parsed.budgetExceeded).toBe(true);
+      expect(parsed.budgetReason).toContain("budget spent");
+    }
+
+    // 5. Mid-tournament budgetUsd.run / perRun.maxUsd (call=1, run=3 -> Match 1 spends $2, stops before vs-champion): 2 calls and exit 3
+    {
+      const { configPath, baseSha } = setupTextTournamentRepo("t-usd-mid", {
+        budgetUsd: { call: 1, round: 10, run: 3 },
+        budgets: { perRun: { maxUsd: 3 } },
+      });
+      const judge = makeTextJudge({ costUSD: 1 });
+      const { code, text } = await runCaptured(
+        ["tournament", "--config", configPath, "--baseline", baseSha, "--candidates", "cand-a,cand-b", "--no-sync", "--json"],
+        judge.call,
+      );
+      expect(code).toBe(3);
+      expect(judge.getCalls()).toBe(2);
+      const parsed = JSON.parse(text);
+      expect(parsed.stage).toBe("budget");
+      expect(parsed.budgetExceeded).toBe(true);
+      expect(parsed.matches).toHaveLength(1);
+      expect(parsed.costUSD).toBe(2);
+    }
+
+    // 6. Visual-pairwise tournament enforces budgetUsd.run before runSwappedPairwise: 0 LLM calls and exit 3
+    {
+      const repo = join(scratch, "t-visual-budget-repo");
+      const state = join(scratch, "t-visual-budget-state");
+      setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+      initGitRepo(repo);
+      writeFileSync(
+        join(repo, "vis-adapter.js"),
+        `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { encodePng } from ${JSON.stringify(join(import.meta.dir, "filmstrip.js"))};
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const cfg = JSON.parse(readFileSync(join(req.workDir, "scene.json"), "utf8"));
+const data = new Uint8Array(8 * 8 * 4);
+for (let i = 0; i < 64; i++) { data[i*4]=cfg.rgb[0]; data[i*4+1]=cfg.rgb[1]; data[i*4+2]=cfg.rgb[2]; data[i*4+3]=255; }
+const out = join(req.outDir || process.env.CLIMB_OUT_DIR, "main.png");
+writeFileSync(out, encodePng({ width: 8, height: 8, data }));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  blindBundle: { kind: "visual", referenceAssets: [], assets: [{ id: "main", path: out, label: "Main" }], telemetry: {}, textCases: [] }
+}));
+`,
+      );
+      writeFileSync(join(repo, "scene.json"), JSON.stringify({ rgb: [10, 20, 30] }));
+      const configPath = join(repo, "climb.json");
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          version: 3,
+          name: "t-visual-budget",
+          mode: "visual-pairwise",
+          baseline: "HEAD",
+          adapter: { driver: "custom", command: ["bun", "vis-adapter.js"] },
+          judge: { model: "gemini-4-neon", effort: "high", promptMode: "reference-faithful" },
+          budgetUsd: { call: 2, round: 10, run: 3 },
+          hub: { kind: "game", autoPublish: false },
+        }),
+      );
+      git(repo, "add", ".");
+      git(repo, "commit", "-m", "visual baseline");
+      const baseSha = git(repo, "rev-parse", "HEAD");
+
+      git(repo, "checkout", "-b", "vis-a", baseSha);
+      writeFileSync(join(repo, "scene.json"), JSON.stringify({ rgb: [40, 50, 60] }));
+      git(repo, "add", "scene.json");
+      git(repo, "commit", "-m", "vis a");
+
+      git(repo, "checkout", "-b", "vis-b", baseSha);
+      writeFileSync(join(repo, "scene.json"), JSON.stringify({ rgb: [80, 90, 100] }));
+      git(repo, "add", "scene.json");
+      git(repo, "commit", "-m", "vis b");
+
+      git(repo, "checkout", "main");
+
+      let visCalls = 0;
+      const fakeVis = async () => {
+        visCalls++;
+        return { output: { winner: "A", confidence: "clear", rationale: "ok", improvements: [], regressions: [], jobChecks: [] }, costUSD: 2 };
+      };
+      const { code, text } = await runCaptured(
+        ["tournament", "--config", configPath, "--baseline", baseSha, "--candidates", "vis-a,vis-b", "--no-sync", "--json"],
+        fakeVis,
+      );
+      expect(code).toBe(3);
+      expect(visCalls).toBe(0);
+      const parsed = JSON.parse(text);
+      expect(parsed.stage).toBe("budget");
+      expect(parsed.budgetExceeded).toBe(true);
+    }
   });
 
   test("boundaryGuard scriptFromBase executes script from baseline commit", async () => {

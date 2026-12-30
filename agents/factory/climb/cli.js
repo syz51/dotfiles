@@ -1803,9 +1803,23 @@ async function tournamentCommand(config, values, { call = undefined } = {}) {
     });
 
     const cols = config.version === 2 ? UI_DECISION_COLUMNS : CLIMB_DECISION_COLUMNS;
+    const isBudgetStop = outcome.stage === "budget" || Boolean(outcome.budgetExceeded);
+    const eliminatedRefs = new Set(
+      (outcome.matches ?? []).flatMap((m) =>
+        [m.left?.ref, m.right?.ref].filter((ref) => ref && ref !== m.winner?.ref),
+      ),
+    );
     for (const branch of outcome.branches) {
-      const isWinner = outcome.winner?.sha === branch.sha;
-      const verdict = !branch.ok ? (branch.verdict ?? "gate_fail") : isWinner ? "keep" : "tie";
+      const isWinner = !isBudgetStop && outcome.winner?.sha === branch.sha;
+      const isEliminated = eliminatedRefs.has(branch.ref);
+      const isBudgetBranch = isBudgetStop && branch.ok && !isEliminated;
+      const verdict = !branch.ok
+        ? (branch.verdict ?? "gate_fail")
+        : isBudgetBranch
+          ? "budget"
+          : isWinner
+            ? "keep"
+            : "tie";
       const row = {
         id: branch.branchId,
         hypothesis: `tournament branch ${branch.ref}`,
@@ -1821,9 +1835,13 @@ async function tournamentCommand(config, values, { call = undefined } = {}) {
           branch.primaryMetric && championData.primaryMetric
             ? `${branch.primaryMetric.value - championData.primaryMetric.value >= 0 ? "+" : ""}${fmtMetric(branch.primaryMetric.value - championData.primaryMetric.value)}`
             : "-",
-        pairwise_verdict: isWinner ? "candidate" : branch.ok ? "eliminated" : "skipped",
+        pairwise_verdict: isWinner ? "candidate" : isBudgetBranch || !branch.ok ? "skipped" : "eliminated",
         verdict,
-        note: isWinner ? `tournament winner (${tournamentId})` : (branch.note ?? "eliminated in tournament"),
+        note: isWinner
+          ? `tournament winner (${tournamentId})`
+          : isBudgetBranch
+            ? `budget exhausted: ${outcome.budgetReason ?? outcome.note ?? "run budget reached"}`
+            : (branch.note ?? "eliminated in tournament"),
       };
       appendDecisionRow(decisionPath(run), row, { columns: cols });
     }
@@ -1833,13 +1851,16 @@ async function tournamentCommand(config, values, { call = undefined } = {}) {
       console.log(JSON.stringify(outcome, null, 2));
     } else {
       console.log(`Tournament ${tournamentId} (${config.mode}) · ${outcome.branches.length} branches · ${outcome.matches.length} bracket match(es)`);
-      if (outcome.promoted && outcome.winner) {
+      if (isBudgetStop) {
+        console.log(`Budget exhausted: ${outcome.budgetReason ?? outcome.note ?? "run budget reached"}.`);
+      } else if (outcome.promoted && outcome.winner) {
         console.log(`Winner beating Champion: ${outcome.winner.ref} (${short(outcome.winner.sha)})`);
         if (outcome.promoteCommand) console.log(`Promote with:\n  ${outcome.promoteCommand}`);
       } else {
         console.log(`No branch beat current Champion (${championName(champion)}).`);
       }
     }
+    if (isBudgetStop) return 3;
     return outcome.promoted ? 0 : 1;
   } finally {
     unlock();
