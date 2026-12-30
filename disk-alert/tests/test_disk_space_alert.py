@@ -40,6 +40,8 @@ alert.BOARD_SEARCH_PATH = str(Path(SANDBOX.name) / "empty-bin")
 alert.KACHE_SEARCH_PATH = str(Path(SANDBOX.name) / "empty-bin")
 alert.DEFAULT_BUN_CACHE = Path(SANDBOX.name) / "bun-cache"
 alert.DEFAULT_PLAYWRIGHT_CACHE = Path(SANDBOX.name) / "ms-playwright"
+alert.DEFAULT_FNM_MULTISHELLS = Path(SANDBOX.name) / "fnm_multishells"
+alert.DEFAULT_SAI_STORAGE_DIR = Path(SANDBOX.name) / "sai-storage"
 os.environ.pop("BOARD_HOME", None)
 os.environ.pop("T3CODE_HOME", None)
 os.environ.pop("COCKPIT_PATHS_CONFIG", None)
@@ -4308,6 +4310,271 @@ class BuildCacheAndKacheGcTests(unittest.TestCase):
         self.assertEqual(code, 0)
         payload = json.loads(out.getvalue())
         self.assertEqual([item["path"] for item in payload["build_cache"]], [str(slot)])
+
+
+class FnmMultishellsSweepTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.now = datetime.now(timezone.utc) + timedelta(days=3)
+        self.fnm_root = self.root / "fnm_multishells"
+        self.fnm_root.mkdir()
+        self.node_target = self.root / "fnm" / "node-versions" / "v24.22.1" / "installation"
+        self.node_target.mkdir(parents=True)
+        (self.node_target / "node").write_text("binary\n")
+        self.config = replace(
+            CONFIG,
+            state_dir=self.root / "state",
+            fnm_multishells=self.fnm_root,
+            fnm_idle_hours=24.0,
+            search_path="",
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_prunes_stale_dead_entries_while_keeping_active_recent_and_unrelated(self):
+        # Dead stale symlink pointing to a real Node installation (target must remain intact).
+        dead_link = self.fnm_root / "90001_1798000000001"
+        dead_link.symlink_to(self.node_target)
+        # Dangling dead stale symlink.
+        dangling_link = self.fnm_root / "90002_1798000000002"
+        dangling_link.symlink_to(self.root / "missing-node")
+        # Dead stale directory entry.
+        dead_dir = self.fnm_root / "90003_1798000000003"
+        dead_dir.mkdir()
+        (dead_dir / "marker").write_bytes(b"x" * 4096)
+        # Prefix non-collision: 1234_1000 must still be pruned when 1234_10005 is active.
+        prefix_dead = self.fnm_root / "1234_1000"
+        prefix_dead.symlink_to(self.node_target)
+
+        # Active long-lived shell referenced via FNM_MULTISHELL_PATH (old symlink, dead fnm PID).
+        active_env = self.fnm_root / "90004_1798000000004"
+        active_env.symlink_to(self.node_target)
+        # Active shell referenced only via PATH=.../bin.
+        active_path = self.fnm_root / "1234_10005"
+        active_path.symlink_to(self.node_target)
+        # Live PID entry (even without env mention).
+        live_pid_link = self.fnm_root / f"{os.getpid()}_1798000000006"
+        live_pid_link.symlink_to(self.node_target)
+        # Recent symlink (<24h idle).
+        recent_link = self.fnm_root / "90007_1798000000007"
+        recent_link.symlink_to(self.node_target)
+        recent_ts = (self.now - timedelta(hours=2)).timestamp()
+        os.utime(recent_link, (recent_ts, recent_ts), follow_symlinks=False)
+        # Unrelated file and folder.
+        unrelated_file = self.fnm_root / "notes.txt"
+        unrelated_file.write_text("keep\n")
+        unrelated_dir = self.fnm_root / "custom-dir"
+        unrelated_dir.mkdir()
+
+        ps_env = (
+            f"zsh FNM_MULTISHELL_PATH={active_env} HOME=/tmp\n"
+            f"zsh PATH={active_path}/bin:/usr/bin\n"
+        )
+        # Open handle on shared node_target must NOT block pruning dead symlinks.
+        lsof_out = f"p1\nn{self.node_target}/node\n"
+        runner = FakeRunner(ps=ps_env, lsof=lsof_out)
+
+        def fake_alive(pid: int) -> bool:
+            return pid == os.getpid()
+
+        expected = sorted([str(dead_link), str(dangling_link), str(dead_dir), str(prefix_dead)])
+        with mock.patch.object(alert, "pid_is_alive", side_effect=fake_alive):
+            dry = alert.sweep_fnm_multishells(self.config, runner, self.now, dry_run=True)
+            self.assertEqual(sorted(item.path for item in dry), expected)
+            self.assertTrue(all(item.kind == "fnm_multishell" and item.error is None for item in dry))
+            self.assertTrue(dead_link.is_symlink() and dead_dir.is_dir())
+            self.assertIn(["ps", "-axEww", "-o", "command="], [c[0] for c in runner.calls])
+
+            swept = alert.sweep_fnm_multishells(self.config, runner, self.now, dry_run=False)
+        self.assertEqual(sorted(item.path for item in swept), expected)
+        self.assertTrue(all(item.error is None for item in swept))
+        for gone in (dead_link, dangling_link, dead_dir, prefix_dead):
+            self.assertFalse(gone.exists() or gone.is_symlink(), f"expected {gone} removed")
+        for kept in (active_env, active_path, live_pid_link, recent_link, unrelated_file, unrelated_dir):
+            self.assertTrue(kept.exists() or kept.is_symlink(), f"expected {kept} kept")
+        # Shared Node installation target must be completely untouched.
+        self.assertTrue((self.node_target / "node").is_file())
+
+    def test_fails_closed_when_ps_or_lsof_unreadable_and_skips_open_dir(self):
+        dead_link = self.fnm_root / "90010_1798000000010"
+        dead_link.symlink_to(self.node_target)
+        open_dir = self.fnm_root / "90011_1798000000011"
+        open_dir.mkdir()
+        (open_dir / "bin").write_text("x\n")
+
+        with mock.patch.object(alert, "pid_is_alive", return_value=False):
+            # Unreadable ps -> fail closed, remove nothing.
+            self.assertEqual(
+                alert.sweep_fnm_multishells(self.config, FakeRunner(ps_code=1), self.now, dry_run=False),
+                [],
+            )
+            self.assertTrue(dead_link.is_symlink() and open_dir.is_dir())
+
+            # Directory candidate present + unreadable lsof -> fail closed, remove nothing.
+            self.assertEqual(
+                alert.sweep_fnm_multishells(self.config, FakeRunner(lsof=""), self.now, dry_run=False),
+                [],
+            )
+            self.assertTrue(dead_link.is_symlink() and open_dir.is_dir())
+
+            # Open handle inside directory candidate keeps directory, while dead symlink is pruned.
+            runner = FakeRunner(lsof=f"p1\nn{open_dir}/bin\n")
+            swept = alert.sweep_fnm_multishells(self.config, runner, self.now, dry_run=False)
+        self.assertEqual([item.path for item in swept], [str(dead_link)])
+        self.assertFalse(dead_link.is_symlink())
+        self.assertTrue(open_dir.is_dir())
+
+
+class SaiStorageBackupSweepTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.now = datetime.now(timezone.utc) + timedelta(days=3)
+        self.sai_dir = self.root / "Sai Storage"
+        self.sai_dir.mkdir()
+        self.config = replace(
+            CONFIG,
+            state_dir=self.root / "state",
+            sai_storage_dir=self.sai_dir,
+            sai_backup_keep=3,
+            sai_backup_idle_hours=24.0,
+            search_path="",
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_backup(self, name: str, age_hours: float | None = None) -> Path:
+        folder = self.sai_dir / name
+        folder.mkdir()
+        (folder / "storage.yml").write_bytes(b"y" * 4096)
+        if age_hours is not None:
+            ts = (self.now - timedelta(hours=age_hours)).timestamp()
+            os.utime(folder / "storage.yml", (ts, ts))
+            os.utime(folder, (ts, ts))
+        return folder
+
+    def test_keeps_newest_n_and_protects_files_symlinks_non_backup_dirs_and_recent(self):
+        b1 = self.make_backup("backup-20261107T050017Z")
+        b2 = self.make_backup("backup-20261127T165947Z-vps355")
+        b3 = self.make_backup("backup-20261222-vps-380")
+        b4 = self.make_backup("backup-20261224-vps472")
+        b5 = self.make_backup("backup-20261226-vps529")
+        b6 = self.make_backup("backup-20261230-vps597")
+        # Regular files starting with backup- MUST never be touched.
+        secret_pw = self.sai_dir / "backup-password"
+        secret_pw.write_text("secret\n")
+        excludes = self.sai_dir / "backup-excludes.txt"
+        excludes.write_text("*.tmp\n")
+        paths = self.sai_dir / "backup-paths.txt"
+        paths.write_text("/data\n")
+        # Symlink matching backup-* MUST never be touched.
+        link_backup = self.sai_dir / "backup-20261001-symlink"
+        link_backup.symlink_to(b6)
+        # Non-backup directories MUST never be touched.
+        replicas = self.sai_dir / "replicas"
+        replicas.mkdir()
+        (replicas / "pack").write_bytes(b"r" * 4096)
+
+        # Dry run previews the 3 oldest without deleting.
+        dry = alert.sweep_sai_storage_backups(self.config, FakeRunner(), self.now, dry_run=True)
+        self.assertEqual(
+            [(item.path, item.kind, item.error) for item in dry],
+            [(str(b1), "sai_storage_backup", None), (str(b2), "sai_storage_backup", None), (str(b3), "sai_storage_backup", None)],
+        )
+        self.assertTrue(b1.is_dir() and b2.is_dir() and b3.is_dir())
+
+        # Make b3 recent (<24h idle): only b1 and b2 should be removed.
+        recent_ts = (self.now - timedelta(hours=2)).timestamp()
+        os.utime(b3 / "storage.yml", (recent_ts, recent_ts))
+        swept = alert.sweep_sai_storage_backups(self.config, FakeRunner(), self.now, dry_run=False)
+        self.assertEqual([item.path for item in swept], [str(b1), str(b2)])
+        self.assertFalse(b1.exists() or b2.exists())
+        for kept in (b3, b4, b5, b6, secret_pw, excludes, paths, link_backup, replicas):
+            self.assertTrue(kept.exists() or kept.is_symlink(), f"expected {kept} kept")
+
+        # When count <= keep, removes nothing and makes zero process/lsof calls.
+        b3_old_ts = (self.now - timedelta(days=5)).timestamp()
+        os.utime(b3 / "storage.yml", (b3_old_ts, b3_old_ts))
+        os.utime(b3, (b3_old_ts, b3_old_ts))
+        # Now 4 remain (b3..b6), keep=4 -> nothing to do.
+        runner_noop = FakeRunner()
+        self.assertEqual(
+            alert.sweep_sai_storage_backups(replace(self.config, sai_backup_keep=4), runner_noop, self.now, dry_run=False),
+            [],
+        )
+        self.assertEqual(runner_noop.calls, [])
+
+    def test_fails_closed_and_skips_in_use_backup_dirs(self):
+        b1 = self.make_backup("backup-20261101-old1")
+        b2 = self.make_backup("backup-20261102-old2")
+        b3 = self.make_backup("backup-20261201-keep1")
+        b4 = self.make_backup("backup-20261202-keep2")
+        cfg = replace(self.config, sai_backup_keep=2)
+
+        # Unreadable ps or lsof -> fail closed.
+        self.assertEqual(alert.sweep_sai_storage_backups(cfg, FakeRunner(ps_code=1), self.now, dry_run=False), [])
+        self.assertEqual(alert.sweep_sai_storage_backups(cfg, FakeRunner(lsof=""), self.now, dry_run=False), [])
+        self.assertTrue(b1.is_dir() and b2.is_dir())
+
+        # b1 open via lsof, b2 mentioned in ps -> both kept.
+        busy = FakeRunner(ps=f"cp {b2}/storage.yml /tmp/x\n", lsof=f"p1\nn{b1}/storage.yml\n")
+        self.assertEqual(alert.sweep_sai_storage_backups(cfg, busy, self.now, dry_run=False), [])
+        self.assertTrue(b1.is_dir() and b2.is_dir() and b3.is_dir() and b4.is_dir())
+
+    def test_daily_cli_runs_fnm_and_sai_backup_pruning_and_honors_disable_flags(self):
+        fnm_dir = self.root / "fnm_multishells"
+        fnm_dir.mkdir()
+        dead_link = fnm_dir / "90099_1798000000099"
+        dead_link.symlink_to(self.root / "node-install")
+        b1 = self.make_backup("backup-20261101-old")
+        b2 = self.make_backup("backup-20261201-mid")
+        b3 = self.make_backup("backup-20261230-new")
+
+        base_args = [
+            "daily",
+            "--state-dir", str(self.root / "state"),
+            "--no-board",
+            "--no-notify",
+            "--no-sweep",
+            "--no-worktree-prune",
+            "--no-branch-prune",
+            "--playwright-cache", str(self.root / "no-pw"),
+            "--bun-cache", str(self.root / "no-bun"),
+            "--fnm-multishells", str(fnm_dir),
+            "--sai-storage-dir", str(self.sai_dir),
+            "--sai-backup-keep", "2",
+        ]
+        # Disable flags skip both steps cleanly.
+        out_disabled = io.StringIO()
+        with mock.patch.object(alert, "pid_is_alive", return_value=False), \
+                mock.patch.object(alert, "DAILY_SEARCH_PATH", ""), \
+                contextlib.redirect_stdout(out_disabled):
+            rc = alert.main(base_args + ["--no-fnm-prune", "--no-sai-backup-prune"], run=FakeRunner(), now=self.now)
+        self.assertEqual(rc, 0)
+        parsed_disabled = json.loads(out_disabled.getvalue())
+        self.assertEqual(parsed_disabled["fnm_multishells"], [])
+        self.assertEqual(parsed_disabled["sai_storage_backups"], [])
+        self.assertTrue(dead_link.is_symlink() and b1.is_dir())
+
+        # Enabled daily run prunes both and records them in summary + events.jsonl.
+        out_enabled = io.StringIO()
+        with mock.patch.object(alert, "pid_is_alive", return_value=False), \
+                mock.patch.object(alert, "DAILY_SEARCH_PATH", ""), \
+                contextlib.redirect_stdout(out_enabled):
+            rc = alert.main(base_args, run=FakeRunner(), now=self.now)
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_enabled.getvalue())
+        self.assertEqual([item["path"] for item in parsed["fnm_multishells"]], [str(dead_link)])
+        self.assertEqual([item["path"] for item in parsed["sai_storage_backups"]], [str(b1)])
+        self.assertFalse(dead_link.is_symlink())
+        self.assertFalse(b1.exists())
+        self.assertTrue(b2.is_dir() and b3.is_dir())
+        events = [json.loads(line) for line in (self.root / "state" / "events.jsonl").read_text().splitlines()]
+        self.assertIn(str(dead_link), events[-1]["removed"])
+        self.assertIn(str(b1), events[-1]["removed"])
 
 
 if __name__ == "__main__":

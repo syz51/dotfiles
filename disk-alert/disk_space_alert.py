@@ -75,11 +75,15 @@ files, no active/recent daemon run in `daemon.db` or optional T3 thread when
 `statev2.sqlite` is present, tip reachable from a remote base ref), safely prunes
 merged local branches across managed repositories (`git branch -d` only, skipping
 current/worktree branches, default branches, and branches committed or updated within
-24 hours), drops older duplicate Playwright browser revisions (>=24 hours idle), and
-runs safe tool cache cleanups (`uv cache prune`, `brew cleanup --prune=14 -s`, and
-`bun pm cache rm` when the Bun install cache exceeds its cap and no install is
-running). A non-blocking `sweep.lock` (recording the holder PID and recovering stale
-locks left by dead PIDs) keeps overlapping runs from colliding.
+24 hours), drops older duplicate Playwright browser revisions (>=24 hours idle),
+prunes stale `fnm_multishells` entries (`~/.local/state/fnm_multishells/<pid>_<ts>`,
+>=24 hours idle and neither referenced in any running process environment/command nor
+matching a live PID), enforces bounded retention on timestamped `Sai Storage/backup-*`
+directories (keeping the newest 3 and skipping any modified within 24 hours or held
+open by running processes), and runs safe tool cache cleanups (`uv cache prune`,
+`brew cleanup --prune=14 -s`, and `bun pm cache rm` when the Bun install cache exceeds
+its cap and no install is running). A non-blocking `sweep.lock` (recording the holder
+PID and recovering stale locks left by dead PIDs) keeps overlapping runs from colliding.
 """
 
 from __future__ import annotations
@@ -159,6 +163,11 @@ BOARD_ALREADY_CLOSED_RE = re.compile(
 DEFAULT_BUN_CACHE = HOME / ".bun" / "install" / "cache"
 DEFAULT_BUN_CACHE_MAX_GB = 1.0
 DEFAULT_PLAYWRIGHT_CACHE = HOME / "Library" / "Caches" / "ms-playwright"
+DEFAULT_FNM_MULTISHELLS = HOME / ".local" / "state" / "fnm_multishells"
+DEFAULT_FNM_IDLE_HOURS = 24.0
+DEFAULT_SAI_STORAGE_DIR = HOME / "Library" / "Application Support" / "Sai Storage"
+DEFAULT_SAI_BACKUP_KEEP = 3
+DEFAULT_SAI_BACKUP_IDLE_HOURS = 24.0
 DEFAULT_BREW_PRUNE_DAYS = 14
 DEFAULT_WORKTREE_IDLE_HOURS = 48.0
 DEFAULT_DAILY_TARGET_IDLE_HOURS = 24.0
@@ -227,6 +236,10 @@ CARGO_LOCKS = frozenset((".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lo
 TARGET_SEARCH_DEPTH = 6
 LOCK_SEARCH_DEPTH = 3
 PLAYWRIGHT_DIR = re.compile(r"^(?P<browser>[a-z][a-z0-9_]*)-(?P<rev>\d+)$")
+FNM_MULTISHELL_ENTRY = re.compile(r"^(?P<pid>\d+)_(?P<ts>\d+)$")
+SAI_BACKUP_DIR = re.compile(
+    r"^backup-(?P<date>\d{8})(?:T(?P<time>\d{6})Z)?(?:-[A-Za-z0-9._-]+)?$"
+)
 ACTIVE_T3_RUN_STATUSES = ("queued", "preparing", "starting", "running", "waiting")
 BREW_COMMAND = re.compile(r"(?:^|/|\s)brew(?:\.rb)?(?:\s|$)")
 CARGO_OR_RUSTC_COMMAND = re.compile(r"(?:^|/|\s)(?:cargo|rustc)(?:\s|$)")
@@ -384,6 +397,11 @@ class Config:
     bun_cache: Optional[Path] = None
     bun_cache_max_gb: float = DEFAULT_BUN_CACHE_MAX_GB
     playwright_cache: Optional[Path] = None
+    fnm_multishells: Optional[Path] = None
+    fnm_idle_hours: float = DEFAULT_FNM_IDLE_HOURS
+    sai_storage_dir: Optional[Path] = None
+    sai_backup_keep: int = DEFAULT_SAI_BACKUP_KEEP
+    sai_backup_idle_hours: float = DEFAULT_SAI_BACKUP_IDLE_HOURS
     uv_cache: Optional[Path] = None
     brew_prune_days: int = DEFAULT_BREW_PRUNE_DAYS
     worktree_idle_hours: float = DEFAULT_WORKTREE_IDLE_HOURS
@@ -2924,6 +2942,202 @@ def sweep_playwright_cache(
     return swept
 
 
+def running_process_env(run: Runner) -> Optional[str]:
+    """Return command lines and environments of running processes (`ps -axEww -o command=`),
+    or None when unreadable (fail-closed)."""
+    ps = run(["ps", "-axEww", "-o", "command="], None)
+    if ps.returncode != 0 or not ps.stdout:
+        return None
+    return ps.stdout
+
+
+def _referenced_fnm_multishells(env_text: str, root: Path) -> frozenset[str]:
+    """Extract `<pid>_<ts>` fnm_multishells entry names referenced in process env/command output."""
+    prefixes = {root.name, str(root)}
+    try:
+        resolved = root.resolve()
+        prefixes.add(str(resolved))
+        prefixes.add(resolved.name)
+    except OSError:
+        pass
+    pattern = re.compile(
+        r"(?:"
+        + "|".join(re.escape(prefix) for prefix in sorted(prefixes, key=len, reverse=True))
+        + r")/(\d+_\d+)(?![0-9_])"
+    )
+    return frozenset(pattern.findall(env_text))
+
+
+def sweep_fnm_multishells(
+    config: Config, run: Runner, now: datetime, dry_run: bool = False,
+    clock: Callable[[], float] = time.monotonic, limit: Optional[Limit] = None,
+) -> list:
+    """Prune stale `<pid>_<ts>` entries under `fnm_multishells` (>= `fnm_idle_hours` idle)
+    that are neither referenced in any running process environment/command (e.g.
+    `FNM_MULTISHELL_PATH`/`PATH` of long-lived shells) nor matching a live PID. Fails
+    closed if `ps -axEww` (or `lsof` for directory entries) cannot be read."""
+    limit = limit or Limit()
+    root = config.fnm_multishells
+    if root is None or root.is_symlink() or not root.is_dir() or limit.passed():
+        return []
+    excludes = mandatory_secret_excludes(config)
+    if is_excluded_path(root, excludes):
+        return []
+    cutoff = (now - timedelta(hours=config.fnm_idle_hours)).timestamp()
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return []
+    candidates = []
+    has_dir_candidate = False
+    for entry in entries:
+        if limit.passed():
+            return []
+        if is_excluded_path(entry, excludes):
+            continue
+        match = FNM_MULTISHELL_ENTRY.match(entry.name)
+        if not match:
+            continue
+        is_link = entry.is_symlink()
+        if not is_link and not entry.is_dir():
+            continue
+        size = idle_size(entry, cutoff)
+        if size is None:
+            continue
+        pid = int(match.group("pid"))
+        if not is_link:
+            has_dir_candidate = True
+        candidates.append((entry, pid, is_link, size))
+    if not candidates:
+        return []
+    swept = []
+    env_text, active_names, held_open, taken = None, None, None, 0.0
+    for entry, pid, is_link, size in candidates:
+        if limit.passed():
+            break
+        if env_text is None or clock() - taken > PROCESS_SNAPSHOT_SECONDS:
+            env_text = running_process_env(run)
+            if env_text is None:
+                break
+            active_names = _referenced_fnm_multishells(env_text, root)
+            if has_dir_candidate:
+                held_open = open_paths(run)
+                if held_open is None:
+                    break
+            taken = clock()
+        if entry.name in active_names or pid_is_alive(pid):
+            continue
+        if not is_link:
+            try:
+                resolved = str(entry.resolve())
+            except OSError:
+                continue
+            if resolved in env_text or (held_open is not None and path_has_open_handles(entry, held_open)):
+                continue
+        error = None
+        if not dry_run:
+            try:
+                if is_link:
+                    limit.check()
+                    entry.unlink()
+                else:
+                    discard([entry], trash_dir(config), limit)
+            except FileNotFoundError:
+                continue
+            except SweepStopped as stop:
+                swept.append(
+                    Swept(str(entry), size, str(stop) if stop.in_place else None, "fnm_multishell")
+                )
+                break
+            except OSError as failure:
+                error = str(failure)
+        swept.append(Swept(str(entry), size, error, "fnm_multishell"))
+    return swept
+
+
+def sweep_sai_storage_backups(
+    config: Config, run: Runner, now: datetime, dry_run: bool = False,
+    clock: Callable[[], float] = time.monotonic, limit: Optional[Limit] = None,
+) -> list:
+    """Enforce bounded retention on timestamped `backup-*` directories under
+    `sai_storage_dir`: always keep the newest `sai_backup_keep` directories, never touch
+    regular files (e.g. `backup-password`, `backup-excludes.txt`, `backup-paths.txt`) or
+    symlinks, skip directories modified within `sai_backup_idle_hours`, and fail closed if
+    `ps`/`lsof` cannot be read or any process references or holds open files inside."""
+    limit = limit or Limit()
+    root = config.sai_storage_dir
+    if root is None or root.is_symlink() or not root.is_dir() or limit.passed():
+        return []
+    excludes = mandatory_secret_excludes(config)
+    if is_excluded_path(root, excludes):
+        return []
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return []
+    matched = []
+    for entry in entries:
+        if limit.passed():
+            return []
+        if entry.is_symlink() or not entry.is_dir() or is_excluded_path(entry, excludes):
+            continue
+        match = SAI_BACKUP_DIR.match(entry.name)
+        if not match:
+            continue
+        try:
+            stats = os.lstat(entry)
+        except OSError:
+            continue
+        sort_key = (
+            match.group("date"),
+            stats.st_mtime,
+            match.group("time") or "",
+            entry.name,
+        )
+        matched.append((sort_key, entry))
+    keep = config.sai_backup_keep
+    if len(matched) <= keep:
+        return []
+    matched.sort(key=lambda pair: pair[0])
+    older = [entry for _key, entry in (matched[:-keep] if keep > 0 else matched)]
+    cutoff = (now - timedelta(hours=config.sai_backup_idle_hours)).timestamp()
+    candidates = []
+    for folder in older:
+        if limit.passed():
+            return []
+        size = idle_size(folder, cutoff)
+        if size is not None:
+            candidates.append((folder, size))
+    if not candidates:
+        return []
+    swept = []
+    processes, held_open, taken = None, None, 0.0
+    for folder, size in candidates:
+        if limit.passed():
+            break
+        if processes is None or held_open is None or clock() - taken > PROCESS_SNAPSHOT_SECONDS:
+            processes = running_processes(run, None)
+            held_open = open_paths(run) if processes is not None else None
+            taken = clock()
+            if processes is None or held_open is None:
+                break
+        if processes.inside(folder) or path_has_open_handles(folder, held_open):
+            continue
+        error = None
+        if not dry_run:
+            try:
+                discard([folder], trash_dir(config), limit)
+            except SweepStopped as stop:
+                swept.append(
+                    Swept(str(folder), size, str(stop) if stop.in_place else None, "sai_storage_backup")
+                )
+                break
+            except OSError as failure:
+                error = str(failure)
+        swept.append(Swept(str(folder), size, error, "sai_storage_backup"))
+    return swept
+
+
 def uv_cache_in_use(config: Config, uv: str, run: Runner) -> bool:
     """True when a uv process (including an outer `uv run` without `--no-cache`) holds
     an advisory lock on uv's cache `.lock` file."""
@@ -3887,6 +4101,8 @@ def run_daily(
             ("worktrees", lambda: sweep_merged_worktrees(config, run, now, dry_run, clock=clock, limit=limit)),
             ("retention", lambda: sweep_retention_roots(config, run, now, dry_run, clock=clock, limit=limit)),
             ("playwright", lambda: sweep_playwright_cache(config, run, now, dry_run, clock=clock, limit=limit)),
+            ("fnm_multishells", lambda: sweep_fnm_multishells(config, run, now, dry_run, clock=clock, limit=limit)),
+            ("sai_storage_backups", lambda: sweep_sai_storage_backups(config, run, now, dry_run, clock=clock, limit=limit)),
         ):
             if limit.passed():
                 break
@@ -3938,6 +4154,8 @@ def run_daily(
         "worktrees": [asdict(item) for item in swept if item.kind == "worktree"],
         "retention": [asdict(item) for item in swept if item.kind == "retention"],
         "playwright": [asdict(item) for item in swept if item.kind == "playwright"],
+        "fnm_multishells": [asdict(item) for item in swept if item.kind == "fnm_multishell"],
+        "sai_storage_backups": [asdict(item) for item in swept if item.kind == "sai_storage_backup"],
         "branches": branches,
         "caches": caches,
         "warnings": cache_warnings,
@@ -4463,6 +4681,15 @@ def parse_args(argv: list) -> argparse.Namespace:
     daily_command.add_argument("--bun-cache", type=Path, default=DEFAULT_BUN_CACHE)
     daily_command.add_argument("--bun-cache-max-gb", type=non_negative, default=DEFAULT_BUN_CACHE_MAX_GB)
     daily_command.add_argument("--playwright-cache", type=Path, default=DEFAULT_PLAYWRIGHT_CACHE)
+    daily_command.add_argument("--fnm-multishells", type=Path, default=DEFAULT_FNM_MULTISHELLS)
+    daily_command.add_argument("--fnm-idle-hours", type=positive, default=DEFAULT_FNM_IDLE_HOURS)
+    daily_command.add_argument("--no-fnm-prune", action="store_true", help="skip pruning stale fnm_multishells entries")
+    daily_command.add_argument("--sai-storage-dir", type=Path, default=DEFAULT_SAI_STORAGE_DIR)
+    daily_command.add_argument("--sai-backup-keep", type=non_negative_int, default=DEFAULT_SAI_BACKUP_KEEP)
+    daily_command.add_argument("--sai-backup-idle-hours", type=positive, default=DEFAULT_SAI_BACKUP_IDLE_HOURS)
+    daily_command.add_argument(
+        "--no-sai-backup-prune", action="store_true", help="skip pruning old Sai Storage backup-* directories"
+    )
     daily_command.add_argument("--brew-prune-days", type=non_negative_int, default=DEFAULT_BREW_PRUNE_DAYS)
     daily_command.add_argument("--worktree-idle-hours", type=positive, default=DEFAULT_WORKTREE_IDLE_HOURS)
     daily_command.add_argument("--target-idle-hours", type=positive, default=DEFAULT_DAILY_TARGET_IDLE_HOURS)
@@ -4632,6 +4859,11 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
             bun_cache=args.bun_cache,
             bun_cache_max_gb=args.bun_cache_max_gb,
             playwright_cache=args.playwright_cache,
+            fnm_multishells=None if args.no_fnm_prune else args.fnm_multishells,
+            fnm_idle_hours=args.fnm_idle_hours,
+            sai_storage_dir=None if args.no_sai_backup_prune else args.sai_storage_dir,
+            sai_backup_keep=args.sai_backup_keep,
+            sai_backup_idle_hours=args.sai_backup_idle_hours,
             brew_prune_days=args.brew_prune_days,
             worktree_idle_hours=args.worktree_idle_hours,
             daily_target_idle_hours=args.target_idle_hours,
