@@ -2,7 +2,7 @@
 // Lives outside the repository under XDG_DATA_HOME/agent-factory (or AGENT_FACTORY_STATE),
 // with automatic read-fallback to legacy XDG_DATA_HOME/claude-factory and legacy CLAUDE_FACTORY_STATE
 // support (deprecated).
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -63,9 +63,55 @@ export function stateReadPath(parts, env = process.env) {
   return primary;
 }
 
-// A path inside the state folder, with its parent folder created.
+let seedSequence = 0;
+
+// Copies a legacy state file from ~/.local/share/claude-factory into ~/.local/share/agent-factory
+// when the primary file does not exist yet (non-destructive: leaves the legacy file intact).
+// Skips lock files and non-regular files (directories, sockets, etc.), and links atomically so a
+// concurrent creator of the primary file is never overwritten.
+export function seedLegacyStateFile(parts, env = process.env) {
+  const primary = join(stateDir(env), ...parts);
+  if (existsSync(primary)) return primary;
+  if (parts.length && String(parts[parts.length - 1]).endsWith(".lock")) return primary;
+  const legacy = legacyStateDir(env);
+  if (!legacy) return primary;
+  const candidate = join(legacy, ...parts);
+  let stat;
+  try {
+    stat = statSync(candidate);
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return primary;
+    throw error;
+  }
+  if (!stat.isFile()) return primary;
+  mkdirSync(dirname(primary), { recursive: true });
+  const temporary = `${primary}.${process.pid}.${++seedSequence}.tmp`;
+  try {
+    copyFileSync(candidate, temporary);
+    try {
+      linkSync(temporary, primary);
+    } catch (error) {
+      if (error.code === "EEXIST") {
+        // Another process created the primary file concurrently; keep theirs.
+      } else if (error.code === "EXDEV" || error.code === "EPERM" || error.code === "ENOSYS" || error.code === "ENOTSUP") {
+        if (!existsSync(primary)) renameSync(temporary, primary);
+      } else {
+        throw error;
+      }
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+  return primary;
+}
+
+// A path inside the state folder, with its parent folder created. Transparently seeds a
+// missing primary file from legacy ~/.local/share/claude-factory when a regular file exists
+// there, so read-modify-write and append-only state files preserve pre-rename history.
 export function statePath(...parts) {
-  const path = join(stateDir(), ...parts);
+  const path = seedLegacyStateFile(parts);
   mkdirSync(dirname(path), { recursive: true });
   return path;
 }

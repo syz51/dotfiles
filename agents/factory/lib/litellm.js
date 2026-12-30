@@ -4,7 +4,7 @@
 // per million tokens, the shape pricing.js uses.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { readJson, stateDir, writeJsonAtomic } from "./state.js";
+import { readJson, stateDir, stateReadPath, writeJsonAtomic } from "./state.js";
 
 export const LITELLM_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 export const LITELLM_FILE = "litellm-prices.json";
@@ -14,7 +14,7 @@ export const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 let loaded = null;
 
 function cache() {
-  const path = join(stateDir(), LITELLM_FILE);
+  const path = stateReadPath([LITELLM_FILE]);
   if (loaded?.path !== path) loaded = { path, data: existsSync(path) ? readJson(path) : null, prices: new Map() };
   return loaded;
 }

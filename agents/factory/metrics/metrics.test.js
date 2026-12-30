@@ -682,3 +682,49 @@ describe("Antigravity invoke_subagent reviews", () => {
     expect(result.reviews.map((r) => r.agent)).toEqual(["c1", "c2"]);
   });
 });
+
+describe("legacy claude-factory state preservation", () => {
+  test("--history reads legacy metrics-history.jsonl read-only, gh-cache.json falls back to legacy, and writing seeds primary", async () => {
+    const xdg = join(scratch, "xdg-metrics");
+    const legacyDir = join(xdg, "claude-factory");
+    const primaryDir = join(xdg, "agent-factory");
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(
+      join(legacyDir, "metrics-history.jsonl"),
+      `${JSON.stringify({ at: "2026-10-25T00:00:00.000Z", days: 7, sessions: 9, costUSD: 4.5, mergedPRs: 2, report: "/legacy/report.md" })}\n`,
+    );
+    const prUrl = "https://github.com/o/r/pull/42";
+    writeJsonAtomic(join(legacyDir, CACHE_FILE), {
+      prs: {
+        "o/r#42": {
+          fetchedAt: at("2026-11-01T00:00:00.000Z"),
+          pr: { number: 42, url: prUrl, title: "Cached legacy PR", state: "MERGED", mergedAt: "2026-11-01T00:00:00.000Z" },
+        },
+      },
+    });
+
+    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg });
+
+    // --history reads legacy without creating agent-factory/metrics-history.jsonl.
+    output = [];
+    expect(await run(["--history", "--json"])).toBe(0);
+    expect(JSON.parse(output.join("\n"))).toHaveLength(1);
+    expect(existsSync(join(primaryDir, "metrics-history.jsonl"))).toBe(false);
+
+    // lookupPrs reuses legacy gh-cache.json without invoking gh.
+    const { lookupPrs } = await import("./github.js");
+    const notes = [];
+    const found = await lookupPrs([{ key: "o/r#42", url: prUrl }], { notes, now: at(UNTIL) });
+    expect(found.get("o/r#42")?.title).toBe("Cached legacy PR");
+    expect(notes).toEqual([]);
+    expect(existsSync(join(scratch, "gh.log"))).toBe(false);
+
+    // Running metrics appends on top of seeded legacy history.
+    output = [];
+    expect(await run([...WINDOW, "--no-gh", "--no-snapshots", "--json"])).toBe(0);
+    const history = readJsonl(join(primaryDir, "metrics-history.jsonl"));
+    expect(history).toHaveLength(2);
+    expect(history[0].sessions).toBe(9);
+    expect(readJsonl(join(legacyDir, "metrics-history.jsonl"))).toHaveLength(1);
+  });
+});

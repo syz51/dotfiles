@@ -3,7 +3,7 @@
 // merged and closed PRs for good, open ones for an hour. A failed call becomes a note in
 // the report instead of failing the run.
 import { runProcess } from "../../tests/lib/process.js";
-import { readJson, statePath, writeJsonAtomic } from "../lib/state.js";
+import { readJson, statePath, stateReadPath, writeJsonAtomic } from "../lib/state.js";
 
 export const OPEN_TTL_MS = 60 * 60 * 1000;
 export const CACHE_FILE = "gh-cache.json";
@@ -25,8 +25,7 @@ async function gh(args) {
 // State of each PR ({ key, url }), as a Map from key to gh's fields; PRs whose lookup
 // failed are missing, with a note pushed to notes.
 export async function lookupPrs(prs, { notes, now = Date.now() }) {
-  const path = statePath(CACHE_FILE);
-  const cache = readJson(path, {});
+  const cache = readJson(stateReadPath([CACHE_FILE]), {});
   cache.prs ??= {};
   const found = new Map();
   let changed = false;
@@ -45,7 +44,7 @@ export async function lookupPrs(prs, { notes, now = Date.now() }) {
       notes.push(`gh pr view ${url} failed (${error.message}); its state is unknown.`);
     }
   }
-  if (changed) writeJsonAtomic(path, cache);
+  if (changed) writeJsonAtomic(statePath(CACHE_FILE), cache);
   return found;
 }
 

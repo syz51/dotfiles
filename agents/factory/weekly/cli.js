@@ -8,7 +8,7 @@ import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { hostId } from "../lib/host.js";
 import { agentStatus, installAgent, plistPath, plistText, storageLaunchdEnv, toolPath, uninstallAgent } from "../lib/launchd.js";
 import { publishHostSnapshot, snapshotDest, syncRemoteSnapshots } from "../lib/snapshots.js";
-import { acquireLock, readJsonl, stateDir, statePath, writeJsonAtomic } from "../lib/state.js";
+import { acquireLock, readJsonl, stateDir, statePath, stateReadPath, writeJsonAtomic } from "../lib/state.js";
 const apiStateDir = (env = process.env) =>
   env.API_FIRST_STATE || join(env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "claude-api");
 import { summaryLines as boardLines } from "../board/cli.js";
@@ -231,9 +231,12 @@ export async function runWeekly({ pr = true, scoreUsd, sample, dest, sync = true
         run.sync = { ok: false, dest: dest ?? snapshotDest(env), downloaded: [], hosts: [], scoresAdded: 0, scoresSkipped: 0, errors: [error.message] };
       }
     }
+    const stateEnv = {};
+    if (process.env.AGENT_FACTORY_STATE && !env.AGENT_FACTORY_STATE) stateEnv.AGENT_FACTORY_STATE = process.env.AGENT_FACTORY_STATE;
+    else if (process.env.CLAUDE_FACTORY_STATE && !env.AGENT_FACTORY_STATE && !env.CLAUDE_FACTORY_STATE) stateEnv.CLAUDE_FACTORY_STATE = process.env.CLAUDE_FACTORY_STATE;
     const parsedByStep = {};
     for (const spec of steps({ pr, scoreUsd, sample })) {
-      const { step, parsed } = await runStep(spec, { ...env, CLAUDE_FACTORY_STATE: stateDir() });
+      const { step, parsed } = await runStep(spec, { ...env, ...stateEnv });
       run.steps.push(step);
       if (parsed !== null) parsedByStep[step.name] = parsed;
     }
@@ -319,7 +322,7 @@ async function uninstall() {
 
 async function status() {
   console.log(await agentStatus(LABEL));
-  const last = statePath("weekly-last.json");
+  const last = stateReadPath(["weekly-last.json"]);
   if (existsSync(last)) {
     const run = JSON.parse(readFileSync(last, "utf8"));
     console.log(`Last run: ${run.startedAt}; summary ${run.summary}; failed steps: ${run.steps.filter(failed).map((step) => step.name).join(", ") || "none"}; needs attention: ${run.steps.filter(needsAttention).map((step) => step.name).join(", ") || "none"}`);

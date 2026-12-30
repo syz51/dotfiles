@@ -2,8 +2,7 @@
 // Claude Code). Exits 1 when a finding at or above --fail-on is not accepted in the
 // baseline, 2 on a usage error.
 import { parseArgs } from "node:util";
-import { join } from "node:path";
-import { readJson, stateDir, writeJsonAtomic } from "../lib/state.js";
+import { readJson, statePath, stateReadPath, writeJsonAtomic } from "../lib/state.js";
 import { SEVERITIES, audit, auditPaths, rank } from "./audit.js";
 
 const USAGE = `Usage: bun ~/.config/agents/factory/cli.js audit [options]
@@ -78,7 +77,8 @@ export async function run(argv) {
     console.log(USAGE);
     return 0;
   }
-  const baselinePath = options.baseline ?? join(stateDir(), "audit-baseline.json");
+  const baselinePath = options.baseline
+    ?? (options["update-baseline"] ? statePath("audit-baseline.json") : stateReadPath(["audit-baseline.json"]));
   const paths = auditPaths(process.env);
   const findings = await audit({ paths, withTests: options["with-tests"] });
 

@@ -8,7 +8,7 @@ import { cockpitReadDenyPaths } from "../../lib/cockpit-paths.js";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { initEvent } from "../../tests/lib/stream.js";
 import { antigravityBrainRoots } from "./antigravity.js";
-import { stateDir } from "./state.js";
+import { legacyStateDir, stateDir } from "./state.js";
 import { projectsRoot } from "./transcripts.js";
 
 export const TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"];
@@ -149,6 +149,7 @@ export const proposerSettings = () => {
       deny: readDenies(
         [
           stateDir(),
+          ...(legacyStateDir() ? [legacyStateDir()] : []),
           projectsRoot(),
           ...antigravityBrainRoots(),
           ...cockpitDenies.dirs,

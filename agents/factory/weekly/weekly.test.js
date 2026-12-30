@@ -744,4 +744,66 @@ process.exit(1);
     expect(await run(["run", "--sample", "0"])).toBe(2);
     expect(await run(["run", "--bogus"])).toBe(2);
   });
+
+  test("preserves legacy claude-factory weekly-last.json in status and keeps legacy fallback enabled for child steps under XDG_DATA_HOME", async () => {
+    const xdg = join(scratch, "xdg-weekly");
+    const legacyDir = join(xdg, "claude-factory");
+    mkdirSync(legacyDir, { recursive: true });
+    writeJsonAtomic(join(legacyDir, "weekly-last.json"), {
+      startedAt: "2026-11-02T13:30:00.000Z",
+      summary: join(legacyDir, "reports", "weekly-2026-11-02.md"),
+      steps: [{ name: "metrics", code: 0 }],
+    });
+
+    const envLog = join(scratch, "step-envs.jsonl");
+    const envCli = join(scratch, "env-cli.js");
+    writeFileSync(envCli, `
+const fs = require("fs");
+const [command] = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(envLog)}, JSON.stringify({
+  command,
+  CLAUDE_FACTORY_STATE: process.env.CLAUDE_FACTORY_STATE ?? null,
+  AGENT_FACTORY_STATE: process.env.AGENT_FACTORY_STATE ?? null,
+  XDG_DATA_HOME: process.env.XDG_DATA_HOME ?? null,
+}) + "\\n");
+if (command === "metrics") console.log(JSON.stringify({ current: { sessions: 0, origin: { agent: { sessions: 0 } }, cost: { totalUSD: 0 }, prs: { merged: 0, costPerMergedUSD: null, spendPerMergedUSD: null }, corrections: { rate: null }, toolErrors: { main: { rate: null } }, apiErrors: {}, skills: [] }, previous: { skills: [] } }));
+if (command === "audit") console.log(JSON.stringify({ findings: [] }));
+if (command === "score") console.log("ok");
+if (command === "board") console.log(JSON.stringify({ collectedAt: "2026-11-09T13:30:00.000Z", days: 7, errors: [], stats: { days: 7, tasks_created: 0, tasks_done: 0, claims_refused: 0, tasks_taken_stale: 0, lease_conflicts: 0, asks_created: 0, asks_answered: 0, ask_answer_minutes_median: null, doing_minutes_median: null, done_without_check_evidence: 0 }, feedback: [] }));
+if (command === "evolve") console.log(JSON.stringify({ collectedAt: "2026-11-09T13:30:00.000Z", days: 7, legacy: 0, errors: [], totals: { items: 0, reports: 0, untriaged: 0, routedOpen: 0, fixed: 0, recurrences: 0, declinedWithReports: 0 }, setups: [] }));
+if (command === "review") console.log(JSON.stringify({ days: 7, costUSD: 0, repos: [] }));
+if (command === "propose") console.log("Nothing qualifies.");
+`);
+
+    const launchctl = join(scratch, "launchctl-noop");
+    writeFileSync(launchctl, "#!/bin/sh\nexit 1\n");
+    chmodSync(launchctl, 0o755);
+
+    setEnv({
+      AGENT_FACTORY_STATE: undefined,
+      CLAUDE_FACTORY_STATE: undefined,
+      XDG_DATA_HOME: xdg,
+      CLAUDE_FACTORY_WEEKLY_CLI: envCli,
+      CLAUDE_FACTORY_LAUNCHCTL: launchctl,
+    });
+
+    const out = [];
+    const logSpy = spyOn(console, "log").mockImplementation((...args) => out.push(args.join(" ")));
+    try {
+      expect(await run(["status"])).toBe(0);
+    } finally {
+      logSpy.mockRestore();
+    }
+    expect(out.join("\n")).toContain("Last run: 2026-11-02T13:30:00.000Z");
+    expect(existsSync(join(xdg, "agent-factory", "weekly-last.json"))).toBe(false);
+
+    expect(await runWeekly({ pr: false })).toBe(0);
+    const seen = readJsonl(envLog);
+    expect(seen).toHaveLength(7);
+    for (const entry of seen) {
+      expect(entry.CLAUDE_FACTORY_STATE).toBeNull();
+      expect(entry.AGENT_FACTORY_STATE).toBeNull();
+      expect(entry.XDG_DATA_HOME).toBe(xdg);
+    }
+  }, 30_000);
 });

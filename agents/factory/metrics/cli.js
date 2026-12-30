@@ -8,8 +8,8 @@ import { loadCodexSessions } from "../lib/codex.js";
 import { hostId } from "../lib/host.js";
 import { litellmFetchedAt, refreshLitellm } from "../lib/litellm.js";
 import { priceSource } from "../lib/pricing.js";
-import { loadRemoteSnapshots, mergeSessionEntries, remoteSnapshotsDir } from "../lib/snapshots.js";
-import { appendJsonl, readJsonl, stateDir, statePath, writeJsonAtomic } from "../lib/state.js";
+import { loadRemoteSnapshots, mergeSessionEntries } from "../lib/snapshots.js";
+import { appendJsonl, readJsonl, stateDir, statePath, stateReadPath, writeJsonAtomic } from "../lib/state.js";
 import { loadSessionsParallel, mostCommon } from "../lib/transcripts.js";
 import { countCorrections } from "./corrections.js";
 import { findReverts, lookupPrs } from "./github.js";
@@ -153,7 +153,7 @@ export async function buildReport(options) {
   }
   const remoteSnapshots = options.snapshots === false
     ? []
-    : loadRemoteSnapshots(options.snapshotsDir ?? remoteSnapshotsDir(), { localHost, notes });
+    : loadRemoteSnapshots(options.snapshotsDir ?? stateReadPath(["snapshots", "remote"]), { localHost, notes });
   if (remoteSnapshots.length) {
     const desc = remoteSnapshots.map((s) => `${s.host} (${s.sessions.length} sessions, snapshot ${String(s.generatedAt ?? "").slice(0, 16)}Z)`);
     notes.push(`Included remote host snapshots: ${desc.join("; ")}.`);
@@ -289,7 +289,7 @@ export async function run(argv) {
     return 0;
   }
   if (options.history) {
-    const entries = readJsonl(statePath(HISTORY));
+    const entries = readJsonl(stateReadPath([HISTORY]));
     console.log(options.json ? JSON.stringify(entries, null, 2) : renderHistory(entries));
     return 0;
   }
