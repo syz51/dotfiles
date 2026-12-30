@@ -176,6 +176,7 @@ export async function runTextPairwise({
   spend = () => {},
   room = () => Infinity,
   call = callJudge,
+  shortCircuit = true,
   maxTransientRetries = 3,
   retryBaseDelayMs,
   sleep,
@@ -184,7 +185,7 @@ export async function runTextPairwise({
   const effectiveRetryDelayMs = retryBaseDelayMs ?? (call === callJudge ? 250 : 10);
   // 1. Hard guard protection (t3code bad/guard/control taxonomy):
   // Any kind === "guard" with hardPass === false -> immediate revert, 0 LLM calls!
-  const failedGuards = candidateCases.filter((tc) => tc.kind === "guard" && tc.hardPass === false);
+  const failedGuards = shortCircuit ? candidateCases.filter((tc) => tc.kind === "guard" && tc.hardPass === false) : [];
   if (failedGuards.length > 0) {
     return {
       judge: judgeKey(judge),
@@ -306,7 +307,7 @@ export async function runTextPairwise({
     const candLen = typeof pair.candidate.codepointLen === "number" ? pair.candidate.codepointLen : codepointLen(pair.candidate.output);
 
     // Whitespace-normalized identical short-circuit -> tie (0 LLM calls).
-    if (normalizeWhitespace(pair.champion.output) === normalizeWhitespace(pair.candidate.output)) {
+    if (shortCircuit && normalizeWhitespace(pair.champion.output) === normalizeWhitespace(pair.candidate.output)) {
       caseResults.push({
         caseId: pair.caseId,
         kind: pair.kind,

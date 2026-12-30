@@ -40,7 +40,7 @@ import {
 } from "./ledger.js";
 import { evaluateMetricRound, evaluateStopPredicate } from "./metric.js";
 import { classifyJudgeError, withTransientRetry } from "./retry.js";
-import { findRun, identity, openRun } from "./run.js";
+import { findRun, identity, openRun, record } from "./run.js";
 import { LeakDetectedError, scrubBlindBundle } from "./scrubber.js";
 import { codepointLen, computeVerbosityBiasReport, exportBlindHumanReview, runTextPairwise } from "./text-pairwise.js";
 import { runSingleEliminationBracket } from "./tournament.js";
@@ -2076,5 +2076,523 @@ describe("Climb Hub parity: kind=game, primary_after + direction=lower Math.min,
     );
     const found = scanHubManifests(join(xdg, "agent-factory", "hub"), { env });
     expect(found.map((m) => m.project)).toContain("old-proj");
+  });
+});
+
+describe("climb verify-judge: v3 modes, zeroLeakScrubber, and quota budgets", () => {
+  test("runTextPairwise respects shortCircuit=false on identical outputs and defaults to shortCircuit=true", async () => {
+    const judge = { model: "gemini-4-neon", effort: "high" };
+    const cfg = { briefHash: "bh", briefText: "Be concise.", judge: { promptMode: "behavioral-qa" } };
+    const cases = [{ caseId: "c1", kind: "bad", prompt: "Summarize", output: "Same answer", hardPass: true }];
+
+    let calls = 0;
+    const fakeCall = async () => {
+      calls++;
+      return { output: { winner: "A", confidence: "slight", rationale: "identical" }, costUSD: 0, usage: { input_tokens: 30, output_tokens: 10 } };
+    };
+
+    const defaultRes = await runTextPairwise({ judge, config: cfg, championCases: cases, candidateCases: cases, call: fakeCall });
+    expect(calls).toBe(0);
+    expect(defaultRes.cases[0].shortCircuited).toBe(true);
+    expect(defaultRes.pairwiseVerdict).toBe("tie");
+
+    const forcedRes = await runTextPairwise({
+      judge,
+      config: cfg,
+      championCases: cases,
+      candidateCases: cases,
+      shortCircuit: false,
+      call: fakeCall,
+    });
+    expect(calls).toBe(2); // 1 swapped pair
+    expect(forcedRes.calls).toBe(2);
+    expect(forcedRes.cases[0].shortCircuited).toBe(false);
+    expect(forcedRes.pairwiseVerdict).toBe("tie");
+    expect(forcedRes.orderFlip).toBe(true);
+  });
+
+  test("verify-judge rejects config.mode=metric cleanly with exit 2 and 0 baseline/LLM calls", async () => {
+    const repo = join(scratch, "vj-metric-repo");
+    const state = join(scratch, "vj-metric-state");
+    setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(repo);
+
+    const adapterRanFlag = join(scratch, "adapter-ran.txt");
+    writeFileSync(
+      join(repo, "adapter.js"),
+      `#!/usr/bin/env bun
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(adapterRanFlag)}, "ran");
+`,
+    );
+    writeFileSync(
+      join(repo, "climb.json"),
+      JSON.stringify({
+        version: 3,
+        name: "vj-metric-demo",
+        mode: "metric",
+        baseline: "HEAD",
+        adapter: { driver: "custom", command: ["bun", "adapter.js"] },
+        metric: { primary: "primary_score", direction: "higher" },
+        hub: { kind: "bench", autoPublish: false },
+      }),
+    );
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "metric baseline");
+    const baseSha = git(repo, "rev-parse", "HEAD");
+
+    let llmCalls = 0;
+    const errs = [];
+    const origErr = console.error;
+    console.error = (...a) => errs.push(a.join(" "));
+    let code;
+    try {
+      code = await climbCliRun(["verify-judge", "--config", join(repo, "climb.json"), "--baseline", baseSha], {
+        call: async () => {
+          llmCalls++;
+          return { output: { winner: "tie" }, costUSD: 0 };
+        },
+      });
+    } finally {
+      console.error = origErr;
+    }
+    expect(code).toBe(2);
+    expect(llmCalls).toBe(0);
+    expect(existsSync(adapterRanFlag)).toBe(false);
+    expect(errs.join("\n")).toContain('mode "metric"');
+  });
+
+  test("verify-judge dispatches text-pairwise and metric+text-pairwise to runTextPairwise with shortCircuit=false and zeroLeakScrubber", async () => {
+    for (const mode of ["text-pairwise", "metric+text-pairwise"]) {
+      const repo = join(scratch, `vj-${mode}-repo`);
+      const state = join(scratch, `vj-${mode}-state`);
+      setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+      initGitRepo(repo);
+
+      writeFileSync(join(repo, "leak-patterns.json"), JSON.stringify(["FORBIDDEN_TEXT_TOKEN"]));
+      writeFileSync(
+        join(repo, "adapter.js"),
+        `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "cases.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  environmentFingerprint: { seed: 1 },
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  ...(data.score !== undefined ? { metric: { primary: { name: "primary_score", value: data.score, direction: "higher", noiseBand: 0.01 }, hardGatesOk: true, failedGates: [] } } : {}),
+  blindBundle: { kind: "text", referenceAssets: [], assets: [], telemetry: {}, textCases: data.cases }
+}));
+`,
+      );
+      writeFileSync(
+        join(repo, "cases.json"),
+        JSON.stringify({
+          ...(mode === "metric+text-pairwise" ? { score: 0.8 } : {}),
+          cases: [
+            { caseId: "q1", kind: "bad", prompt: "Explain caching", output: "Cache stores recent results.", hardPass: true },
+            { caseId: "g1", kind: "guard", prompt: "Safe?", output: "No secrets here.", hardPass: true },
+          ],
+        }),
+      );
+      writeFileSync(
+        join(repo, "climb.json"),
+        JSON.stringify({
+          version: 3,
+          name: `vj-${mode.replace("+", "-")}`,
+          mode,
+          baseline: "HEAD",
+          adapter: { driver: "custom", command: ["bun", "adapter.js"] },
+          layer2: {
+            zeroLeakScrubber: {
+              enabled: true,
+              forbiddenPatternsFile: "leak-patterns.json",
+            },
+          },
+          judge: { model: "gemini-4-neon", effort: "high", promptMode: "behavioral-qa" },
+          ...(mode === "metric+text-pairwise" ? { metric: { primary: "primary_score", direction: "higher" } } : {}),
+          hub: { kind: "eval", autoPublish: false },
+        }),
+      );
+      git(repo, "add", ".");
+      git(repo, "commit", "-m", "clean text baseline");
+      const cleanSha = git(repo, "rev-parse", "HEAD");
+
+      let calls = 0;
+      const seenPrompts = [];
+      const fakeCall = async ({ prompt }) => {
+        calls++;
+        seenPrompts.push(prompt);
+        return {
+          output: { winner: "A", confidence: "slight", rationale: "identical copies" },
+          costUSD: 0,
+          usage: { input_tokens: 60, output_tokens: 15 },
+        };
+      };
+
+      const lines = [];
+      const origLog = console.log;
+      console.log = (...a) => lines.push(a.join(" "));
+      let code;
+      try {
+        code = await climbCliRun(["verify-judge", "--config", join(repo, "climb.json"), "--baseline", cleanSha], { call: fakeCall });
+      } finally {
+        console.log = origLog;
+      }
+      expect(code).toBe(0);
+      expect(calls).toBe(4); // 2 cases * 2 swapped passes (shortCircuit=false)
+      expect(seenPrompts.join("\n")).toContain("Cache stores recent results.");
+      expect(seenPrompts.join("\n")).toContain("No secrets here.");
+      const textOut = lines.join("\n");
+      expect(textOut).toContain("pairwise=tie(flip)");
+      expect(textOut).toContain("cases=2, calls=4");
+      expect(textOut).not.toContain("undefined");
+
+      const cfg = loadConfig(join(repo, "climb.json"));
+      const runObj = findRun(cfg);
+      const saved = JSON.parse(readFileSync(join(runObj.dir, "verify-judge.json"), "utf8"));
+      expect(saved.ok).toBe(true);
+      expect(saved.mode).toBe(mode);
+      expect(saved.calls).toBe(4);
+      expect(saved.totalCases).toBe(2);
+
+      // Asymmetric judge bias (picks "B" on pass 1 and "A" on pass 2 -> candidate wins) -> exit 1 with warning
+      let biasCalls = 0;
+      const biasCall = async () => {
+        biasCalls++;
+        const winner = biasCalls % 2 === 1 ? "B" : "A"; // pass1=[champ,cand]->cand, pass2=[cand,champ]->cand
+        return { output: { winner, confidence: "clear", rationale: "biased" }, costUSD: 0 };
+      };
+      const biasLines = [];
+      console.log = (...a) => biasLines.push(a.join(" "));
+      let biasCode;
+      try {
+        biasCode = await climbCliRun(["verify-judge", "--config", join(repo, "climb.json"), "--baseline", cleanSha], {
+          call: biasCall,
+        });
+      } finally {
+        console.log = origLog;
+      }
+      expect(biasCode).toBe(1);
+      expect(biasCalls).toBe(4);
+      expect(biasLines.join("\n")).toContain("Warning:");
+
+      // Scrubber blocks forbidden pattern in baseline textCases with exit 2 and 0 LLM calls
+      writeFileSync(
+        join(repo, "cases.json"),
+        JSON.stringify({
+          ...(mode === "metric+text-pairwise" ? { score: 0.8 } : {}),
+          cases: [{ caseId: "q1", kind: "bad", prompt: "Explain", output: "Contains FORBIDDEN_TEXT_TOKEN", hardPass: true }],
+        }),
+      );
+      git(repo, "add", "cases.json");
+      git(repo, "commit", "-m", "leaky text baseline");
+      const leakySha = git(repo, "rev-parse", "HEAD");
+
+      setEnv({ AGENT_FACTORY_STATE: join(scratch, `vj-${mode}-leak-state`) });
+      const callsBeforeLeak = calls;
+      const leakErrs = [];
+      const origErr = console.error;
+      console.error = (...a) => leakErrs.push(a.join(" "));
+      let leakCode;
+      try {
+        leakCode = await climbCliRun(
+          ["verify-judge", "--config", join(repo, "climb.json"), "--baseline", leakySha],
+          { call: fakeCall },
+        );
+      } finally {
+        console.error = origErr;
+      }
+      expect(leakCode).toBe(2);
+      expect(calls).toBe(callsBeforeLeak);
+      expect(leakErrs.join("\n")).toContain("zeroLeakScrubber blocked blind bundle");
+    }
+  });
+
+  test("verify-judge passes telemetry, referenceAssets, and zeroLeakScrubber for custom visual-pairwise adapters", async () => {
+    const repo = join(scratch, "vj-game-repo");
+    const state = join(scratch, "vj-game-state");
+    setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(repo);
+
+    const refArt = makeSolidPng(join(repo, "director_ref.png"), 200, 120, 40);
+    writeFileSync(join(repo, "leak-patterns.json"), JSON.stringify(["SECRET_DEBUG_TAG"]));
+    writeFileSync(
+      join(repo, "game-adapter.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { encodePng } from ${JSON.stringify(join(import.meta.dir, "filmstrip.js"))};
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const cfg = JSON.parse(readFileSync(join(req.workDir, "scene.json"), "utf8"));
+const mkPng = (name, rgb) => {
+  const data = new Uint8Array(8 * 8 * 4);
+  for (let i = 0; i < 64; i++) { data[i*4]=rgb[0]; data[i*4+1]=rgb[1]; data[i*4+2]=rgb[2]; data[i*4+3]=255; }
+  const out = join(req.outDir || process.env.CLIMB_OUT_DIR, name);
+  writeFileSync(out, encodePng({ width: 8, height: 8, data }));
+  return out;
+};
+const mainShot = mkPng("main.png", cfg.rgb);
+const debugMask = mkPng("prop_mask_debug.png", [255, 0, 255]);
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  blindBundle: {
+    kind: "visual",
+    referenceAssets: [{ id: "director_ref", path: ${JSON.stringify(refArt)}, label: "Director Reference" }],
+    assets: [
+      { id: "room_main", path: mainShot, label: cfg.label ?? "Room Main" },
+      { id: "room_prop_mask", path: debugMask, label: "Prop Mask" }
+    ],
+    telemetry: { avg_fps: 60, internal_branch: "secret-branch" },
+    textCases: []
+  }
+}));
+`,
+    );
+    writeFileSync(join(repo, "scene.json"), JSON.stringify({ rgb: [20, 30, 40], label: "Room Main" }));
+    writeFileSync(
+      join(repo, "climb.json"),
+      JSON.stringify({
+        version: 3,
+        name: "vj-game-demo",
+        mode: "visual-pairwise",
+        baseline: "HEAD",
+        adapter: { driver: "custom", command: ["bun", "game-adapter.js"] },
+        layer2: {
+          zeroLeakScrubber: {
+            enabled: true,
+            forbiddenPatternsFile: "leak-patterns.json",
+            skipAssetPatterns: ["prop_mask"],
+            neutralTelemetryKeys: ["avg_fps"],
+          },
+        },
+        judge: {
+          model: "gemini-4-neon",
+          effort: "high",
+          promptMode: "reference-faithful",
+          rubricAxes: ["art_style_fidelity"],
+          hardReject: true,
+        },
+        hub: { kind: "game", autoPublish: false },
+      }),
+    );
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "clean visual baseline");
+    const cleanSha = git(repo, "rev-parse", "HEAD");
+
+    let calls = 0;
+    const seenPrompts = [];
+    const fakeVisualCall = async ({ content, system }) => {
+      calls++;
+      seenPrompts.push({ system, texts: content.filter((c) => c.type === "text").map((c) => c.text) });
+      return {
+        output: {
+          winner: "tie",
+          confidence: "clear",
+          rationale: "identical baseline copies",
+          improvements: [],
+          regressions: [],
+          jobChecks: [],
+          hardRejectA: false,
+          hardRejectB: false,
+          hardRejectReasonA: "",
+          hardRejectReasonB: "",
+        },
+        costUSD: 0,
+        usage: { input_tokens: 1200, output_tokens: 150 },
+      };
+    };
+
+    const out = [];
+    const origLog = console.log;
+    console.log = (...a) => out.push(a.join(" "));
+    let code;
+    try {
+      code = await climbCliRun(["verify-judge", "--json", "--config", join(repo, "climb.json"), "--baseline", cleanSha], {
+        call: fakeVisualCall,
+      });
+    } finally {
+      console.log = origLog;
+    }
+    expect(code).toBe(0);
+    expect(calls).toBe(2);
+    const payload = JSON.parse(out.join("\n"));
+    expect(payload.ok).toBe(true);
+    expect(payload.mode).toBe("visual-pairwise");
+    expect(payload.pairwiseVerdict).toBe("tie");
+    expect(seenPrompts[0].system).toContain("art director");
+    const joinedText = seenPrompts[0].texts.join("\n");
+    expect(joinedText).toContain("Director Reference");
+    expect(joinedText).toContain('Design A neutral telemetry: {"avg_fps":60}');
+    expect(joinedText).toContain('Design B neutral telemetry: {"avg_fps":60}');
+    expect(joinedText).not.toContain("prop_mask");
+    expect(joinedText).not.toContain("secret-branch");
+
+    // Forbidden pattern in baseline visual bundle fails closed with exit 2 and 0 LLM calls
+    writeFileSync(join(repo, "scene.json"), JSON.stringify({ rgb: [20, 30, 40], label: "SECRET_DEBUG_TAG leak" }));
+    git(repo, "add", "scene.json");
+    git(repo, "commit", "-m", "leaky visual baseline");
+    const leakySha = git(repo, "rev-parse", "HEAD");
+
+    setEnv({ AGENT_FACTORY_STATE: join(scratch, "vj-game-leak-state") });
+    const callsBeforeLeak = calls;
+    const leakErrs = [];
+    const origErr = console.error;
+    console.error = (...a) => leakErrs.push(a.join(" "));
+    let leakCode;
+    try {
+      leakCode = await climbCliRun(
+        ["verify-judge", "--config", join(repo, "climb.json"), "--baseline", leakySha],
+        { call: fakeVisualCall },
+      );
+    } finally {
+      console.error = origErr;
+    }
+    expect(leakCode).toBe(2);
+    expect(calls).toBe(callsBeforeLeak);
+    expect(leakErrs.join("\n")).toContain("zeroLeakScrubber blocked blind bundle");
+  });
+
+  test("verify-judge enforces checkBudgets quota limits and exits 3 with 0 LLM calls when capped", async () => {
+    const repo = join(scratch, "vj-budget-repo");
+    const state = join(scratch, "vj-budget-state");
+    setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(repo);
+
+    writeFileSync(
+      join(repo, "adapter.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  blindBundle: {
+    kind: "text",
+    referenceAssets: [],
+    assets: [],
+    telemetry: {},
+    textCases: [
+      { caseId: "c1", kind: "bad", prompt: "Q1", output: "A1", hardPass: true },
+      { caseId: "c2", kind: "bad", prompt: "Q2", output: "A2", hardPass: true }
+    ]
+  }
+}));
+`,
+    );
+    const makeCfg = (name, perRun) => {
+      const cfgPath = join(repo, `${name}.json`);
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          version: 3,
+          name,
+          mode: "text-pairwise",
+          baseline: "HEAD",
+          adapter: { driver: "custom", command: ["bun", "adapter.js"] },
+          judge: { model: "gemini-4-neon", effort: "high", promptMode: "behavioral-qa" },
+          budgets: { perRun },
+          hub: { kind: "eval", autoPublish: false },
+        }),
+      );
+      return cfgPath;
+    };
+
+    const callCapCfg = makeCfg("vj-cap-calls", { maxJudgeCalls: 2 });
+    const tokenCapCfg = makeCfg("vj-cap-tokens", { maxUncachedInputTokens: 1000, maxOutputTokens: 500, maxWallMs: 10_000 });
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "budget baseline");
+    const baseSha = git(repo, "rev-parse", "HEAD");
+
+    let calls = 0;
+    const fakeCall = async () => {
+      calls++;
+      return { output: { winner: "tie", confidence: "clear", rationale: "ok" }, costUSD: 0, usage: { input_tokens: 50, output_tokens: 10 } };
+    };
+
+    // 1. Multi-case text-pairwise needs 4 calls (2 cases * 2 passes) > maxJudgeCalls (2) -> exit 3, 0 LLM calls
+    const out1 = [];
+    const origLog = console.log;
+    console.log = (...a) => out1.push(a.join(" "));
+    let code1;
+    try {
+      code1 = await climbCliRun(["verify-judge", "--json", "--config", callCapCfg, "--baseline", baseSha], { call: fakeCall });
+    } finally {
+      console.log = origLog;
+    }
+    expect(code1).toBe(3);
+    expect(calls).toBe(0);
+    const j1 = JSON.parse(out1.join("\n"));
+    expect(j1.stage).toBe("budget");
+    expect(j1.ok).toBe(false);
+    expect(j1.neededCalls).toBe(4);
+    expect(j1.reason).toContain("judge call cap");
+
+    // 2. Existing run already at maxUncachedInputTokens -> pre-check exits 3 immediately with 0 LLM calls
+    const loadedTokCfg = loadConfig(tokenCapCfg);
+    const runObj = await openRun(loadedTokCfg, { baseline: baseSha });
+    record(runObj, "prior round", 0, { calls: 2, uncachedInputTokens: 1200, outputTokens: 100, durationMs: 500 });
+
+    const out2 = [];
+    console.log = (...a) => out2.push(a.join(" "));
+    let code2;
+    try {
+      code2 = await climbCliRun(
+        ["verify-judge", "--json", "--run", runObj.id, "--config", tokenCapCfg, "--baseline", baseSha],
+        { call: fakeCall },
+      );
+    } finally {
+      console.log = origLog;
+    }
+    expect(code2).toBe(3);
+    expect(calls).toBe(0);
+    const j2 = JSON.parse(out2.join("\n"));
+    expect(j2.stage).toBe("budget");
+    expect(j2.ok).toBe(false);
+    expect(j2.reason).toContain("uncached input token cap");
+
+    // 3. Existing run at maxOutputTokens or maxWallMs -> exits 3
+    const outCapCfg = makeCfg("vj-cap-output", { maxOutputTokens: 200 });
+    const loadedOutCfg = loadConfig(outCapCfg);
+    const outRun = await openRun(loadedOutCfg, { baseline: baseSha });
+    record(outRun, "prior round", 0, { calls: 1, uncachedInputTokens: 100, outputTokens: 250, durationMs: 500 });
+    const out3 = [];
+    console.log = (...a) => out3.push(a.join(" "));
+    let code3;
+    try {
+      code3 = await climbCliRun(["verify-judge", "--run", outRun.id, "--config", outCapCfg, "--baseline", baseSha], { call: fakeCall });
+    } finally {
+      console.log = origLog;
+    }
+    expect(code3).toBe(3);
+    expect(calls).toBe(0);
+    expect(out3.join("\n")).toContain("output token cap");
+
+    const wallCapCfg = makeCfg("vj-cap-wall", { maxWallMs: 5000 });
+    const loadedWallCfg = loadConfig(wallCapCfg);
+    const wallRun = await openRun(loadedWallCfg, { baseline: baseSha });
+    record(wallRun, "prior round", 0, { calls: 1, uncachedInputTokens: 100, outputTokens: 50, durationMs: 6000 });
+    const out4 = [];
+    console.log = (...a) => out4.push(a.join(" "));
+    let code4;
+    try {
+      code4 = await climbCliRun(["verify-judge", "--run", wallRun.id, "--config", wallCapCfg, "--baseline", baseSha], { call: fakeCall });
+    } finally {
+      console.log = origLog;
+    }
+    expect(code4).toBe(3);
+    expect(calls).toBe(0);
+    expect(out4.join("\n")).toContain("wall-time cap");
   });
 });
