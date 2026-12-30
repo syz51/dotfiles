@@ -1,5 +1,6 @@
 """The tailscale launcher runs Tailscale.app's bundled CLI or falls back to another PATH binary."""
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -7,6 +8,25 @@ import tempfile
 import unittest
 
 LAUNCHER = Path(__file__).resolve().parent / 'bin' / 'tailscale'
+SYSTEM_TOOLS = ('head', 'grep', 'realpath', 'perl')
+
+
+def make_isolated_bin(
+    path: Path,
+    tools: tuple[str, ...],
+    *,
+    search_path: str = '/usr/bin:/bin',
+) -> Path:
+    """Create a minimal bin directory symlinking only the requested system tools."""
+    path.mkdir(parents=True, exist_ok=True)
+    for name in tools:
+        target = shutil.which(name, path=search_path)
+        if target is None:
+            raise AssertionError(f'required system tool {name!r} not found in {search_path}')
+        link = path / name
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(target)
+    return path
 
 
 def make_script(path: Path, body: str, mode: int = 0o755) -> Path:
@@ -37,6 +57,7 @@ class TailscaleLauncherTest(unittest.TestCase):
         self.apps.mkdir()
         self.local_bin = self.home / '.local' / 'bin'
         self.local_bin.mkdir(parents=True)
+        self.system_bin = make_isolated_bin(self.root / 'system-bin', SYSTEM_TOOLS)
         self.link = self.local_bin / 'tailscale'
         self.link.symlink_to(LAUNCHER)
 
@@ -52,7 +73,7 @@ class TailscaleLauncherTest(unittest.TestCase):
         if extra_path:
             path_parts.extend(str(p) for p in extra_path)
         if include_system_path:
-            path_parts.extend(['/usr/bin', '/bin'])
+            path_parts.append(str(self.system_bin))
         env = {
             'HOME': str(self.home),
             'PATH': ':'.join(path_parts),
@@ -290,6 +311,40 @@ class TailscaleLauncherTest(unittest.TestCase):
         )
         self.assertEqual(result_fallback.returncode, 0, result_fallback.stderr)
         self.assertEqual(result_fallback.stdout, f'brew-real|--socket={sock_path} status\n')
+
+    def test_isolated_system_path_excludes_host_tailscale_for_proxy_fallback(self) -> None:
+        fake_app(self.apps, 'system-app')
+        sock_path = self.make_unix_socket()
+        usr_local = self.root / 'usr-local-bin'
+        make_script(
+            usr_local / 'tailscale',
+            '/Applications/Tailscale.app/Contents/MacOS/Tailscale "$@"\n',
+        )
+        brew_bin = self.root / 'opt-homebrew-bin'
+        make_script(
+            brew_bin / 'tailscale',
+            'printf "brew-real|%s\\n" "$*"\n',
+        )
+        # Simulate a Linux host where /usr/bin contains a system tailscale binary.
+        fake_usr_bin = self.root / 'fake-usr-bin'
+        make_script(fake_usr_bin / 'tailscale', 'printf "host-usr-bin-tailscale\\n"; exit 99\n')
+        isolated_bin = make_isolated_bin(
+            self.root / 'isolated-from-fake-usr-bin',
+            SYSTEM_TOOLS,
+            search_path=f'{fake_usr_bin}:/usr/bin:/bin',
+        )
+        self.assertFalse((isolated_bin / 'tailscale').exists())
+        self.assertFalse((self.system_bin / 'tailscale').exists())
+
+        result = self.run_launcher(
+            'status',
+            extra_path=[usr_local, isolated_bin],
+            proxy_socket=sock_path,
+            proxy_fallback_dirs=[brew_bin],
+            include_system_path=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, f'brew-real|--socket={sock_path} status\n')
 
     def test_prepends_proxy_socket_when_socket_flag_appears_after_subcommand(self) -> None:
         fake_app(self.apps, 'system-app')
