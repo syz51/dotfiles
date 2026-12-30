@@ -2177,6 +2177,9 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
       FAKE_CLAUDE_COST: "0.02",
     };
     await git("init", "-b", "main");
+    await git("config", "user.name", "Test");
+    await git("config", "user.email", "test@example.invalid");
+    await git("config", "commit.gpgsign", "false");
     write("server.ts", SERVER);
     write("index.html", cleanPage("Baseline App", { accent: "#1e293b" }));
     write("modal.html", modalPage({ clipped: false, restoreFocus: true }));

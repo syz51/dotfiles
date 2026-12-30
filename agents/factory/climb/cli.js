@@ -1794,7 +1794,7 @@ function printRound(result, config, run, json, pub = null) {
     if (result.simplifyDue) {
       console.log("Next: consider running a simplification pass with `climb round --simplify -m \"simplify champion\"`.");
     }
-  } else if (result.verdict === "revert" || result.reverted) {
+  } else if (result.verdict === "revert" || result.reverted || result.revertError || result.restoreCommand) {
     if (result.reverted) {
       const reasonWord = result.verdict === "revert" ? "regression" : result.verdict;
       console.log(`\nREVERTED: ${reasonWord} vs ${championName(result.champion)} was auto-reverted in commit ${short(result.revertSha)}.`);
@@ -1803,7 +1803,8 @@ function printRound(result, config, run, json, pub = null) {
         console.log(`\nAuto-revert skipped: ${result.revertError}`);
       }
       if (result.restoreCommand) {
-        console.log(`\nREVERT: regression vs ${championName(result.champion)}. Restore Champion with:\n  ${result.restoreCommand}`);
+        const reasonWord = result.verdict === "revert" ? "regression" : result.verdict;
+        console.log(`\nREVERT: ${reasonWord} vs ${championName(result.champion)}. Restore Champion with:\n  ${result.restoreCommand}`);
       }
     }
   }

@@ -80,6 +80,9 @@ function makeSolidPng(file, r, g, b, width = 8, height = 8) {
 function initGitRepo(dir) {
   mkdirSync(dir, { recursive: true });
   git(dir, "init", "-b", "main");
+  git(dir, "config", "user.name", "Test");
+  git(dir, "config", "user.email", "test@example.com");
+  git(dir, "config", "commit.gpgsign", "false");
   writeFileSync(join(dir, "app.txt"), "line1\nline2\nline3\nline4\nline5\n");
   git(dir, "add", ".");
   git(dir, "commit", "-m", "initial commit");
@@ -1027,6 +1030,73 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
     expect(refused.ok).toBe(false);
     expect(refused.error).toContain("HEAD moved");
     expect(git(repo, "rev-parse", "HEAD")).toBe(headSha);
+  });
+
+  test("round summary prints restoreCommand when inconclusive auto-revert is skipped", async () => {
+    const repo = join(scratch, "skip-rev-repo");
+    const state = join(scratch, "skip-rev-state");
+    setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(repo);
+    writeFileSync(
+      join(repo, "adapter.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "score.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  environmentFingerprint: { seed: 1 },
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  metric: { primary: { name: "primary_score", value: data.score, direction: "higher", noiseBand: 0.01 }, hardGatesOk: true, failedGates: [] },
+  blindBundle: { kind: "none", referenceAssets: [], assets: [], telemetry: {}, textCases: [] }
+}));
+`,
+    );
+    writeFileSync(join(repo, "score.json"), JSON.stringify({ score: 0.80 }));
+    writeFileSync(
+      join(repo, "climb.json"),
+      JSON.stringify({
+        version: 3,
+        name: "skip-rev-demo",
+        mode: "metric",
+        baseline: "HEAD",
+        adapter: { driver: "custom", command: ["bun", "adapter.js"] },
+        metric: { primary: "primary_score", direction: "higher", noiseBand: "adapter", revertOnInconclusive: true },
+        hub: { kind: "bench", autoPublish: false },
+      }),
+    );
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "baseline");
+    const baseSha = git(repo, "rev-parse", "HEAD");
+
+    writeFileSync(join(repo, "score.json"), JSON.stringify({ score: 0.802 }));
+    git(repo, "add", "score.json");
+    git(repo, "commit", "-m", "tiny noisy tweak");
+
+    const lines = [];
+    const origLog = console.log;
+    console.log = (...a) => lines.push(a.join(" "));
+    try {
+      const code = await climbCliRun([
+        "round",
+        "--config",
+        join(repo, "climb.json"),
+        "--baseline",
+        baseSha,
+        "--no-auto-revert",
+        "--no-sync",
+      ]);
+      expect(code).toBe(1);
+    } finally {
+      console.log = origLog;
+    }
+    const output = lines.join("\n");
+    expect(output).toContain("REVERT: inconclusive vs baseline (main). Restore Champion with:");
+    expect(output).toContain(`git restore --source=${baseSha.slice(0, 12)}`);
   });
 
   test("canonical 14-col decision.tsv and backwards-compatible 8/9/13/14-col reader", () => {
