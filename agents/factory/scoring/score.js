@@ -2,11 +2,12 @@
 // storing one record per session in the state folder's scores.jsonl.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { loadAntigravitySessions } from "../lib/antigravity.js";
+import { BUDGET_OPTION_DEFS, createBudget, extractUsage, parseBudgetOptions } from "../lib/budget.js";
 import { judge } from "../lib/claude.js";
 import { appendJsonl, readJsonl, statePath } from "../lib/state.js";
 import { readFilesWithDeadline } from "../lib/probe.js";
@@ -14,7 +15,7 @@ import { loadSessionsParallel } from "../lib/transcripts.js";
 import { countCorrections } from "../metrics/corrections.js";
 import { runDetectors, sessionRecords } from "./detectors.js";
 import { buildDigest, DIGEST_CHARS } from "./digest.js";
-import { GEMINI_INSTRUCTIONS, GEMINI_REFERENCE_DIR, GEMINI_REFERENCE_FILES, GLOBAL_INSTRUCTIONS, REFERENCE_DIR, judgeDimensions, judgeSchema, RUBRIC, validateJudgement } from "./rubric.js";
+import { GEMINI_INSTRUCTIONS, GEMINI_REFERENCE_DIR, GEMINI_REFERENCE_FILES, GLOBAL_INSTRUCTIONS, REFERENCE_DIR, REPO_ROOT, judgeDimensions, judgeSchema, RUBRIC, validateJudgement } from "./rubric.js";
 
 const USAGE = `Usage: bun ~/.config/agents/factory/cli.js score [options]
 
@@ -31,6 +32,13 @@ Runs the detectors on every eligible session and the judge on a sample of them.
   --effort LEVEL      judge effort (default low)
   --budget-usd N      budget per judge call (default 0.80)
   --max-total-usd N   stop before total judge spending could exceed this (default 4)
+  --max-calls N       stop before total judge calls exceed N (default: sample or 20)
+  --max-uncached-input-tokens N
+                      stop once uncached input tokens (input + cacheWrite, excluding
+                      cacheRead) reach N (default 2000000)
+  --max-output-tokens N
+                      stop once output tokens reach N (default 200000)
+  --max-wall-ms N     stop once elapsed wall time reaches N ms (default 1800000)
   --dry-run           print what would be scored and the digest sizes; call nothing
   --help`;
 
@@ -158,11 +166,19 @@ export function withReferences(globalInstructions, dir = GEMINI_REFERENCE_DIR, {
   return [globalInstructions.trimEnd(), ...names.map((name) => `<reference file="${prefix}/${name}">\n${readFileSync(join(dir, name), "utf8").trimEnd()}\n</reference>`)].join("\n\n");
 }
 
-export function loadGlobalInstructions() {
+export const CODEX_INSTRUCTIONS = join(REPO_ROOT, "codex", "AGENTS.md");
+
+export function loadGlobalInstructions(harness = "antigravity") {
+  const normalized = harness === "codex" ? "codex" : harness === "claude" ? "claude" : "antigravity";
+  if (normalized === "codex" && existsSync(CODEX_INSTRUCTIONS)) {
+    const file = CODEX_INSTRUCTIONS;
+    const raw = readFileSync(file, "utf8");
+    return { file, harness: normalized, text: raw, revision: instructionsRevision(file, raw) };
+  }
   const file = GEMINI_INSTRUCTIONS;
   const raw = readFileSync(file, "utf8");
   const text = withReferences(raw, GEMINI_REFERENCE_DIR, { prefix: "~/.config/gemini/docs", files: GEMINI_REFERENCE_FILES });
-  return { file, text, revision: instructionsRevision(file, raw) };
+  return { file, harness: normalized, text, revision: instructionsRevision(file, raw) };
 }
 
 // The judge's input in two parts. system is the same for every session of a harness in a
@@ -238,6 +254,7 @@ function parseOptions(argv) {
       effort: { type: "string", default: "low" },
       "budget-usd": { type: "string", default: "0.80" },
       "max-total-usd": { type: "string", default: "4" },
+      ...BUDGET_OPTION_DEFS,
       "retry-errors": { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
       help: { type: "boolean", default: false },
@@ -248,15 +265,26 @@ function parseOptions(argv) {
     if (!Number.isFinite(value) || value < 0 || (integer && !Number.isInteger(value))) throw new Error(`--${name} must be a ${integer ? "whole " : ""}number, got ${values[name]}`);
     return value;
   };
+  const sample = number("sample", { integer: true });
+  const maxTotalUsd = number("max-total-usd");
+  const defaultMaxCalls = values.session.length ? Math.max(values.session.length, 20) : Math.max(sample, 20);
+  const quota = parseBudgetOptions(values, {
+    maxCalls: defaultMaxCalls,
+    maxUncachedInputTokens: 2_000_000,
+    maxOutputTokens: 200_000,
+    maxWallMs: 1_800_000,
+    maxUsd: maxTotalUsd,
+  });
   return {
     help: values.help,
-    sample: number("sample", { integer: true }),
+    sample,
     days: number("days"),
     sessions: values.session,
     model: values.model,
     effort: values.effort,
     budgetUsd: number("budget-usd"),
-    maxTotalUsd: number("max-total-usd"),
+    maxTotalUsd,
+    quota,
     retryErrors: values["retry-errors"],
     dryRun: values["dry-run"],
   };
@@ -362,23 +390,27 @@ export async function run(argv, { now = Date.now() } = {}) {
 
   const globalCache = new Map();
   const globalFor = (harness) => {
-    const key = harness === "antigravity" ? "antigravity" : "claude";
+    const key = harness === "codex" ? "codex" : harness === "antigravity" ? "antigravity" : "claude";
     if (!globalCache.has(key)) globalCache.set(key, loadGlobalInstructions(key));
     return globalCache.get(key);
   };
   const schema = judgeSchema();
+  const budget = createBudget(options.quota);
   const rows = [];
   let total = 0;
   let errors = 0;
-  let stopped = false;
+  let stoppedReason = null;
   const base = (candidate, detectors) => ({
     sessionId: candidate.session.id,
     transcriptSha: candidate.sha,
     rubricVersion: RUBRIC.version,
     scoredAt: new Date(now).toISOString(),
+    harness: candidate.session.harness ?? "claude",
+    role: "main",
     project: candidate.session.project,
     cwd: candidate.session.cwd,
     title: candidate.session.title,
+    startedAt: candidate.session.startedAt ?? null,
     endedAt: candidate.session.endedAt,
     detectors,
   });
@@ -392,10 +424,14 @@ export async function run(argv, { now = Date.now() } = {}) {
   });
 
   for (const candidate of sample) {
-    if (total + options.budgetUsd > options.maxTotalUsd) {
-      stopped = true;
+    const budgetCheck = budget.check({ nextCalls: 1, nextUsd: options.budgetUsd });
+    if (!budgetCheck.ok) {
+      const usdOnly = budgetCheck.exceeded.every((entry) => entry.kind === "maxUsd");
+      stoppedReason = usdOnly
+        ? `the call could pass --max-total-usd ${formatUsd(options.maxTotalUsd)}`
+        : `quota budget reached (${budgetCheck.reason})`;
       rest.unshift(candidate);
-      if (candidate.explicit) console.error(`Skipping ${candidate.session.id}: not judged, as the call could pass --max-total-usd ${formatUsd(options.maxTotalUsd)}`);
+      if (candidate.explicit) console.error(`Skipping ${candidate.session.id}: not judged, as ${stoppedReason}`);
       continue;
     }
     const records = unlessGone(() => sessionRecords(candidate.session));
@@ -405,25 +441,29 @@ export async function run(argv, { now = Date.now() } = {}) {
     }
     const detectors = runDetectors(candidate.session, records);
     const digest = buildDigest(candidate.session, { records: records.main });
-    const harness = candidate.session.harness === "antigravity" ? "antigravity" : "claude";
+    const harness = candidate.session.harness === "codex" ? "codex" : candidate.session.harness === "antigravity" ? "antigravity" : "claude";
     const projectFiles = projectInstructions(candidate.session.cwd, undefined, harness);
     const global = globalFor(harness);
     const { system, prompt } = judgeParts({ digest, globalInstructions: global.text, projectFiles, harness });
     // The instructions as the judge saw them (project files may be cut at their limit).
     const instructions = { global: global.revision, project: projectFiles.map(({ file, text }) => ({ file, sha256: sha256(text) })) };
     const record = { ...base(candidate, detectors), model: options.model, effort: options.effort, instructions, digestChars: digest.length, costUSD: 0, dimensions: null, corrections: null, summary: null, error: null };
+    let callUsage = null;
     try {
-      const { output, costUSD } = await judge({ prompt, system, schema, model: options.model, effort: options.effort, budgetUsd: options.budgetUsd });
-      record.costUSD = costUSD;
-      const checked = validateJudgement(output);
+      const answer = await judge({ prompt, system, schema, model: options.model, effort: options.effort, budgetUsd: options.budgetUsd });
+      record.costUSD = answer.costUSD;
+      callUsage = answer.usage ?? extractUsage(answer);
+      const checked = validateJudgement(answer.output);
       if (checked.ok) Object.assign(record, checked.value);
-      else Object.assign(record, { error: `invalid judge answer: ${checked.error}`, rawOutput: output });
+      else Object.assign(record, { error: `invalid judge answer: ${checked.error}`, rawOutput: answer.output });
     } catch (error) {
       // Any failed call is this session's error, and the run goes on. A call that never
       // said what it cost may have spent its whole budget.
       record.costUSD = error.costUSD ?? options.budgetUsd;
+      callUsage = error.usage ?? extractUsage(error);
       record.error = error.message;
     }
+    budget.record({ calls: 1, usage: callUsage, usd: record.costUSD });
     total += record.costUSD;
     if (record.error) errors++;
     appendJsonl(file, record);
@@ -458,7 +498,7 @@ export async function run(argv, { now = Date.now() } = {}) {
     if (count) console.log(`  ${`${dimension.id}${dimension.kind === "detector" ? "*" : ""}`.padEnd(26)} ${count.pass}/${count.fail}/${count.na}`);
   }
   reportLate();
-  if (stopped) console.log(`Stopped judging: another call could pass --max-total-usd ${formatUsd(options.maxTotalUsd)}.`);
-  console.log(`Judged ${judged.length} sessions (${errors} errors); judge cost ${formatUsd(total)}. Records: ${file}`);
+  if (stoppedReason) console.log(`Stopped judging: ${stoppedReason}.`);
+  console.log(`Judged ${judged.length} sessions (${errors} errors); judge cost ${formatUsd(total)} (${budget.format()}). Records: ${file}`);
   return errors ? 1 : 0;
 }

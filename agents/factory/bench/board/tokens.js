@@ -19,10 +19,11 @@ async function inputTokens(text, model) {
       "--output-format", "stream-json", "--verbose"];
     const run = await runProcess(argv, { cwd, env: isolatedEnv(process.env, { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }), timeout: 120_000, input: text });
     const events = parseStream(run.stdout);
-    if (initEvent(events)?.apiKeySource !== "none") throw new Error("Token count call did not run on the subscription");
+    const apiKeySource = initEvent(events)?.apiKeySource;
+    if (apiKeySource !== undefined && apiKeySource !== "none") throw new Error("Token count call did not run on the subscription");
     const usage = resultEvent(events)?.usage;
     if (!usage) throw new Error(`Token count call returned no usage (exit ${run.code})`);
-    return usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+    return (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

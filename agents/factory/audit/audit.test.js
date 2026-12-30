@@ -1,9 +1,10 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
-import { audit, auditPaths, commandSegments, commandWords, frontMatter, hookTestFinding } from "./audit.js";
+import { audit, auditPaths, commandSegments, commandWords, frontMatter, hookTestFinding, hostPostureFindings } from "./audit.js";
 import { readProfile, UNATTENDED } from "./sandbox.js";
 
 const CLI = join(import.meta.dir, "..", "cli.js");
@@ -522,5 +523,110 @@ describe("audit internals", () => {
     const findings = await audit({ paths: { home, configDir: config, claudeJson: join(scratch, "none.json") }, env: env() });
     const flagged = findings.filter((item) => item.severity !== "info" && /^(sandbox|permissions)\./.test(item.id)).map((item) => `${item.severity} ${item.id}`);
     expect(flagged).toEqual(["medium permissions.default-bypass"]);
+  });
+});
+
+describe("host posture checks", () => {
+  const AUDIT_TIMEOUT = 30_000;
+
+  function writeOrcaDb(dbPath, settings) {
+    mkdirSync(dirname(dbPath), { recursive: true });
+    const db = new Database(dbPath);
+    try {
+      db.run("CREATE TABLE IF NOT EXISTS profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)");
+      db.run("INSERT OR REPLACE INTO profile_state_documents (domain, payload) VALUES (?, ?)", ["settings", JSON.stringify(settings)]);
+    } finally {
+      db.close();
+    }
+  }
+
+  function writeHealthyHost(hostHome) {
+    script(join(hostHome, ".bun", "bin", "bun"));
+    write(join(hostHome, ".config", "gemini", "bin", "agy-run-policy.js"), "// policy\n");
+    write(join(hostHome, ".config", "setups.toml"), readFileSync(join(import.meta.dir, "..", "..", "..", "setups.toml"), "utf8"));
+    write(join(hostHome, ".config", "agents", "cockpit-paths.toml"), [
+      "schema_version = 1",
+      "[core]",
+      "exclude_paths = [",
+      '  "~/.local/state/agent-board/secrets",',
+      '  "~/.local/share/agent-board/token",',
+      '  "~/.config/gh/hosts.yml",',
+      '  "~/Library/Application Support/orca/antigravity-accounts/vault",',
+      "]",
+      "[[cockpits]]",
+      'id = "t3"',
+      "enabled = true",
+    ].join("\n"));
+    write(join(hostHome, ".gemini", "config", "hooks.json"), {
+      "agy-run-policy": {
+        PreToolUse: [{
+          matcher: "*",
+          hooks: [{ type: "command", command: '"$HOME/.bun/bin/bun" "$HOME/.config/gemini/bin/agy-run-policy.js" --policy "$AGY_RUN_POLICY_FILE"' }],
+        }],
+      },
+    });
+    writeOrcaDb(join(hostHome, "Library", "Application Support", "orca", "profiles", "local-default", "profile-state.db"), { agentStatusHooksEnabled: false });
+    writeOrcaDb(join(hostHome, "Library", "Application Support", "orca", "browser-sidecar-profile", "profiles", "local-default", "profile-state.db"), { agentStatusHooksEnabled: false });
+    write(join(hostHome, "Library", "LaunchAgents", "com.syz51.factory.weekly.plist"), "<plist><dict><key>Label</key><string>com.syz51.factory.weekly</string></dict></plist>\n");
+    write(join(hostHome, "Library", "LaunchAgents", "com.syz51.config-sync.plist"), [
+      "<plist><dict>",
+      "<key>Label</key><string>com.syz51.config-sync</string>",
+      "<key>EnvironmentVariables</key><dict>",
+      "<key>PATH</key><string>/Users/u/.cargo/bin:/Users/u/.bun/bin:/Users/u/.blood/bin:/usr/bin:/bin</string>",
+      "</dict></dict></plist>",
+    ].join("\n"));
+  }
+
+  test("passes all 6 Mac host posture checks via the CLI on a healthy host", async () => {
+    rmSync(config, { recursive: true, force: true });
+    writeHealthyHost(home);
+    const { report, code } = await json();
+    const found = byId(report);
+    expect(code).toBe(0);
+    expect(found["posture.agy-run-policy.ok"]).toMatchObject({ severity: "info" });
+    expect(found["posture.setups-toml.ok"]).toMatchObject({ severity: "info", title: expect.stringMatching(/^setups\.toml valid \(\d+ setups\)$/) });
+    expect(found["posture.cockpit-paths.ok"]).toMatchObject({ severity: "info", title: "cockpit-paths.toml valid (4 core exclude_paths)" });
+    expect(found["posture.orca-hooks.ok"]).toMatchObject({ severity: "info", title: "Orca managed status hooks disabled across 2 profiles" });
+    expect(found["posture.factory-weekly-launchagent.ok"]).toMatchObject({ severity: "info" });
+    expect(found["posture.config-sync-plist-path.ok"]).toMatchObject({ severity: "info" });
+  }, AUDIT_TIMEOUT);
+
+  test("flags missing/broken posture items across all 6 checks", () => {
+    const hostHome = join(scratch, "bad-host");
+    writeHealthyHost(hostHome);
+    // 1. Unwired agy-run-policy
+    const unwiredHooks = { data: { other: { PreToolUse: [] } } };
+    // 2. Invalid setups.toml
+    write(join(hostHome, ".config", "setups.toml"), "[[setups]\nbroken = [");
+    // 3. cockpit-paths.toml missing required secret excludes
+    write(join(hostHome, ".config", "agents", "cockpit-paths.toml"), 'schema_version = 1\n[core]\nexclude_paths = ["~/.config/gh/hosts.yml"]\n[[cockpits]]\nid = "t3"\nenabled = true\n');
+    // 4. Orca agentStatusHooksEnabled = true on default profile
+    writeOrcaDb(join(hostHome, "Library", "Application Support", "orca", "profiles", "local-default", "profile-state.db"), { agentStatusHooksEnabled: true });
+    // 5. Missing weekly LaunchAgent
+    rmSync(join(hostHome, "Library", "LaunchAgents", "com.syz51.factory.weekly.plist"));
+    // 6. config-sync plist PATH missing .bun/bin and .blood/bin
+    write(join(hostHome, "Library", "LaunchAgents", "com.syz51.config-sync.plist"), "<plist><dict><key>EnvironmentVariables</key><dict><key>PATH</key><string>/usr/bin:/bin</string></dict></dict></plist>");
+
+    const findings = hostPostureFindings({ paths: { home: hostHome, hostChecks: true }, geminiHooks: unwiredHooks });
+    const found = Object.fromEntries(findings.map((f) => [f.id, f]));
+    expect(found["posture.agy-run-policy.unwired"]).toMatchObject({ severity: "high" });
+    expect(found["posture.setups-toml.invalid"]).toMatchObject({ severity: "medium" });
+    expect(found["posture.cockpit-paths.exclude-paths"]).toMatchObject({ severity: "high", title: expect.stringContaining("agent-board/secrets") });
+    expect(found["posture.orca-hooks:default"]).toMatchObject({ severity: "medium", title: expect.stringContaining("agentStatusHooksEnabled=true") });
+    expect(found["posture.factory-weekly-launchagent.missing"]).toMatchObject({ severity: "medium" });
+    expect(found["posture.config-sync-plist-path"]).toMatchObject({ severity: "medium", title: expect.stringContaining(".bun/bin, .blood/bin") });
+
+    // Missing agy-run-policy.js, missing setups/cockpit-paths, and Orca status hooks injected into gemini/hooks.json
+    const emptyHome = join(scratch, "empty-host");
+    mkdirSync(emptyHome, { recursive: true });
+    const injectedHooks = { data: { "orca-status": { Stop: [{ type: "command", command: "~/.orca/agent-hooks/status.sh" }] } } };
+    const missingFindings = hostPostureFindings({ paths: { home: emptyHome, hostChecks: true }, geminiHooks: injectedHooks });
+    const missing = Object.fromEntries(missingFindings.map((f) => [f.id, f]));
+    expect(missing["posture.agy-run-policy.missing"]).toMatchObject({ severity: "high" });
+    expect(missing["posture.setups-toml.missing"]).toMatchObject({ severity: "medium" });
+    expect(missing["posture.cockpit-paths.missing"]).toMatchObject({ severity: "medium" });
+    expect(missing["posture.orca-hooks.injected"]).toMatchObject({ severity: "medium" });
+    expect(missing["posture.factory-weekly-launchagent.missing"]).toMatchObject({ severity: "medium" });
+    expect(missing["posture.config-sync-plist-path.absent"]).toMatchObject({ severity: "info" });
   });
 });

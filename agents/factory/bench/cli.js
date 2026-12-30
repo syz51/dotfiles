@@ -3,6 +3,7 @@
 // the state folder.
 import { parseArgs } from "node:util";
 import { writeFileSync } from "node:fs";
+import { BUDGET_OPTION_DEFS, parseBudgetOptions } from "../lib/budget.js";
 import { addFromCommit } from "./add.js";
 import { CASES_DIR, loadCases } from "./cases.js";
 import { aggregate, markdown } from "./report.js";
@@ -23,6 +24,11 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js bench <subcommand> [op
       --trials N             Trials per configuration (default 1)
       --parallel N           Runs at the same time (default 1)
       --max-total-usd X      Stop starting runs that could take spending past X (default 10)
+      --max-calls N          Stop before total calls exceed N (default 40)
+      --max-uncached-input-tokens N
+                             Stop once uncached input tokens reach N (default 4000000)
+      --max-output-tokens N  Stop once output tokens reach N (default 400000)
+      --max-wall-ms N        Stop once elapsed wall time reaches N ms (default 3600000)
       --dry-run              Print the matrix and its worst-case cost
   report                     Pass rate, cost and duration per configuration
       --case <id>, --role <role>, --margin X (default 0.1), --json
@@ -55,6 +61,7 @@ const OPTIONS = {
   trials: { type: "string", default: "1" },
   parallel: { type: "string", default: "1" },
   "max-total-usd": { type: "string", default: "10" },
+  ...BUDGET_OPTION_DEFS,
   "dry-run": { type: "boolean", default: false },
   role: { type: "string" },
   margin: { type: "string", default: "0.1" },
@@ -105,6 +112,18 @@ async function runCommand(values) {
   const cases = selectCases(loadCases(values.cases), values.case);
   if (!cases.length) throw new UsageError(`No cases in ${values.cases}`);
   const jobs = matrix(cases, models, efforts, trials);
+  let budget;
+  try {
+    budget = parseBudgetOptions(values, {
+      maxCalls: Math.max(40, jobs.length),
+      maxUncachedInputTokens: 4_000_000,
+      maxOutputTokens: 400_000,
+      maxWallMs: 3_600_000,
+      maxUsd: maxTotalUsd,
+    });
+  } catch (error) {
+    throw new UsageError(error.message);
+  }
   const worst = jobs.reduce((sum, job) => sum + job.budgetUsd, 0);
   if (values["dry-run"]) {
     console.log("| Case | Role | Model | Effort | Trial | Budget |\n|---|---|---|---|---|---|");
@@ -119,8 +138,8 @@ async function runCommand(values) {
   const results = resultsPath();
   let sequence = 0;
   console.log(`Batch ${batch}: ${jobs.length} runs, worst case ${money(worst)}, limit ${money(maxTotalUsd)}, ${version ?? "unknown CLI version"}.`);
-  const { records, spent, skipped } = await runMatrix(jobs, {
-    parallel, maxTotalUsd,
+  const { records, spent, skipped, stopReason } = await runMatrix(jobs, {
+    parallel, maxTotalUsd, budget,
     execute: (job) => runOne(job.benchCase, { ...job, runId: `${batch}-${++sequence}`, batch, cliVersion: version }),
     onRecord(record) {
       appendJsonl(results, record);
@@ -131,7 +150,7 @@ async function runCommand(values) {
     },
   });
   console.log(`\nSpent ${money(spent)} on ${records.length} runs; results in ${results}.`);
-  if (skipped) console.log(`Stopped at the ${money(maxTotalUsd)} limit: ${skipped} runs not started.`);
+  if (skipped) console.log(`Stopped at the ${money(maxTotalUsd)} limit${stopReason ? ` (${stopReason})` : ""}: ${skipped} runs not started.`);
   const infra = records.filter((record) => record.infra).length;
   if (infra) console.error(`${infra} runs failed for infrastructure reasons; fix the cause and rerun them.`);
   return infra ? 1 : 0;

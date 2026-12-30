@@ -37,11 +37,20 @@ const quietEnv = (overrides = {}) => childEnv(process.env, {
 // A failed call. costUSD is what its stream reported, an explicit override (e.g. 0 for
 // $0 Antigravity runs), or null when it never reported a result on a billed CLI.
 export class ClaudeCallError extends Error {
-  constructor(message, { events = [], stderr = "", code = null, costUSD, provider = null } = {}) {
+  constructor(message, { events = [], stderr = "", code = null, costUSD, provider = null, usage } = {}) {
     super(message);
     this.name = "ClaudeCallError";
-    const resolvedCost = costUSD !== undefined ? costUSD : (resultEvent(events)?.total_cost_usd ?? null);
-    Object.assign(this, { events, stderr, code, costUSD: resolvedCost, ...(provider ? { provider } : {}) });
+    const final = resultEvent(events);
+    const resolvedCost = costUSD !== undefined ? costUSD : (final?.total_cost_usd ?? null);
+    const resolvedUsage = usage !== undefined ? usage : (final?.usage ?? null);
+    Object.assign(this, {
+      events,
+      stderr,
+      code,
+      costUSD: resolvedCost,
+      ...(resolvedUsage ? { usage: resolvedUsage } : {}),
+      ...(provider ? { provider } : {}),
+    });
   }
 }
 
@@ -260,143 +269,154 @@ function streamEfforts(events) {
 // output (null when the session gave none). Returns the stream whether or not the task
 // succeeded; a session past timeoutMs is killed and returns what it streamed, with timedOut set.
 export async function runTask({
-  prompt, cwd, model, effort, agent, settings, tools, schema, budgetUsd = 2, timeoutMs = 900_000,
+  prompt, system, cwd, model, effort, agent, settings, tools, schema, budgetUsd = 2, timeoutMs = 900_000,
   permissionMode = "bypassPermissions", env = {}, addDirs = [], strictMcp = false, readEffort = false,
 }) {
-  if (useAntigravity()) {
-    if (agent) {
-      throw new ClaudeCallError(`Antigravity runner does not support agent "${agent}"`);
+  const systemDir = system ? mkdtempSync(join(tmpdir(), "claude-factory-system-")) : null;
+  const systemFile = systemDir ? join(systemDir, "system.md") : null;
+  if (systemFile) writeFileSync(systemFile, system);
+  try {
+    if (useAntigravity()) {
+      if (agent) {
+        throw new ClaudeCallError(`Antigravity runner does not support agent "${agent}"`);
+      }
+      const noTools = Array.isArray(tools) && tools.length === 0;
+      try {
+        buildAgyPolicy({
+          cwd,
+          noTools,
+          fullAccess: permissionMode === "bypassPermissions" && !noTools,
+          permissionMode,
+          tools,
+          settings,
+          strictMcp,
+          addDirs,
+        });
+      } catch (error) {
+        throw new ClaudeCallError(`Antigravity runner cannot enforce requested restrictions: ${error.message}`);
+      }
+      const argv = [
+        agyBin(),
+        "--cwd", cwd,
+        "--no-session-persistence",
+        "--model", model || "gemini-4-neon",
+        "--effort", agyEffortFor(model, effort || "high"),
+        "--output-format", "stream-json",
+        "--timeout", String(timeoutMs),
+      ];
+      if (systemFile) argv.push("--system-file", systemFile);
+      if (noTools) {
+        argv.push("--no-tools", "--tools", "");
+      } else {
+        if (permissionMode === "bypassPermissions") argv.push("--full-access");
+        else argv.push("--permission-mode", permissionMode);
+        if (Array.isArray(tools)) argv.push("--tools", tools.join(","));
+      }
+      if (strictMcp) argv.push("--strict-mcp-config");
+      if (settings) argv.push("--settings", settings);
+      for (const dir of addDirs) argv.push("--add-dir", dir);
+      if (schema) argv.push("--json-schema", JSON.stringify(schema));
+      let result;
+      let timedOut = false;
+      try {
+        result = await runProcess(argv, { cwd, env: quietEnv(env), timeout: timeoutMs + 15_000, input: prompt });
+      } catch (error) {
+        if (!/^Process timeout/.test(error.message ?? "")) throw error;
+        timedOut = true;
+        result = { code: null, stdout: error.stdout ?? "", stderr: error.stderr ?? "", durationMs: timeoutMs };
+      }
+      if (result.code === AGY_TIMEOUT_EXIT_CODE) timedOut = true;
+      const events = timedOut ? partialEvents(result.stdout) : eventsOf(result, "Task run", { costUSD: 0, provider: "antigravity" });
+      const final = resultEvent(events);
+      return {
+        events,
+        ...(readEffort ? { efforts: streamEfforts(events) } : {}),
+        ok: !timedOut && completed(events),
+        timedOut,
+        finalText: typeof final?.result === "string" ? final.result : "",
+        ...(schema ? { output: final?.structured_output && typeof final.structured_output === "object" ? final.structured_output : null } : {}),
+        costUSD: final?.total_cost_usd ?? 0,
+        ...(final?.usage ? { usage: final.usage } : {}),
+        turns: final?.num_turns ?? (timedOut ? null : 1),
+        durationMs: result.durationMs ?? 0,
+        code: result.code,
+        stderr: result.stderr.slice(-2000),
+      };
     }
-    const noTools = Array.isArray(tools) && tools.length === 0;
-    try {
-      buildAgyPolicy({
-        cwd,
-        noTools,
-        fullAccess: permissionMode === "bypassPermissions" && !noTools,
-        permissionMode,
-        tools,
-        settings,
-        strictMcp,
-        addDirs,
-      });
-    } catch (error) {
-      throw new ClaudeCallError(`Antigravity runner cannot enforce requested restrictions: ${error.message}`);
-    }
-    const argv = [
-      agyBin(),
-      "--cwd", cwd,
-      "--no-session-persistence",
-      "--model", model || "gemini-4-neon",
-      "--effort", agyEffortFor(model, effort || "high"),
-      "--output-format", "stream-json",
-      "--timeout", String(timeoutMs),
-    ];
-    if (noTools) {
-      argv.push("--no-tools", "--tools", "");
-    } else {
-      if (permissionMode === "bypassPermissions") argv.push("--full-access");
-      else argv.push("--permission-mode", permissionMode);
-      if (Array.isArray(tools)) argv.push("--tools", tools.join(","));
-    }
-    if (strictMcp) argv.push("--strict-mcp-config");
-    if (settings) argv.push("--settings", settings);
-    for (const dir of addDirs) argv.push("--add-dir", dir);
+    const argv = [claudeBin(), "--print", ...(readEffort ? [] : ["--no-session-persistence"]), "--output-format", "stream-json", "--verbose",
+      "--permission-mode", permissionMode, "--max-budget-usd", String(budgetUsd)];
+    if (systemFile) argv.push("--append-system-prompt-file", systemFile);
     if (schema) argv.push("--json-schema", JSON.stringify(schema));
-    let result;
-    let timedOut = false;
+    if (model) argv.push("--model", model);
+    if (effort) argv.push("--effort", effort);
+    if (agent) argv.push("--agent", agent);
+    if (settings) argv.push("--settings", settings);
+    if (tools) argv.push("--tools", tools.join(","));
+    if (strictMcp) argv.push("--strict-mcp-config");
+    // Extra folders the file tools may use; a sandbox profile's allowWrite covers Bash only.
+    for (const dir of addDirs) argv.push("--add-dir", dir);
+    // Each attempt's transcript, known before it starts, so a failed or killed session's
+    // is removed too.
+    const transcripts = [];
+    let run;
+    let efforts = null;
     try {
-      result = await runProcess(argv, { cwd, env: quietEnv(env), timeout: timeoutMs + 15_000, input: prompt });
-    } catch (error) {
-      if (!/^Process timeout/.test(error.message ?? "")) throw error;
-      timedOut = true;
-      result = { code: null, stdout: error.stdout ?? "", stderr: error.stderr ?? "", durationMs: timeoutMs };
+      run = await retryRefused(async (timeout, { subscription }) => {
+        const attemptEnv = quietEnv(subscription ? { ...env, API_FIRST_SUBSCRIPTION: "1" } : env);
+        const attemptArgv = [...argv];
+        if (readEffort) {
+          const id = randomUUID();
+          attemptArgv.push("--session-id", id);
+          transcripts.push(join(projectsRoot(attemptEnv), projectName(realpathSync(cwd)), id));
+        }
+        let result;
+        try {
+          result = await runProcess(attemptArgv, { cwd, env: attemptEnv, timeout, input: prompt });
+        } catch (error) {
+          // Running out of time is the task's outcome, not a failed call: the stream so far.
+          if (!/^Process timeout/.test(error.message ?? "")) throw error;
+          const stdout = error.stdout ?? "";
+          const events = partialEvents(stdout);
+          return { result: { code: null, stdout, stderr: error.stderr ?? "", durationMs: timeout }, events, timedOut: true };
+        }
+        const events = eventsOf(result, "Task run");
+        return { result, events };
+      }, timeoutMs);
+    } finally {
+      try {
+        const last = transcripts.at(-1);
+        if (last && existsSync(`${last}.jsonl`)) efforts = transcriptEfforts(`${last}.jsonl`);
+      } finally {
+        // The transcript, the folder of its subagents, and the project folder when no other
+        // session is in it.
+        for (const base of transcripts) {
+          rmSync(`${base}.jsonl`, { force: true });
+          rmSync(base, { recursive: true, force: true });
+          try {
+            rmdirSync(dirname(base));
+          } catch (error) {
+            if (error.code !== "ENOTEMPTY" && error.code !== "ENOENT") throw error;
+          }
+        }
+      }
     }
-    if (result.code === AGY_TIMEOUT_EXIT_CODE) timedOut = true;
-    const events = timedOut ? partialEvents(result.stdout) : eventsOf(result, "Task run", { costUSD: 0, provider: "antigravity" });
+    const { result, events, refused, timedOut = false } = run;
     const final = resultEvent(events);
     return {
       events,
-      ...(readEffort ? { efforts: streamEfforts(events) } : {}),
+      ...(readEffort ? { efforts } : {}),
       ok: !timedOut && completed(events),
       timedOut,
       finalText: typeof final?.result === "string" ? final.result : "",
       ...(schema ? { output: final?.structured_output && typeof final.structured_output === "object" ? final.structured_output : null } : {}),
-      costUSD: final?.total_cost_usd ?? 0,
-      turns: final?.num_turns ?? (timedOut ? null : 1),
-      durationMs: result.durationMs ?? 0,
+      costUSD: (refused ? cost(refused.events) : 0) + (final?.total_cost_usd ?? 0),
+      ...(final?.usage ? { usage: final.usage } : {}),
+      turns: final?.num_turns ?? null,
+      durationMs: result.durationMs + (refused?.result.durationMs ?? 0),
       code: result.code,
       stderr: result.stderr.slice(-2000),
     };
-  }
-  const argv = [claudeBin(), "--print", ...(readEffort ? [] : ["--no-session-persistence"]), "--output-format", "stream-json", "--verbose",
-    "--permission-mode", permissionMode, "--max-budget-usd", String(budgetUsd)];
-  if (schema) argv.push("--json-schema", JSON.stringify(schema));
-  if (model) argv.push("--model", model);
-  if (effort) argv.push("--effort", effort);
-  if (agent) argv.push("--agent", agent);
-  if (settings) argv.push("--settings", settings);
-  if (tools) argv.push("--tools", tools.join(","));
-  if (strictMcp) argv.push("--strict-mcp-config");
-  // Extra folders the file tools may use; a sandbox profile's allowWrite covers Bash only.
-  for (const dir of addDirs) argv.push("--add-dir", dir);
-  // Each attempt's transcript, known before it starts, so a failed or killed session's
-  // is removed too.
-  const transcripts = [];
-  let run;
-  let efforts = null;
-  try {
-    run = await retryRefused(async (timeout, { subscription }) => {
-      const attemptEnv = quietEnv(subscription ? { ...env, API_FIRST_SUBSCRIPTION: "1" } : env);
-      const attemptArgv = [...argv];
-      if (readEffort) {
-        const id = randomUUID();
-        attemptArgv.push("--session-id", id);
-        transcripts.push(join(projectsRoot(attemptEnv), projectName(realpathSync(cwd)), id));
-      }
-      let result;
-      try {
-        result = await runProcess(attemptArgv, { cwd, env: attemptEnv, timeout, input: prompt });
-      } catch (error) {
-        // Running out of time is the task's outcome, not a failed call: the stream so far.
-        if (!/^Process timeout/.test(error.message ?? "")) throw error;
-        const stdout = error.stdout ?? "";
-        const events = partialEvents(stdout);
-        return { result: { code: null, stdout, stderr: error.stderr ?? "", durationMs: timeout }, events, timedOut: true };
-      }
-      const events = eventsOf(result, "Task run");
-      return { result, events };
-    }, timeoutMs);
   } finally {
-    try {
-      const last = transcripts.at(-1);
-      if (last && existsSync(`${last}.jsonl`)) efforts = transcriptEfforts(`${last}.jsonl`);
-    } finally {
-      // The transcript, the folder of its subagents, and the project folder when no other
-      // session is in it.
-      for (const base of transcripts) {
-        rmSync(`${base}.jsonl`, { force: true });
-        rmSync(base, { recursive: true, force: true });
-        try {
-          rmdirSync(dirname(base));
-        } catch (error) {
-          if (error.code !== "ENOTEMPTY" && error.code !== "ENOENT") throw error;
-        }
-      }
-    }
+    if (systemDir) rmSync(systemDir, { recursive: true, force: true });
   }
-  const { result, events, refused, timedOut = false } = run;
-  const final = resultEvent(events);
-  return {
-    events,
-    ...(readEffort ? { efforts } : {}),
-    ok: !timedOut && completed(events),
-    timedOut,
-    finalText: typeof final?.result === "string" ? final.result : "",
-    ...(schema ? { output: final?.structured_output && typeof final.structured_output === "object" ? final.structured_output : null } : {}),
-    costUSD: (refused ? cost(refused.events) : 0) + (final?.total_cost_usd ?? 0),
-    turns: final?.num_turns ?? null,
-    durationMs: result.durationMs + (refused?.result.durationMs ?? 0),
-    code: result.code,
-    stderr: result.stderr.slice(-2000),
-  };
 }

@@ -13,6 +13,7 @@ import { parseArgs } from "node:util";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { boardBin, call as boardCall, FEEDBACK_BOARD, listTasks } from "../board/cli.js";
 import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns } from "../lib/antigravity.js";
+import { BUDGET_OPTION_DEFS, createBudget, extractUsage, parseBudgetOptions } from "../lib/budget.js";
 import { judge } from "../lib/claude.js";
 import { codexSessionsRoot, rolloutThreads } from "../lib/codex.js";
 import { hostId } from "../lib/host.js";
@@ -73,6 +74,12 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js friction <run|install|
     --effort LEVEL       judge effort (default low)
     --budget-usd N       budget per judge call (default 0.05)
     --max-total-usd N    stop before judge spending could pass this (default 0.30)
+    --max-calls N        stop before total judge calls exceed N (default 12)
+    --max-uncached-input-tokens N
+                         stop once uncached input tokens (input + cacheWrite) reach N (default 1500000)
+    --max-output-tokens N
+                         stop once output tokens reach N (default 150000)
+    --max-wall-ms N      stop once elapsed wall time reaches N ms (default 1200000)
     --dry-run            list the turns that would be judged; call and write nothing
   install    Write and load the LaunchAgent (every hour)
     --print            Print the plist instead of installing it
@@ -628,6 +635,7 @@ function parseOptions(argv) {
       effort: { type: "string", default: "low" },
       "budget-usd": { type: "string", default: "0.05" },
       "max-total-usd": { type: "string", default: "0.30" },
+      ...BUDGET_OPTION_DEFS,
       "dry-run": { type: "boolean", default: false },
       print: { type: "boolean", default: false },
       help: { type: "boolean", default: false },
@@ -643,10 +651,19 @@ function parseOptions(argv) {
     if (!Number.isInteger(value) || value < 1) throw new Error(`--${name} must be a positive whole number, got ${values[name]}`);
     return value;
   };
+  const maxTotalUsd = number("max-total-usd");
+  const maxTurns = number("max-turns");
+  const quota = parseBudgetOptions(values, {
+    maxCalls: Math.max(12, maxTurns),
+    maxUncachedInputTokens: 1_500_000,
+    maxOutputTokens: 150_000,
+    maxWallMs: 1_200_000,
+    maxUsd: maxTotalUsd,
+  });
   return {
     help: values.help, print: values.print, dryRun: values["dry-run"], model: values.model, effort: values.effort,
     quietMinutes: number("quiet-minutes"), staleHours: number("stale-hours"), sinceHours: number("since-hours"), maxAgeHours: number("max-age-hours"),
-    minScore: number("min-score"), maxTurns: number("max-turns"), batchSize: positiveInt("batch-size"), budgetUsd: number("budget-usd"), maxTotalUsd: number("max-total-usd"),
+    minScore: number("min-score"), maxTurns, batchSize: positiveInt("batch-size"), budgetUsd: number("budget-usd"), maxTotalUsd, quota,
   };
 }
 
@@ -700,6 +717,13 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
     let errors = 0;
     let spent = 0;
     let judgedCount = 0;
+    const budget = createBudget(options.quota ?? {
+      maxCalls: Math.max(12, options.maxTurns ?? 8),
+      maxUncachedInputTokens: 1_500_000,
+      maxOutputTokens: 150_000,
+      maxWallMs: 1_200_000,
+      maxUsd: options.maxTotalUsd,
+    });
     const filed = [];
     const skippedFixed = [];
     const skippedFiltered = [];
@@ -776,7 +800,7 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
       for (const [n, finding] of findings.entries()) await fileOne(record, finding, n + 1);
     };
     const judgeSingle = async (entry) => {
-      if (spent + options.budgetUsd > options.maxTotalUsd + 1e-9) {
+      if (!budget.check({ nextCalls: 1, nextUsd: options.budgetUsd }).ok) {
         resumeAt = Math.min(resumeAt, Date.parse(entry.turn.end) - 1);
         return;
       }
@@ -788,10 +812,12 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
         // A call that never said what it cost may have spent its whole budget.
         const costUSD = error.costUSD ?? options.budgetUsd;
         spent += costUSD;
+        budget.record({ calls: 1, usage: extractUsage(error), usd: costUSD });
         failed(entry, costUSD, error.message);
         return;
       }
       spent += answer.costUSD;
+      budget.record({ calls: 1, usage: answer.usage ?? extractUsage(answer), usd: answer.costUSD });
       let findings;
       try {
         findings = checkFindings(answer.output, ids, matchable);
@@ -813,9 +839,13 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
 
     let offset = 0;
     while (offset < selected.length) {
+      const preCheck = budget.check({ nextCalls: 1, nextUsd: options.budgetUsd });
       const remainingBudget = options.maxTotalUsd - spent;
       const affordable = options.budgetUsd === 0 ? selected.length - offset : Math.floor((remainingBudget + 1e-9) / options.budgetUsd);
-      if (affordable <= 0) {
+      if (!preCheck.ok || affordable <= 0) {
+        if (!preCheck.ok && !preCheck.exceeded.every((entry) => entry.kind === "maxUsd")) {
+          console.log(`Stopped judging: quota budget reached (${preCheck.reason}).`);
+        }
         for (let i = offset; i < selected.length; i++) resumeAt = Math.min(resumeAt, Date.parse(selected[i].turn.end) - 1);
         break;
       }
@@ -834,21 +864,23 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
       } catch (error) {
         const costUSD = error.costUSD ?? batchBudget;
         spent += costUSD;
+        budget.record({ calls: 1, usage: extractUsage(error), usd: costUSD });
         console.error(`Batch judge of ${batch.length} turns failed (${line(error.message, 160)}); falling back to single-turn judging.`);
         for (const entry of batch) {
-          if (spent + options.budgetUsd <= options.maxTotalUsd + 1e-9) await judgeSingle(entry);
+          if (budget.check({ nextCalls: 1, nextUsd: options.budgetUsd }).ok) await judgeSingle(entry);
           else failed(entry, costUSD / batch.length, error.message);
         }
         continue;
       }
       spent += answer.costUSD;
+      budget.record({ calls: 1, usage: answer.usage ?? extractUsage(answer), usd: answer.costUSD });
       let parsedBatch;
       try {
         parsedBatch = parseBatchFindings(answer.output, batch.length, ids, matchable);
       } catch (error) {
         console.error(`Batch judge output invalid (${line(error.message, 160)}); falling back to single-turn judging.`);
         for (const entry of batch) {
-          if (spent + options.budgetUsd <= options.maxTotalUsd + 1e-9) await judgeSingle(entry);
+          if (budget.check({ nextCalls: 1, nextUsd: options.budgetUsd }).ok) await judgeSingle(entry);
           else failed(entry, answer.costUSD / batch.length, error.message);
         }
         continue;
@@ -858,7 +890,7 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
         const turnNum = idx + 1;
         if (parsedBatch.parsed.has(turnNum)) {
           await recordJudged(entry, parsedBatch.parsed.get(turnNum), { costUSD: perTurnCost, usage: answer.usage, batchCount: batch.length });
-        } else if (spent + options.budgetUsd <= options.maxTotalUsd + 1e-9) {
+        } else if (budget.check({ nextCalls: 1, nextUsd: options.budgetUsd }).ok) {
           await judgeSingle(entry);
         } else {
           failed(entry, perTurnCost, parsedBatch.errors.get(turnNum));

@@ -665,3 +665,20 @@ describe("outputs", () => {
     expect([localOnly.current.sessions, localOnly.previous.sessions]).toEqual([2, 0]);
   });
 });
+
+describe("Antigravity invoke_subagent reviews", () => {
+  test("sessionReviews counts Antigravity invoke_subagent diff-review calls and ignores non-review or failed subagents", async () => {
+    const { sessionReviews } = await import("./reviews.js");
+    const result = sessionReviews({
+      toolCalls: [
+        { id: "c1", name: "invoke_subagent", ok: true, at: "2026-12-01T10:00:00Z", input: { TypeName: "self", Role: "Diff Reviewer", Prompt: "Review origin/main...abc" } },
+        { id: "c2", name: "invoke_subagent", ok: true, at: "2026-12-01T10:01:00Z", input: { TypeName: "self", Role: "Audit", Prompt: "Read ~/.gemini/config/skills/diff-review/SKILL.md first" } },
+        { id: "c3", name: "invoke_subagent", ok: false, at: "2026-12-01T10:02:00Z", input: { TypeName: "reviewer", Role: "Diff Reviewer", Prompt: "refused" } },
+        { id: "c4", name: "invoke_subagent", ok: true, at: "2026-12-01T10:03:00Z", input: { TypeName: "self", Role: "Codebase Researcher", Prompt: "Find foo" } },
+      ],
+      subagents: [],
+    });
+    expect(result.reviews).toHaveLength(2);
+    expect(result.reviews.map((r) => r.agent)).toEqual(["c1", "c2"]);
+  });
+});

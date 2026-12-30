@@ -130,8 +130,8 @@ export function sessionSkillLoads(session, { skills = dotfilesSkills(), preloads
       const name = normalizeSkillName(call.input?.skill, known);
       if (name) loads.push({ skill: name, kind: "skill", at: call.at ?? null });
     }
-    if (call.ok !== false && (call.name === "read_file" || call.name === "Read")) {
-      const filePath = call.input?.Path ?? call.input?.file_path ?? call.input?.path;
+    if (call.ok !== false && (call.name === "read_file" || call.name === "view_file" || call.name === "Read")) {
+      const filePath = call.input?.Path ?? call.input?.TargetFile ?? call.input?.AbsolutePath ?? call.input?.file_path ?? call.input?.path;
       const name = installedSkillFromPath(filePath, known);
       if (name) loads.push({ skill: name, kind: "read", at: call.at ?? null });
     }

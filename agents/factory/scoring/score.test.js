@@ -73,7 +73,7 @@ describe("rubric", () => {
   test("the judge's prompt is pinned to the rubric version", () => {
     // A changed prompt judges differently, so it needs a new rubric version (see rubric.js):
     // bump rubric.json's version and record the new hash under it here.
-    const PROMPTS = { 4: "c818fa55373efbea", 5: "c818fa55373efbea", 6: "fca60587ba85bd81", 7: "e1e4cb1eb271d652", 8: "e1e4cb1eb271d652", 9: "fbc7fe0d2f1dd7be", 10: "397a5f7f1dc20e9a", 11: "397a5f7f1dc20e9a", 12: "397a5f7f1dc20e9a", 13: "397a5f7f1dc20e9a", 14: "397a5f7f1dc20e9a" };
+    const PROMPTS = { 4: "c818fa55373efbea", 5: "c818fa55373efbea", 6: "fca60587ba85bd81", 7: "e1e4cb1eb271d652", 8: "e1e4cb1eb271d652", 9: "fbc7fe0d2f1dd7be", 10: "397a5f7f1dc20e9a", 11: "397a5f7f1dc20e9a", 12: "397a5f7f1dc20e9a", 13: "397a5f7f1dc20e9a", 14: "397a5f7f1dc20e9a", 15: "fce02cdbf7d54afb" };
     const parts = score.judgeParts({ digest: "DIGEST", globalInstructions: "GLOBAL", projectFiles: [{ file: "CLAUDE.md", text: "PROJECT" }] });
     expect(createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16)).toBe(PROMPTS[RUBRIC.version]);
     const agyParts = score.judgeParts({ digest: "DIGEST", globalInstructions: "GLOBAL", projectFiles: [], harness: "antigravity" });
@@ -477,6 +477,28 @@ describe("score command", () => {
     expect(output.join("\n")).toContain("Stopped judging");
   }, SCORE_TIMEOUT);
 
+  test("enforces quota caps (--max-calls and --max-uncached-input-tokens excluding cacheRead) on $0 runs", async () => {
+    write([1, 2, 3].map((n) => new Transcript().prompt(`Quota task ${n}`).text("Done")));
+    judgeAnswer(answer());
+    // cacheRead (500000) is excluded; input (400) + cacheWrite (200) = 600 per call.
+    // Limit 1000 allows 2 calls (1st at 0, 2nd at 600 -> 1200 >= 1000), stopping before the 3rd.
+    setEnv({
+      FAKE_CLAUDE_COST: "0",
+      FAKE_CLAUDE_USAGE: JSON.stringify({ input_tokens: 400, cache_creation_input_tokens: 200, cache_read_input_tokens: 500_000, output_tokens: 50 }),
+    });
+    expect(await run(["--days", "3650", "--max-uncached-input-tokens", "1000"])).toBe(0);
+    expect(calls()).toHaveLength(2);
+    expect(output.join("\n")).toContain("maxUncachedInputTokens");
+
+    // --max-calls 1 stops after 1 call on a fresh state folder.
+    rmSync(join(scratch, "state", "scores.jsonl"), { force: true });
+    rmSync(join(scratch, "calls.jsonl"), { force: true });
+    output.length = 0;
+    expect(await run(["--days", "3650", "--max-calls", "1"])).toBe(0);
+    expect(calls()).toHaveLength(1);
+    expect(output.join("\n")).toContain("maxCalls");
+  }, SCORE_TIMEOUT);
+
   test("a dry run calls nothing and writes nothing", async () => {
     write([new Transcript().prompt("Fix it").tool("Bash", { command: "npm test" }, "ok").text("Done")]);
     expect(await run(["--dry-run", "--days", "3650"])).toBe(0);
@@ -508,8 +530,14 @@ describe("score command", () => {
   test("Antigravity sessions are graded against gemini/GEMINI.md with gemini/docs references and without claude/reference", async () => {
     const agyGlobal = score.loadGlobalInstructions("antigravity");
     const claudeGlobal = score.loadGlobalInstructions("claude");
+    const codexGlobal = score.loadGlobalInstructions("codex");
     const geminiCore = readFileSync(GEMINI_INSTRUCTIONS, "utf8").trimEnd();
     expect(agyGlobal.file).toBe(GEMINI_INSTRUCTIONS);
+    expect(agyGlobal.harness).toBe("antigravity");
+    expect(claudeGlobal.harness).toBe("claude");
+    expect(codexGlobal.harness).toBe("codex");
+    expect(codexGlobal.file).toBe(score.CODEX_INSTRUCTIONS);
+    expect(GEMINI_REFERENCE_FILES).toContain("session-history-and-diagnostics.md");
     expect(agyGlobal.text.startsWith(geminiCore)).toBe(true);
     for (const name of GEMINI_REFERENCE_FILES) {
       expect(geminiCore, name).toContain(`~/.config/gemini/docs/${name}`);

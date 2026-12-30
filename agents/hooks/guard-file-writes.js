@@ -32,11 +32,14 @@
 // Exit 2 blocks the tool call and prints the reason to stderr (Claude Code). Antigravity calls
 // `findFileWriteViolation` in-process from `gemini/hooks/run-hook.js`. Fails open on crashes.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { activeWorktreeRoots, defaultFallbackRegistry, expandCockpitPath, loadCockpitPaths } from "../lib/cockpit-paths.js";
+import { expandHome, resolveRealPath } from "../lib/realpath.js";
 import { isConversationScratchPath } from "./guard-main-checkout.js";
+
+export { expandHome, resolveRealPath };
 
 export const WRITE_TOOLS = new Set(["Write", "write_file", "write_to_file"]);
 export const EDIT_TOOLS = new Set([
@@ -49,7 +52,6 @@ export const EDIT_TOOLS = new Set([
 export const ALLOW_ONCE_TTL_MS = 120_000;
 
 const OVERRIDE_KEY = "claude.maincheckout";
-const MAX_SYMLINK_HOPS = 40;
 const CASE_INSENSITIVE = process.platform === "darwin";
 const PATH_ARG_KEYS = ["file_path", "Path", "path", "TargetFile", "AbsolutePath", "target_file"];
 const FIXTURE_DIR_RE = /^(?:__fixtures__|fixtures?|testdata|test[-_]data|test[-_]fixtures?)$/i;
@@ -71,12 +73,6 @@ export function extractFilePathArg(args) {
     if (typeof args[key] === "string" && args[key].trim()) return args[key];
   }
   return null;
-}
-
-export function expandHome(target, home = homedir()) {
-  if (target === "~") return home;
-  if (target.startsWith("~/")) return join(home, target.slice(2));
-  return target;
 }
 
 function stripTrailingSlashes(p) {
@@ -101,103 +97,6 @@ function isWithinDir(target, root) {
   const normRoot = normalizeForComparison(root);
   if (normRoot === "/") return true;
   return normTarget === normRoot || normTarget.startsWith(`${normRoot}/`);
-}
-
-/**
- * Resolves symlinks and canonical filesystem casing in POSIX traversal order (resolving each
- * symlink before collapsing any subsequent `..` segment) even when leaf components do not exist
- * yet or when an intermediate/leaf entry is a dangling symlink. Uses `realpathSync` on the
- * nearest existing ancestor when traversing into not-yet-created paths.
- */
-export function resolveRealPath(rawPath, baseDir = "/", home = homedir()) {
-  const expanded = expandHome(rawPath, home);
-  let cur = "/";
-  let segments;
-  if (isAbsolute(expanded)) {
-    segments = expanded.split("/");
-  } else {
-    const resolvedBase = baseDir === "/" ? "/" : resolveRealPath(resolve(baseDir), "/", home);
-    cur = resolvedBase;
-    segments = expanded.split("/");
-  }
-
-  let hops = 0;
-
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (!seg || seg === ".") continue;
-    if (seg === "..") {
-      cur = dirname(cur);
-      continue;
-    }
-
-    const next = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
-    let st;
-    try {
-      st = lstatSync(next);
-    } catch (err) {
-      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
-        let base = cur;
-        try {
-          base = realpathSync(cur);
-        } catch (baseErr) {
-          if (baseErr?.code !== "ENOENT" && baseErr?.code !== "ENOTDIR") throw baseErr;
-        }
-        const missing = [seg];
-        let resumed = false;
-        for (let j = i + 1; j < segments.length; j++) {
-          const tailSeg = segments[j];
-          if (!tailSeg || tailSeg === ".") continue;
-          if (tailSeg === "..") {
-            if (missing.length > 0) {
-              missing.pop();
-            } else {
-              base = dirname(base);
-            }
-            if (missing.length === 0 && j + 1 < segments.length) {
-              cur = base;
-              i = j;
-              resumed = true;
-              break;
-            }
-          } else {
-            missing.push(tailSeg);
-          }
-        }
-        if (resumed) continue;
-        let tailCur = base;
-        for (const m of missing) {
-          tailCur = tailCur === "/" ? `/${m}` : `${tailCur}/${m}`;
-        }
-        return tailCur;
-      }
-      throw err;
-    }
-
-    if (st.isSymbolicLink()) {
-      hops += 1;
-      if (hops > MAX_SYMLINK_HOPS) {
-        throw new Error(`Too many symlink levels while resolving ${rawPath}`);
-      }
-      const target = readlinkSync(next);
-      const targetSegs = target.split("/");
-      segments = [...targetSegs, ...segments.slice(i + 1)];
-      if (isAbsolute(target)) {
-        cur = "/";
-      }
-      i = -1;
-      continue;
-    }
-
-    cur = next;
-  }
-
-  try {
-    return realpathSync(cur);
-  } catch (err) {
-    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return cur;
-    throw err;
-  }
 }
 
 /** The system temporary directory and Claude Code's per-user scratch folder under /tmp. */

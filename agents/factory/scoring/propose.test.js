@@ -494,8 +494,8 @@ describe("propose command", () => {
     expect(proposer.stdin).toContain("- Stay in scope (Gemini).");
     expect(proposer.stdin).toContain("[T3] edited unrelated file in s2");
     expect(proposer.stdin).toContain("Prefer clarifying, replacing or deleting");
-    expect(proposer.stdin).toContain("Read gemini/GEMINI.md, the Gemini instruction reference docs it points at (gemini/docs/delegation-and-t3.md, gemini/docs/storage-remote-desktop.md, gemini/docs/work-board-reference.md), codex/AGENTS.md");
-    expect(proposer.stdin).toContain("Edit only gemini/GEMINI.md, its instruction reference docs (gemini/docs/delegation-and-t3.md, gemini/docs/storage-remote-desktop.md, gemini/docs/work-board-reference.md), and codex/AGENTS.md.");
+    expect(proposer.stdin).toContain("Read gemini/GEMINI.md, the Gemini instruction reference docs it points at (gemini/docs/delegation-and-t3.md, gemini/docs/session-history-and-diagnostics.md, gemini/docs/storage-remote-desktop.md, gemini/docs/work-board-reference.md), codex/AGENTS.md");
+    expect(proposer.stdin).toContain("Edit only gemini/GEMINI.md, its instruction reference docs (gemini/docs/delegation-and-t3.md, gemini/docs/session-history-and-diagnostics.md, gemini/docs/storage-remote-desktop.md, gemini/docs/work-board-reference.md), and codex/AGENTS.md.");
     expect(existsSync(proposer.cwd)).toBe(false);
 
     expect(remoteBranches(remote).sort()).toEqual([branchName, "factory", "main"].sort());
@@ -749,6 +749,18 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
 
     expect(await run(["--repo", source], { now: NOW + 1000 })).toBe(0);
     expect(proposals().map((entry) => entry.dimension)).toEqual(["scope-creep", "delegation-fit", "concise-reporting"]);
+  }, 45_000);
+
+  test("enforces quota caps (--max-calls) on $0 proposer runs", async () => {
+    const { source } = repository();
+    const dimensions = ["scope-creep", "delegation-fit"];
+    scores(dimensions.flatMap((dimension) => ["1", "2", "3"].map((n) => record(`${dimension}-${n}`, { dimension }))));
+    edits({ "gemini/GEMINI.md": CLEARER });
+    setEnv({ FAKE_CLAUDE_COST: "0" });
+    expect(await run(["--repo", source, "--max-calls", "1"], { now: NOW })).toBe(0);
+    expect(proposals().map((entry) => entry.dimension)).toEqual(["scope-creep"]);
+    expect(log("claude.jsonl")).toHaveLength(1);
+    expect(output.join("\n")).toContain("maxCalls");
   }, 45_000);
 
   test("never-attempted dimensions go before ones that keep retrying, so the limit starves none", async () => {

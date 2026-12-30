@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { childEnv } from "../../tests/lib/process.js";
 import { resultEvent } from "../../tests/lib/stream.js";
+import { extractUsage } from "../lib/budget.js";
 import { runTask } from "../lib/claude.js";
 import {
   addedLines, changedPaths, clip, cloneRepository, git, gitState, leakedEvidence, originalText, proposerReply, proposerSettings,
@@ -250,6 +251,7 @@ export async function attemptBoard(group, options, record) {
       budgetUsd: options.budgetUsd,
     });
     if (resultEvent(task.events)) record.costUSD = task.costUSD;
+    record.usage = extractUsage(task);
     record.proposerOk = task.ok;
     const rejectedTools = toolRejection(task, record);
     if (rejectedTools) return rejectedTools;

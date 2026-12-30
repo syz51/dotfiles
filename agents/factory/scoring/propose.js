@@ -11,6 +11,7 @@ import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 import { resultEvent } from "../../tests/lib/stream.js";
 import { attemptBoard, BOARD_ID, BOARD_REPO, boardCandidate, newBoardRecord, readSnapshot } from "../board/proposal.js";
+import { BUDGET_OPTION_DEFS, createBudget, extractUsage, parseBudgetOptions } from "../lib/budget.js";
 import { runTask } from "../lib/claude.js";
 import { addedLines, changedPaths, clip, cloneRepository, gitState, leakedEvidence, originalText, proposerReply, proposerSettings, publish, readDenies, retryable, runTests, stagedPatch, stamp, today, toolRejection, TOOLS, writePatch } from "../lib/proposal.js";
 import { appendJsonl, readJsonl, statePath } from "../lib/state.js";
@@ -32,6 +33,12 @@ scored sessions, as a draft PR.
   --budget-usd N    budget of each proposer session (default 3)
   --max-total-usd N stop starting sessions that could take this run past N (default 10);
                     the dimensions left over qualify again next run
+  --max-calls N     stop starting sessions after N calls (default 10)
+  --max-uncached-input-tokens N
+                    stop once uncached input tokens (input + cacheWrite) reach N (default 3000000)
+  --max-output-tokens N
+                    stop once output tokens reach N (default 300000)
+  --max-wall-ms N   stop once elapsed wall time reaches N ms (default 5400000)
   --repo PATH       repository to clone (default: the one holding this file)
   --board-snapshot PATH
                     also propose changes to the work board's defaults, worker
@@ -169,6 +176,7 @@ function parseOptions(argv) {
       effort: { type: "string", default: "high" },
       "budget-usd": { type: "string", default: "3" },
       "max-total-usd": { type: "string", default: "10" },
+      ...BUDGET_OPTION_DEFS,
       repo: { type: "string", default: REPO_ROOT },
       "board-snapshot": { type: "string" },
       "board-repo": { type: "string", default: BOARD_REPO },
@@ -187,6 +195,14 @@ function parseOptions(argv) {
   for (const id of values.dimension) if (!known.has(id)) throw new Error(`Unknown dimension ${id}`);
   if (number("budget-usd") > number("max-total-usd"))
     throw new Error(`--budget-usd ${values["budget-usd"]} is more than --max-total-usd ${values["max-total-usd"]}, so no session could start`);
+  const maxTotalUsd = number("max-total-usd");
+  const quota = parseBudgetOptions(values, {
+    maxCalls: 10,
+    maxUncachedInputTokens: 3_000_000,
+    maxOutputTokens: 300_000,
+    maxWallMs: 5_400_000,
+    maxUsd: maxTotalUsd,
+  });
   return {
     help: values.help,
     days: number("days"),
@@ -195,7 +211,8 @@ function parseOptions(argv) {
     model: values.model,
     effort: values.effort,
     budgetUsd: number("budget-usd"),
-    maxTotalUsd: number("max-total-usd"),
+    maxTotalUsd,
+    quota,
     repo: values.repo,
     boardSnapshot: values["board-snapshot"],
     boardRepo: values["board-repo"],
@@ -257,6 +274,7 @@ async function attempt(group, options, record) {
     });
     // A stream without a result event never said what it cost: keep the budget.
     if (resultEvent(task.events)) record.costUSD = task.costUSD;
+    record.usage = extractUsage(task);
     record.proposerOk = task.ok;
     const rejected = toolRejection(task, record);
     if (rejected) return rejected;
@@ -358,12 +376,19 @@ export async function run(argv, { now = Date.now() } = {}) {
   const lastAttempt = (id) => proposals.filter((proposal) => proposal.dimension === id)
     .reduce((latest, proposal) => (proposal.createdAt > latest ? proposal.createdAt : latest), "");
   qualifying.sort((a, b) => lastAttempt(a.id).localeCompare(lastAttempt(b.id)));
+  const budget = createBudget(options.quota);
   let spent = 0;
   for (const [index, source] of qualifying.entries()) {
     // A session may cost its whole budget, so start one only while that still fits.
-    if (spent + options.budgetUsd > options.maxTotalUsd + 1e-9) {
+    const budgetCheck = budget.check({ nextCalls: 1, nextUsd: options.budgetUsd });
+    if (!budgetCheck.ok) {
       const left = qualifying.slice(index).map((each) => each.id);
-      console.log(`\nStopped at the run's limit: spent $${spent.toFixed(2)} of $${options.maxTotalUsd.toFixed(2)}, and the next session may cost $${options.budgetUsd.toFixed(2)}. Not proposed this run: ${left.join(", ")}.`);
+      const usdOnly = budgetCheck.exceeded.every((entry) => entry.kind === "maxUsd");
+      if (usdOnly) {
+        console.log(`\nStopped at the run's limit: spent $${spent.toFixed(2)} of $${options.maxTotalUsd.toFixed(2)}, and the next session may cost $${options.budgetUsd.toFixed(2)}. Not proposed this run: ${left.join(", ")}.`);
+      } else {
+        console.log(`\nStopped at the run's quota limit (${budgetCheck.reason}; ${budget.format()}). Not proposed this run: ${left.join(", ")}.`);
+      }
       break;
     }
     console.log(`\nProposing for ${source.id} with ${options.model} (${options.effort})${options.dryRun ? ", dry run" : ""}…`);
@@ -374,9 +399,10 @@ export async function run(argv, { now = Date.now() } = {}) {
     } catch (error) {
       // A failed git call, proposer run or `gh pr create` ends this source only; the
       // record says how far it got, and an error does not block the next run's retry.
-      record = { ...started, branch: started.pushed ? started.branch : null, status: "error", error: error.message };
+      record = { ...started, branch: started.pushed ? started.branch : null, status: "error", error: error.message, usage: extractUsage(error) };
     }
     appendJsonl(proposalsFile(), record);
+    budget.record({ calls: 1, usage: record.usage, usd: record.costUSD });
     spent += record.costUSD;
     if (!["proposed", "dry-run", "no-change"].includes(record.status)) failed++;
     const urls = record.prUrls?.length ? record.prUrls.join(" ") : record.prUrl;

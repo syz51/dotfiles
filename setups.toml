@@ -126,7 +126,7 @@ verify = ["bun test agents/tests/config.test.js"]
 [[setup]]
 id = "factory"
 title = "Factory: metrics, scoring, proposals, bench, audit and friction capture"
-covers = ["agents/factory", "setups.toml"]
+covers = ["agents/factory", "lessons", "setups.toml"]
 owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
 channel = "board"
 change = "A PR on dotfiles with tests; record the change in agents/factory/PLAN.md's log"

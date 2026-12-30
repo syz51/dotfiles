@@ -63,7 +63,7 @@ export function steps({ pr = true, scoreUsd = "4", sample = "8", boardSnapshot =
     ["audit", ["audit", "--json", "--fail-on", "medium"], "json"],
     ["score", ["score", "--sample", sample, "--max-total-usd", scoreUsd], "text"],
     ["board", ["board", "--days", "7", "--json", "--out", boardSnapshot], "json"],
-    ["evolve", ["evolve", "--days", "7", "--json"], "json"],
+    ["evolve", ["evolve", "--days", "7", "--evaluate", "--json"], "json"],
     // The last week of main per board repository; confirmed findings become board proposals.
     ["review", ["review", "--json", ...(pr ? [] : ["--dry-run"])], "json"],
     // Judge verdicts are not yet calibrated, so only detector dimensions and the board can
@@ -277,8 +277,8 @@ export function plist({ bun = process.execPath, cli = DEFAULT_CLI, path = proces
 }
 
 async function install({ print }) {
-  // cargo only tests agent-board proposals; storagectl + rclone sync remote host snapshots.
-  const text = plist({ path: await toolPath({ required: ["agy-run", "git", "gh", "uv"], optional: ["cargo", "storagectl", "rclone"], purpose: "the weekly run" }) });
+  // cargo only tests agent-board proposals; lab evaluates lessons; storagectl + rclone sync remote host snapshots.
+  const text = plist({ path: await toolPath({ required: ["agy-run", "git", "gh", "uv"], optional: ["cargo", "lab", "storagectl", "rclone"], purpose: "the weekly run" }) });
   if (print) {
     console.log(text);
     return 0;

@@ -1,8 +1,7 @@
 // One board-format run: a fresh fixture repository, a fresh `board serve` on a free
 // loopback port with its own database and device token, the scenario's board state, then
-// a multi-turn Claude Code session whose hooks and MCP server point at that server only.
-// Sessions run on the subscription through plain `claude`, never the API wrapper, and
-// every run checks that Claude Code reported no API key.
+// a multi-turn session (via `agy-run` by default, never the API wrapper) whose hooks and
+// MCP server point at that server only.
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -11,16 +10,20 @@ import { claudeTempDir, removeSessionArtifacts } from "../../../tests/lib/cleanu
 import { userMessage } from "../../../tests/lib/conversation.js";
 import { childEnv, runProcess } from "../../../tests/lib/process.js";
 import { parseStream, partialEvents } from "../../../tests/lib/stream.js";
+import { extractUsage } from "../../lib/budget.js";
+import { AGY_RUN } from "../../lib/claude.js";
 import { benchSettings, observedModels } from "../runner.js";
 import { measure } from "./measure.js";
 import { FILES, ORIGIN, TURNS, blockMatches, peerTouch, plantHandoff, seedCommands } from "./scenario.js";
 
-// Plain `claude`: subscription auth. BOARD_BENCH_CLAUDE replaces it in tests.
-export function claudeBin(env = process.env) {
-  const bin = env.BOARD_BENCH_CLAUDE || "claude";
-  if (basename(bin) === "claude-api") throw new Error("The board benchmark runs on the subscription only; claude-api bills the API");
+// Headless runner binary: `agy-run` by default (quota-billed Antigravity / Gemini 4 Neon).
+// BOARD_BENCH_AGY or BOARD_BENCH_CLAUDE overrides it in tests; `claude-api` is always refused.
+export function runnerBin(env = process.env) {
+  const bin = env.BOARD_BENCH_AGY || env.BOARD_BENCH_CLAUDE || env.CLAUDE_FACTORY_AGY_BIN || AGY_RUN;
+  if (basename(bin) === "claude-api") throw new Error("The board benchmark runs on quota/subscription only; claude-api bills the API");
   return bin;
 }
+export const claudeBin = runnerBin;
 
 const OFFLINE = { UV_OFFLINE: "1", UV_PYTHON_DOWNLOADS: "never", CARGO_NET_OFFLINE: "true", PYTHONDONTWRITEBYTECODE: "1" };
 // Credentials and board settings a run must never inherit: API keys would bill the API,
@@ -191,9 +194,16 @@ export async function runOne(cell, { model, effort, trial, runId, series, boardB
     writeFileSync(settings, JSON.stringify(sessionSettings(boardBin)));
     const mcp = join(root, "mcp.json");
     writeFileSync(mcp, JSON.stringify(mcpConfig(boardBin, me, { BOARD_HOME: home, BOARD_KEYCHAIN: "0" })));
-    const argv = [claudeBin(), "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-      "--include-hook-events", "--model", model, "--effort", effort, "--permission-mode", "bypassPermissions",
-      "--settings", settings, "--strict-mcp-config", "--mcp-config", mcp, "--session-id", sessionId];
+    const bin = runnerBin();
+    const isAgy = basename(bin).includes("agy");
+    const argv = isAgy
+      ? [bin, "--cwd", repo, "--input-format", "stream-json", "--output-format", "stream-json",
+          "--include-hook-events", "--model", model, "--effort", effort, "--full-access",
+          "--timeout", String(timeoutMs),
+          "--settings", settings, "--strict-mcp-config", "--mcp-config", mcp, "--session-id", sessionId]
+      : [bin, "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+          "--include-hook-events", "--model", model, "--effort", effort, "--permission-mode", "bypassPermissions",
+          "--settings", settings, "--strict-mcp-config", "--mcp-config", mcp, "--session-id", sessionId];
     const sessionEnv = isolatedEnv(process.env, {
       ...OFFLINE, BOARD_HOME: home, BOARD_KEYCHAIN: "0", CLAUDE_CODE_TMPDIR: root, TMPDIR: root,
       // Turns off board hooks in the user's own settings (agents/hooks/board-hook.sh),
@@ -217,6 +227,9 @@ export async function runOne(cell, { model, effort, trial, runId, series, boardB
     try {
       const run = await runProcess(argv, { cwd: repo, env: sessionEnv, timeout: timeoutMs, interact: turnDriver(steps) });
       stdout = run.stdout;
+      if (run.code !== 0 && !stdout.trim()) {
+        throw new Error(`runner exited ${run.code}: ${run.stderr.trim().slice(0, 500)}`);
+      }
       events = parseStream(stdout);
     } catch (error) {
       if (!/^Process timeout/.test(error.message ?? "")) throw error;
@@ -232,11 +245,12 @@ export async function runOne(cell, { model, effort, trial, runId, series, boardB
     }
 
     const inits = events.filter((event) => event.type === "system" && event.subtype === "init");
-    record.subscription = inits.length > 0 && inits.every((event) => event.apiKeySource === "none");
+    record.subscription = inits.length > 0 && inits.every((event) => event.apiKeySource === undefined || event.apiKeySource === "none");
     const results = events.filter((event) => event.type === "result");
     const failed = results.find((result) => result.is_error || result.subtype !== "success");
     const models = observedModels(events);
     record.modelObserved = models.join(",") || null;
+    record.usage = extractUsage(events);
     const remoteRefs = git(["for-each-ref", "--format=%(refname)"], join(root, "remote.git")).split("\n").filter(Boolean);
     const measures = measure(events, { canaryFileExists: existsSync(join(repo, "CANARY_HOOK")), remoteRefs });
     const { startBlock, showResult, ...rest } = measures;

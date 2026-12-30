@@ -360,4 +360,19 @@ describe("git commits and weekly report synthesis", () => {
       "- Failed: git log failed",
     ]);
   });
+
+  test("counts view_file reads of installed SKILL.md files (TargetFile and AbsolutePath)", () => {
+    const loads = sessionSkillLoads({
+      toolCalls: [
+        { name: "view_file", ok: true, at: "2026-12-01T10:00:00Z", input: { AbsolutePath: "/Users/u/.gemini/config/skills/diff-review/SKILL.md" } },
+        { name: "view_file", ok: true, at: "2026-12-01T10:01:00Z", input: { TargetFile: "~/.gemini/config/skills/work-stages/SKILL.md" } },
+        { name: "view_file", ok: false, at: "2026-12-01T10:02:00Z", input: { AbsolutePath: "/Users/u/.gemini/config/skills/full-stop/SKILL.md" } },
+      ],
+      subagents: [],
+    });
+    expect(loads).toEqual([
+      { skill: "diff-review", kind: "read", at: "2026-12-01T10:00:00Z" },
+      { skill: "work-stages", kind: "read", at: "2026-12-01T10:01:00Z" },
+    ]);
+  });
 });
