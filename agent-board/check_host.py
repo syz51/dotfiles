@@ -7,8 +7,9 @@ Verifies the host tooling that headless `board watch` workers and review judges 
   2. Global Git author identity (`user.name` and `user.email` in system/global git config) so
      bare `git commit` succeeds in managed worktrees without manual `-c` overrides.
   3. `cargo-deny` version (`>= 0.19.0` by default) so RustSec CVSS:4.0 advisories parse cleanly.
-  4. Local Postgres reachability (default `127.0.0.1:54329`) for DB-backed test suites, or an
-     explicit opt-out via `--skip-postgres` on hosts that do not run Postgres tests.
+  4. Local Postgres 17 reachability & version verification (default `127.0.0.1:54329`) for
+     DB-backed test suites on macOS and Linux workers, or an explicit opt-out via
+     `--skip-postgres` on hosts that do not run Postgres tests.
 """
 
 from __future__ import annotations
@@ -31,8 +32,10 @@ DEFAULT_PG_HOST = "127.0.0.1"
 DEFAULT_PG_PORT = 54329
 DEFAULT_PG_USER = "kbrag"
 DEFAULT_PG_DB = "kbrag"
+DEFAULT_PG_MAJOR = 17
 
 SEMVER_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
+PG_VERSION_RE = re.compile(r"\b(\d+)(?:\.(\d+))?")
 OAUTH_TOKEN_LINE_RE = re.compile(r"^\s*oauth_token\s*:\s*(\S+)\s*$")
 
 
@@ -86,6 +89,15 @@ def parse_semver(text: str) -> Optional[tuple[int, int, int]]:
     if not match:
         return None
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def parse_pg_version(text: str) -> Optional[tuple[int, str]]:
+    match = PG_VERSION_RE.search(text)
+    if not match:
+        return None
+    major = int(match.group(1))
+    version = f"{major}.{match.group(2)}" if match.group(2) is not None else str(major)
+    return (major, version)
 
 
 def format_semver(ver: tuple[int, int, int]) -> str:
@@ -282,6 +294,72 @@ def check_cargo_deny(
     )
 
 
+def _postgres_unreachable_guidance(
+    *,
+    host: str,
+    port: int,
+    expected_major: Optional[int],
+    platform: str,
+    docker_bin: Optional[str],
+    docker_denied: bool,
+    docker_unavailable: bool,
+    has_local_pg_bins: bool,
+) -> tuple[str, str]:
+    pg_major = expected_major or DEFAULT_PG_MAJOR
+    is_linux = platform.startswith("linux")
+
+    detail_suffix = ""
+    if is_linux:
+        if docker_denied and not has_local_pg_bins:
+            detail_suffix = "; docker.sock permission denied and no local postgres/initdb binary on PATH"
+        elif docker_denied:
+            detail_suffix = "; docker.sock permission denied for current worker user"
+        elif not docker_bin and not has_local_pg_bins:
+            detail_suffix = "; neither docker nor local postgres/initdb binary found on PATH"
+
+        if docker_denied:
+            fix = (
+                f"Provision a persistent host-managed PostgreSQL {pg_major} instance on {host}:{port} "
+                f"(e.g. `docker run -d --name kb-rag-postgres --restart unless-stopped -p {host}:{port}:5432 postgres:{pg_major}-alpine` "
+                f"or a local systemd PostgreSQL {pg_major} service) so unprivileged workers do not need /var/run/docker.sock access, "
+                f"or pass --skip-postgres if this host does not run DB tests"
+            )
+        elif not docker_bin:
+            fix = (
+                f"Install/start a local PostgreSQL {pg_major} service on {host}:{port} "
+                f"(or install Docker and run a persistent `postgres:{pg_major}-alpine` container bound to {host}:{port}), "
+                f"or pass --skip-postgres if this host does not run DB tests"
+            )
+        elif docker_unavailable:
+            fix = (
+                f"Start the Docker daemon (`sudo systemctl enable --now docker`) and run a persistent "
+                f"`postgres:{pg_major}-alpine` container on {host}:{port}, or start a local PostgreSQL {pg_major} service on {host}:{port}"
+            )
+        else:
+            fix = (
+                f"Start a persistent PostgreSQL {pg_major} container bound to {host}:{port} "
+                f"(`docker compose up -d` or `docker run -d --name kb-rag-postgres --restart unless-stopped -p {host}:{port}:5432 postgres:{pg_major}-alpine`) "
+                f"or start a local PostgreSQL {pg_major} service on {host}:{port}"
+            )
+        return detail_suffix, fix
+
+    if not docker_bin:
+        fix = (
+            f"Install/start local Postgres {pg_major} on {host}:{port} (e.g. Postgres.app or Homebrew postgresql@{pg_major} LaunchAgent) "
+            f"or install Docker/Colima and run `docker compose up -d`, or pass --skip-postgres if this host does not run DB tests"
+        )
+    elif docker_denied:
+        fix = (
+            f"Start a persistent local Postgres {pg_major} instance on {host}:{port} "
+            f"(e.g. Postgres.app or Homebrew postgresql@{pg_major} LaunchAgent) so workers do not need Docker socket access"
+        )
+    elif docker_unavailable:
+        fix = f"Start Docker/Colima daemon (`colima start`) or start native Postgres {pg_major} on {host}:{port}"
+    else:
+        fix = f"Start the Postgres {pg_major} service (`docker compose up -d`) or native Postgres {pg_major} on {host}:{port}"
+    return detail_suffix, fix
+
+
 def check_postgres(
     *,
     run: Runner = default_run,
@@ -291,6 +369,8 @@ def check_postgres(
     port: int = DEFAULT_PG_PORT,
     user: str = DEFAULT_PG_USER,
     db: str = DEFAULT_PG_DB,
+    expected_major: Optional[int] = DEFAULT_PG_MAJOR,
+    platform: str = sys.platform,
     skip: bool = False,
 ) -> CheckResult:
     if skip:
@@ -302,15 +382,71 @@ def check_postgres(
         )
 
     pg_isready = which("pg_isready")
+    via_pg_isready = False
+    reachable = False
     if pg_isready:
         res = run([pg_isready, "-h", host, "-p", str(port), "-U", user, "-d", db])
         if res.returncode == 0:
+            reachable = True
+            via_pg_isready = True
+    elif tcp_probe(host, port, 1.5):
+        reachable = True
+
+    if reachable:
+        psql = which("psql")
+        if psql:
+            ver_res = run(
+                [psql, "-h", host, "-p", str(port), "-U", user, "-d", db, "-w", "-Atc", "SHOW server_version;"]
+            )
+            if ver_res.returncode == 0:
+                parsed = parse_pg_version(ver_res.stdout or ver_res.stderr)
+                if parsed is not None:
+                    major, ver_str = parsed
+                    if expected_major is not None and major != expected_major:
+                        return CheckResult(
+                            name="postgres",
+                            ok=False,
+                            detail=f"Postgres {ver_str} at {host}:{port} does not match required PostgreSQL {expected_major}",
+                            fix=(
+                                f"Provision PostgreSQL {expected_major} on {host}:{port} "
+                                f"(e.g. `postgres:{expected_major}-alpine` container or PostgreSQL {expected_major} service) "
+                                f"or override with --pg-major"
+                            ),
+                        )
+                    return CheckResult(
+                        name="postgres",
+                        ok=True,
+                        detail=f"Postgres {ver_str} accepting connections at {host}:{port} (db={db}, user={user})",
+                    )
+            else:
+                combined = f"{ver_res.stderr}\n{ver_res.stdout}".lower()
+                if "does not exist" in combined or "password authentication failed" in combined:
+                    summary = _first_nonempty_line(ver_res.stderr, ver_res.stdout) or f"exit {ver_res.returncode}"
+                    return CheckResult(
+                        name="postgres",
+                        ok=False,
+                        detail=f"Postgres at {host}:{port} rejected connection ({summary})",
+                        fix=(
+                            f"Verify credentials and provision role `{user}` / database `{db}` on PostgreSQL "
+                            f"{expected_major or DEFAULT_PG_MAJOR} at {host}:{port}"
+                        ),
+                    )
+                if "no password supplied" in combined or "fe_sendauth" in combined:
+                    return CheckResult(
+                        name="postgres",
+                        ok=True,
+                        detail=(
+                            f"Postgres accepting connections at {host}:{port} "
+                            f"(db={db}, user={user}; version unverified: psql auth required — configure 0600 ~/.pgpass or PGPASSWORD)"
+                        ),
+                    )
+
+        if via_pg_isready:
             return CheckResult(
                 name="postgres",
                 ok=True,
                 detail=f"Postgres accepting connections at {host}:{port} (db={db}, user={user})",
             )
-    elif tcp_probe(host, port, 1.5):
         return CheckResult(
             name="postgres",
             ok=True,
@@ -318,22 +454,33 @@ def check_postgres(
         )
 
     docker_bin = which("docker")
-    if not docker_bin:
-        fix = (
-            f"Install/start local Postgres 17 on {host}:{port} (e.g. Postgres.app or Homebrew postgresql@17 LaunchAgent) "
-            f"or install Docker/Colima and run `docker compose up -d`, or pass --skip-postgres if this host does not run DB tests"
-        )
-    else:
+    docker_denied = False
+    docker_unavailable = False
+    if docker_bin:
         docker_info = run([docker_bin, "info"])
         if docker_info.returncode != 0:
-            fix = f"Start Docker/Colima daemon (`colima start`) or start native Postgres 17 on {host}:{port}"
-        else:
-            fix = f"Start the Postgres 17 service (`docker compose up -d`) or native Postgres 17 on {host}:{port}"
+            err_lower = f"{docker_info.stderr}\n{docker_info.stdout}".lower()
+            if "permission denied" in err_lower:
+                docker_denied = True
+            else:
+                docker_unavailable = True
+
+    has_local_pg_bins = bool(which("postgres") and which("initdb"))
+    detail_suffix, fix = _postgres_unreachable_guidance(
+        host=host,
+        port=port,
+        expected_major=expected_major,
+        platform=platform,
+        docker_bin=docker_bin,
+        docker_denied=docker_denied,
+        docker_unavailable=docker_unavailable,
+        has_local_pg_bins=has_local_pg_bins,
+    )
 
     return CheckResult(
         name="postgres",
         ok=False,
-        detail=f"Postgres not reachable at {host}:{port} (db={db}, user={user})",
+        detail=f"Postgres not reachable at {host}:{port} (db={db}, user={user}){detail_suffix}",
         fix=fix,
     )
 
@@ -350,6 +497,8 @@ def run_checks(
     pg_port: int = DEFAULT_PG_PORT,
     pg_user: str = DEFAULT_PG_USER,
     pg_db: str = DEFAULT_PG_DB,
+    pg_major: Optional[int] = DEFAULT_PG_MAJOR,
+    platform: str = sys.platform,
     skip_postgres: bool = False,
 ) -> list[CheckResult]:
     return [
@@ -369,6 +518,8 @@ def run_checks(
             port=pg_port,
             user=pg_user,
             db=pg_db,
+            expected_major=pg_major,
+            platform=platform,
             skip=skip_postgres,
         ),
     ]
@@ -390,6 +541,16 @@ def _parse_port_arg(value: str) -> int:
     if not (1 <= port <= 65535):
         raise argparse.ArgumentTypeError(f"port must be between 1 and 65535, got {port}")
     return port
+
+
+def _parse_pg_major_arg(value: str) -> int:
+    try:
+        major = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid Postgres major version {value!r}") from exc
+    if major < 0:
+        raise argparse.ArgumentTypeError(f"Postgres major version must be >= 0, got {major}")
+    return major
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -422,6 +583,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--pg-db",
         default=os.environ.get("KB_RAG_PG_DB", DEFAULT_PG_DB),
         help=f"Postgres database for pg_isready (default: {DEFAULT_PG_DB})",
+    )
+    parser.add_argument(
+        "--pg-major",
+        type=_parse_pg_major_arg,
+        default=os.environ.get("KB_RAG_PG_MAJOR", str(DEFAULT_PG_MAJOR)),
+        help=f"Expected PostgreSQL major version when psql is available, 0 to skip version check (default: {DEFAULT_PG_MAJOR})",
     )
     parser.add_argument(
         "--skip-postgres",
@@ -458,6 +625,7 @@ def main(
     run: Runner = default_run,
     which: WhichFn = shutil.which,
     tcp_probe: TcpProbeFn = default_tcp_probe,
+    platform: str = sys.platform,
 ) -> int:
     args = build_parser().parse_args(argv)
     results = run_checks(
@@ -471,6 +639,8 @@ def main(
         pg_port=args.pg_port,
         pg_user=args.pg_user,
         pg_db=args.pg_db,
+        pg_major=args.pg_major or None,
+        platform=platform,
         skip_postgres=args.skip_postgres,
     )
     all_ok = all(item.ok for item in results)
