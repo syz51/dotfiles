@@ -698,11 +698,17 @@ without `user.name`/`user.email`:
 git config --file ~/.gitconfig user.name "<Your Name>"
 git config --file ~/.gitconfig user.email "<your-email>"
 git config --global core.untrackedCache true
+GIT_CONFIG_GLOBAL="$HOME/.gitconfig" gh auth setup-git --hostname github.com
 ```
 
 Both `agent-board/check_host.py` and `config-sync` verify that global `user.name` and
 `user.email` are configured so bare `git commit` succeeds in managed worktrees without
-manual `-c` overrides.
+manual `-c` overrides. They also ensure the global GitHub HTTPS Git credential helper
+(`credential.https://github.com.helper` reset + `!<gh> auth git-credential` in
+`~/.gitconfig`) is configured wherever `gh` is authenticated (`config-sync` reconciles
+it via `gh auth setup-git --hostname github.com` when `~/.config` is clean on `main`, and
+`agent-board/check_host.py` verifies non-interactive `GIT_TERMINAL_PROMPT=0 git credential fill`)
+so plain `git push` over `https://github.com/...` remotes never hangs prompting for `Username`.
 
 If an older setup still includes `~/.config/git/shared.gitconfig`, remove that
 include:
@@ -939,7 +945,7 @@ agents may not start the Codex CLI.
 Over SSH or from launchd the login Keychain is locked, so `board login` there stores the
 token in `~/.local/share/agent-board/token` (mode 0600) instead.
 
-Review-judge and worker hosts need four additional prerequisites alongside `board watch`:
+Review-judge and worker hosts need five additional prerequisites alongside `board watch`:
 
 - **`gh` CLI with file-backed `0600` credentials:** headless `launchd` and SSH runs cannot
   unlock macOS `login.keychain-db`, so authenticate `gh` with
@@ -950,6 +956,14 @@ Review-judge and worker hosts need four additional prerequisites alongside `boar
   `git config --file ~/.gitconfig user.email "<your-email>"` so bare `git commit` succeeds
   in managed worktrees on macOS and Linux/Omarchy hosts without manual `-c` overrides
   (verified by both `agent-board/check_host.py` and `config-sync`).
+- **Global GitHub HTTPS Git credential helper (`~/.gitconfig`):** run
+  `GIT_CONFIG_GLOBAL="$HOME/.gitconfig" gh auth setup-git --hostname github.com` so plain
+  `git push` to `https://github.com/...` remotes authenticates via `gh` without hanging
+  for `Username` or falling back to a locked macOS Keychain (`osxkeychain`). Verify
+  non-interactively with
+  `printf 'protocol=https\nhost=github.com\n\n' | GIT_TERMINAL_PROMPT=0 git credential fill`
+  (verified by `agent-board/check_host.py` and reconciled automatically by `config-sync`
+  wherever `gh` is authenticated).
 - **`cargo-deny >= 0.19`:** required to parse RustSec CVSS:4.0 advisories (e.g.,
   `RUSTSEC-2026-0073`); on Intel Macs where Homebrew/GitHub releases lack x86_64 bottles,
   build with `cargo install --locked --force cargo-deny`.

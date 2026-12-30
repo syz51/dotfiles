@@ -6,8 +6,11 @@ Verifies the host tooling that headless `board watch` workers and review judges 
      token storage on macOS so headless SSH/`launchd` sessions do not fail on a locked Keychain.
   2. Global Git author identity (`user.name` and `user.email` in system/global git config) so
      bare `git commit` succeeds in managed worktrees without manual `-c` overrides.
-  3. `cargo-deny` version (`>= 0.19.0` by default) so RustSec CVSS:4.0 advisories parse cleanly.
-  4. Local Postgres 17 reachability & version verification (default `127.0.0.1:54329`) for
+  3. Global GitHub HTTPS Git credential helper (`gh auth git-credential` first for
+     `https://github.com`, plus a non-interactive `GIT_TERMINAL_PROMPT=0 git credential fill`
+     check) so plain `git push` over HTTPS authenticates without hanging for `Username`.
+  4. `cargo-deny` version (`>= 0.19.0` by default) so RustSec CVSS:4.0 advisories parse cleanly.
+  5. Local Postgres 17 reachability & version verification (default `127.0.0.1:54329`) for
      DB-backed test suites on macOS and Linux workers, or an explicit opt-out via
      `--skip-postgres` on hosts that do not run Postgres tests.
 """
@@ -18,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -58,6 +62,17 @@ class CheckResult:
 Runner = Callable[[Sequence[str]], CommandOutput]
 WhichFn = Callable[[str], Optional[str]]
 TcpProbeFn = Callable[[str, int, float], bool]
+CredentialFillFn = Callable[[str], CommandOutput]
+
+GITHUB_HTTPS_CREDENTIAL_KEYS = frozenset(
+    {
+        "credential.helper",
+        "credential.https://.helper",
+        "credential.github.com.helper",
+        "credential.https://github.com.helper",
+        "credential.https://github.com/.helper",
+    }
+)
 
 
 def default_run(cmd: Sequence[str], timeout: float = 15.0) -> CommandOutput:
@@ -82,6 +97,27 @@ def default_tcp_probe(host: str, port: int, timeout: float = 1.5) -> bool:
             return True
     except OSError:
         return False
+
+
+def default_credential_fill(git_bin: str, timeout: float = 15.0) -> CommandOutput:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        proc = subprocess.run(
+            [git_bin, "credential", "fill"],
+            input="protocol=https\nhost=github.com\n\n",
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=env,
+            cwd="/",
+        )
+        return CommandOutput(proc.returncode, proc.stdout, proc.stderr)
+    except FileNotFoundError:
+        return CommandOutput(127, "", f"{git_bin}: not found")
+    except subprocess.TimeoutExpired:
+        return CommandOutput(124, "", f"{git_bin} credential fill: timed out after {timeout:.0f}s")
 
 
 def parse_semver(text: str) -> Optional[tuple[int, int, int]]:
@@ -241,6 +277,126 @@ def check_git_identity(
         name="git-identity",
         ok=True,
         detail="global git user.name and user.email configured",
+    )
+
+
+def _parse_github_https_credential_helpers(output: str) -> list[str]:
+    """Return effective system/global credential helpers for https://github.com in Git evaluation order."""
+    helpers: list[str] = []
+    for raw_line in output.splitlines():
+        scope, sep, rest = raw_line.partition("\t")
+        if not sep or scope not in ("system", "global"):
+            continue
+        key, eq, val = rest.partition("=")
+        if not eq or key.lower() not in GITHUB_HTTPS_CREDENTIAL_KEYS:
+            continue
+        cleaned = val.strip()
+        if not cleaned:
+            helpers.clear()
+        else:
+            helpers.append(cleaned)
+    return helpers
+
+
+def _is_gh_credential_helper(helper: str) -> bool:
+    stripped = helper.strip()
+    if not stripped.startswith("!"):
+        return False
+    try:
+        tokens = shlex.split(stripped[1:])
+    except ValueError:
+        return False
+    if len(tokens) < 3:
+        return False
+    return Path(tokens[0]).name == "gh" and tokens[1:3] == ["auth", "git-credential"]
+
+
+def check_git_credential(
+    *,
+    run: Runner = default_run,
+    which: WhichFn = shutil.which,
+    credential_fill: CredentialFillFn = default_credential_fill,
+) -> CheckResult:
+    fix = (
+        "Configure the GitHub HTTPS git credential helper in ~/.gitconfig: "
+        'GIT_CONFIG_GLOBAL="$HOME/.gitconfig" gh auth setup-git --hostname github.com'
+    )
+    git_bin = which("git")
+    if not git_bin:
+        return CheckResult(
+            name="git-credential",
+            ok=False,
+            detail="git not found on PATH",
+            fix=f"Install git and {fix[0].lower()}{fix[1:]}",
+        )
+
+    res = run([git_bin, "config", "--list", "--show-scope", "--includes"])
+    if res.returncode != 0:
+        summary = _first_nonempty_line(res.stderr, res.stdout) or f"exit {res.returncode}"
+        return CheckResult(
+            name="git-credential",
+            ok=False,
+            detail=f"git config --list --show-scope --includes failed ({summary})",
+            fix=fix,
+        )
+
+    helpers = _parse_github_https_credential_helpers(res.stdout)
+    gh_helpers = [helper for helper in helpers if _is_gh_credential_helper(helper)]
+    if not gh_helpers:
+        if helpers:
+            detail = (
+                f"https://github.com uses global credential helper {helpers[0]!r} instead of "
+                "gh auth git-credential (headless HTTPS git push can prompt or fail)"
+            )
+        else:
+            detail = (
+                "no global gh auth git-credential helper configured for https://github.com "
+                "(plain git push over HTTPS hangs prompting for Username)"
+            )
+        return CheckResult(name="git-credential", ok=False, detail=detail, fix=fix)
+
+    if not _is_gh_credential_helper(helpers[0]):
+        return CheckResult(
+            name="git-credential",
+            ok=False,
+            detail=(
+                f"https://github.com inherits credential helper {helpers[0]!r} before "
+                "gh auth git-credential (missing empty helper reset)"
+            ),
+            fix=fix,
+        )
+
+    fill_res = credential_fill(git_bin)
+    if fill_res.returncode != 0:
+        # Never read fill_res.stdout into diagnostics so partial tokens cannot leak.
+        safe_stderr = "\n".join(
+            line for line in fill_res.stderr.splitlines() if not line.lstrip().lower().startswith("password=")
+        )
+        summary = _first_nonempty_line(safe_stderr) or f"exit {fill_res.returncode}"
+        return CheckResult(
+            name="git-credential",
+            ok=False,
+            detail=f"non-interactive git credential fill for https://github.com failed ({summary})",
+            fix=f"{fix} (and verify `gh auth status` succeeds)",
+        )
+
+    attrs: dict[str, str] = {}
+    for line in fill_res.stdout.splitlines():
+        key, eq, val = line.partition("=")
+        if eq:
+            attrs[key.strip().lower()] = val.strip()
+    if not attrs.get("username") or not attrs.get("password"):
+        return CheckResult(
+            name="git-credential",
+            ok=False,
+            detail="non-interactive git credential fill for https://github.com returned incomplete credentials",
+            fix=f"{fix} (and verify `gh auth status` succeeds)",
+        )
+
+    return CheckResult(
+        name="git-credential",
+        ok=True,
+        detail="global GitHub HTTPS credential helper configured and non-interactive git credential fill succeeded",
     )
 
 
@@ -490,6 +646,7 @@ def run_checks(
     run: Runner = default_run,
     which: WhichFn = shutil.which,
     tcp_probe: TcpProbeFn = default_tcp_probe,
+    credential_fill: CredentialFillFn = default_credential_fill,
     gh_hosts_path: Optional[Path] = None,
     require_gh_file_token: bool = False,
     min_cargo_deny: tuple[int, int, int] = DEFAULT_MIN_CARGO_DENY,
@@ -509,6 +666,7 @@ def run_checks(
             require_file_token=require_gh_file_token,
         ),
         check_git_identity(run=run, which=which),
+        check_git_credential(run=run, which=which, credential_fill=credential_fill),
         check_cargo_deny(run=run, which=which, min_version=min_cargo_deny),
         check_postgres(
             run=run,
@@ -555,7 +713,7 @@ def _parse_pg_major_arg(value: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Verify work-board review-judge / worker host tooling (gh auth, git identity, cargo-deny, Postgres 17)."
+        description="Verify work-board review-judge / worker host tooling (gh auth, git identity, git credential helper, cargo-deny, Postgres 17)."
     )
     parser.add_argument(
         "--min-cargo-deny",
@@ -625,6 +783,7 @@ def main(
     run: Runner = default_run,
     which: WhichFn = shutil.which,
     tcp_probe: TcpProbeFn = default_tcp_probe,
+    credential_fill: CredentialFillFn = default_credential_fill,
     platform: str = sys.platform,
 ) -> int:
     args = build_parser().parse_args(argv)
@@ -632,6 +791,7 @@ def main(
         run=run,
         which=which,
         tcp_probe=tcp_probe,
+        credential_fill=credential_fill,
         gh_hosts_path=args.gh_hosts_path,
         require_gh_file_token=args.require_gh_file_token,
         min_cargo_deny=args.min_cargo_deny,
