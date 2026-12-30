@@ -95,7 +95,7 @@ export function archetypeMeta(archetype, profile) {
 function defaultCheckCommand(lang) {
   if (lang === "rust") return ["cargo", "test", "--workspace", "--quiet"];
   if (lang === "bun") return ["bun", "test"];
-  return ["uv", "run", "--no-project", "python", "-B", "-m", "pytest", "-q"];
+  return ["uv", "run", "--no-project", "--with", "pytest", "python", "-B", "-m", "pytest", "-q"];
 }
 
 function defaultVerifyLines(lang, isPublic) {
@@ -107,7 +107,7 @@ function defaultVerifyLines(lang, isPublic) {
   } else if (lang === "bun") {
     lines.push("bun test");
   } else {
-    lines.push("uv run --no-project python -B -m pytest -q");
+    lines.push("uv run --no-project --with pytest python -B -m pytest -q");
   }
   if (isPublic) {
     lines.push("uv run --no-project python -B scripts/check_public_hygiene.py");
@@ -226,7 +226,7 @@ function renderCiYml({ lang, isPublic }) {
       "        shell: bash",
       "        run: |",
       "          set -euo pipefail",
-      "          uv run --no-project python -B -m pytest -q",
+      "          uv run --no-project --with pytest python -B -m pytest -q",
     );
   }
 
@@ -289,9 +289,19 @@ function baseBudgets() {
   };
 }
 
+function slugifyClimbName(raw) {
+  const slug = String(raw || "project")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40)
+    .replace(/-+$/g, "");
+  return slug || "project";
+}
+
 function renderClimbConfig({ name, archetype, lang, target }) {
   const checks = [defaultCheckCommand(lang)];
-  const runName = target ? `${name}-${target}` : name;
+  const runName = slugifyClimbName(target ? `${name}-${target}` : name);
 
   if (archetype === "app-ui") {
     return `${JSON.stringify({
@@ -308,6 +318,23 @@ function renderClimbConfig({ name, archetype, lang, target }) {
         worktreeMode: "clean-head-reuse",
         env: {},
       },
+      serve: {
+        command: ["bun", "run", "dev", "--port", "{port}"],
+        ready: "/",
+        timeoutMs: 30000,
+      },
+      viewports: {
+        desktop: { width: 1280, height: 800 },
+        phone: { width: 390, height: 844 },
+      },
+      screens: [
+        {
+          id: "home",
+          title: "Home",
+          path: "/",
+          views: ["desktop-light", "phone-light"],
+        },
+      ],
       layer1: {
         physics: "playwright",
         minFontPx: 14,
@@ -352,7 +379,7 @@ function renderClimbConfig({ name, archetype, lang, target }) {
       },
       adapter: {
         driver: "custom",
-        command: ["uv", "run", "python", "tools/climb_adapter.py", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"],
+        command: ["uv", "run", "--no-project", "python", "-B", "tools/climb_adapter.py", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"],
         timeoutMs: 300000,
         worktreeMode: "clean-head-reuse",
         serializeTournament: true,
@@ -485,7 +512,7 @@ function renderClimbConfig({ name, archetype, lang, target }) {
         ? ["cargo", "run", "--release", "--bin", "climb_adapter", "--", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"]
         : lang === "bun"
           ? ["bun", "run", "scripts/climb_adapter.ts", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"]
-          : ["uv", "run", "python", "scripts/climb_adapter.py", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"],
+          : ["uv", "run", "--no-project", "python", "-B", "scripts/climb_adapter.py", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"],
       timeoutMs: 300000,
       worktreeMode: "clean-head-reuse",
       env: {},
@@ -572,7 +599,7 @@ function renderResearchToml({ name, board, profile }) {
     "# Keep `[lab.loop] home` unset so every Mac and linked worktree stays portable.",
     "[lab.loop]",
     'measure = [["agentprof", "scan", "--out", ".research/agentprof"]]',
-    `notify = ["sh", ".agents/skills/research-factory/scripts/board-notify.sh", "--board", ${JSON.stringify(board)}]`,
+    `notify = ["sh", "-c", ${JSON.stringify(`s="\${HOME}/.gemini/config/skills/research-factory/scripts/board-notify.sh"; [ -f "$s" ] || s=".agents/skills/research-factory/scripts/board-notify.sh"; exec sh "$s" --board ${board} "$@"`)}, "--"]`,
     "renotify_hours = 24",
     "",
     "# Archive Model 2: git-sealed append-only records, on-demand indexes (no committed INDEX.md).",
@@ -609,7 +636,7 @@ function renderResearchToml({ name, board, profile }) {
       "",
       "[[lab.checks]]",
       'name = "quant-oracle"',
-      'run = ["uv", "run", "--no-project", "python", "-B", "-m", "pytest", "-q"]',
+      'run = ["uv", "run", "--no-project", "--with", "pytest", "python", "-B", "-m", "pytest", "-q"]',
       "",
     );
   } else if (profile === "formal-math") {
@@ -620,7 +647,7 @@ function renderResearchToml({ name, board, profile }) {
       "",
       "[[lab.checks]]",
       'name = "formal-oracle"',
-      'run = ["uv", "run", "--no-project", "python", "-B", "-m", "pytest", "-q"]',
+      'run = ["uv", "run", "--no-project", "--with", "pytest", "python", "-B", "-m", "pytest", "-q"]',
       "",
     );
   } else {
@@ -703,8 +730,11 @@ def git(cwd: Path, *args: str) -> str:
     return res.stdout
 
 
-def worktree_roots(cwd: Path) -> tuple[Path, Path]:
-    current = Path(git(cwd, "rev-parse", "--show-toplevel").strip()).resolve()
+def worktree_roots(cwd: Path) -> tuple[Path, Path] | None:
+    try:
+        current = Path(git(cwd, "rev-parse", "--show-toplevel").strip()).resolve()
+    except subprocess.CalledProcessError:
+        return None
     porcelain = git(current, "worktree", "list", "--porcelain")
     main = current
     for line in porcelain.splitlines():
@@ -753,7 +783,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cwd", type=Path, default=Path.cwd())
     args = parser.parse_args(argv)
 
-    main_root, current_root = worktree_roots(args.cwd)
+    roots = worktree_roots(args.cwd)
+    if roots is None:
+        print("worktree-data: not a git checkout; nothing to sync.")
+        return 0
+    main_root, current_root = roots
     if main_root == current_root:
         print("worktree-data: already in main checkout; nothing to sync.")
         return 0
@@ -818,7 +852,11 @@ case "$action" in
     ;;
 esac
 
-current_root=$(git rev-parse --show-toplevel)
+current_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+if [ -z "$current_root" ]; then
+  echo "worktree-data: not a git checkout; nothing to link."
+  exit 0
+fi
 main_root=$(git worktree list --porcelain | awk '/^worktree /{print substr($0, 10); exit}')
 
 if [ "$current_root" = "$main_root" ]; then
@@ -1026,6 +1064,23 @@ export function buildPlan({ name, board, archetype, profile, lang, worktreeData,
       content: `# Lessons (${name})\n\nRecord metric-backed workflow lessons here and evaluate them with \`lab evaluate\`.\n`,
       executable: false,
     });
+    files.push({
+      path: "docs/research/START.md",
+      content: `# ${name} Research Archive\n\nStart here for active fronts, key references, and sealed research records (Archive Model 2).\n`,
+      executable: false,
+    });
+    if (profile === "philology-ir") {
+      files.push({
+        path: "docs/research/references.md",
+        content: `# References (${name})\n\nCatalogue of verified sources for \`papers registry build\`.\n`,
+        executable: false,
+      });
+      files.push({
+        path: "docs/research/references.jsonl",
+        content: "",
+        executable: false,
+      });
+    }
     if (profile === "quant" || profile === "formal-math") {
       files.push({
         path: "CLOSED_ROUTES.md",
