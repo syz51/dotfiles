@@ -843,3 +843,14 @@ coordination). This file keeps the goal, evidence, decisions and log.
   stability, and routes `runtimeErrors` through `gates.js`. Updated `capture.js`, `run.js`,
   `council.js`, `cli.js`, `report.js`, `agents/skills/ui-climb/SKILL.md`, `ui.test.js`, and
   `agents/tests/config.test.js`.
+- 2026-12-30: Avoid redundant `git archive` into a fresh temp dir when `HEAD` is clean
+  (`dotfiles-1211`, from `board-feedback-1861`). `agents/factory/ui/capture.js`
+  `prepareRevision` now checks `treeState` (`git status --porcelain --untracked-files=normal`)
+  and `core.sparseCheckout`, and reuses `config.rootDir` directly (with a no-op `dispose`)
+  when the requested commit resolves to a clean non-sparse `HEAD` (verifying `prefix` exists
+  in the commit tree for subdirectory configs). Dirty working trees, non-`HEAD` refs (such as
+  baseline commits on another branch), sparse checkouts, and unborn `HEAD` repos still extract
+  via `git archive` into an isolated temp dir. Prevents Cargo and other path-fingerprinted
+  builds from re-fingerprinting and re-linking on every clean `ui round`. Added unit and
+  end-to-end native `ui round` / `ui capture` regression tests in
+  `agents/factory/ui/source-reuse.test.js`.
