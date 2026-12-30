@@ -77,7 +77,15 @@ if ! command -v node >/dev/null 2>&1; then
   }
 fi
 '''
-ZSHENV_INSTALLED = ZSHENV + '\n' + ZSHENV_FNM_BLOCK
+ZSHENV_BLOOD_BLOCK = '''# Blood toolchain for non-interactive and interactive shells when installed.
+if [[ -n "${HOME:-}" && -d "$HOME/.blood/bin" ]]; then
+  case ":${PATH:-}:" in
+    *":$HOME/.blood/bin:"*) ;;
+    *) export PATH="${PATH:+$PATH:}$HOME/.blood/bin" ;;
+  esac
+fi
+'''
+ZSHENV_INSTALLED = ZSHENV + '\n' + ZSHENV_FNM_BLOCK + '\n' + ZSHENV_BLOOD_BLOCK
 
 
 class ScratchTest(unittest.TestCase):
@@ -568,10 +576,12 @@ class InstallerTests(ScratchTest):
         zshenv = self.root / '.zshenv'
         for label, content, expected in [
             ('no trailing newline', 'export BUN_OPTIONS=--bun',
-             'export BUN_OPTIONS=--bun\n\n' + ZSHENV_FNM_BLOCK),
-            ('empty file', '', ZSHENV_FNM_BLOCK),
-            ('commented fnm line', '# fnm lives in ~/.zshrc\n' + ZSHENV,
-             '# fnm lives in ~/.zshrc\n' + ZSHENV_INSTALLED),
+             'export BUN_OPTIONS=--bun\n\n' + ZSHENV_FNM_BLOCK + '\n' + ZSHENV_BLOOD_BLOCK),
+            ('empty file', '', ZSHENV_FNM_BLOCK + '\n' + ZSHENV_BLOOD_BLOCK),
+            ('existing fnm block only', ZSHENV + '\n' + ZSHENV_FNM_BLOCK,
+             ZSHENV_INSTALLED),
+            ('commented fnm and blood lines', '# fnm lives in ~/.zshrc\n# ~/.blood/bin\n' + ZSHENV,
+             '# fnm lives in ~/.zshrc\n# ~/.blood/bin\n' + ZSHENV_INSTALLED),
         ]:
             with self.subTest(label):
                 self.write(ZSHRC_INSTALLED,
@@ -587,8 +597,11 @@ class InstallerTests(ScratchTest):
         for label, content, diagnostic in [
             ('custom fnm env', ZSHENV + 'eval "$(fnm env --shell zsh)"\n', 'drift'),
             ('custom aliases path', ZSHENV + 'export PATH="$HOME/.local/share/fnm/aliases/default/bin:$PATH"\n', 'drift'),
-            ('duplicate block', ZSHENV_INSTALLED + '\n' + ZSHENV_FNM_BLOCK, 'drift'),
+            ('duplicate fnm block', ZSHENV_INSTALLED + '\n' + ZSHENV_FNM_BLOCK, 'drift'),
             ('installed plus custom fnm', ZSHENV_INSTALLED + 'fnm use default\n', 'drift'),
+            ('custom blood PATH', ZSHENV + 'export PATH="$HOME/.blood/bin:$PATH"\n', 'drift'),
+            ('duplicate blood block', ZSHENV_INSTALLED + '\n' + ZSHENV_BLOOD_BLOCK, 'drift'),
+            ('installed plus custom blood', ZSHENV_INSTALLED + 'path+=("$HOME/.blood/bin")\n', 'drift'),
             ('syntax error', ZSHENV + 'if then\n', 'Syntax validation'),
         ]:
             with self.subTest(label):
@@ -702,6 +715,93 @@ class ZshenvNodeFallbackTests(ScratchTest):
         self.assertEqual(present.returncode, 0, present.stderr)
         self.assertIn(f'which:{existing_node}\n', present.stdout)
         self.assertNotIn(str(fnm_bin), present.stdout)
+
+
+class ZshenvBloodPathTests(ScratchTest):
+    """Non-interactive zsh sourcing the installed .zshenv resolves ~/.blood/bin/blood when present."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.root / 'my home'
+        self.home.mkdir()
+        (self.home / '.zshrc').write_text(ZSHRC_INSTALLED)
+        (self.home / '.bashrc').write_text(
+            '# preserve me\nsource "$HOME/.atuin/bin/env"\neval "$(atuin init bash)"\n'
+        )
+        self.zshenv = self.home / '.zshenv'
+        self.zshenv.write_text(ZSHENV)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / 'apply-startup-fixes.py'),
+             '--target-dir', str(self.home), '--apply'],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def make_fake_blood(self, bin_dir: Path, label: str) -> Path:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        blood = bin_dir / 'blood'
+        blood.write_text(f'#!/bin/sh\nprintf "blood:{label} %s\\n" "$*"\n')
+        blood.chmod(0o755)
+        return blood
+
+    def run_noninteractive_zsh(self, script: str, **extra_env: str) -> subprocess.CompletedProcess:
+        env = {
+            'PATH': '/usr/bin:/bin',
+            'HOME': str(self.home),
+            'ZDOTDIR': str(self.home),
+            'TMPDIR': str(self.root),
+        }
+        env.update(extra_env)
+        return subprocess.run(
+            ['/bin/zsh', '-c', script],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+
+    def test_appends_blood_bin_when_present_without_duplicating(self):
+        blood_bin = self.home / '.blood' / 'bin'
+        blood_exe = self.make_fake_blood(blood_bin, 'toolchain')
+        res = self.run_noninteractive_zsh(
+            'print -r -- "which:$(command -v blood)"\n'
+            'print -r -- "path:$PATH"\n'
+            'blood --version\n'
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stderr, '')
+        self.assertIn(f'which:{blood_exe}\n', res.stdout)
+        self.assertIn('blood:toolchain --version\n', res.stdout)
+        path_line = next(line[5:] for line in res.stdout.splitlines() if line.startswith('path:'))
+        self.assertTrue(path_line.endswith(f':{blood_bin}'))
+        self.assertEqual(path_line.split(':').count(str(blood_bin)), 1)
+
+        # Already on PATH: not duplicated on subsequent non-interactive shell startup.
+        dedup = self.run_noninteractive_zsh(
+            'print -r -- "$PATH"',
+            PATH=f'/usr/bin:{blood_bin}:/bin',
+        )
+        self.assertEqual(dedup.returncode, 0, dedup.stderr)
+        self.assertEqual(dedup.stdout.strip().split(':').count(str(blood_bin)), 1)
+
+    def test_stays_absent_when_missing_and_preserves_existing_blood_precedence(self):
+        missing = self.run_noninteractive_zsh(
+            'command -v blood || print -r -- "missing"\n'
+            'print -r -- "path:$PATH"\n'
+        )
+        self.assertEqual(missing.returncode, 0, missing.stderr)
+        self.assertEqual(missing.stderr, '')
+        self.assertIn('missing\n', missing.stdout)
+        self.assertNotIn('.blood/bin', missing.stdout)
+
+        # Existing blood earlier on PATH wins because ~/.blood/bin is appended.
+        existing_bin = self.root / 'existing-bin'
+        existing_blood = self.make_fake_blood(existing_bin, 'existing')
+        self.make_fake_blood(self.home / '.blood' / 'bin', 'toolchain')
+        present = self.run_noninteractive_zsh(
+            'print -r -- "which:$(command -v blood)"\nblood check\n',
+            PATH=f'{existing_bin}:/usr/bin:/bin',
+        )
+        self.assertEqual(present.returncode, 0, present.stderr)
+        self.assertIn(f'which:{existing_blood}\n', present.stdout)
+        self.assertIn('blood:existing check\n', present.stdout)
 
 
 if __name__ == '__main__':

@@ -59,7 +59,12 @@ host-local entries without committing them or reporting link drift. When `~/.con
 clean on `main` and the fetch succeeded, it also checks whether
 `agents/skills/headless-browser`'s installed Playwright package and
 `chromium-headless-shell` binary match `package.json` and runs
-`agents/skills/headless-browser/scripts/setup.sh` if they drifted or are missing. A Mac
+`agents/skills/headless-browser/scripts/setup.sh` if they drifted or are missing. When
+`~/.gemini/config` exists and the local Blood toolchain ships
+`~/.blood/default/share/skill/SKILL.md`, `config-sync` also reconciles
+`~/.gemini/config/skills/blood` -> `~/.blood/default/share/skill` (creating it when clean on
+`main`, removing a dangling link if Blood is uninstalled, and reporting copies or wrong
+links without clobbering them). A Mac
 without the `codex` command (and no `$CODEX_HOME` / `~/.codex`) needs no Codex `AGENTS.md`
 link. It uses plain `board feedback` where the installed CLI lacks `--about`, and a macOS
 notification when the board is unreachable.
@@ -184,7 +189,9 @@ and Homebrew tools such as `gh`. Because non-interactive shells do not source `~
 to `PATH` when `node` is not already reachable, so `#!/usr/bin/env node` tools such as Vite+
 (`vp`/`vpr`) and `tsgolint` work in non-interactive shells while interactive shells still
 let `fnm env` prepend the project's version and `guard-runtimes` still governs direct `node`
-invocations.
+invocations. `~/.zshenv` also appends `$HOME/.blood/bin` to `PATH` when that directory
+exists (without duplicating an existing entry), so default non-interactive shells resolve
+`blood` on Macs with the Blood toolchain installed.
 
 Projects such as the T3 Code fork run their tasks with Vite+ (`vp` and `vpr`), but no global
 Vite+ is installed: its installer needs pnpm or downloads its own Node.js and pnpm. Instead,
@@ -655,7 +662,10 @@ ln -sfn ~/.config/agents/skills/work-stages "${CODEX_HOME:-$HOME/.codex}/skills/
 ```
 
 `config-sync` verifies all six skill symlinks under `~/.gemini/config/skills/` (see
-`gemini/SKILLS_CATALOG.md`). Keep machine-specific links, credentials and job state outside
+`gemini/SKILLS_CATALOG.md`) and reconciles the optional toolchain-bundled `blood` skill
+symlink (`~/.gemini/config/skills/blood` -> `~/.blood/default/share/skill`) whenever
+`~/.blood/default/share/skill/SKILL.md` is present locally. Keep machine-specific links,
+credentials and job state outside
 this repository.
 
 Git reads `git/ignore` from `~/.config/git` on its own. Set shared Git defaults

@@ -43,6 +43,15 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 """
 ZSHENV_FNM_CONFLICT = re.compile(r"^[ \t]*[^#\n]*(?:\bfnm\b|aliases/default/bin)", re.MULTILINE)
+ZSHENV_BLOOD_BIN = """# Blood toolchain for non-interactive and interactive shells when installed.
+if [[ -n "${HOME:-}" && -d "$HOME/.blood/bin" ]]; then
+  case ":${PATH:-}:" in
+    *":$HOME/.blood/bin:"*) ;;
+    *) export PATH="${PATH:+$PATH:}$HOME/.blood/bin" ;;
+  esac
+fi
+"""
+ZSHENV_BLOOD_CONFLICT = re.compile(r"^[ \t]*[^#\n]*\.blood/bin(?:\b|/|$)", re.MULTILINE)
 
 
 def move_compinit(text: str) -> str:
@@ -112,22 +121,27 @@ def transform_bash(text: str) -> str:
     return text.replace(old, new, 1)
 
 
-def transform_zshenv(text: str) -> str:
-    count = text.count(ZSHENV_FNM_NODE)
+def _ensure_zshenv_block(text: str, block: str, conflict: re.Pattern[str], label: str) -> str:
+    count = text.count(block)
     if count == 1:
-        remainder = text.replace(ZSHENV_FNM_NODE, "", 1)
-        if ZSHENV_FNM_CONFLICT.search(remainder):
-            raise ValueError("Unexpected fnm initialization in .zshenv; refusing configuration drift")
+        remainder = text.replace(block, "", 1)
+        if conflict.search(remainder):
+            raise ValueError(f"Unexpected {label} in .zshenv; refusing configuration drift")
         return text
-    if count > 1 or ZSHENV_FNM_CONFLICT.search(text):
-        raise ValueError("Unexpected fnm initialization in .zshenv; refusing configuration drift")
+    if count > 1 or conflict.search(text):
+        raise ValueError(f"Unexpected {label} in .zshenv; refusing configuration drift")
     if not text:
-        return ZSHENV_FNM_NODE
+        return block
     if text.endswith("\n\n"):
-        return text + ZSHENV_FNM_NODE
+        return text + block
     if text.endswith("\n"):
-        return text + "\n" + ZSHENV_FNM_NODE
-    return text + "\n\n" + ZSHENV_FNM_NODE
+        return text + "\n" + block
+    return text + "\n\n" + block
+
+
+def transform_zshenv(text: str) -> str:
+    text = _ensure_zshenv_block(text, ZSHENV_FNM_NODE, ZSHENV_FNM_CONFLICT, "fnm initialization")
+    return _ensure_zshenv_block(text, ZSHENV_BLOOD_BIN, ZSHENV_BLOOD_CONFLICT, "blood PATH initialization")
 
 
 def main() -> None:

@@ -25,6 +25,11 @@ host-local entries without committing them or reporting link drift. When ~/.conf
 main and the fetch succeeded, it also checks whether `agents/skills/headless-browser`'s
 installed Playwright package and `chromium-headless-shell` binary match `package.json` and
 runs `agents/skills/headless-browser/scripts/setup.sh` when they drifted or are missing.
+When `~/.gemini/config` exists and the local Blood toolchain ships
+`~/.blood/default/share/skill/SKILL.md`, it also reconciles the
+`~/.gemini/config/skills/blood` symlink (creating it when `~/.config` is clean on main,
+removing a dangling link to `~/.blood/default/share/skill` if Blood is uninstalled, and
+reporting copies or wrong links without clobbering them).
 It also verifies that global Git author identity (`user.name` and `user.email`) is configured
 so bare `git commit` succeeds in managed worktrees on every synced host without manual `-c`
 overrides.
@@ -100,6 +105,7 @@ LAUNCH_AGENTS = HOME / "Library" / "LaunchAgents"
 REMOTE = "origin"
 BRANCH = "main"
 GEMINI_MCP_CONFIG = "gemini/mcp_config.json"
+BLOOD_SKILL_REL = Path(".blood") / "default" / "share" / "skill"
 HEADLESS_BROWSER_DIR = "agents/skills/headless-browser"
 HEADLESS_BROWSER_SETUP = f"{HEADLESS_BROWSER_DIR}/scripts/setup.sh"
 EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
@@ -494,6 +500,7 @@ class Outcome:
     headless_browser_synced: Optional[str] = None  # reason setup.sh ran and succeeded
     gemini_mcp_synced: Optional[str] = None  # summary when ~/.gemini/config/mcp_config.json was updated
     gemini_mcp_servers: Optional[list] = None  # tracked mcpServers keys synced (None keeps prior state)
+    blood_skill_synced: Optional[str] = None  # summary when ~/.gemini/config/skills/blood was linked or pruned
     dirty_paths: list = field(default_factory=list)  # all tracked changed paths when dirty
 
 
@@ -502,6 +509,12 @@ class GeminiMcpResult:
     problems: list = field(default_factory=list)
     synced: Optional[str] = None
     managed_servers: Optional[list] = None
+
+
+@dataclass
+class BloodSkillResult:
+    problems: list = field(default_factory=list)
+    synced: Optional[str] = None
 
 
 def _read_json(path: Path) -> Optional[dict]:
@@ -888,6 +901,87 @@ def reconcile_gemini_mcp(
     return GeminiMcpResult(synced=summary, managed_servers=next_managed)
 
 
+def _is_file_safe(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def reconcile_blood_skill(*, allow_write: bool) -> BloodSkillResult:
+    """Keep ~/.gemini/config/skills/blood linked to ~/.blood/default/share/skill when Blood is installed.
+
+    When ~/.blood/default/share/skill/SKILL.md exists:
+      - creates ~/.gemini/config/skills/blood -> ~/.blood/default/share/skill if missing (when allow_write)
+      - accepts an existing link resolving to ~/.blood/default/share/skill
+      - reports a copy, wrong link, or broken link without overwriting it
+    When Blood is absent, removes a dangling symlink pointing to ~/.blood/default/share/skill
+    (when allow_write) and leaves unrelated files or links untouched.
+    """
+    gemini_config = HOME / ".gemini" / "config"
+    if not os.path.lexists(gemini_config):
+        return BloodSkillResult()
+    blood_skill = HOME / BLOOD_SKILL_REL
+    blood_skill_md = blood_skill / "SKILL.md"
+    link = gemini_config / "skills" / "blood"
+    if _is_file_safe(blood_skill_md):
+        if os.path.lexists(link):
+            try:
+                resolved = link.resolve()
+            except (OSError, RuntimeError):
+                resolved = None
+            try:
+                target_resolved = blood_skill.resolve()
+            except (OSError, RuntimeError):
+                target_resolved = None
+            if resolved is not None and target_resolved is not None and resolved == target_resolved:
+                return BloodSkillResult()
+            if link.is_symlink():
+                kind = "a wrong link" if resolved is not None and link.exists() else "a broken link"
+            else:
+                kind = "a copy" if link.exists() else "missing"
+            return BloodSkillResult(
+                problems=[("link", f"{short(link)} is {kind}, not a link to {short(blood_skill)}")]
+            )
+        if not allow_write or not gemini_config.is_dir():
+            return BloodSkillResult()
+        try:
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(blood_skill)
+        except OSError as error:
+            detail = error.strerror or str(error)
+            return BloodSkillResult(
+                problems=[("link", f"could not link {short(link)} to {short(blood_skill)}: {detail}")]
+            )
+        return BloodSkillResult(synced=f"linked {short(link)} -> {short(blood_skill)}")
+
+    if link.is_symlink() and not link.exists():
+        try:
+            raw_target = os.readlink(link)
+        except OSError:
+            return BloodSkillResult()
+        raw_path = Path(raw_target)
+        normalized_target = (
+            os.path.normpath(str(raw_path))
+            if raw_path.is_absolute()
+            else os.path.normpath(os.path.join(str(link.parent), raw_target))
+        )
+        expected_targets = {
+            os.path.normpath(str(blood_skill)),
+            os.path.normpath(os.path.join(os.path.realpath(str(HOME)), str(BLOOD_SKILL_REL))),
+        }
+        if normalized_target in expected_targets and allow_write:
+            try:
+                link.unlink(missing_ok=True)
+            except OSError as error:
+                detail = error.strerror or str(error)
+                return BloodSkillResult(
+                    problems=[("link", f"could not remove stale {short(link)}: {detail}")]
+                )
+            return BloodSkillResult(synced=f"removed stale {short(link)}")
+    return BloodSkillResult()
+
+
 def _check_git_identity(run: Runner) -> list[tuple[str, str]]:
     """Verify global/system git user.name and user.email without reading repo-local config."""
     res = run(["git", "config", "--list", "--show-scope", "--includes"])
@@ -1020,6 +1114,7 @@ def sync(
     if sync_gemini_mcp:
         mcp_result = reconcile_gemini_mcp(repo, repo_run, gemini_mcp_servers, allow_write=repo_clean)
         problems.extend(mcp_result.problems)
+    blood_skill_result = BloodSkillResult()
     if check_links:
         for link, target_path in links(repo):
             if not target_path.exists():
@@ -1035,6 +1130,8 @@ def sync(
                 else:
                     kind = "a copy" if link.exists() else "missing"
                 problems.append(("link", f"{short(link)} is {kind}, not a link to {short(target_path)}"))
+        blood_skill_result = reconcile_blood_skill(allow_write=repo_clean)
+        problems.extend(blood_skill_result.problems)
     if check_git_identity:
         problems.extend(_check_git_identity(run))
     return Outcome(
@@ -1046,6 +1143,7 @@ def sync(
         headless_browser_synced=headless_browser_synced,
         gemini_mcp_synced=mcp_result.synced,
         gemini_mcp_servers=mcp_result.managed_servers,
+        blood_skill_synced=blood_skill_result.synced,
         dirty_paths=changed,
     )
 
@@ -1242,6 +1340,7 @@ def report_text(
     problems: list,
     headless_browser_synced: Optional[str] = None,
     gemini_mcp_synced: Optional[str] = None,
+    blood_skill_synced: Optional[str] = None,
     *,
     dirty_paths: Optional[list] = None,
 ) -> str:
@@ -1252,6 +1351,8 @@ def report_text(
         done_parts.append("headless-browser was synced")
     if gemini_mcp_synced:
         done_parts.append(f"{short(HOME / '.gemini' / 'config' / 'mcp_config.json')} was synced")
+    if blood_skill_synced:
+        done_parts.append(f"{short(HOME / '.gemini' / 'config' / 'skills' / 'blood')} was synced")
     if not done_parts:
         done = "Nothing was changed"
     elif len(done_parts) == 1:
@@ -1343,6 +1444,8 @@ def record_outcome(
         event["headless_browser_synced"] = outcome.headless_browser_synced
     if outcome.gemini_mcp_synced:
         event["gemini_mcp_synced"] = outcome.gemini_mcp_synced
+    if outcome.blood_skill_synced:
+        event["blood_skill_synced"] = outcome.blood_skill_synced
     signature = sorted({f"{kind}: {detail}" for kind, detail in problems})
     delivery_failed = False
     if not signature:
@@ -1364,6 +1467,7 @@ def record_outcome(
                 problems,
                 outcome.headless_browser_synced,
                 outcome.gemini_mcp_synced,
+                outcome.blood_skill_synced,
                 dirty_paths=outcome.dirty_paths,
             ),
             feedback_sig,
@@ -1376,7 +1480,7 @@ def record_outcome(
         else:
             delivery_failed = True
     entry["head"] = outcome.head
-    if outcome.pulled or outcome.headless_browser_synced or outcome.gemini_mcp_synced or "reported" in event:
+    if outcome.pulled or outcome.headless_browser_synced or outcome.gemini_mcp_synced or outcome.blood_skill_synced or "reported" in event:
         append_event(state_dir, event)
     prefix = "" if primary else f"{short(repo)}: "
     for kind, detail in problems:
@@ -1387,6 +1491,8 @@ def record_outcome(
         print(f"{prefix}synced headless-browser ({outcome.headless_browser_synced})")
     if outcome.gemini_mcp_synced:
         print(f"{prefix}synced {short(HOME / '.gemini' / 'config' / 'mcp_config.json')} ({outcome.gemini_mcp_synced})")
+    if outcome.blood_skill_synced:
+        print(f"{prefix}synced {short(HOME / '.gemini' / 'config' / 'skills' / 'blood')} ({outcome.blood_skill_synced})")
     if outcome.pulled:
         print(f"{prefix}pulled {outcome.pulled[0][:12]}..{outcome.pulled[1][:12]}")
 
