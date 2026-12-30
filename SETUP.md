@@ -265,7 +265,7 @@ This writes `~/.config/environment.d/10-fleet-path.conf` (`~/.local/bin`, `~/.bu
 `~/.cargo/bin`, and `~/.blood/bin`), ensures `~/.bashrc` exports `~/.cargo/bin` and
 `~/.blood/bin` before any interactive-only early return, and symlinks installed Rust/Blood
 toolchain executables (`cargo`, `rustc`, `rustup`, `board`, `agentprof`, `rustfmt`,
-`cargo-fmt`, `cargo-clippy`, `rustdoc`, `blood`) into `~/.local/bin` so non-interactive
+`cargo-fmt`, `cargo-clippy`, `cargo-deny`, `rustdoc`, `blood`) into `~/.local/bin` so non-interactive
 `bash -c` resolves them consistently.
 
 The installer checks the expected configuration and shell syntax before writing,

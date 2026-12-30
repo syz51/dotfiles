@@ -85,6 +85,7 @@ LINUX_LOCAL_BIN_TOOLS = (
     ("rustfmt", Path(".cargo") / "bin" / "rustfmt"),
     ("cargo-fmt", Path(".cargo") / "bin" / "cargo-fmt"),
     ("cargo-clippy", Path(".cargo") / "bin" / "cargo-clippy"),
+    ("cargo-deny", Path(".cargo") / "bin" / "cargo-deny"),
     ("rustdoc", Path(".cargo") / "bin" / "rustdoc"),
     ("blood", Path(".blood") / "bin" / "blood"),
 )
