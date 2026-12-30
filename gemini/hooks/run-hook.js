@@ -1027,7 +1027,7 @@ export function translateOutput(event, exitCode, stdout, stderr) {
 function runInProcessPreToolUse(hookName, command, cwd, runners = {}, agyInput = {}) {
   const unquoted = normalizeForPrefilter(command);
   if (hookName === "guard-git-push") {
-    if ((/git|[*?[]/i.test(unquoted) && /push|alias\.|[$`{]/i.test(unquoted)) || (/[$`{]/.test(unquoted) && /push/i.test(unquoted)) || /xargs/i.test(unquoted)) {
+    if ((/git/i.test(unquoted) && /push|alias\.|[$`{]/i.test(unquoted)) || (/[$`{]/.test(unquoted) && /push/i.test(unquoted)) || /[*?[]|xargs/i.test(unquoted)) {
       const { findViolation: findGitPushViolation } = loadHookModule("guard-git-push");
       const violation = findGitPushViolation(command, cwd, runners.gitStrict ?? runGitStrict);
       if (violation) return { decision: "deny", reason: `Blocked by the guard-git-push hook: ${violation}` };

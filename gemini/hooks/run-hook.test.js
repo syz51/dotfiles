@@ -378,6 +378,65 @@ describe("Antigravity hook adapter", () => {
     }
   });
 
+  test("PreToolUse guard-git-push prefilter passes globbed subcommands and alias keys through (dotfiles-1196)", () => {
+    const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-pr-merge";
+    for (const [CommandLine, expected] of [
+      ["git p* --force origin main", "the shell fills in the git subcommand `p*`"],
+      ["git [p]ush --force origin main", "the shell fills in the git subcommand `[p]ush`"],
+      ["[g]it p?sh --force origin main", "the shell fills in the git subcommand `p?sh`"],
+      ["git -c a[l]ias.x=p[u]sh x", "alias the guard cannot read"],
+      ["git --config-env=a[l]ias.x=V x", "alias the guard cannot read"],
+      ["git -[c] remote.origin.push=+HEAD:main status", "the shell fills in the git option `-[c]`"],
+    ]) {
+      for (const hook of ["guard-git-push", combined]) {
+        const res = runAdaptedHook("pre-tool-use", hook, {
+          cwd: "/tmp",
+          toolCall: { id: `glob-subcmd-deny-${hook}`, name: "run_command", args: { CommandLine } },
+        });
+        expect(res.decision, `${hook}: ${CommandLine}`).toBe("deny");
+        expect(res.reason, `${hook}: ${CommandLine}`).toContain("guard-git-push");
+        expect(res.reason, `${hook}: ${CommandLine}`).toContain(expected);
+      }
+    }
+
+    for (const CommandLine of [
+      "ls *.js",
+      "rg foo src/*.ts",
+      "echo [a-z]?",
+      "git -c user.name='foo[bar]' status",
+    ]) {
+      for (const hook of ["guard-git-push", combined]) {
+        expect(
+          runAdaptedHook("pre-tool-use", hook, {
+            cwd: "/tmp",
+            toolCall: { id: `glob-subcmd-allow-${hook}`, name: "run_command", args: { CommandLine } },
+          }),
+          `${hook}: ${CommandLine}`,
+        ).toEqual({ decision: "allow" });
+      }
+    }
+
+    const runHookScript = join(import.meta.dir, "run-hook.js");
+    const cliDeny = spawnSync(process.execPath, [runHookScript, "pre-tool-use", "guard-git-push"], {
+      input: JSON.stringify({ cwd: "/tmp", toolCall: { name: "run_command", args: { CommandLine: "git [p]ush --force origin main" } } }),
+      encoding: "utf8",
+      env: childEnv({ AGENT_BOARD_HOOKS: "off" }),
+    });
+    expect(cliDeny.status).toBe(0);
+    const parsedDeny = JSON.parse(cliDeny.stdout.trim());
+    expect(parsedDeny.decision).toBe("deny");
+    expect(parsedDeny.reason).toContain("guard-git-push");
+    expect(parsedDeny.reason).toContain("the shell fills in the git subcommand `[p]ush`");
+
+    const cliAllow = spawnSync(process.execPath, [runHookScript, "pre-tool-use", "guard-git-push"], {
+      input: JSON.stringify({ cwd: "/tmp", toolCall: { name: "run_command", args: { CommandLine: "ls *.js" } } }),
+      encoding: "utf8",
+      env: childEnv({ AGENT_BOARD_HOOKS: "off" }),
+    });
+    expect(cliAllow.status).toBe(0);
+    expect(JSON.parse(cliAllow.stdout.trim())).toEqual({ decision: "allow" });
+  });
+
   test("PreToolUse combined command-guards runs all four guards in-process with identical deny/allow behavior", () => {
     const combined = "guard-git-push,guard-runtimes,guard-main-checkout,guard-pr-merge";
 
