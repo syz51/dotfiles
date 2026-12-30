@@ -38,6 +38,21 @@ const ARGS = /<command-args>([\s\S]*?)<\/command-args>/;
 const SLASH_LINE = /^\/([A-Za-z0-9_.:-]+)(?:[ \t]+([^\n]*))?(?:\n|$)/;
 const AGY_REVIEW_ROLE = /\b(?:diff[- ]?|code[- ]?)?reviewer\b|\bdiff[- ]?review\b/i;
 const AGY_REVIEW_SKILL_PATH = /skills\/diff-review\/SKILL\.md/i;
+const T3_SERVERS = new Set(["t3-code", "t3_code"]);
+const T3_PROXY_TOOLS = new Set([
+  "mcp_t3-code_tool_call",
+  "mcp__t3-code__tool_call",
+  "mcp_t3_code_tool_call",
+  "mcp__t3_code__tool_call",
+]);
+const T3_DELEGATE_TOOLS = new Set([
+  "mcp_t3-code_delegate_task",
+  "mcp__t3-code__delegate_task",
+  "mcp_t3_code_delegate_task",
+  "mcp__t3_code__delegate_task",
+]);
+const T3_TOOL_PREFIX = /^mcp_{1,2}t3[-_]code_{1,2}/;
+const MAX_MCP_PROXY_DEPTH = 4;
 
 function isAntigravityReviewSubagent(args) {
   if (String(args.TypeName ?? "").toLowerCase() === "reviewer") return true;
@@ -45,9 +60,44 @@ function isAntigravityReviewSubagent(args) {
   return AGY_REVIEW_SKILL_PATH.test(String(args.Prompt ?? ""));
 }
 
-function asObject(value) {
+function asObjectOrNull(value) {
   const parsed = typeof value === "string" ? parseAntigravityArg(value) : value;
-  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+}
+
+function asObject(value) {
+  return asObjectOrNull(value) ?? {};
+}
+
+function unwrapT3Proxy(rawArgs) {
+  let current = rawArgs;
+  for (let depth = 0; depth < MAX_MCP_PROXY_DEPTH; depth++) {
+    const obj = asObjectOrNull(current);
+    const name = typeof obj?.name === "string" ? obj.name.trim() : "";
+    if (!name) return null;
+    const nextArgs = obj.arguments !== undefined ? obj.arguments : obj.Arguments;
+    if (name === "tool_call" || T3_PROXY_TOOLS.has(name)) {
+      current = nextArgs;
+      continue;
+    }
+    return { toolName: name, toolArgs: asObject(nextArgs) };
+  }
+  return null;
+}
+
+function normalizeT3Tool(rawToolName, toolArgs, cwd) {
+  const innerName = typeof rawToolName === "string"
+    ? rawToolName.trim().replace(T3_TOOL_PREFIX, "")
+    : "";
+  if (!innerName) return null;
+  if (innerName === "delegate_task" && String(toolArgs.role ?? "").trim().toLowerCase() === "review") {
+    return {
+      name: "Agent",
+      input: { subagent_type: "reviewer", description: toolArgs.title ?? "", prompt: toolArgs.task ?? "" },
+      cwd,
+    };
+  }
+  return { name: `mcp__t3-code__${innerName}`, input: toolArgs, cwd };
 }
 
 // Normalize one Antigravity PLANNER_RESPONSE tool call into the Claude-compatible
@@ -118,40 +168,31 @@ export function normalizeAntigravityCall(rawName, rawArgs, { decoded = false } =
       cwd: explicitCwd,
     };
   }
-  if (rawName === "mcp_t3-code_delegate_task") {
-    if (String(args.role ?? "").toLowerCase() === "review") {
-      return {
-        name: "Agent",
-        input: { subagent_type: "reviewer", description: args.title ?? "", prompt: args.task ?? "" },
-        cwd: explicitCwd,
-      };
-    }
-    return { name: "mcp__t3-code__delegate_task", input: args, cwd: explicitCwd };
+  if (T3_DELEGATE_TOOLS.has(rawName)) {
+    const normalized = normalizeT3Tool(rawName, args, explicitCwd);
+    if (normalized) return normalized;
   }
-  if (rawName === "mcp_t3-code_tool_call") {
-    const toolName = typeof args.name === "string" ? args.name : "";
-    const toolArgs = asObject(args.arguments);
-    if (toolName === "delegate_task" && String(toolArgs.role ?? "").toLowerCase() === "review") {
-      return {
-        name: "Agent",
-        input: { subagent_type: "reviewer", description: toolArgs.title ?? "", prompt: toolArgs.task ?? "" },
-        cwd: explicitCwd,
-      };
-    }
-    if (toolName) return { name: `mcp__t3-code__${toolName}`, input: toolArgs, cwd: explicitCwd };
+  if (T3_PROXY_TOOLS.has(rawName)) {
+    const unwrapped = unwrapT3Proxy(args);
+    const normalized = unwrapped ? normalizeT3Tool(unwrapped.toolName, unwrapped.toolArgs, explicitCwd) : null;
+    if (normalized) return normalized;
   }
   if (rawName === "call_mcp_tool") {
-    const server = typeof args.ServerName === "string" ? args.ServerName : "";
-    const toolName = typeof args.ToolName === "string" ? args.ToolName : "";
-    const toolArgs = asObject(args.Arguments);
-    if (server === "t3-code" && toolName === "delegate_task" && String(toolArgs.role ?? "").toLowerCase() === "review") {
-      return {
-        name: "Agent",
-        input: { subagent_type: "reviewer", description: toolArgs.title ?? "", prompt: toolArgs.task ?? "" },
-        cwd: explicitCwd,
-      };
+    const rawServer = args.ServerName !== undefined ? args.ServerName : args.serverName;
+    const rawTool = args.ToolName !== undefined ? args.ToolName : args.toolName;
+    const rawInnerArgs = args.Arguments !== undefined ? args.Arguments : args.arguments;
+    const server = typeof rawServer === "string" ? rawServer.trim() : "";
+    const toolName = typeof rawTool === "string" ? rawTool.trim() : "";
+    if ((T3_SERVERS.has(server) && toolName === "tool_call") || ((!server || T3_SERVERS.has(server)) && T3_PROXY_TOOLS.has(toolName))) {
+      const unwrapped = unwrapT3Proxy(rawInnerArgs);
+      const normalized = unwrapped ? normalizeT3Tool(unwrapped.toolName, unwrapped.toolArgs, explicitCwd) : null;
+      if (normalized) return normalized;
     }
-    if (server && toolName) return { name: `mcp__${server}__${toolName}`, input: toolArgs, cwd: explicitCwd };
+    if (T3_SERVERS.has(server) && toolName) {
+      const normalized = normalizeT3Tool(toolName, asObject(rawInnerArgs), explicitCwd);
+      if (normalized) return normalized;
+    }
+    if (server && toolName) return { name: `mcp__${server}__${toolName}`, input: asObject(rawInnerArgs), cwd: explicitCwd };
   }
   if (rawName.startsWith("mcp_") && !rawName.startsWith("mcp__")) {
     return { name: `mcp__${rawName.slice("mcp_".length)}`, input: args, cwd: explicitCwd };

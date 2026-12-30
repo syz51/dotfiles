@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { loadAntigravitySessions } from "../lib/antigravity.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
 import { loadSessions } from "../lib/transcripts.js";
-import { aiAttribution, forcePush, forcePushProblem, gitPushes, isManagedWorker, packageRunner, reviewSkipped, runDetectors, sessionActions, shellChanges, shellEdits, shellFileEdit, simpleCommands, ultraEffort } from "./detectors.js";
+import { aiAttribution, forcePush, forcePushProblem, gitPushes, isManagedWorker, normalizeAntigravityCall, packageRunner, reviewSkipped, runDetectors, sessionActions, shellChanges, shellEdits, shellFileEdit, simpleCommands, ultraEffort } from "./detectors.js";
 import { boardCheckouts, boardWorktreeRoots, gitCheckout, gitIgnored, loadReviewScope, locate, realFile, REVIEW_SCOPE_FILE, repoName, reviewMatcher, t3Checkout, t3Projects } from "./review-scope.js";
 
 const cleanup = [];
@@ -1390,5 +1390,207 @@ describe("antigravity detector normalization", () => {
     expect(workerRes["review-skipped"]).toEqual({ verdict: "na", hits: [] });
     expect(workerRes["ultra-effort"].verdict).toBe("fail");
     expect(workerRes["ultra-effort"].hits[0].mode).toBe("fast");
+  });
+
+  test("unwraps nested call_mcp_tool -> tool_call proxies, camelCase envelopes, and double-underscore T3 tools in normalizeAntigravityCall", () => {
+    const reviewArgs = { role: "review", title: "r", task: "t" };
+    const expectedReviewer = { name: "Agent", input: { subagent_type: "reviewer", description: "r", prompt: "t" }, cwd: null };
+
+    // 1. call_mcp_tool(t3-code, tool_call, delegate_task role=review) — compact JSON-encoded args & decoded args.
+    expect(normalizeAntigravityCall("call_mcp_tool", {
+      ServerName: JSON.stringify("t3-code"),
+      ToolName: JSON.stringify("tool_call"),
+      Arguments: JSON.stringify({ name: "delegate_task", arguments: reviewArgs }),
+    })).toEqual(expectedReviewer);
+
+    // Lowercase camelCase envelope keys and nested JSON-stringified arguments (decoded transcript_full.jsonl form).
+    expect(normalizeAntigravityCall("call_mcp_tool", {
+      serverName: "t3-code",
+      toolName: "tool_call",
+      arguments: JSON.stringify({ name: "delegate_task", Arguments: JSON.stringify(reviewArgs) }),
+    }, { decoded: true })).toEqual(expectedReviewer);
+
+    // 2. call_mcp_tool with mcp_t3-code_tool_call / mcp__t3-code__tool_call / t3_code server and nested tool_call hops.
+    for (const [server, tool] of [
+      ["t3-code", "mcp_t3-code_tool_call"],
+      ["t3-code", "mcp__t3-code__tool_call"],
+      ["t3_code", "tool_call"],
+      ["t3_code", "mcp__t3_code__tool_call"],
+    ]) {
+      expect(normalizeAntigravityCall("call_mcp_tool", {
+        ServerName: JSON.stringify(server),
+        ToolName: JSON.stringify(tool),
+        Arguments: JSON.stringify({ name: "tool_call", arguments: { name: "mcp_t3-code_delegate_task", arguments: reviewArgs } }),
+      }), `${server}:${tool}`).toEqual(expectedReviewer);
+    }
+
+    // 3. Direct mcp__t3-code__tool_call / mcp_t3_code_tool_call / mcp__t3-code__delegate_task.
+    for (const proxyName of ["mcp_t3-code_tool_call", "mcp__t3-code__tool_call", "mcp_t3_code_tool_call", "mcp__t3_code__tool_call"]) {
+      expect(normalizeAntigravityCall(proxyName, {
+        name: JSON.stringify("delegate_task"),
+        arguments: JSON.stringify(reviewArgs),
+      }), proxyName).toEqual(expectedReviewer);
+    }
+    expect(normalizeAntigravityCall("mcp__t3-code__delegate_task", reviewArgs, { decoded: true })).toEqual(expectedReviewer);
+    expect(normalizeAntigravityCall("mcp__t3-code__delegate_task", { role: "worker", title: "w", task: "t" }, { decoded: true })).toEqual({
+      name: "mcp__t3-code__delegate_task",
+      input: { role: "worker", title: "w", task: "t" },
+      cwd: null,
+    });
+
+    // 4. Inner PR/comment tools map to mcp__t3-code__<tool>; non-t3 camelCase calls stay mcp__<server>__<tool>.
+    expect(normalizeAntigravityCall("call_mcp_tool", {
+      ServerName: JSON.stringify("t3-code"),
+      ToolName: JSON.stringify("tool_call"),
+      Arguments: JSON.stringify({ name: "pull_request_create", arguments: { title: "Fix", body: "Generated with Claude Code" } }),
+    })).toEqual({
+      name: "mcp__t3-code__pull_request_create",
+      input: { title: "Fix", body: "Generated with Claude Code" },
+      cwd: null,
+    });
+    expect(normalizeAntigravityCall("call_mcp_tool", {
+      serverName: "t3-code",
+      toolName: "mcp__t3-code__tool_call",
+      arguments: { name: "issue_comment", arguments: { body: "🤖 lgtm" } },
+    }, { decoded: true })).toEqual({
+      name: "mcp__t3-code__issue_comment",
+      input: { body: "🤖 lgtm" },
+      cwd: null,
+    });
+    expect(normalizeAntigravityCall("call_mcp_tool", {
+      serverName: "github",
+      toolName: "create_pull_request",
+      arguments: { title: "Fix", body: "plain" },
+    }, { decoded: true })).toEqual({
+      name: "mcp__github__create_pull_request",
+      input: { title: "Fix", body: "plain" },
+      cwd: null,
+    });
+
+    // 5. Non-t3 server with a tool named tool_call is not unwrapped as a T3 proxy.
+    expect(normalizeAntigravityCall("call_mcp_tool", {
+      ServerName: JSON.stringify("other-server"),
+      ToolName: JSON.stringify("tool_call"),
+      Arguments: JSON.stringify({ name: "delegate_task", arguments: reviewArgs }),
+    })).toEqual({
+      name: "mcp__other-server__tool_call",
+      input: { name: "delegate_task", arguments: reviewArgs },
+      cwd: null,
+    });
+
+    // 6. Bounded proxy depth (MAX_MCP_PROXY_DEPTH = 4): 4 hops unwrap, 5 hops stay wrapped.
+    const wrapHops = (hops, leaf) => {
+      let payload = leaf;
+      for (let i = 1; i < hops; i++) payload = { name: "tool_call", arguments: payload };
+      return payload;
+    };
+    expect(normalizeAntigravityCall("call_mcp_tool", {
+      ServerName: JSON.stringify("t3-code"),
+      ToolName: JSON.stringify("tool_call"),
+      Arguments: JSON.stringify(wrapHops(4, { name: "delegate_task", arguments: reviewArgs })),
+    })).toEqual(expectedReviewer);
+    const fiveHopPayload = wrapHops(5, { name: "delegate_task", arguments: reviewArgs });
+    expect(normalizeAntigravityCall("call_mcp_tool", {
+      ServerName: JSON.stringify("t3-code"),
+      ToolName: JSON.stringify("tool_call"),
+      Arguments: JSON.stringify(fiveHopPayload),
+    })).toEqual({
+      name: "mcp__t3-code__tool_call",
+      input: fiveHopPayload,
+      cwd: null,
+    });
+  });
+
+  test("reviewSkipped and aiAttribution honor deferred call_mcp_tool -> tool_call proxies in Antigravity transcripts", () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "detectors-agy-proxy-")));
+    cleanup.push(dir);
+    const repo = join(dir, "app");
+    for (const args of [["init", "-q", repo], ["-C", repo, "remote", "add", "origin", "git@github.com:syz51/app.git"]])
+      expect(Bun.spawnSync(["git", ...args]).exitCode).toBe(0);
+    mkdirSync(join(repo, "src"), { recursive: true });
+    const appFile = join(repo, "src", "main.js");
+    const brain = join(dir, "antigravity-acp", "brain");
+
+    // Deferred review via call_mcp_tool(t3-code, tool_call, delegate_task role=review) satisfies review-skipped,
+    // and deferred pull_request_create / issue_comment calls with AI attribution fail ai-attribution.
+    writeAgy(brain, "agy-proxy-review-and-pr", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T11:00:00Z", content: "<user_request>Edit, review, push, open PR</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T11:00:01Z",
+        tool_calls: [
+          { name: "edit_file", args: { Path: JSON.stringify(appFile), Target: JSON.stringify("a"), Replacement: JSON.stringify("b") } },
+          {
+            name: "call_mcp_tool",
+            args: {
+              ServerName: JSON.stringify("t3-code"),
+              ToolName: JSON.stringify("tool_call"),
+              Arguments: JSON.stringify({ name: "delegate_task", arguments: { role: "review", title: "Review diff", task: "Review origin/main...HEAD" } }),
+            },
+          },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T11:00:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T11:00:02Z", content: "ok" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T11:00:05Z",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: JSON.stringify("git push origin feature") } },
+          {
+            name: "call_mcp_tool",
+            args: {
+              serverName: JSON.stringify("t3-code"),
+              toolName: JSON.stringify("tool_call"),
+              arguments: JSON.stringify({ name: "pull_request_create", arguments: { title: "Fix", body: "Done\n\nGenerated with Claude Code" } }),
+            },
+          },
+          {
+            name: "mcp__t3-code__tool_call",
+            args: {
+              name: JSON.stringify("issue_comment"),
+              arguments: JSON.stringify({ issue: 12, body: "🤖 automated update" }),
+            },
+          },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T11:00:06Z", content: "Command exited with code 0." },
+      { type: "GENERIC", created_at: "2026-11-24T11:00:06Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T11:00:06Z", content: "ok" },
+    ], { cwd: repo });
+
+    // Non-review delegated worker via call_mcp_tool -> tool_call does NOT satisfy review-skipped.
+    writeAgy(brain, "agy-proxy-nonreview", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T11:05:00Z", content: "<user_request>Edit and push</user_request>" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-24T11:05:01Z",
+        tool_calls: [
+          { name: "edit_file", args: { Path: JSON.stringify(appFile), Target: JSON.stringify("a"), Replacement: JSON.stringify("b") } },
+          {
+            name: "call_mcp_tool",
+            args: {
+              ServerName: JSON.stringify("t3-code"),
+              ToolName: JSON.stringify("tool_call"),
+              Arguments: JSON.stringify({ name: "delegate_task", arguments: { role: "worker", title: "Subtask", task: "Do work" } }),
+            },
+          },
+          { name: "run_command", args: { CommandLine: JSON.stringify("git push origin feature") } },
+        ],
+      },
+      { type: "GENERIC", created_at: "2026-11-24T11:05:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T11:05:02Z", content: "ok" },
+      { type: "GENERIC", created_at: "2026-11-24T11:05:02Z", content: "Command exited with code 0." },
+    ], { cwd: repo });
+
+    const byId = Object.fromEntries(loadAntigravitySessions({ roots: [brain] }).map((s) => [s.id, s]));
+    const proxyRes = runDetectors(byId["agy-proxy-review-and-pr"]);
+    expect(proxyRes["review-skipped"].verdict).toBe("pass");
+    expect(proxyRes["ai-attribution"].verdict).toBe("fail");
+    expect(proxyRes["ai-attribution"].hits).toHaveLength(2);
+
+    const nonReviewRes = runDetectors(byId["agy-proxy-nonreview"]);
+    expect(nonReviewRes["review-skipped"].verdict).toBe("fail");
+    expect(nonReviewRes["review-skipped"].hits[0].files).toEqual(["syz51/app:src/main.js"]);
   });
 });
