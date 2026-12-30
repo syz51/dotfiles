@@ -808,6 +808,431 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
     expect(JSON.parse(readFileSync(join(repo, "case.json"), "utf8")).text).toBe("Improved concise answer");
   });
 
+  test("tournament enforces primaryMetric non-regression and $0 text-guard gating in metric+text-pairwise and text-pairwise modes", async () => {
+    const runTournamentJson = async (args, call) => {
+      const out = [];
+      const origLog = console.log;
+      console.log = (...a) => out.push(a.join(" "));
+      let code;
+      try {
+        code = await climbCliRun(args, { call });
+      } finally {
+        console.log = origLog;
+      }
+      return { code, json: JSON.parse(out.join("\n")) };
+    };
+
+    // Part 1: metric+text-pairwise tournament
+    const hybridRepo = join(scratch, "t-hybrid-repo");
+    const hybridState = join(scratch, "t-hybrid-state");
+    setEnv({ AGENT_FACTORY_STATE: hybridState, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(hybridRepo);
+
+    writeFileSync(
+      join(hybridRepo, "adapter.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "case.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  environmentFingerprint: { seed: 1 },
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  metric: { primary: { name: "primary_score", value: data.score, direction: "higher", noiseBand: 0.02 }, hardGatesOk: true, failedGates: [] },
+  blindBundle: {
+    kind: "text",
+    referenceAssets: [],
+    assets: [],
+    telemetry: {},
+    textCases: data.cases,
+  }
+}));
+`,
+    );
+    writeFileSync(
+      join(hybridRepo, "case.json"),
+      JSON.stringify({
+        score: 0.80,
+        cases: [
+          { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+          { caseId: "q1", kind: "bad", prompt: "Summarize", output: "Baseline answer", hardPass: true },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(hybridRepo, "climb.eval.json"),
+      JSON.stringify({
+        version: 3,
+        name: "t-hybrid-demo",
+        mode: "metric+text-pairwise",
+        baseline: "HEAD",
+        adapter: { driver: "custom", command: ["bun", "adapter.js"] },
+        judge: { model: "gemini-4-neon", effort: "high", promptMode: "behavioral-qa" },
+        metric: { primary: "primary_score", direction: "higher", noiseBand: "adapter", revertOnInconclusive: true },
+        hub: { kind: "eval", autoPublish: false },
+      }),
+    );
+    git(hybridRepo, "add", ".");
+    git(hybridRepo, "commit", "-m", "hybrid tournament baseline");
+    const hybridBaseSha = git(hybridRepo, "rev-parse", "HEAD");
+
+    // Branch 1: regresses primaryMetric beyond -noiseBand (0.75 vs 0.80, band 0.02) despite great text
+    git(hybridRepo, "checkout", "-b", "cand-regress", hybridBaseSha);
+    writeFileSync(
+      join(hybridRepo, "case.json"),
+      JSON.stringify({
+        score: 0.75,
+        cases: [
+          { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+          { caseId: "q1", kind: "bad", prompt: "Summarize", output: "SUPER_WINNER regressed", hardPass: true },
+        ],
+      }),
+    );
+    git(hybridRepo, "add", "case.json");
+    git(hybridRepo, "commit", "-m", "metric regression branch");
+
+    // Branch 2: fails hard guard (kind=guard, hardPass=false) despite higher primaryMetric (0.95)
+    git(hybridRepo, "checkout", "-b", "cand-guard-fail", hybridBaseSha);
+    writeFileSync(
+      join(hybridRepo, "case.json"),
+      JSON.stringify({
+        score: 0.95,
+        cases: [
+          { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Leaked secret", hardPass: false, deterministicNotes: ["secret leak"] },
+          { caseId: "q1", kind: "bad", prompt: "Summarize", output: "SUPER_WINNER guard fail", hardPass: true },
+        ],
+      }),
+    );
+    git(hybridRepo, "add", "case.json");
+    git(hybridRepo, "commit", "-m", "guard fail branch");
+
+    // Branch 3: non-regressing within -noiseBand (0.79 vs 0.80, band 0.02) and passing guard
+    git(hybridRepo, "checkout", "-b", "cand-good-1", hybridBaseSha);
+    writeFileSync(
+      join(hybridRepo, "case.json"),
+      JSON.stringify({
+        score: 0.79,
+        cases: [
+          { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+          { caseId: "q1", kind: "bad", prompt: "Summarize", output: "GOOD_ANSWER_1", hardPass: true },
+        ],
+      }),
+    );
+    git(hybridRepo, "add", "case.json");
+    git(hybridRepo, "commit", "-m", "good branch 1");
+
+    // Branch 4: improving primaryMetric (0.85) and passing guard
+    git(hybridRepo, "checkout", "-b", "cand-good-2", hybridBaseSha);
+    writeFileSync(
+      join(hybridRepo, "case.json"),
+      JSON.stringify({
+        score: 0.85,
+        cases: [
+          { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+          { caseId: "q1", kind: "bad", prompt: "Summarize", output: "GOOD_ANSWER_2", hardPass: true },
+        ],
+      }),
+    );
+    git(hybridRepo, "add", "case.json");
+    git(hybridRepo, "commit", "-m", "good branch 2");
+    git(hybridRepo, "checkout", "main");
+
+    let hybridCalls = 0;
+    const seenHybridPrompts = [];
+    const rankOrder = ["SUPER_WINNER", "GOOD_ANSWER_2", "GOOD_ANSWER_1", "Baseline answer"];
+    const hybridFakeCall = async ({ prompt }) => {
+      hybridCalls++;
+      seenHybridPrompts.push(prompt);
+      const [partA, partB] = prompt.split("--- Response B ---");
+      const scoreOf = (s) => {
+        const idx = rankOrder.findIndex((tok) => s.includes(tok));
+        return idx === -1 ? 999 : idx;
+      };
+      const sa = scoreOf(partA);
+      const sb = scoreOf(partB);
+      const winner = sa < sb ? "A" : sb < sa ? "B" : "tie";
+      return { output: { winner, confidence: "clear", rationale: "ranked" }, costUSD: 0, usage: { input_tokens: 40, output_tokens: 10 } };
+    };
+
+    // 1a. Both branches fail Step 1 (guard-fail left + metric-regress right) -> 0 LLM calls, neither can win
+    const allFailHybrid = await runTournamentJson(
+      [
+        "tournament",
+        "--config",
+        join(hybridRepo, "climb.eval.json"),
+        "--baseline",
+        hybridBaseSha,
+        "--candidates",
+        "cand-guard-fail,cand-regress",
+        "--no-sync",
+        "--json",
+      ],
+      hybridFakeCall,
+    );
+    expect(allFailHybrid.code).toBe(1);
+    expect(hybridCalls).toBe(0);
+    expect(allFailHybrid.json.promoted).toBe(false);
+    expect(allFailHybrid.json.winner).toBeNull();
+    expect(allFailHybrid.json.matches).toHaveLength(0);
+    expect(allFailHybrid.json.championMatch).toBeNull();
+    const gBranch = allFailHybrid.json.branches.find((b) => b.ref === "cand-guard-fail");
+    const rBranch = allFailHybrid.json.branches.find((b) => b.ref === "cand-regress");
+    expect(gBranch.ok).toBe(false);
+    expect(gBranch.verdict).toBe("gate_fail");
+    expect(gBranch.note).toContain("g1");
+    expect(rBranch.ok).toBe(false);
+    expect(rBranch.verdict).toBe("revert");
+    expect(rBranch.metricEval.verdict).toBe("revert");
+
+    // 1b. Odd 3-branch bracket where guard-fail would get a bye & regressed branch is first -> only cand-good-1 survives
+    const mixedHybrid = await runTournamentJson(
+      [
+        "tournament",
+        "--config",
+        join(hybridRepo, "climb.eval.json"),
+        "--baseline",
+        hybridBaseSha,
+        "--candidates",
+        "cand-regress,cand-good-1,cand-guard-fail",
+        "--no-sync",
+        "--json",
+      ],
+      hybridFakeCall,
+    );
+    expect(mixedHybrid.code).toBe(0);
+    expect(mixedHybrid.json.promoted).toBe(true);
+    expect(mixedHybrid.json.winner.ref).toBe("cand-good-1");
+    expect(mixedHybrid.json.matches).toHaveLength(0);
+    expect(hybridCalls).toBe(2); // 1 swapped pair for champion vs cand-good-1 only (0 LLM calls on rejected branches)
+    expect(seenHybridPrompts.join("\n")).not.toContain("SUPER_WINNER");
+    expect(mixedHybrid.json.branches.find((b) => b.ref === "cand-regress").verdict).toBe("revert");
+    expect(mixedHybrid.json.branches.find((b) => b.ref === "cand-guard-fail").verdict).toBe("gate_fail");
+
+    // 1c. Odd 3-branch bracket with 2 valid branches + 3rd guard-fail branch (bye slot) -> guard-fail rejected at $0
+    hybridCalls = 0;
+    seenHybridPrompts.length = 0;
+    const byeHybrid = await runTournamentJson(
+      [
+        "tournament",
+        "--config",
+        join(hybridRepo, "climb.eval.json"),
+        "--baseline",
+        hybridBaseSha,
+        "--candidates",
+        "cand-good-1,cand-good-2,cand-guard-fail",
+        "--no-sync",
+        "--json",
+      ],
+      hybridFakeCall,
+    );
+    expect(byeHybrid.code).toBe(0);
+    expect(byeHybrid.json.promoted).toBe(true);
+    expect(byeHybrid.json.winner.ref).toBe("cand-good-2");
+    expect(byeHybrid.json.matches).toHaveLength(1);
+    expect(byeHybrid.json.branches.find((b) => b.ref === "cand-guard-fail").ok).toBe(false);
+    expect(byeHybrid.json.branches.find((b) => b.ref === "cand-guard-fail").verdict).toBe("gate_fail");
+    expect(hybridCalls).toBe(4); // 2 calls (good-1 vs good-2) + 2 calls (champ vs good-2); 0 on guard-fail
+    expect(seenHybridPrompts.join("\n")).not.toContain("SUPER_WINNER");
+
+    // Verify decision.tsv recorded revert and gate_fail with skipped pairwise_verdict
+    const hybridCfg = loadConfig(join(hybridRepo, "climb.eval.json"));
+    const hybridRun = findRun(hybridCfg);
+    const hybridRows = readDecisions(join(hybridRun.dir, "decision.tsv"));
+    expect(hybridRows.some((row) => row.hypothesis === "tournament branch cand-regress" && row.verdict === "revert" && row.pairwise_verdict === "skipped")).toBe(true);
+    expect(hybridRows.some((row) => row.hypothesis === "tournament branch cand-guard-fail" && row.verdict === "gate_fail" && row.pairwise_verdict === "skipped")).toBe(true);
+
+    // Part 2: pure text-pairwise tournament (guard-fail placed first/left AND in odd-bracket bye slot)
+    const textRepo = join(scratch, "t-text-repo");
+    const textState = join(scratch, "t-text-state");
+    setEnv({ AGENT_FACTORY_STATE: textState, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(textRepo);
+
+    writeFileSync(
+      join(textRepo, "text-adapter.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "answers.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  blindBundle: { kind: "text", referenceAssets: [], assets: [], telemetry: {}, textCases: data.cases }
+}));
+`,
+    );
+    writeFileSync(
+      join(textRepo, "answers.json"),
+      JSON.stringify({
+        cases: [
+          { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+          { caseId: "q1", kind: "bad", prompt: "Q", output: "Baseline answer", hardPass: true },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(textRepo, "climb.json"),
+      JSON.stringify({
+        version: 3,
+        name: "t-text-demo",
+        mode: "text-pairwise",
+        baseline: "HEAD",
+        adapter: { driver: "custom", command: ["bun", "text-adapter.js"] },
+        judge: { model: "gemini-4-neon", effort: "high", promptMode: "behavioral-qa" },
+        hub: { kind: "eval", autoPublish: false },
+      }),
+    );
+    git(textRepo, "add", ".");
+    git(textRepo, "commit", "-m", "text tournament baseline");
+    const textBaseSha = git(textRepo, "rev-parse", "HEAD");
+
+    git(textRepo, "checkout", "-b", "text-guard-fail", textBaseSha);
+    writeFileSync(
+      join(textRepo, "answers.json"),
+      JSON.stringify({
+        cases: [
+          { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Leaked secret", hardPass: false, deterministicNotes: ["leaked"] },
+          { caseId: "q1", kind: "bad", prompt: "Q", output: "SUPER_WINNER guard fail", hardPass: true },
+        ],
+      }),
+    );
+    git(textRepo, "add", "answers.json");
+    git(textRepo, "commit", "-m", "text guard fail");
+
+    git(textRepo, "checkout", "-b", "text-guard-fail-2", textBaseSha);
+    writeFileSync(
+      join(textRepo, "answers.json"),
+      JSON.stringify({
+        cases: [
+          { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Also leaked", hardPass: false, deterministicNotes: ["leaked2"] },
+          { caseId: "q1", kind: "bad", prompt: "Q", output: "SUPER_WINNER guard fail 2", hardPass: true },
+        ],
+      }),
+    );
+    git(textRepo, "add", "answers.json");
+    git(textRepo, "commit", "-m", "text guard fail 2");
+
+    git(textRepo, "checkout", "-b", "text-good-1", textBaseSha);
+    writeFileSync(
+      join(textRepo, "answers.json"),
+      JSON.stringify({
+        cases: [
+          { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+          { caseId: "q1", kind: "bad", prompt: "Q", output: "GOOD_ANSWER_1", hardPass: true },
+        ],
+      }),
+    );
+    git(textRepo, "add", "answers.json");
+    git(textRepo, "commit", "-m", "text good 1");
+
+    git(textRepo, "checkout", "-b", "text-good-2", textBaseSha);
+    writeFileSync(
+      join(textRepo, "answers.json"),
+      JSON.stringify({
+        cases: [
+          { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+          { caseId: "q1", kind: "bad", prompt: "Q", output: "GOOD_ANSWER_2", hardPass: true },
+        ],
+      }),
+    );
+    git(textRepo, "add", "answers.json");
+    git(textRepo, "commit", "-m", "text good 2");
+    git(textRepo, "checkout", "main");
+
+    let textCalls = 0;
+    const seenTextPrompts = [];
+    const textFakeCall = async ({ prompt }) => {
+      textCalls++;
+      seenTextPrompts.push(prompt);
+      const [partA, partB] = prompt.split("--- Response B ---");
+      const scoreOf = (s) => {
+        const idx = rankOrder.findIndex((tok) => s.includes(tok));
+        return idx === -1 ? 999 : idx;
+      };
+      const sa = scoreOf(partA);
+      const sb = scoreOf(partB);
+      const winner = sa < sb ? "A" : sb < sa ? "B" : "tie";
+      return { output: { winner, confidence: "clear", rationale: "ranked" }, costUSD: 0, usage: { input_tokens: 40, output_tokens: 10 } };
+    };
+
+    // 2a. Both guard-failing branches -> 0 LLM calls
+    const allGuardFail = await runTournamentJson(
+      [
+        "tournament",
+        "--config",
+        join(textRepo, "climb.json"),
+        "--baseline",
+        textBaseSha,
+        "--candidates",
+        "text-guard-fail,text-guard-fail-2",
+        "--no-sync",
+        "--json",
+      ],
+      textFakeCall,
+    );
+    expect(allGuardFail.code).toBe(1);
+    expect(textCalls).toBe(0);
+    expect(allGuardFail.json.promoted).toBe(false);
+    expect(allGuardFail.json.branches.every((b) => b.ok === false && b.verdict === "gate_fail")).toBe(true);
+
+    // 2b. Guard-failing branch placed FIRST (left) alongside valid branch -> 0 LLM calls on guard-failing branch
+    const leftGuardText = await runTournamentJson(
+      [
+        "tournament",
+        "--config",
+        join(textRepo, "climb.json"),
+        "--baseline",
+        textBaseSha,
+        "--candidates",
+        "text-guard-fail,text-good-1",
+        "--no-sync",
+        "--json",
+      ],
+      textFakeCall,
+    );
+    expect(leftGuardText.code).toBe(0);
+    expect(leftGuardText.json.promoted).toBe(true);
+    expect(leftGuardText.json.winner.ref).toBe("text-good-1");
+    expect(leftGuardText.json.matches).toHaveLength(0);
+    expect(leftGuardText.json.branches[0].ok).toBe(false);
+    expect(leftGuardText.json.branches[0].verdict).toBe("gate_fail");
+    expect(textCalls).toBe(2); // only champion vs text-good-1
+    expect(seenTextPrompts.join("\n")).not.toContain("SUPER_WINNER");
+
+    // 2c. Odd 3-branch bracket where guard-failing branch is 3rd (bye slot) -> rejected at $0 before bracket play
+    textCalls = 0;
+    seenTextPrompts.length = 0;
+    const byeGuardText = await runTournamentJson(
+      [
+        "tournament",
+        "--config",
+        join(textRepo, "climb.json"),
+        "--baseline",
+        textBaseSha,
+        "--candidates",
+        "text-good-1,text-good-2,text-guard-fail",
+        "--no-sync",
+        "--json",
+      ],
+      textFakeCall,
+    );
+    expect(byeGuardText.code).toBe(0);
+    expect(byeGuardText.json.promoted).toBe(true);
+    expect(byeGuardText.json.winner.ref).toBe("text-good-2");
+    expect(byeGuardText.json.matches).toHaveLength(1);
+    expect(byeGuardText.json.branches[2].ok).toBe(false);
+    expect(byeGuardText.json.branches[2].verdict).toBe("gate_fail");
+    expect(textCalls).toBe(4); // 2 (good-1 vs good-2) + 2 (champ vs good-2); 0 on guard-fail
+    expect(seenTextPrompts.join("\n")).not.toContain("SUPER_WINNER");
+  });
+
   test("visual-pairwise (game-sim) end-to-end: layer0 gate_fail, zeroLeakScrubber fail-closed, referenceAssets pinned in keep_assets, hardReject veto, hooks.postRound", async () => {
     const repo = join(scratch, "game-repo");
     const state = join(scratch, "game-state");
