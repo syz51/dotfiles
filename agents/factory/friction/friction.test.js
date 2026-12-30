@@ -8,7 +8,7 @@ import { readJson, readJsonl } from "../lib/state.js";
 import { Rollout, writeRollouts } from "../lib/testing/codex.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
 import { locate } from "../scoring/review-scope.js";
-import { batchJudgeSchema, batchJudgeSystem, checkBatchFindings, checkFindings, completedTurns, DEFAULT_BATCH_SIZE, DEFAULT_CLI, feedbackText, filedItems, frictionAgent, judgeSchema, judgeSystem, LABEL, liveItems, matchItems, MAX_BATCH_CHARS, parseBatchFindings, planBatches, plist, run, subprocessErrorLine, unresolvedItems } from "./cli.js";
+import { batchJudgeSchema, batchJudgeSystem, checkBatchFindings, checkFindings, completedTurns, DEFAULT_BATCH_SIZE, DEFAULT_CLI, feedbackText, filedItems, frictionAgent, judgeSchema, judgeSystem, LABEL, liveItems, matchItems, MAX_BATCH_CHARS, parseBatchFindings, planBatches, plist, run, skippedCwd, subprocessErrorLine, unresolvedItems } from "./cli.js";
 import { expectedFindingReason, expectedRefusalReason } from "./filters.js";
 import { claudeTurns, codexTurns, digest, filedFeedback, resolvedFeedback, signals } from "./turns.js";
 
@@ -2151,5 +2151,165 @@ describe("expected refusal filters", () => {
     // Second run does not retry the filtered findings.
     expect(await run(["run"], context(roots, NOW + 60_000))).toBe(0);
     expect([log("claude.jsonl").length, feedbackCalls().length]).toEqual([1, 1]);
+  }, FRICTION_TIMEOUT);
+});
+
+describe("legacy claude-factory state preservation", () => {
+  test("preserves legacy claude-factory cursor, judged/filed records, and closed-item history under XDG_DATA_HOME without re-judging or re-filing", async () => {
+    const xdg = join(scratch, "xdg");
+    const legacyDir = join(xdg, "claude-factory");
+    const primaryDir = join(xdg, "agent-factory");
+    mkdirSync(legacyDir, { recursive: true });
+
+    // Turn 1: ended before the legacy cursor (should be skipped by cursor).
+    // Turn 2: ended after the legacy cursor, already judged and filed in legacy friction.jsonl
+    //         (should be skipped by judged/filed records, never re-judged or re-filed).
+    // Turn 3: new unjudged turn that ended before a recently closed legacy item was fixed
+    //         (should see legacy closed-item history in # Recently closed items and skip filing).
+    const brain = join(scratch, "legacy-agy");
+    writeAntigravity(brain, "before-cursor", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T08:00:00Z", content: "<user_request>Old turn before cursor</user_request>" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T08:00:01Z", tool_calls: [
+        { name: "run_command", args: { CommandLine: JSON.stringify("board claim x-1") } },
+        { name: "run_command", args: { CommandLine: JSON.stringify("board claim x-1") } },
+      ] },
+      { type: "GENERIC", created_at: "2026-11-01T08:00:02Z", status: "DONE", content: "Command exited with code 1.\n\nCommand output:\nerror: claim refused: owned by another agent" },
+      { type: "GENERIC", created_at: "2026-11-01T08:00:03Z", status: "DONE", content: "Command exited with code 1.\n\nCommand output:\nerror: claim refused: owned by another agent" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T08:00:05Z", content: "Worked around the board refusal." },
+    ]);
+    writeAntigravity(brain, "already-judged", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T09:10:00Z", content: "<user_request>Already judged after cursor</user_request>" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T09:10:01Z", tool_calls: [
+        { name: "run_command", args: { CommandLine: JSON.stringify("board claim x-2") } },
+        { name: "run_command", args: { CommandLine: JSON.stringify("board claim x-2") } },
+      ] },
+      { type: "GENERIC", created_at: "2026-11-01T09:10:02Z", status: "DONE", content: "Command exited with code 1.\n\nCommand output:\nerror: claim refused: owned by another agent" },
+      { type: "GENERIC", created_at: "2026-11-01T09:10:03Z", status: "DONE", content: "Command exited with code 1.\n\nCommand output:\nerror: claim refused: owned by another agent" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T09:10:05Z", content: "Worked around it." },
+    ]);
+    writeAntigravity(brain, "pre-fix-new-turn", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T09:20:00Z", content: "<user_request>Hit fixed issue before fix landed</user_request>" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T09:20:01Z", tool_calls: [
+        { name: "run_command", args: { CommandLine: JSON.stringify("board claim x-3") } },
+        { name: "run_command", args: { CommandLine: JSON.stringify("board claim x-3") } },
+      ] },
+      { type: "GENERIC", created_at: "2026-11-01T09:20:02Z", status: "DONE", content: "Command exited with code 1.\n\nCommand output:\nerror: claim refused: owned by another agent" },
+      { type: "GENERIC", created_at: "2026-11-01T09:20:03Z", status: "DONE", content: "Command exited with code 1.\n\nCommand output:\nerror: claim refused: owned by another agent" },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T09:20:05Z", content: "Worked around it." },
+    ]);
+
+    const legacyState = {
+      host: "test-host",
+      cursor: "2026-11-01T09:00:00.000Z",
+      lastSnapshotAt: "2026-11-01T08:30:00.000Z",
+      lastRun: { at: "2026-11-01T09:05:00.000Z", judged: 1, filed: 1, errors: 0, costUSD: 0.01 },
+    };
+    writeFileSync(join(legacyDir, "friction-state.json"), `${JSON.stringify(legacyState, null, 2)}\n`);
+    const legacyRecords = [
+      {
+        kind: "judged",
+        key: "antigravity:already-judged:1",
+        host: "test-host",
+        harness: "antigravity",
+        sessionId: "already-judged",
+        cwd: PROJECT,
+        turn: 1,
+        endedAt: "2026-11-01T09:10:05Z",
+        model: "gemini-4-neon",
+        at: "2026-11-01T09:15:00Z",
+        costUSD: 0.01,
+        findings: [{ about: "board", activity: "build", title: "Claims are refused for a task the agent owns", detail: "Retried twice.", error: "claim refused", match: "" }],
+      },
+      {
+        kind: "filed",
+        key: "antigravity:already-judged:1",
+        filing: "capture:already-judged:1:1",
+        host: "test-host",
+        about: "board",
+        task: "board-feedback-1860",
+        duplicate: false,
+        reports: 1,
+        at: "2026-11-01T09:15:01Z",
+      },
+    ];
+    writeFileSync(join(legacyDir, "friction.jsonl"), legacyRecords.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    // board-feedback-1860 was fixed after pre-fix-new-turn ended (09:20:05Z < 10:00:00Z).
+    setEnv({
+      AGENT_FACTORY_STATE: undefined,
+      CLAUDE_FACTORY_STATE: undefined,
+      XDG_DATA_HOME: xdg,
+      FAKE_BOARD_TASKS: JSON.stringify({
+        "board-feedback-1860": {
+          id: "board-feedback-1860",
+          board: "board-feedback",
+          title: "Claims are refused for a task the agent owns",
+          status: "done",
+          created_at: "2026-11-01T09:15:01Z",
+          feedback: {
+            about: "board",
+            source: "capture",
+            signature: "board:claims-refused",
+            last_reported_at: "2026-11-01T09:15:01Z",
+            reports: 1,
+            resolution: { kind: "fixed", at: "2026-11-01T10:00:00Z", by: "triage" },
+          },
+        },
+      }),
+      FAKE_CLAUDE_OUTPUT: JSON.stringify({
+        findings: [{ about: "board", activity: "build", title: "Claims are refused for a task the agent owns", detail: "Retried twice.", error: "claim refused", match: "board-feedback-1860" }],
+      }),
+    });
+
+    // skippedCwd skips both agent-factory and legacy claude-factory working directories.
+    expect(skippedCwd(join(primaryDir, "work"))).toBe(true);
+    expect(skippedCwd(join(legacyDir, "work"))).toBe(true);
+
+    // 1. status reads legacy friction-state.json without creating primary directory.
+    expect(await run(["status"])).toBe(0);
+    expect(console.log.mock.calls.flat().join("\n")).toContain("Last run: 2026-11-01T09:05:00.000Z");
+    expect(existsSync(primaryDir)).toBe(false);
+
+    // 2. --dry-run respects legacy cursor + judged records and writes nothing to agent-factory.
+    console.log.mockClear();
+    const roots = { claudeRoot: join(scratch, "no-c"), codexRoot: join(scratch, "no-x"), antigravityRoots: [brain] };
+    expect(await run(["run", "--dry-run"], context(roots))).toBe(0);
+    const dryOut = console.log.mock.calls.flat().join("\n");
+    expect(dryOut).toContain("since 2026-11-01T09:00:00.000Z");
+    expect(dryOut).toContain("pre-fix-new-turn turn 1");
+    expect(dryOut).not.toContain("before-cursor");
+    expect(dryOut).not.toContain("already-judged");
+    expect(existsSync(primaryDir)).toBe(false);
+    expect(log("claude.jsonl")).toHaveLength(0);
+
+    // 3. Real run seeds agent-factory from legacy, judges ONLY pre-fix-new-turn, sees
+    //    board-feedback-1860 in Recently closed items, and skips filing it as already fixed.
+    expect(await run(["run"], context(roots))).toBe(0);
+    const calls = log("claude.jsonl");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].stdin).toContain("Hit fixed issue before fix landed");
+    expect(calls[0].stdin).not.toContain("Old turn before cursor");
+    expect(calls[0].stdin).not.toContain("Already judged after cursor");
+    expect(calls[0].system).toContain("# Recently closed items");
+    expect(calls[0].system).toContain('board-feedback-1860: "Claims are refused for a task the agent owns"');
+    expect(feedbackCalls()).toHaveLength(0);
+
+    // Primary friction.jsonl has all legacy records plus the newly judged + skipped records.
+    const primaryRecords = readJsonl(join(primaryDir, "friction.jsonl"));
+    expect(primaryRecords.map((r) => [r.kind, r.key])).toEqual([
+      ["judged", "antigravity:already-judged:1"],
+      ["filed", "antigravity:already-judged:1"],
+      ["judged", "antigravity:pre-fix-new-turn:1"],
+      ["skipped", "antigravity:pre-fix-new-turn:1"],
+    ]);
+    // Primary state preserves lastSnapshotAt and advances cursor; legacy files stay intact.
+    const primaryState = readJson(join(primaryDir, "friction-state.json"));
+    expect(primaryState.lastSnapshotAt).toBe("2026-11-01T08:30:00.000Z");
+    expect(primaryState.lastRun).toMatchObject({ judged: 1, filed: 0, skipped: 1, errors: 0 });
+    expect(readJsonl(join(legacyDir, "friction.jsonl"))).toHaveLength(2);
+
+    // 4. Subsequent run re-judges and re-files nothing.
+    expect(await run(["run"], context(roots, NOW + 60_000))).toBe(0);
+    expect([log("claude.jsonl").length, feedbackCalls().length]).toEqual([1, 0]);
   }, FRICTION_TIMEOUT);
 });

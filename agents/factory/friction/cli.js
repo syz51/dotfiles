@@ -19,7 +19,7 @@ import { codexSessionsRoot, rolloutThreads } from "../lib/codex.js";
 import { hostId } from "../lib/host.js";
 import { agentStatus, installAgent, plistPath, plistText, storageLaunchdEnv, toolPath, uninstallAgent } from "../lib/launchd.js";
 import { SNAPSHOT_INTERVAL_MS, storagectlBin } from "../lib/snapshots.js";
-import { acquireLock, appendJsonl, readJson, readJsonl, stateDir, statePath, writeJsonAtomic } from "../lib/state.js";
+import { acquireLock, appendJsonl, legacyStateDir, readJson, readJsonl, stateDir, statePath, stateReadPath, writeJsonAtomic } from "../lib/state.js";
 import { isAutomation, projectsRoot, sessionFiles } from "../lib/transcripts.js";
 import { loadSetups } from "../setups/cli.js";
 import { expectedFindingReason } from "./filters.js";
@@ -87,7 +87,9 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js friction <run|install|
   status     Show whether the LaunchAgent is loaded and the last run`;
 
 const stateFile = () => statePath("friction-state.json");
+const stateReadFile = () => stateReadPath(["friction-state.json"]);
 export const recordsFile = () => statePath("friction.jsonl");
+const recordsReadFile = () => stateReadPath(["friction.jsonl"]);
 const keyOf = (harness, sessionId, turn) => `${harness}:${sessionId}:${turn}`;
 // A finding's own key, so a filing is made once. The board merges reports by its own
 // signature (setup and title), so the same friction seen in many turns is one item.
@@ -123,7 +125,13 @@ export function subprocessErrorLine(text, max = 200) {
 // Sessions the capture leaves alone: automation (temporary folders, historical maintenance
 // sessions, benchmark fixtures) and the factory's own runs, which work in its state
 // folder. Its judge calls save no session at all.
-export const skippedCwd = (cwd, state = stateDir()) => isAutomation(cwd) || (cwd !== null && (cwd === state || cwd.startsWith(`${state}/`)));
+export const skippedCwd = (cwd, state = stateDir()) => {
+  if (isAutomation(cwd)) return true;
+  if (cwd === null) return false;
+  if (cwd === state || cwd.startsWith(`${state}/`)) return true;
+  const legacy = state === stateDir() ? legacyStateDir() : null;
+  return legacy !== null && (cwd === legacy || cwd.startsWith(`${legacy}/`));
+};
 
 // Completed turns of both harnesses that ended in (from, to], with their session. A turn
 // in that window that has not ended is held: holdAt is the earliest such end, before which
@@ -668,8 +676,8 @@ function parseOptions(argv) {
 }
 
 export async function runFriction(options, { now = Date.now(), claudeRoot, codexRoot, antigravityRoots } = {}) {
-  const lock = statePath("friction.lock");
-  if (!options.dryRun && !acquireLock(lock)) {
+  const lock = options.dryRun ? null : statePath("friction.lock");
+  if (lock && !acquireLock(lock)) {
     console.error("Another friction run is in progress.");
     return 3;
   }
@@ -677,11 +685,11 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
     // Whether covers paths exist is --check's concern (CI); a run needs the ids and schema.
     const setups = loadSetups(undefined, { paths: false });
     const ids = new Set(setups.map((setup) => setup.id));
-    const state = readJson(stateFile(), {});
+    const state = readJson(options.dryRun ? stateReadFile() : stateFile(), {});
     const to = now - options.quietMinutes * 60_000;
     const oldest = now - options.maxAgeHours * HOUR;
     const from = Math.max(state.cursor ? Date.parse(state.cursor) : now - options.sinceHours * HOUR, oldest);
-    const records = readJsonl(recordsFile());
+    const records = readJsonl(options.dryRun ? recordsReadFile() : recordsFile());
     const known = recordState(records);
     const { turns, skipped, holdAt } = completedTurns({ from, to, staleBefore: now - options.staleHours * HOUR, claudeRoot, codexRoot, antigravityRoots });
     const candidates = turns
@@ -902,7 +910,7 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
       const hasStoragectl = process.env.CLAUDE_FACTORY_STORAGECTL
         || (await runProcess(["/usr/bin/which", storagectlBin()], { timeout: 10_000 })).code === 0;
       if (hasStoragectl) {
-        const snapEnv = { ...childEnv(process.env), CLAUDE_FACTORY_STATE: stateDir() };
+        const snapEnv = { ...childEnv(process.env) };
         for (const name of Object.keys(process.env))
           if (/^CLAUDE_FACTORY_|^BOARD_HOME$|^T3CODE_HOME$|^AGY_BRAIN_ROOT$|^CODEX_HOME$|^CLAUDE_CONFIG_DIR$/.test(name)) snapEnv[name] = process.env[name];
         const snap = await runProcess([process.execPath, process.env.CLAUDE_FACTORY_WEEKLY_CLI || DEFAULT_CLI, "weekly", "snapshot", "--score-sample", "0"], { env: snapEnv, timeout: 180_000 }).catch((error) => ({ code: 1, stderr: error.message, stdout: "" }));
@@ -933,7 +941,7 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
     console.log(`Records: ${recordsFile()}`);
     return errors ? 1 : 0;
   } finally {
-    if (!options.dryRun) rmSync(lock, { force: true });
+    if (lock) rmSync(lock, { force: true });
   }
 }
 
@@ -944,7 +952,7 @@ export function plist({ bun = process.execPath, cli = DEFAULT_CLI, path = proces
 
 async function status() {
   console.log(await agentStatus(LABEL));
-  const state = readJson(stateFile(), {});
+  const state = readJson(stateReadFile(), {});
   const last = state.lastRun;
   console.log(`Host: ${hostId()}; Agent: ${frictionAgent()}${state.lastSnapshotAt ? `; Last snapshot: ${state.lastSnapshotAt}` : ""}`);
   console.log(last ? `Last run: ${last.at}; judged ${last.judged} turns for ${usd(last.costUSD)}, filed ${last.filed}, ${last.errors} errors${last.note ? `. ${last.note}` : ""}` : "Last run: none");

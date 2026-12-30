@@ -14,7 +14,7 @@ import { agentPreloads, dotfilesSkills, sessionSkillCorrections, sessionSkillLoa
 import { loadAntigravitySessions } from "./antigravity.js";
 import { loadCodexSessions } from "./codex.js";
 import { hostId } from "./host.js";
-import { appendJsonl, readJsonl, stateDir, writeJsonAtomic } from "./state.js";
+import { appendJsonl, readJsonl, seedLegacyStateFile, stateDir, stateReadPath, writeJsonAtomic } from "./state.js";
 import { loadSessionsParallel } from "./transcripts.js";
 
 export const SNAPSHOT_VERSION = 1;
@@ -167,7 +167,7 @@ export async function buildHostSnapshot({
   loadClaude = loadSessionsParallel,
   loadCodex = loadCodexSessions,
   loadAntigravity = loadAntigravitySessions,
-  scoresPath = join(stateDir(), "scores.jsonl"),
+  scoresPath = stateReadPath(["scores.jsonl"]),
 } = {}) {
   const since = now - days * DAY_MS;
   const loaded = [
@@ -266,7 +266,7 @@ export function mergeSessionEntries(localEntries, remoteSnapshots) {
 // Appends unseen score records from remote host snapshots into scoresPath,
 // deduplicating by sessionId:transcriptSha:rubricVersion while allowing a judged
 // record to upgrade an earlier detector-only record.
-export function mergeRemoteScores(snapshots, { localHost = hostId(), scoresPath = join(stateDir(), "scores.jsonl") } = {}) {
+export function mergeRemoteScores(snapshots, { localHost = hostId(), scoresPath = seedLegacyStateFile(["scores.jsonl"]) } = {}) {
   const existing = readJsonl(scoresPath);
   const judged = new Set();
   const any = new Set();
@@ -358,7 +358,7 @@ export async function publishHostSnapshot({
   const resolvedState = stateDir(env);
   const resolvedHost = host ?? hostId(env);
   const resolvedDest = (dest ?? snapshotDest(env)).replace(/\/+$/, "");
-  const resolvedScoresPath = scoresPath ?? join(resolvedState, "scores.jsonl");
+  const resolvedScoresPath = scoresPath ?? stateReadPath(["scores.jsonl"], env);
   const snapshot = await buildHostSnapshot({ host: resolvedHost, days, scoreDays, now, scoresPath: resolvedScoresPath, ...buildOptions });
   const file = out ?? localSnapshotFile(resolvedHost, resolvedState);
   writeJsonAtomic(file, snapshot);
@@ -378,7 +378,7 @@ export async function syncRemoteSnapshots({
   const resolvedDest = (dest ?? snapshotDest(env)).replace(/\/+$/, "");
   const resolvedHost = localHost ?? hostId(env);
   const resolvedRemoteDir = remoteDir ?? remoteSnapshotsDir(resolvedState);
-  const resolvedScoresPath = scoresPath ?? join(resolvedState, "scores.jsonl");
+  const resolvedScoresPath = scoresPath ?? seedLegacyStateFile(["scores.jsonl"], env);
   const errors = [];
   const downloaded = [];
   const runEnv = storagectlEnv(env);

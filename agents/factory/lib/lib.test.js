@@ -18,6 +18,7 @@ import {
   readJsonl,
   readJson,
   resetLegacyStateWarning,
+  seedLegacyStateFile,
   stateDir,
   statePath,
   stateReadPath,
@@ -148,6 +149,21 @@ describe("LiteLLM fallback prices", () => {
     await refreshLitellm({ fetch: async () => { throw new Error("offline"); }, notes: none });
     expect(none).toEqual(["LiteLLM's price list could not be refreshed (offline); models missing from the price table stay unpriced."]);
   });
+
+  test("reuses legacy claude-factory litellm-prices.json under XDG_DATA_HOME without refetching", async () => {
+    const xdg = join(scratch, "xdg-litellm");
+    const legacyDir = join(xdg, "claude-factory");
+    mkdirSync(legacyDir, { recursive: true });
+    writeCache(legacyDir, "2026-11-07T00:00:00.000Z");
+    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg });
+    expect(litellmFetchedAt()).toBe("2026-11-07T00:00:00.000Z");
+    expect(priceSource("gpt-test")).toBe("litellm");
+    let fetched = 0;
+    const now = Date.parse("2026-11-07T00:00:00Z");
+    expect(await refreshLitellm({ fetch: async () => { fetched++; return new Response("{}"); }, now: now + MAX_AGE_MS - 1 })).toBe(false);
+    expect(fetched).toBe(0);
+    expect(existsSync(join(xdg, "agent-factory", LITELLM_FILE))).toBe(false);
+  });
 });
 
 describe("state", () => {
@@ -190,6 +206,58 @@ describe("state", () => {
     writeJsonAtomic(json, { ok: true });
     expect(readJson(json)).toEqual({ ok: true });
     expect(readdirSync(scratch).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  test("statePath transparently seeds missing primary files from legacy claude-factory without clobbering existing primary, lock files, or directories", () => {
+    const xdg = join(scratch, "xdg-seed");
+    const legacyDir = join(xdg, "claude-factory");
+    const primaryDir = join(xdg, "agent-factory");
+    mkdirSync(join(legacyDir, "bench"), { recursive: true });
+    mkdirSync(join(legacyDir, "cargo-target", "agent-board"), { recursive: true });
+
+    writeFileSync(join(legacyDir, "scores.jsonl"), '{"sessionId":"s1","rubricVersion":1}\n');
+    writeFileSync(join(legacyDir, "proposals.jsonl"), '{"dimension":"d1","status":"pr-opened"}\n');
+    writeFileSync(join(legacyDir, "metrics-history.jsonl"), '{"at":"2026-11-01T00:00:00.000Z","sessions":4}\n');
+    writeFileSync(join(legacyDir, "gh-cache.json"), '{"prs":{"o/r#1":{"fetchedAt":1,"pr":{"state":"MERGED"}}}}\n');
+    writeFileSync(join(legacyDir, "weekly-last.json"), '{"startedAt":"2026-11-01T00:00:00.000Z","steps":[]}\n');
+    writeFileSync(join(legacyDir, "bench", "results.jsonl"), '{"case":"c1","pass":true}\n');
+    writeFileSync(join(legacyDir, "friction.lock"), "99999\n");
+    writeFileSync(join(legacyDir, "cargo-target", "agent-board", "artifact"), "bin\n");
+
+    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg });
+
+    // Seeding preserves legacy JSONL records across appendJsonl and leaves legacy untouched.
+    const scores = statePath("scores.jsonl");
+    expect(scores).toBe(join(primaryDir, "scores.jsonl"));
+    expect(readJsonl(scores)).toEqual([{ sessionId: "s1", rubricVersion: 1 }]);
+    appendJsonl(scores, { sessionId: "s2", rubricVersion: 1 });
+    expect(readJsonl(scores)).toEqual([{ sessionId: "s1", rubricVersion: 1 }, { sessionId: "s2", rubricVersion: 1 }]);
+    expect(readJsonl(join(legacyDir, "scores.jsonl"))).toEqual([{ sessionId: "s1", rubricVersion: 1 }]);
+
+    // Other statePath consumers (flat and nested) preserve legacy contents.
+    expect(readJsonl(statePath("proposals.jsonl"))).toEqual([{ dimension: "d1", status: "pr-opened" }]);
+    expect(readJsonl(statePath("metrics-history.jsonl"))).toEqual([{ at: "2026-11-01T00:00:00.000Z", sessions: 4 }]);
+    expect(readJson(statePath("gh-cache.json"))).toEqual({ prs: { "o/r#1": { fetchedAt: 1, pr: { state: "MERGED" } } } });
+    expect(readJson(statePath("weekly-last.json"))).toEqual({ startedAt: "2026-11-01T00:00:00.000Z", steps: [] });
+    expect(readJsonl(statePath("bench", "results.jsonl"))).toEqual([{ case: "c1", pass: true }]);
+
+    // Existing primary files are never overwritten by legacy copies.
+    writeFileSync(join(primaryDir, "weekly-last.json"), '{"startedAt":"2026-12-01T00:00:00.000Z","steps":[]}\n');
+    expect(readJson(seedLegacyStateFile(["weekly-last.json"]))).toEqual({ startedAt: "2026-12-01T00:00:00.000Z", steps: [] });
+
+    // Lock files and directories are never migrated.
+    const lock = statePath("friction.lock");
+    expect(existsSync(lock)).toBe(false);
+    const cargoTarget = statePath("cargo-target", "agent-board");
+    expect(existsSync(cargoTarget)).toBe(false);
+
+    // No temp files left behind.
+    expect(readdirSync(primaryDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+
+    // Explicit AGENT_FACTORY_STATE disables legacy seeding.
+    const custom = join(scratch, "custom-agent-state");
+    expect(seedLegacyStateFile(["scores.jsonl"], { XDG_DATA_HOME: xdg, AGENT_FACTORY_STATE: custom })).toBe(join(custom, "scores.jsonl"));
+    expect(existsSync(join(custom, "scores.jsonl"))).toBe(false);
   });
 });
 
