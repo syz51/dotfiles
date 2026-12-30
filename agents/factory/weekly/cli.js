@@ -35,7 +35,7 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js weekly <run|snapshot|i
 
   run        Sync remote host snapshots, run metrics, audit, scoring, the board review,
              the feedback loop report, the review of main and proposals once and write a summary
-    --no-pr            Dry-run proposals (no push, no PR) and file no review findings
+    --no-pr            Dry-run proposals (no push, no PR) and file no review or compilation tasks
     --score-usd N      Total judge budget for scoring (default 4)
     --sample N         Sessions to judge (default 8)
     --dest DEST        storagectl destination for host snapshots (default sai:factory/snapshots)
@@ -63,7 +63,7 @@ export function steps({ pr = true, scoreUsd = "4", sample = "8", boardSnapshot =
     ["audit", ["audit", "--json", "--fail-on", "medium"], "json"],
     ["score", ["score", "--sample", sample, "--max-total-usd", scoreUsd], "text"],
     ["board", ["board", "--days", "7", "--json", "--out", boardSnapshot], "json"],
-    ["evolve", ["evolve", "--days", "7", "--evaluate", "--json"], "json"],
+    ["evolve", ["evolve", "--days", "7", "--evaluate", ...(pr ? [] : ["--dry-run"]), "--json"], "json"],
     // The last week of main per board repository; confirmed findings become board proposals.
     ["review", ["review", "--json", ...(pr ? [] : ["--dry-run"])], "json"],
     // Judge verdicts are not yet calibrated, so only detector dimensions and the board can
