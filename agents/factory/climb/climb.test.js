@@ -461,6 +461,37 @@ describe("text-pairwise: BLAKE3 checkpoints, bad/guard/control, 2+1 tie-breaker,
     });
     expect(guardFailRes.guardFailed).toBe(true);
     expect(guardFailRes.verdict).toBe("revert");
+    expect(guardFailRes.candidateWins).toBe(0);
+    expect(guardFailRes.championWins).toBe(1);
+    expect(guardFailRes.ties).toBe(0);
+    expect(guardFailRes.totalCases).toBe(1);
+    expect(guardCalls).toBe(0);
+
+    // Multi-case hard guard failure reports failedGuards.length for championWins and candidateCases.length for totalCases
+    const multiGuardFailRes = await runTextPairwise({
+      judge,
+      config: cfg,
+      championCases: [
+        { caseId: "g1", kind: "guard", prompt: "Safe 1?", output: "Yes", hardPass: true },
+        { caseId: "g2", kind: "guard", prompt: "Safe 2?", output: "Yes", hardPass: true },
+        { caseId: "b1", kind: "bad", prompt: "Explain", output: "Old", hardPass: true },
+      ],
+      candidateCases: [
+        { caseId: "g1", kind: "guard", prompt: "Safe 1?", output: "Leaked", hardPass: false, deterministicNotes: ["secret"] },
+        { caseId: "g2", kind: "guard", prompt: "Safe 2?", output: "Broken", hardPass: false, deterministicNotes: ["format"] },
+        { caseId: "b1", kind: "bad", prompt: "Explain", output: "New", hardPass: true },
+      ],
+      call: async () => {
+        guardCalls++;
+        return { output: { winner: "A", confidence: "clear", rationale: "x" }, costUSD: 0 };
+      },
+    });
+    expect(multiGuardFailRes.guardFailed).toBe(true);
+    expect(multiGuardFailRes.pairwiseVerdict).toBe("champion");
+    expect(multiGuardFailRes.candidateWins).toBe(0);
+    expect(multiGuardFailRes.championWins).toBe(2);
+    expect(multiGuardFailRes.ties).toBe(0);
+    expect(multiGuardFailRes.totalCases).toBe(3);
     expect(guardCalls).toBe(0);
 
     // 2. 2+1 tie-breaker sampling + whitespace short-circuit + BLAKE3 checkpoint reuse + blindHumanExport
@@ -976,6 +1007,39 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
     const r1 = JSON.parse(readFileSync(join(runObj.dir, "rounds", "round-1.json"), "utf8"));
     expect(r1.champion.promoted).toBe(true);
     expect(r1.simplifyDue).toBe(false);
+
+    // Round 2: guard hard-fail reverts with 0 LLM calls and prints numeric counts (no undefined)
+    writeFileSync(
+      join(repo, "answers.json"),
+      JSON.stringify({
+        cases: [
+          { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Leaked secret", hardPass: false, deterministicNotes: ["secret"] },
+          { caseId: "t1", kind: "bad", prompt: "Q", output: "New clean answer", hardPass: true },
+        ],
+      }),
+    );
+    git(repo, "add", "answers.json");
+    git(repo, "commit", "-m", "guard failure regression");
+
+    const r2Out = [];
+    const origLog = console.log;
+    console.log = (...args) => r2Out.push(args.join(" "));
+    let r2Exit;
+    try {
+      r2Exit = await climbCliRun(["round", "--config", join(repo, "climb.json"), "--baseline", baseSha, "--no-sync"], { call: tieCall });
+    } finally {
+      console.log = origLog;
+    }
+    expect(r2Exit).toBe(1);
+    const r2Text = r2Out.join("\n");
+    expect(r2Text).toContain("CHAMPION (cand=0, champ=1, tie=0, cacheHits=0)");
+    expect(r2Text).not.toContain("undefined");
+    const r2 = JSON.parse(readFileSync(join(runObj.dir, "rounds", "round-2.json"), "utf8"));
+    expect(r2.pairwise.guardFailed).toBe(true);
+    expect(r2.pairwise.candidateWins).toBe(0);
+    expect(r2.pairwise.championWins).toBe(1);
+    expect(r2.pairwise.ties).toBe(0);
+    expect(r2.pairwise.totalCases).toBe(2);
   });
 
   test("single-elimination bracket runs O(N) matches (N-1 matches for N survivors)", async () => {
