@@ -227,6 +227,7 @@ function pairwiseBlock(round) {
   const pass1 = p.passes?.[0];
   const pass2 = p.passes?.[1];
   const telemetry = [];
+  if (p.judge) telemetry.push(p.judge);
   if (typeof p.durationMs === "number" && !p.shortCircuited) telemetry.push(formatDuration(p.durationMs));
   const usage = sumTokenUsage((p.passes ?? []).map((pass) => pass?.usage)) ?? p.usage;
   if (usage) telemetry.push(formatTokens(usage));
@@ -296,7 +297,7 @@ function serializeShots(shots, catalog, { omitStepImages = false } = {}) {
   });
 }
 
-function renderZoomTrigger({ src, alt, kind, shotId, side, label, title, meta = "", stepIdx = null, lazy = true }) {
+function renderZoomTrigger({ src = null, assetKey = null, alt, kind, shotId, side, label, title, meta = "", stepIdx = null, lazy = true }) {
   const attrs = [
     `type="button"`,
     `class="zoom-trigger"`,
@@ -309,10 +310,11 @@ function renderZoomTrigger({ src, alt, kind, shotId, side, label, title, meta = 
   ];
   if (meta) attrs.push(`data-lb-meta="${escape(meta)}"`);
   if (stepIdx !== null && stepIdx !== undefined) attrs.push(`data-lb-step-idx="${escape(stepIdx)}"`);
-  return `<button ${attrs.join(" ")}><img src="${escape(src)}" alt="${escape(alt)}"${lazy ? ' loading="lazy"' : ""}></button>`;
+  const imgSrcAttr = src ? `src="${escape(src)}"` : `data-asset-key="${escape(assetKey)}"`;
+  return `<button ${attrs.join(" ")}><img ${imgSrcAttr} alt="${escape(alt)}"${lazy ? ' loading="lazy"' : ""}></button>`;
 }
 
-function renderJourneyStepsHtml(label, shot, srcFor, side, telemetryLabel = "DOM telemetry") {
+function renderJourneyStepsHtml(label, shot, imgRefFor, side, telemetryLabel = "DOM telemetry") {
   if (!shot?.steps?.length) return "";
   if (shot.stepsOmitted) {
     return `<details class="steps" data-steps-side="${escape(side)}" data-steps-omitted="true"><summary>${escape(label)} steps (${shot.steps.length}) &amp; ${escape(telemetryLabel)} (frames in filmstrip above)</summary>
@@ -323,16 +325,16 @@ function renderJourneyStepsHtml(label, shot, srcFor, side, telemetryLabel = "DOM
   return `<details class="steps" data-steps-side="${escape(side)}"><summary>${escape(label)} step frames (${shot.steps.length}) &amp; ${escape(telemetryLabel)}</summary>
 <div class="step-grid">${shot.steps
     .map((step, idx) => {
-      const src = srcFor(step.assetKey);
+      const ref = imgRefFor(step.assetKey);
       const alt = `${label} step ${idx + 1}: ${step.label}`;
       const title = `${shot.id} · Step ${idx + 1}: ${step.label}`;
-      return `<figure>${src ? renderZoomTrigger({ src, alt, kind: "step", shotId: shot.id, side, label, title, meta: step.telemetry, stepIdx: idx }) : `<p class="muted">missing</p>`}
+      return `<figure>${ref ? renderZoomTrigger({ ...ref, alt, kind: "step", shotId: shot.id, side, label, title, meta: step.telemetry, stepIdx: idx }) : `<p class="muted">missing</p>`}
 <figcaption><strong>${idx + 1}. ${escape(step.label)}</strong><br><span class="muted">${escape(step.telemetry)}</span></figcaption></figure>`;
     })
     .join("\n")}</div></details>`;
 }
 
-function renderComparisonHtml({ refLabel, targetLabel, targetShots, refShots, srcFor, telemetryLabel = "DOM telemetry" }) {
+function renderComparisonHtml({ refLabel, targetLabel, targetShots, refShots, imgRefFor, telemetryLabel = "DOM telemetry" }) {
   if (!targetShots?.length && !refShots?.length) return `<p class="muted">No screenshots captured yet.</p>`;
   const primary = targetShots?.length ? targetShots : refShots;
   const before = new Map((refShots ?? []).map((shot) => [shot.id, shot]));
@@ -341,17 +343,17 @@ function renderComparisonHtml({ refLabel, targetLabel, targetShots, refShots, sr
     .map((item) => {
       const baseShot = before.get(item.id);
       const candShot = after.get(item.id);
-      const baseImg = srcFor(baseShot?.assetKey);
-      const candImg = srcFor(candShot?.assetKey);
+      const baseImg = imgRefFor(baseShot?.assetKey);
+      const candImg = imgRefFor(candShot?.assetKey);
       const isJourney = (candShot?.kind ?? baseShot?.kind) === "journey";
       const view = candShot?.view ?? baseShot?.view ?? "";
       return `<section class="shot" data-view="${escape(view)}" data-shot-id="${escape(item.id)}">
 <div class="shot-head"><h3><code>${escape(item.id)}</code> ${pill(isJourney ? "journey filmstrip" : "screen")}${view ? ` ${pill(view)}` : ""}</h3></div>
 <div class="${isJourney ? "stack" : "pair"}">
-<figure>${baseImg ? renderZoomTrigger({ src: baseImg, alt: `${refLabel}: ${item.id}`, kind: "shot", shotId: item.id, side: "before", label: refLabel, title: item.id }) : `<p class="muted">${escape(baseShot?.error ?? "missing")}</p>`}<figcaption>${escape(refLabel)}</figcaption></figure>
-<figure>${candImg ? renderZoomTrigger({ src: candImg, alt: `${targetLabel}: ${item.id}`, kind: "shot", shotId: item.id, side: "after", label: targetLabel, title: item.id }) : `<p class="muted">${escape(candShot?.error ?? "missing")}</p>`}<figcaption>${escape(targetLabel)}</figcaption></figure>
+<figure>${baseImg ? renderZoomTrigger({ ...baseImg, alt: `${refLabel}: ${item.id}`, kind: "shot", shotId: item.id, side: "before", label: refLabel, title: item.id }) : `<p class="muted">${escape(baseShot?.error ?? "missing")}</p>`}<figcaption>${escape(refLabel)}</figcaption></figure>
+<figure>${candImg ? renderZoomTrigger({ ...candImg, alt: `${targetLabel}: ${item.id}`, kind: "shot", shotId: item.id, side: "after", label: targetLabel, title: item.id }) : `<p class="muted">${escape(candShot?.error ?? "missing")}</p>`}<figcaption>${escape(targetLabel)}</figcaption></figure>
 </div>
-${isJourney ? renderJourneyStepsHtml(refLabel, baseShot, srcFor, "before", telemetryLabel) + renderJourneyStepsHtml(targetLabel, candShot, srcFor, "after", telemetryLabel) : ""}
+${isJourney ? renderJourneyStepsHtml(refLabel, baseShot, imgRefFor, "before", telemetryLabel) + renderJourneyStepsHtml(targetLabel, candShot, imgRefFor, "after", telemetryLabel) : ""}
 </section>`;
     })
     .join("\n");
@@ -426,15 +428,17 @@ export function renderReport({
   hubBackHref = null,
   status = null,
   championsOnly = false,
+  compact = false,
   webpQuality = REPORT_WEBP_QUALITY,
   encoder,
   env = process.env,
   spawn = Bun.spawnSync,
 }) {
   const catalog = createAssetCatalog({ mode, assetUrl, webpQuality, encoder, env, spawn });
-  const srcFor = (key) => {
+  const imgRefFor = (key) => {
     if (!key) return null;
-    return mode === "hub" ? key : (catalog.inlineMap[key] ?? null);
+    if (mode === "hub") return { src: key };
+    return catalog.inlineMap[key] ? { assetKey: key } : null;
   };
 
   const liveStatus = status ?? deriveUiStatus({ rounds, champion });
@@ -446,7 +450,7 @@ export function renderReport({
     ? rounds.filter((r) => Boolean(r.champion?.promoted) || (champion?.round !== null && champion?.round === r.round))
     : rounds;
   const omittedRoundsCount = rounds.length - includedRounds.length;
-  const omitStepImages = Boolean(championsOnly);
+  const omitStepImages = Boolean(championsOnly || compact);
 
   // Build ordered timeline entries: Baseline, R1..RN (or champion-promoting rounds only), plus optional Preview capture.
   const entries = [
@@ -484,7 +488,7 @@ export function renderReport({
       sha: preview.sha ?? "",
       hypothesis: preview.hypothesis ?? "Working tree $0 capture preview",
       preview,
-      shots: serializeShots(preview.shots, catalog),
+      shots: serializeShots(preview.shots, catalog, { omitStepImages }),
     });
   }
 
@@ -679,7 +683,7 @@ ${hubBackHref ? `<div class="topbar"><a href="${escape(hubBackHref)}">← All Cl
 <div><dt>Spent</dt><dd>${money(spentUSD)} / ${money(config.budgetUsd.run)}</dd></div>
 </dl>
 
-<h2>Multi-Round Timeline${championsOnly ? ` ${pill(`champions-only (${omittedRoundsCount} omitted)`, "info")}` : ""}</h2>
+<h2>Multi-Round Timeline${[championsOnly ? pill(`champions-only (${omittedRoundsCount} omitted)`, "info") : "", compact ? pill("compact", "info") : ""].filter(Boolean).length ? ` ${[championsOnly ? pill(`champions-only (${omittedRoundsCount} omitted)`, "info") : "", compact ? pill("compact", "info") : ""].filter(Boolean).join(" ")}` : ""}</h2>
 <div class="timeline-bar" role="tablist" aria-label="Climb rounds">
 ${entries
   .map((entry) => {
@@ -719,7 +723,7 @@ ${entries.map((entry) => renderRoundPanel(entry, { active: entry.key === default
   }
 </div>
 <div id="visual-compare">
-${renderComparisonHtml({ refLabel: "Baseline (main)", targetLabel, targetShots: defaultEntry.shots, refShots: defaultRefEntry.shots, srcFor, telemetryLabel })}
+${renderComparisonHtml({ refLabel: "Baseline (main)", targetLabel, targetShots: defaultEntry.shots, refShots: defaultRefEntry.shots, imgRefFor, telemetryLabel })}
 </div>
 
 <h2>Decision Ledger (decision.tsv)</h2>
@@ -782,6 +786,15 @@ ${decisionTable(decisions, champion?.round ?? null)}
   const telemetryLabel = state.telemetryLabel || "telemetry";
   const srcOf = (key) => (!key ? null : state.mode === "hub" ? key : (state.assets && state.assets[key]) || null);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+  // Hydrate initial inline images from the single deduplicated state.assets map so standalone
+  // reports never duplicate base64 payloads across HTML markup and JSON state.
+  if (state.mode !== "hub" && state.assets) {
+    document.querySelectorAll("img[data-asset-key]").forEach((img) => {
+      const src = srcOf(img.getAttribute("data-asset-key"));
+      if (src) img.setAttribute("src", src);
+    });
+  }
 
   function zoomBtnHtml(opts) {
     let attrs = 'type="button" class="zoom-trigger" aria-label="' + esc("Inspect image: " + opts.alt) + '"' +

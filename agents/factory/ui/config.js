@@ -367,7 +367,11 @@ export function validateConfig(raw, file, { briefText: providedBrief, only } = {
 
   const rawJudge = raw.judge ?? DEFAULT_JUDGE;
   if (!rawJudge || typeof rawJudge !== "object" || Array.isArray(rawJudge))
-    fail(file, "judge must be { model, effort }");
+    fail(file, "judge must be { model, effort, structuralEffort? }");
+  const knownJudge = new Set(["model", "effort", "structuralEffort"]);
+  for (const key of Object.keys(rawJudge)) {
+    if (!knownJudge.has(key)) fail(file, `judge: unknown field "${key}"`);
+  }
   const judge = {
     model: rawJudge.model === undefined ? DEFAULT_JUDGE.model : text(file, rawJudge.model, "judge.model", { max: 80 }),
     effort:
@@ -376,6 +380,13 @@ export function validateConfig(raw, file, { briefText: providedBrief, only } = {
         : EFFORTS.includes(rawJudge.effort)
           ? rawJudge.effort
           : fail(file, `judge.effort must be one of ${EFFORTS.join(", ")}`),
+    ...(rawJudge.structuralEffort !== undefined
+      ? {
+          structuralEffort: EFFORTS.includes(rawJudge.structuralEffort)
+            ? rawJudge.structuralEffort
+            : fail(file, `judge.structuralEffort must be one of ${EFFORTS.join(", ")}`),
+        }
+      : {}),
   };
 
   const budget = raw.budgetUsd ?? {};
