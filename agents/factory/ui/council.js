@@ -20,6 +20,84 @@ export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const judgeKey = (judge) => `${judge.model}@${judge.effort}`;
 export const money = (value) => `$${(value ?? 0).toFixed(2)}`;
 
+export function formatDuration(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSec = ms / 1000;
+  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const remSec = Math.round(totalSec - mins * 60);
+  return remSec === 60 ? `${mins + 1}m 0s` : `${mins}m ${remSec}s`;
+}
+
+function shortTokenCount(value) {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  return String(Math.round(value));
+}
+
+// Sums token usage objects emitted by Antigravity (`agy-run`) or Claude CLI across passes or rounds.
+export function sumTokenUsage(usages) {
+  const valid = (usages ?? []).filter((u) => u && typeof u === "object" && !Array.isArray(u));
+  if (!valid.length) return null;
+  let input = 0;
+  let output = 0;
+  let cacheRead = 0;
+  let cacheCreation = 0;
+  let total = 0;
+  let hasAny = false;
+  let hasCacheRead = false;
+  let hasCacheCreation = false;
+  for (const u of valid) {
+    const inp = Number.isFinite(u.input_tokens) ? u.input_tokens : null;
+    const out = Number.isFinite(u.output_tokens) ? u.output_tokens : null;
+    const cr = Number.isFinite(u.cache_read_tokens)
+      ? u.cache_read_tokens
+      : Number.isFinite(u.cache_read_input_tokens)
+        ? u.cache_read_input_tokens
+        : Number.isFinite(u.cached_input_tokens)
+          ? u.cached_input_tokens
+          : null;
+    const cw = Number.isFinite(u.cache_creation_tokens)
+      ? u.cache_creation_tokens
+      : Number.isFinite(u.cache_creation_input_tokens)
+        ? u.cache_creation_input_tokens
+        : Number.isFinite(u.cache_write_input_tokens)
+          ? u.cache_write_input_tokens
+          : null;
+    const tot = Number.isFinite(u.total_tokens) ? u.total_tokens : null;
+    if (inp === null && out === null && cr === null && cw === null && tot === null) continue;
+    hasAny = true;
+    input += inp ?? 0;
+    output += out ?? 0;
+    if (cr !== null) {
+      cacheRead += cr;
+      hasCacheRead = true;
+    }
+    if (cw !== null) {
+      cacheCreation += cw;
+      hasCacheCreation = true;
+    }
+    total += tot ?? (inp ?? 0) + (out ?? 0) + (cr ?? 0) + (cw ?? 0);
+  }
+  if (!hasAny) return null;
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    ...(hasCacheRead ? { cache_read_tokens: cacheRead } : {}),
+    ...(hasCacheCreation ? { cache_creation_tokens: cacheCreation } : {}),
+    total_tokens: total,
+  };
+}
+
+export function formatTokens(usage) {
+  const agg = sumTokenUsage([usage]);
+  if (!agg) return "";
+  const detail = [`${shortTokenCount(agg.input_tokens)} in`, `${shortTokenCount(agg.output_tokens)} out`];
+  if (agg.cache_read_tokens > 0) detail.push(`${shortTokenCount(agg.cache_read_tokens)} cached`);
+  return `${shortTokenCount(agg.total_tokens)} tok (${detail.join(" / ")})`;
+}
+
 // Reads optional supplementary patterns under "## Patterns" if the file exists and is non-empty.
 export function optionalAvoidList(file = AVOID_FILE()) {
   if (!existsSync(file)) return [];
@@ -566,6 +644,7 @@ export async function runSwappedPairwise({
       candidatePassed: passedCount,
       championPassed: passedCount,
       totalChecks: config.jobChecks.length,
+      durationMs: 0,
       passes: [],
     };
   }
@@ -589,9 +668,11 @@ export async function runSwappedPairwise({
     { index: 2, designA: candidateVersion, designB: championVersion, aKey: "candidate", bKey: "champion" },
   ];
 
+  const judgeStarted = Date.now();
   let running = 0;
   const runPass = async (spec) => {
     let lastError;
+    let passDurationMs = 0;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0 && room() < (running + 1) * budgetUsd) {
         throw new JudgeFailedError(
@@ -603,6 +684,7 @@ export async function runSwappedPairwise({
         jobChecks: plan.activeJobChecks,
       });
       let result;
+      const attemptStarted = Date.now();
       running += 1;
       try {
         result = await call({
@@ -616,6 +698,7 @@ export async function runSwappedPairwise({
         });
       } catch (error) {
         running -= 1;
+        passDurationMs += Math.max(0, Date.now() - attemptStarted);
         const failedCost =
           typeof error?.costUSD === "number" && Number.isFinite(error.costUSD)
             ? error.costUSD
@@ -627,8 +710,15 @@ export async function runSwappedPairwise({
         continue;
       }
       running -= 1;
+      const attemptMs =
+        typeof result?.durationMs === "number" && Number.isFinite(result.durationMs) && result.durationMs >= 0
+          ? Math.round(result.durationMs)
+          : Math.max(0, Date.now() - attemptStarted);
+      passDurationMs += attemptMs;
       spend(result.costUSD ?? 0);
       try {
+        const usage =
+          result?.usage && typeof result.usage === "object" && !Array.isArray(result.usage) ? result.usage : null;
         return {
           pass: spec.index,
           order: [spec.aKey, spec.bKey],
@@ -636,6 +726,8 @@ export async function runSwappedPairwise({
             jobChecks: plan.activeJobChecks,
           }),
           costUSD: result.costUSD ?? 0,
+          durationMs: passDurationMs,
+          ...(usage ? { usage } : {}),
         };
       } catch (error) {
         if (!(error instanceof JudgeOutputError)) throw error;
@@ -649,11 +741,16 @@ export async function runSwappedPairwise({
   const failed = outcomes.find((item) => item.status === "rejected");
   if (failed) throw failed.reason;
   const [pass1, pass2] = outcomes.map((item) => item.value);
+  const wallDurationMs = Math.max(0, Date.now() - judgeStarted);
+  const durationMs = Math.max(wallDurationMs, pass1.durationMs ?? 0, pass2.durationMs ?? 0);
+  const usage = sumTokenUsage([pass1.usage, pass2.usage]);
   return {
     judge: judgeKey(judge),
     shortCircuited: false,
     ...(plan.identicalShotIds.size ? { identicalShots: [...plan.identicalShotIds] } : {}),
     ...(plan.omittedShotIds.size ? { omittedShots: [...plan.omittedShotIds] } : {}),
+    durationMs,
+    ...(usage ? { usage } : {}),
     ...combineSwappedPasses(pass1, pass2, config, { carriedChecks: plan.carriedChecks }),
   };
 }

@@ -211,16 +211,23 @@ export function validateConfig(raw, file, { briefText: providedBrief, only } = {
   } else {
     const capture = raw.capture;
     if (!capture || typeof capture !== "object" || Array.isArray(capture))
-      fail(file, "capture must be an object: { command, timeoutMs?, env? }");
-    const knownCapture = new Set(["command", "timeoutMs", "env"]);
+      fail(file, "capture must be an object: { command, timeoutMs?, env?, maxScale? }");
+    const knownCapture = new Set(["command", "timeoutMs", "env", "maxScale"]);
     for (const key of Object.keys(capture)) {
       if (!knownCapture.has(key)) fail(file, `capture: unknown field "${key}"`);
     }
     const [command] = argvList(file, [capture.command], "capture.command");
+    let maxScale = 1;
+    if (capture.maxScale === null) {
+      maxScale = null;
+    } else if (capture.maxScale !== undefined) {
+      maxScale = number(file, capture.maxScale, "capture.maxScale", { min: 0.25, max: 4 });
+    }
     captureConfig = {
       command,
       timeoutMs: number(file, capture.timeoutMs, "capture.timeoutMs", { min: 1000, max: 1_800_000, integer: true, fallback: 300_000 }),
       env: stringMap(file, capture.env, "capture.env"),
+      maxScale,
     };
   }
 

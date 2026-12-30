@@ -11,7 +11,7 @@
 // Every string from judges, commits, or config is HTML-escaped.
 import { existsSync } from "node:fs";
 import { PHYSICS_KEYS, sumPhysicsDefects } from "./checks.js";
-import { judgeKey, money } from "./council.js";
+import { formatDuration, formatTokens, judgeKey, money } from "./council.js";
 import { PHYSICS_LABELS } from "./gates.js";
 import { DECISION_COLUMNS } from "./ledger.js";
 import { detectWebpEncoder, encodeImageBytes } from "./webp.js";
@@ -226,10 +226,15 @@ function pairwiseBlock(round) {
   const p = round.pairwise;
   const pass1 = p.passes?.[0];
   const pass2 = p.passes?.[1];
+  const telemetry = [];
+  if (typeof p.durationMs === "number" && !p.shortCircuited) telemetry.push(formatDuration(p.durationMs));
+  if (p.usage) telemetry.push(formatTokens(p.usage));
   return `<div class="cards">
 <div class="card"><h3>Overall Pairwise Verdict</h3><p>${pill(p.pairwiseVerdict, p.pairwiseVerdict === "candidate" ? "pass" : p.pairwiseVerdict === "champion" ? "fail" : "warn")}${p.orderFlip ? ` ${pill("order flip -> tie", "warn")}` : ""}${p.shortCircuited ? ` ${pill("pixel-identical (0 calls)", "info")}` : ""}</p>
 <p class="muted">Pass 1 [A=Champion, B=Candidate]: <strong>${escape(p.pass1Winner)}</strong> · Pass 2 [A=Candidate, B=Champion]: <strong>${escape(p.pass2Winner)}</strong></p>
-<p class="muted">Binary Job Checks: <strong>${p.candidatePassed}/${p.totalChecks}</strong> (Champion: ${p.championPassed ?? "–"}/${p.totalChecks})</p></div>
+<p class="muted">Binary Job Checks: <strong>${p.candidatePassed}/${p.totalChecks}</strong> (Champion: ${p.championPassed ?? "–"}/${p.totalChecks})</p>${
+    telemetry.length ? `\n<p class="muted">Judge telemetry: <strong>${escape(telemetry.join(" · "))}</strong></p>` : ""
+  }</div>
 ${
     pass1
       ? `<div class="card"><h3>Pass 1 Rationale <span class="muted">(A=Champion, B=Candidate)</span></h3><p>${escape(pass1.rationale)}</p>${listBullets("Improvements", pass1.improvements)}${listBullets("Regressions", pass1.regressions)}</div>`
@@ -305,9 +310,9 @@ function renderZoomTrigger({ src, alt, kind, shotId, side, label, title, meta = 
   return `<button ${attrs.join(" ")}><img src="${escape(src)}" alt="${escape(alt)}"${lazy ? ' loading="lazy"' : ""}></button>`;
 }
 
-function renderJourneyStepsHtml(label, shot, srcFor, side) {
+function renderJourneyStepsHtml(label, shot, srcFor, side, telemetryLabel = "DOM telemetry") {
   if (!shot?.steps?.length) return "";
-  return `<details class="steps" data-steps-side="${escape(side)}"><summary>${escape(label)} step frames (${shot.steps.length}) &amp; DOM telemetry</summary>
+  return `<details class="steps" data-steps-side="${escape(side)}"><summary>${escape(label)} step frames (${shot.steps.length}) &amp; ${escape(telemetryLabel)}</summary>
 <div class="step-grid">${shot.steps
     .map((step, idx) => {
       const src = srcFor(step.assetKey);
@@ -319,7 +324,7 @@ function renderJourneyStepsHtml(label, shot, srcFor, side) {
     .join("\n")}</div></details>`;
 }
 
-function renderComparisonHtml({ refLabel, targetLabel, targetShots, refShots, srcFor }) {
+function renderComparisonHtml({ refLabel, targetLabel, targetShots, refShots, srcFor, telemetryLabel = "DOM telemetry" }) {
   if (!targetShots?.length && !refShots?.length) return `<p class="muted">No screenshots captured yet.</p>`;
   const primary = targetShots?.length ? targetShots : refShots;
   const before = new Map((refShots ?? []).map((shot) => [shot.id, shot]));
@@ -338,7 +343,7 @@ function renderComparisonHtml({ refLabel, targetLabel, targetShots, refShots, sr
 <figure>${baseImg ? renderZoomTrigger({ src: baseImg, alt: `${refLabel}: ${item.id}`, kind: "shot", shotId: item.id, side: "before", label: refLabel, title: item.id }) : `<p class="muted">${escape(baseShot?.error ?? "missing")}</p>`}<figcaption>${escape(refLabel)}</figcaption></figure>
 <figure>${candImg ? renderZoomTrigger({ src: candImg, alt: `${targetLabel}: ${item.id}`, kind: "shot", shotId: item.id, side: "after", label: targetLabel, title: item.id }) : `<p class="muted">${escape(candShot?.error ?? "missing")}</p>`}<figcaption>${escape(targetLabel)}</figcaption></figure>
 </div>
-${isJourney ? renderJourneyStepsHtml(refLabel, baseShot, srcFor, "before") + renderJourneyStepsHtml(targetLabel, candShot, srcFor, "after") : ""}
+${isJourney ? renderJourneyStepsHtml(refLabel, baseShot, srcFor, "before", telemetryLabel) + renderJourneyStepsHtml(targetLabel, candShot, srcFor, "after", telemetryLabel) : ""}
 </section>`;
     })
     .join("\n");
@@ -486,8 +491,11 @@ export function renderReport({
   const latestPhysics = latest?.gates ? latest.gates.physicsDefects : preview?.gates ? preview.gates.physicsDefects : null;
   const latestJobs = judged?.pairwise ? `${judged.pairwise.candidatePassed}/${judged.pairwise.totalChecks}` : "–";
 
+  const telemetryLabel = config?.driver === "native" ? "layout telemetry" : "DOM telemetry";
+
   const clientPayload = {
     mode,
+    telemetryLabel,
     championKey,
     defaultKey: defaultEntry.key,
     defaultRefKey,
@@ -701,7 +709,7 @@ ${entries.map((entry) => renderRoundPanel(entry, { active: entry.key === default
   }
 </div>
 <div id="visual-compare">
-${renderComparisonHtml({ refLabel: "Baseline (main)", targetLabel, targetShots: defaultEntry.shots, refShots: defaultRefEntry.shots, srcFor })}
+${renderComparisonHtml({ refLabel: "Baseline (main)", targetLabel, targetShots: defaultEntry.shots, refShots: defaultRefEntry.shots, srcFor, telemetryLabel })}
 </div>
 
 <h2>Decision Ledger (decision.tsv)</h2>
@@ -761,6 +769,7 @@ ${decisionTable(decisions, champion?.round ?? null)}
   let viewMode = "side-by-side";
   let viewFilter = "all";
 
+  const telemetryLabel = state.telemetryLabel || "telemetry";
   const srcOf = (key) => (!key ? null : state.mode === "hub" ? key : (state.assets && state.assets[key]) || null);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
@@ -785,7 +794,7 @@ ${decisionTable(decisions, champion?.round ?? null)}
       return "<figure>" + (src ? zoomBtnHtml({ src, alt, kind: "step", shotId: shot.id, side, label, title, meta: step.telemetry, stepIdx: i }) : '<p class="muted">missing</p>') +
         "<figcaption><strong>" + (i + 1) + ". " + esc(step.label) + '</strong><br><span class="muted">' + esc(step.telemetry) + "</span></figcaption></figure>";
     }).join("");
-    return '<details class="steps" data-steps-side="' + esc(side) + '"><summary>' + esc(label) + " step frames (" + shot.steps.length + ') &amp; DOM telemetry</summary><div class="step-grid">' + figs + "</div></details>";
+    return '<details class="steps" data-steps-side="' + esc(side) + '"><summary>' + esc(label) + " step frames (" + shot.steps.length + ") &amp; " + esc(telemetryLabel) + '</summary><div class="step-grid">' + figs + "</div></details>";
   }
 
   // --- Click-to-zoom Lightbox Preview ---

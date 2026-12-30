@@ -216,14 +216,146 @@ function fillRect(rgba, width, height, x0, y0, w, h, color) {
   }
 }
 
+export const DEFAULT_FILMSTRIP_MAX_WIDTH = 3840;
+
+// Area-averaging (box filter) RGBA downscaler with an exact 2x Retina integer fast path.
+// Never upscales: returns the input image as-is when target dimensions are >= source.
+export function downscaleRgba(img, targetW, targetH) {
+  const dstW = Math.max(1, Math.round(targetW));
+  const dstH = Math.max(1, Math.round(targetH));
+  if (dstW >= img.width && dstH >= img.height) return img;
+
+  const srcW = img.width;
+  const srcH = img.height;
+  const src = img.data;
+  const out = new Uint8Array(dstW * dstH * 4);
+
+  // Fast path: exact 2x downscale (macOS Retina 2x -> 1x logical pixels).
+  if (srcW === dstW * 2 && srcH === dstH * 2) {
+    const srcStride = srcW * 4;
+    for (let y = 0; y < dstH; y++) {
+      const row0 = y * 2 * srcStride;
+      const row1 = row0 + srcStride;
+      const dstRow = y * dstW * 4;
+      for (let x = 0; x < dstW; x++) {
+        const s0 = row0 + x * 8;
+        const s1 = row1 + x * 8;
+        const d = dstRow + x * 4;
+        out[d] = (src[s0] + src[s0 + 4] + src[s1] + src[s1 + 4] + 2) >> 2;
+        out[d + 1] = (src[s0 + 1] + src[s0 + 5] + src[s1 + 1] + src[s1 + 5] + 2) >> 2;
+        out[d + 2] = (src[s0 + 2] + src[s0 + 6] + src[s1 + 2] + src[s1 + 6] + 2) >> 2;
+        out[d + 3] = (src[s0 + 3] + src[s0 + 7] + src[s1 + 3] + src[s1 + 7] + 2) >> 2;
+      }
+    }
+    return { width: dstW, height: dstH, data: out };
+  }
+
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+  for (let dy = 0; dy < dstH; dy++) {
+    const sy0 = dy * scaleY;
+    const sy1 = Math.min(srcH, (dy + 1) * scaleY);
+    const iy0 = Math.floor(sy0);
+    const iy1 = Math.min(srcH - 1, Math.ceil(sy1) - 1);
+    for (let dx = 0; dx < dstW; dx++) {
+      const sx0 = dx * scaleX;
+      const sx1 = Math.min(srcW, (dx + 1) * scaleX);
+      const ix0 = Math.floor(sx0);
+      const ix1 = Math.min(srcW - 1, Math.ceil(sx1) - 1);
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      let wSum = 0;
+      for (let iy = iy0; iy <= iy1; iy++) {
+        const wy = Math.min(iy + 1, sy1) - Math.max(iy, sy0);
+        const rowOff = iy * srcW * 4;
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const wx = Math.min(ix + 1, sx1) - Math.max(ix, sx0);
+          const w = wx * wy;
+          const idx = rowOff + ix * 4;
+          r += src[idx] * w;
+          g += src[idx + 1] * w;
+          b += src[idx + 2] * w;
+          a += src[idx + 3] * w;
+          wSum += w;
+        }
+      }
+      const d = (dy * dstW + dx) * 4;
+      if (wSum > 0) {
+        out[d] = Math.round(r / wSum);
+        out[d + 1] = Math.round(g / wSum);
+        out[d + 2] = Math.round(b / wSum);
+        out[d + 3] = Math.round(a / wSum);
+      }
+    }
+  }
+  return { width: dstW, height: dstH, data: out };
+}
+
+// Uniformly downscales an RGBA image to fit within (maxWidth, maxHeight) while preserving
+// aspect ratio. Never upscales.
+export function downscaleToFit(img, maxWidth, maxHeight) {
+  const capW = typeof maxWidth === "number" && Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : Infinity;
+  const capH = typeof maxHeight === "number" && Number.isFinite(maxHeight) && maxHeight > 0 ? maxHeight : Infinity;
+  if (img.width <= capW && img.height <= capH) return { img, scaled: false };
+  const scale = Math.min(capW / img.width, capH / img.height);
+  const targetW = Math.min(img.width, Math.max(1, Math.round(img.width * scale)));
+  const targetH = Math.min(img.height, Math.max(1, Math.round(img.height * scale)));
+  if (targetW >= img.width && targetH >= img.height) return { img, scaled: false };
+  return { img: downscaleRgba(img, targetW, targetH), scaled: true };
+}
+
+export function downscalePngFile(srcFile, { maxWidth, maxHeight, outFile = srcFile } = {}) {
+  const decoded = decodePng(readFileSync(srcFile));
+  const { img, scaled } = downscaleToFit(decoded, maxWidth, maxHeight);
+  if (scaled) {
+    writeFileSync(outFile, encodePng(img));
+  }
+  return {
+    file: scaled ? outFile : srcFile,
+    width: img.width,
+    height: img.height,
+    originalWidth: decoded.width,
+    originalHeight: decoded.height,
+    downscaled: scaled,
+    img,
+  };
+}
+
 // Composites multiple step PNG files into a single clean filmstrip PNG with step header bars.
-// Panels up to 3 sit in one horizontal row; 4+ wrap into a balanced grid (max 3 columns).
-export function compositeFilmstrip(stepFiles, outFile) {
-  if (!stepFiles.length) throw new Error("compositeFilmstrip requires at least one step PNG");
-  const panels = stepFiles.map((file) => decodePng(readFileSync(file)));
-  const cols = panels.length <= 3 ? panels.length : Math.min(3, Math.ceil(Math.sqrt(panels.length)));
+// Panels up to 3 sit in one horizontal row unless the row would exceed `maxWidth` (in which
+// case wide 3-column layouts wrap into a balanced 2-column grid, and oversized panels are
+// uniformly downscaled so total panel content width stays within `maxWidth`).
+export function compositeFilmstrip(
+  stepFiles,
+  outFile,
+  { maxWidth = DEFAULT_FILMSTRIP_MAX_WIDTH, panels: predecoded = null } = {},
+) {
+  if (!predecoded && !stepFiles.length) throw new Error("compositeFilmstrip requires at least one step PNG");
+  let panels = predecoded ? [...predecoded] : stepFiles.map((file) => decodePng(readFileSync(file)));
+  if (!panels.length) throw new Error("compositeFilmstrip requires at least one step PNG");
+
+  const capWidth = maxWidth === null || maxWidth === Infinity ? Infinity : maxWidth;
+  let cols = panels.length <= 3 ? panels.length : Math.min(3, Math.ceil(Math.sqrt(panels.length)));
+  let cellW = Math.max(...panels.map((p) => p.width));
+
+  // Pack wide 3-column strips (e.g. 3 x 1920px or 3 x Retina panels) into a balanced 2-column grid.
+  if (cols === 3 && Number.isFinite(capWidth) && cols * cellW > capWidth) {
+    cols = 2;
+  }
+  // If the packed grid still exceeds capWidth (e.g. raw 2x Retina 3840px panels), downscale uniformly.
+  if (Number.isFinite(capWidth) && cols * cellW > capWidth) {
+    const scale = capWidth / (cols * cellW);
+    panels = panels.map((p) => {
+      const tw = Math.min(p.width, Math.max(1, Math.round(p.width * scale)));
+      const th = Math.min(p.height, Math.max(1, Math.round(p.height * scale)));
+      return downscaleRgba(p, tw, th);
+    });
+    cellW = Math.max(...panels.map((p) => p.width));
+  }
+
   const rows = Math.ceil(panels.length / cols);
-  const cellW = Math.max(...panels.map((p) => p.width));
   const cellH = Math.max(...panels.map((p) => p.height));
   const headerH = cellW >= 120 ? 24 : 0;
   const gap = cellW >= 120 ? 12 : 2;
@@ -256,5 +388,5 @@ export function compositeFilmstrip(stepFiles, outFile) {
 
   const png = encodePng({ width: totalW, height: totalH, data });
   writeFileSync(outFile, png);
-  return { file: outFile, width: totalW, height: totalH, panels: panels.length };
+  return { file: outFile, width: totalW, height: totalH, panels: panels.length, cols, rows };
 }
