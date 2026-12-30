@@ -169,6 +169,159 @@ class CheckGitIdentityTests(unittest.TestCase):
         self.assertIn("user.email", result.detail)
 
 
+class CheckGitCredentialTests(unittest.TestCase):
+    VALID_CONFIG = (
+        "system\tcredential.helper=osxkeychain\n"
+        "global\tcredential.https://github.com.helper=\n"
+        "global\tcredential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential\n"
+    )
+    VALID_FILL = check_host.CommandOutput(
+        0,
+        "protocol=https\nhost=github.com\nusername=octocat\npassword=gho_secret_token_do_not_echo\n",
+    )
+
+    def test_missing_git_binary_fails(self):
+        result = check_host.check_git_credential(which=lambda _: None)
+        self.assertFalse(result.ok)
+        self.assertIn("not found", result.detail)
+
+    def test_git_config_error_fails(self):
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(128, "", "fatal: bad config line"),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("bad config line", result.detail)
+
+    def test_missing_helper_fails_and_suggests_gh_setup_git(self):
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, "global\tuser.name=Test\n"),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("no global gh auth git-credential helper", result.detail)
+        self.assertIn("gh auth setup-git --hostname github.com", result.fix)
+
+    def test_system_osxkeychain_only_fails(self):
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, "system\tcredential.helper=osxkeychain\n"),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("osxkeychain", result.detail)
+
+    def test_gh_helper_without_empty_reset_after_osxkeychain_fails(self):
+        output = (
+            "system\tcredential.helper=osxkeychain\n"
+            "global\tcredential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential\n"
+        )
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, output),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("inherits credential helper", result.detail)
+        self.assertIn("osxkeychain", result.detail)
+
+    def test_unknown_scope_osxkeychain_only_fails(self):
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, "unknown\tcredential.helper=osxkeychain\n"),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("osxkeychain", result.detail)
+
+    def test_gh_helper_without_empty_reset_after_unknown_scope_osxkeychain_fails(self):
+        output = (
+            "unknown\tcredential.helper=osxkeychain\n"
+            "global\tcredential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential\n"
+        )
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, output),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("inherits credential helper", result.detail)
+        self.assertIn("osxkeychain", result.detail)
+
+    def test_unknown_scope_osxkeychain_reset_by_global_empty_helper_passes(self):
+        output = (
+            "unknown\tcredential.helper=osxkeychain\n"
+            "global\tcredential.https://github.com.helper=\n"
+            "global\tcredential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential\n"
+        )
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, output),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertTrue(result.ok)
+
+    def test_repo_local_only_helper_does_not_satisfy_global_check(self):
+        output = (
+            "local\tcredential.https://github.com.helper=\n"
+            "local\tcredential.https://github.com.helper=!/usr/bin/gh auth git-credential\n"
+        )
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, output),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("no global gh auth git-credential helper", result.detail)
+
+    def test_later_empty_reset_clears_gh_helper_and_fails(self):
+        output = (
+            "global\tcredential.https://github.com.helper=!/usr/bin/gh auth git-credential\n"
+            "global\tcredential.https://github.com.helper=\n"
+        )
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, output),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertFalse(result.ok)
+
+    def test_failed_credential_fill_fails_without_leaking_secret(self):
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, self.VALID_CONFIG),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: check_host.CommandOutput(
+                128,
+                "password=gho_must_not_leak\n",
+                "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n",
+            ),
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("could not read Username", result.detail)
+        self.assertNotIn("gho_must_not_leak", result.detail)
+
+    def test_incomplete_credential_fill_fails(self):
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, self.VALID_CONFIG),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: check_host.CommandOutput(0, "protocol=https\nhost=github.com\nusername=octocat\n"),
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("incomplete credentials", result.detail)
+
+    def test_valid_config_and_fill_passes_without_echoing_credentials(self):
+        result = check_host.check_git_credential(
+            run=lambda _: check_host.CommandOutput(0, self.VALID_CONFIG),
+            which=lambda name: f"/usr/bin/{name}",
+            credential_fill=lambda _: self.VALID_FILL,
+        )
+        self.assertTrue(result.ok)
+        self.assertNotIn("octocat", result.detail)
+        self.assertNotIn("gho_secret_token_do_not_echo", result.detail)
+
+
 class CheckCargoDenyTests(unittest.TestCase):
     def test_missing_cargo_deny_fails(self):
         result = check_host.check_cargo_deny(which=lambda _: None)
@@ -416,6 +569,17 @@ class CheckPostgresTests(unittest.TestCase):
 
 
 class MainCliTests(unittest.TestCase):
+    VALID_GIT_CONFIG = (
+        "global\tuser.name=Test\n"
+        "global\tuser.email=test@example.invalid\n"
+        "global\tcredential.https://github.com.helper=\n"
+        "global\tcredential.https://github.com.helper=!/usr/local/bin/gh auth git-credential\n"
+    )
+    VALID_FILL = check_host.CommandOutput(
+        0,
+        "protocol=https\nhost=github.com\nusername=octocat\npassword=gho_fake\n",
+    )
+
     def test_json_output_and_exit_codes(self):
         with tempfile.TemporaryDirectory() as tmp:
             hosts = Path(tmp) / "hosts.yml"
@@ -426,7 +590,7 @@ class MainCliTests(unittest.TestCase):
                 if "gh" in cmd[0]:
                     return check_host.CommandOutput(0, "ok")
                 if cmd[0].endswith("/git") or cmd[0] == "git":
-                    return check_host.CommandOutput(0, "global\tuser.name=Test\nglobal\tuser.email=test@example.invalid\n")
+                    return check_host.CommandOutput(0, self.VALID_GIT_CONFIG)
                 if "cargo-deny" in cmd[0]:
                     return check_host.CommandOutput(0, "cargo-deny 0.22.3")
                 if cmd[0].endswith("/psql"):
@@ -439,11 +603,15 @@ class MainCliTests(unittest.TestCase):
                     ["--json", "--gh-hosts-path", str(hosts), "--require-gh-file-token"],
                     run=fake_run,
                     which=lambda name: f"/usr/local/bin/{name}",
+                    credential_fill=lambda _: self.VALID_FILL,
                 )
             self.assertEqual(rc, 0)
             payload = json.loads(buf.getvalue())
             self.assertTrue(payload["ok"])
-            self.assertEqual([c["name"] for c in payload["checks"]], ["gh-auth", "git-identity", "cargo-deny", "postgres"])
+            self.assertEqual(
+                [c["name"] for c in payload["checks"]],
+                ["gh-auth", "git-identity", "git-credential", "cargo-deny", "postgres"],
+            )
 
     def test_failing_check_returns_exit_1(self):
         buf = io.StringIO()
@@ -452,7 +620,7 @@ class MainCliTests(unittest.TestCase):
             if "cargo-deny" in cmd[0]:
                 return check_host.CommandOutput(0, "cargo-deny 0.18.5")
             if cmd[0].endswith("/git") or cmd[0] == "git":
-                return check_host.CommandOutput(0, "global\tuser.name=Test\nglobal\tuser.email=test@example.invalid\n")
+                return check_host.CommandOutput(0, self.VALID_GIT_CONFIG)
             return check_host.CommandOutput(0, "ok")
 
         with contextlib.redirect_stdout(buf):
@@ -460,6 +628,7 @@ class MainCliTests(unittest.TestCase):
                 ["--no-require-gh-file-token", "--skip-postgres"],
                 run=fake_run,
                 which=lambda name: f"/usr/local/bin/{name}",
+                credential_fill=lambda _: self.VALID_FILL,
             )
         self.assertEqual(rc, 1)
         self.assertIn("[FAIL] cargo-deny", buf.getvalue())
@@ -481,7 +650,7 @@ class MainCliTests(unittest.TestCase):
             if "gh" in cmd[0]:
                 return check_host.CommandOutput(0, "ok")
             if cmd[0].endswith("/git") or cmd[0] == "git":
-                return check_host.CommandOutput(0, "global\tuser.name=Test\nglobal\tuser.email=test@example.invalid\n")
+                return check_host.CommandOutput(0, self.VALID_GIT_CONFIG)
             if "cargo-deny" in cmd[0]:
                 return check_host.CommandOutput(0, "cargo-deny 0.22.3")
             if cmd[0].endswith("/psql"):
@@ -493,6 +662,7 @@ class MainCliTests(unittest.TestCase):
                 ["--no-require-gh-file-token", "--pg-major", "0"],
                 run=fake_run,
                 which=lambda name: f"/usr/bin/{name}",
+                credential_fill=lambda _: self.VALID_FILL,
                 platform="linux",
             )
         self.assertEqual(rc, 0)

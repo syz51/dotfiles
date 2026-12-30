@@ -71,7 +71,11 @@ class Sandbox(unittest.TestCase):
         git(root, "clone", str(self.origin), str(self.repo))
         # The installed links, pointing at the checkout as on a set-up Mac.
         self.home = root / "home"
-        (self.home / ".gitconfig").write_text("[user]\n\tname = Test\n\temail = test@example.com\n", encoding="utf-8")
+        (self.home / ".gitconfig").write_text(
+            '[user]\n\tname = Test\n\temail = test@example.com\n'
+            '[credential "https://github.com"]\n\thelper =\n\thelper = !gh auth git-credential\n',
+            encoding="utf-8",
+        )
         (self.home / ".codex").mkdir()
         (self.home / ".codex" / "AGENTS.md").symlink_to(self.repo / "codex" / "AGENTS.md")
         home_patcher = mock.patch.object(sync, "HOME", self.home)
@@ -2602,7 +2606,7 @@ class GitIdentityCheckTests(Sandbox):
     def test_missing_global_git_identity_is_reported_without_blocking_pull(self):
         (self.home / ".gitconfig").unlink()
         target = self.advance()
-        runner = Runner()
+        runner = Runner(fail=("gh",))
         self.assertEqual(self.check(runner), 0)
         self.assertEqual(self.head(), target)
         self.assertEqual(len(runner.reports()), 1)
@@ -2611,7 +2615,7 @@ class GitIdentityCheckTests(Sandbox):
 
     def test_missing_only_user_email_is_reported_and_clears_when_configured(self):
         (self.home / ".gitconfig").write_text("[user]\n\tname = Test\n", encoding="utf-8")
-        runner = Runner()
+        runner = Runner(fail=("gh",))
         self.assertEqual(self.check(runner), 0)
         self.assertEqual(len(runner.reports()), 1)
         report_body = runner.reports()[0][-1]
@@ -2619,7 +2623,7 @@ class GitIdentityCheckTests(Sandbox):
         self.assertNotIn("user.name", report_body)
 
         (self.home / ".gitconfig").write_text("[user]\n\tname = Test\n\temail = test@example.com\n", encoding="utf-8")
-        runner2 = Runner()
+        runner2 = Runner(fail=("gh",))
         self.assertEqual(self.check(runner2), 0)
         self.assertEqual(runner2.reports(), [])
         self.assertEqual(self.state_json()["reported"], [])
@@ -2628,7 +2632,7 @@ class GitIdentityCheckTests(Sandbox):
         (self.home / ".gitconfig").unlink()
         git(self.repo, "config", "user.name", "Local Only")
         git(self.repo, "config", "user.email", "local@example.invalid")
-        runner = Runner()
+        runner = Runner(fail=("gh",))
         self.assertEqual(self.check(runner), 0)
         self.assertEqual(len(runner.reports()), 1)
         self.assertIn("git-identity", runner.reports()[0][-1])
@@ -2638,9 +2642,214 @@ class GitIdentityCheckTests(Sandbox):
         xdg_git = self.home / ".config" / "git"
         xdg_git.mkdir(parents=True, exist_ok=True)
         (xdg_git / "config").write_text("[user]\n\tname = XDG Test\n\temail = xdg@example.invalid\n", encoding="utf-8")
-        runner = Runner()
+        runner = Runner(fail=("gh",))
         self.assertEqual(self.check(runner), 0)
         self.assertEqual(runner.reports(), [])
+
+
+class GitCredentialReconcileTests(Sandbox):
+    def events(self):
+        path = self.state / "events.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def _write_identity_only(self):
+        (self.home / ".gitconfig").write_text(
+            "[user]\n\tname = Test\n\temail = test@example.com\n",
+            encoding="utf-8",
+        )
+
+    def _gh_runner(self, *, authenticated=True, setup_ok=True, setup_writes=True):
+        home = self.home
+
+        class GhRunner(Runner):
+            def __call__(self, args):
+                if args[0] == "gh":
+                    self.calls.append(args)
+                    if args[1:3] == ["auth", "status"]:
+                        return subprocess.CompletedProcess(
+                            args,
+                            0 if authenticated else 1,
+                            "Logged in\n" if authenticated else "",
+                            "" if authenticated else "not logged in\n",
+                        )
+                    if args[1:3] == ["auth", "setup-git"]:
+                        if not setup_ok:
+                            return subprocess.CompletedProcess(args, 1, "", "failed to update git config\n")
+                        if setup_writes:
+                            gitconfig = home / ".gitconfig"
+                            existing = gitconfig.read_text(encoding="utf-8") if gitconfig.exists() else ""
+                            gitconfig.write_text(
+                                existing
+                                + '[credential "https://github.com"]\n'
+                                + "\thelper =\n"
+                                + "\thelper = !gh auth git-credential\n",
+                                encoding="utf-8",
+                            )
+                        return subprocess.CompletedProcess(args, 0, "", "")
+                return super().__call__(args)
+
+        return GhRunner()
+
+    def test_configured_helper_skips_gh_calls(self):
+        runner = self._gh_runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertEqual([c for c in runner.calls if c[0] == "gh"], [])
+
+    def test_missing_helper_reconciles_when_gh_authenticated_and_clean(self):
+        self._write_identity_only()
+        runner = self._gh_runner(authenticated=True, setup_ok=True, setup_writes=True)
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        gh_calls = [c for c in runner.calls if c[0] == "gh"]
+        self.assertEqual(
+            gh_calls,
+            [
+                ["gh", "auth", "status", "--hostname", "github.com"],
+                ["gh", "auth", "setup-git", "--hostname", "github.com"],
+            ],
+        )
+        events = self.events()
+        self.assertEqual(len(events), 1)
+        self.assertIn("gh auth setup-git", events[0]["git_credential_synced"])
+        self.assertIn("synced git credential helper", self.stdout.getvalue())
+
+    def test_missing_helper_skipped_when_gh_not_authenticated(self):
+        self._write_identity_only()
+        runner = self._gh_runner(authenticated=False)
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        gh_calls = [c for c in runner.calls if c[0] == "gh"]
+        self.assertEqual(gh_calls, [["gh", "auth", "status", "--hostname", "github.com"]])
+
+    def test_missing_helper_reports_without_writing_when_checkout_dirty(self):
+        self._write_identity_only()
+        (self.repo / "gemini" / "GEMINI.md").write_text("dirty\n", encoding="utf-8")
+        runner = self._gh_runner(authenticated=True)
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(len(runner.reports()), 1)
+        report_body = runner.reports()[0][-1]
+        self.assertIn("git-credential", report_body)
+        self.assertEqual(
+            [c for c in runner.calls if c[0] == "gh"],
+            [["gh", "auth", "status", "--hostname", "github.com"]],
+        )
+
+    def test_setup_git_failure_is_reported_without_blocking_pull(self):
+        self._write_identity_only()
+        target = self.advance()
+        runner = self._gh_runner(authenticated=True, setup_ok=False)
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(self.head(), target)
+        self.assertEqual(len(runner.reports()), 1)
+        self.assertIn("git-credential", runner.reports()[0][-1])
+        self.assertIn("failed to update git config", runner.reports()[0][-1])
+
+    def test_shadowed_helper_reconciles_when_clean(self):
+        (self.home / ".gitconfig").write_text(
+            "[user]\n\tname = Test\n\temail = test@example.com\n"
+            "[credential]\n\thelper = osxkeychain\n"
+            '[credential "https://github.com"]\n\thelper = !gh auth git-credential\n',
+            encoding="utf-8",
+        )
+        runner = self._gh_runner(authenticated=True, setup_ok=True, setup_writes=True)
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertIn(["gh", "auth", "setup-git", "--hostname", "github.com"], runner.calls)
+
+    def test_unknown_scope_osxkeychain_shadowing_is_detected_and_reconciled(self):
+        unreset = (
+            "unknown\tcredential.helper=osxkeychain\n"
+            "global\tcredential.https://github.com.helper=!gh auth git-credential\n"
+        )
+        reset = (
+            "unknown\tcredential.helper=osxkeychain\n"
+            "global\tcredential.https://github.com.helper=\n"
+            "global\tcredential.https://github.com.helper=!gh auth git-credential\n"
+        )
+        self.assertEqual(
+            sync._parse_github_https_credential_helpers(unreset),
+            ["osxkeychain", "!gh auth git-credential"],
+        )
+        self.assertEqual(
+            sync._parse_github_https_credential_helpers(reset),
+            ["!gh auth git-credential"],
+        )
+
+        state = {"configured": False}
+        calls = []
+
+        def fake_run(args):
+            calls.append(args)
+            if args[:2] == ["git", "config"]:
+                return subprocess.CompletedProcess(args, 0, reset if state["configured"] else unreset, "")
+            if args == ["gh", "auth", "status", "--hostname", "github.com"]:
+                return subprocess.CompletedProcess(args, 0, "Logged in\n", "")
+            if args == ["gh", "auth", "setup-git", "--hostname", "github.com"]:
+                state["configured"] = True
+                return subprocess.CompletedProcess(args, 0, "", "")
+            raise AssertionError(f"unexpected command: {args}")
+
+        report_only = sync.reconcile_git_credential(fake_run, allow_write=False)
+        self.assertEqual(len(report_only.problems), 1)
+        self.assertEqual(report_only.problems[0][0], "git-credential")
+        self.assertIn("osxkeychain", report_only.problems[0][1])
+
+        reconciled = sync.reconcile_git_credential(fake_run, allow_write=True)
+        self.assertEqual(reconciled.problems, [])
+        self.assertIn("gh auth setup-git", reconciled.synced)
+        self.assertIn(["gh", "auth", "setup-git", "--hostname", "github.com"], calls)
+
+    def test_missing_absolute_gh_binary_triggers_reconcile(self):
+        (self.home / ".gitconfig").write_text(
+            "[user]\n\tname = Test\n\temail = test@example.com\n"
+            '[credential "https://github.com"]\n\thelper =\n\thelper = !/nonexistent/path/to/gh auth git-credential\n',
+            encoding="utf-8",
+        )
+        runner = self._gh_runner(authenticated=True, setup_ok=True, setup_writes=True)
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertIn(["gh", "auth", "setup-git", "--hostname", "github.com"], runner.calls)
+
+    def test_repo_local_only_helper_does_not_suppress_global_reconcile(self):
+        self._write_identity_only()
+        git(self.repo, "config", "credential.https://github.com.helper", "!gh auth git-credential")
+        runner = self._gh_runner(authenticated=True, setup_ok=True, setup_writes=True)
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertIn(["gh", "auth", "setup-git", "--hostname", "github.com"], runner.calls)
+
+    def test_extra_repo_sync_does_not_reconcile_git_credential(self):
+        self._write_identity_only()
+        extra_origin = Path(self.temp.name) / "extra-origin.git"
+        extra_work = Path(self.temp.name) / "extra-work"
+        extra_repo = Path(self.temp.name) / "extra"
+        git(self.temp.name, "init", "--bare", str(extra_origin))
+        git(self.temp.name, "clone", str(extra_origin), str(extra_work))
+        (extra_work / "README.md").write_text("hi\n", encoding="utf-8")
+        git(extra_work, "add", ".")
+        git(extra_work, "commit", "-m", "init")
+        git(extra_work, "push", "origin", "HEAD:main")
+        git(self.temp.name, "clone", str(extra_origin), str(extra_repo))
+        runner = self._gh_runner(authenticated=True)
+        outcome = sync.sync_extra(extra_repo, runner)
+        self.assertEqual(outcome.problems, [])
+        self.assertIsNone(outcome.git_credential_synced)
+        self.assertEqual([c for c in runner.calls if c[0] == "gh"], [])
+
+    def test_run_command_targets_home_gitconfig_for_gh_auth_setup_git(self):
+        captured = {}
+
+        def fake_subprocess_run(args, **kwargs):
+            captured["args"] = args
+            captured["env"] = kwargs["env"]
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch.object(sync.subprocess, "run", side_effect=fake_subprocess_run):
+            res = sync.run_command(["gh", "auth", "setup-git", "--hostname", "github.com"])
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(captured["env"]["GIT_CONFIG_GLOBAL"], str(self.home / ".gitconfig"))
+        self.assertEqual(captured["env"]["GIT_TERMINAL_PROMPT"], "0")
 
 
 class BloodSkillReconcileTests(Sandbox):

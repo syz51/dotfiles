@@ -33,7 +33,9 @@ symlink when `~/.config` is clean on main, removing a dangling link to
 links without clobbering them).
 It also verifies that global Git author identity (`user.name` and `user.email`) is configured
 so bare `git commit` succeeds in managed worktrees on every synced host without manual `-c`
-overrides.
+overrides, and ensures the global GitHub HTTPS Git credential helper (`gh auth git-credential`)
+is configured whenever `gh` is authenticated (reconciling via `gh auth setup-git --hostname github.com`
+into `~/.gitconfig` when `~/.config` is clean on main, or reporting drift otherwise).
 
 A host-local list at `~/.local/state/config-sync/repos.txt` (outside this public repository;
 one path per line, `#` comments and blank lines ignored; missing means none) names additional
@@ -71,6 +73,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -131,6 +134,15 @@ MAX_HOLD = timedelta(hours=3)
 # LLM runs on the board server, and each Mac keeps its own identity across device tokens.
 AGENT_PREFIX = "config-sync"
 SEARCH_PATH = f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:{HOME / '.bun' / 'bin'}:{HOME / '.blood' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+GITHUB_HTTPS_CREDENTIAL_KEYS = frozenset(
+    {
+        "credential.helper",
+        "credential.https://.helper",
+        "credential.github.com.helper",
+        "credential.https://github.com.helper",
+        "credential.https://github.com/.helper",
+    }
+)
 
 Runner = Callable[[list], subprocess.CompletedProcess]
 
@@ -138,6 +150,8 @@ Runner = Callable[[list], subprocess.CompletedProcess]
 def run_command(args: list) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    if len(args) >= 3 and os.path.basename(str(args[0])) == "gh" and args[1] == "auth" and args[2] == "setup-git":
+        env.setdefault("GIT_CONFIG_GLOBAL", str(HOME / ".gitconfig"))
     if HOME != _PROCESS_HOME:
         env["HOME"] = str(HOME)
         env["XDG_CONFIG_HOME"] = str(HOME / ".config")
@@ -502,6 +516,7 @@ class Outcome:
     gemini_mcp_synced: Optional[str] = None  # summary when ~/.gemini/config/mcp_config.json was updated
     gemini_mcp_servers: Optional[list] = None  # tracked mcpServers keys synced (None keeps prior state)
     blood_skill_synced: Optional[str] = None  # summary when ~/.gemini/config/skills/blood was linked or pruned
+    git_credential_synced: Optional[str] = None  # summary when GitHub HTTPS git credential helper was configured
     dirty_paths: list = field(default_factory=list)  # all tracked changed paths when dirty
 
 
@@ -514,6 +529,12 @@ class GeminiMcpResult:
 
 @dataclass
 class BloodSkillResult:
+    problems: list = field(default_factory=list)
+    synced: Optional[str] = None
+
+
+@dataclass
+class GitCredentialResult:
     problems: list = field(default_factory=list)
     synced: Optional[str] = None
 
@@ -1045,6 +1066,94 @@ def _check_git_identity(run: Runner) -> list[tuple[str, str]]:
     return []
 
 
+def _parse_github_https_credential_helpers(output: str) -> list[str]:
+    """Return effective built-in/system/global credential helpers for https://github.com in Git evaluation order."""
+    helpers: list[str] = []
+    for raw_line in output.splitlines():
+        scope, sep, rest = raw_line.partition("\t")
+        if not sep or scope not in ("unknown", "system", "global"):
+            continue
+        key, eq, val = rest.partition("=")
+        if not eq or key.lower() not in GITHUB_HTTPS_CREDENTIAL_KEYS:
+            continue
+        cleaned = val.strip()
+        if not cleaned:
+            helpers.clear()
+        else:
+            helpers.append(cleaned)
+    return helpers
+
+
+def _gh_credential_helper_exe(helper: str) -> Optional[str]:
+    stripped = helper.strip()
+    if not stripped.startswith("!"):
+        return None
+    try:
+        tokens = shlex.split(stripped[1:])
+    except ValueError:
+        return None
+    if len(tokens) < 3:
+        return None
+    if Path(tokens[0]).name != "gh" or tokens[1:3] != ["auth", "git-credential"]:
+        return None
+    return tokens[0]
+
+
+def _git_credential_issue(run: Runner) -> Optional[tuple[str, str]]:
+    res = run(["git", "config", "--list", "--show-scope", "--includes"])
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip().splitlines()[0][:200]
+        return ("error", f"git config --list --show-scope --includes failed ({detail})")
+    helpers = _parse_github_https_credential_helpers(res.stdout)
+    fix_hint = 'GIT_CONFIG_GLOBAL="$HOME/.gitconfig" gh auth setup-git --hostname github.com'
+    gh_helpers = [helper for helper in helpers if _gh_credential_helper_exe(helper) is not None]
+    if not gh_helpers:
+        return (
+            "missing",
+            f"global GitHub HTTPS credential helper (gh auth git-credential) not configured; run {fix_hint}",
+        )
+    first_exe = _gh_credential_helper_exe(helpers[0])
+    if first_exe is None:
+        return (
+            "shadowed",
+            f"https://github.com inherits credential helper {helpers[0]!r} before gh auth git-credential; run {fix_hint}",
+        )
+    first_path = Path(first_exe)
+    if first_path.is_absolute() and not (first_path.is_file() and os.access(first_path, os.X_OK)):
+        return (
+            "broken",
+            f"configured GitHub HTTPS credential helper binary {first_exe} is missing or not executable; run {fix_hint}",
+        )
+    return None
+
+
+def reconcile_git_credential(run: Runner, *, allow_write: bool = True) -> GitCredentialResult:
+    """Ensure global GitHub HTTPS credential helper uses gh auth git-credential wherever gh is authenticated."""
+    issue = _git_credential_issue(run)
+    if issue is None:
+        return GitCredentialResult()
+    reason, detail = issue
+    if reason == "error":
+        return GitCredentialResult(problems=[("git-credential", detail)])
+    auth_status = run(["gh", "auth", "status", "--hostname", "github.com"])
+    if auth_status.returncode != 0:
+        return GitCredentialResult()
+    if not allow_write:
+        return GitCredentialResult(problems=[("git-credential", detail)])
+    setup = run(["gh", "auth", "setup-git", "--hostname", "github.com"])
+    if setup.returncode != 0:
+        err = (setup.stderr or setup.stdout or f"exit {setup.returncode}").strip().splitlines()[0][:200]
+        return GitCredentialResult(
+            problems=[("git-credential", f"gh auth setup-git --hostname github.com failed ({err})")]
+        )
+    remaining = _git_credential_issue(run)
+    if remaining is None:
+        return GitCredentialResult(synced="configured GitHub HTTPS credential helper via gh auth setup-git")
+    return GitCredentialResult(
+        problems=[("git-credential", f"gh auth setup-git --hostname github.com exited 0 but {remaining[1]}")]
+    )
+
+
 def sync(
     repo: Path,
     run: Runner,
@@ -1053,6 +1162,7 @@ def sync(
     branch: Optional[str] = BRANCH,
     check_links: bool = True,
     check_git_identity: bool = True,
+    sync_git_credential: bool = True,
     sync_headless_browser: bool = True,
     sync_gemini_mcp: bool = True,
     gemini_mcp_servers: Optional[list] = None,
@@ -1172,6 +1282,10 @@ def sync(
         problems.extend(blood_skill_result.problems)
     if check_git_identity:
         problems.extend(_check_git_identity(run))
+    git_credential_result = GitCredentialResult()
+    if sync_git_credential:
+        git_credential_result = reconcile_git_credential(run, allow_write=repo_clean)
+        problems.extend(git_credential_result.problems)
     return Outcome(
         problems,
         pulled,
@@ -1182,6 +1296,7 @@ def sync(
         gemini_mcp_synced=mcp_result.synced,
         gemini_mcp_servers=mcp_result.managed_servers,
         blood_skill_synced=blood_skill_result.synced,
+        git_credential_synced=git_credential_result.synced,
         dirty_paths=changed,
     )
 
@@ -1222,6 +1337,7 @@ def sync_extra(
         branch=None,
         check_links=False,
         check_git_identity=False,
+        sync_git_credential=False,
         sync_headless_browser=False,
         sync_gemini_mcp=False,
         clock=clock,
@@ -1379,6 +1495,7 @@ def report_text(
     headless_browser_synced: Optional[str] = None,
     gemini_mcp_synced: Optional[str] = None,
     blood_skill_synced: Optional[str] = None,
+    git_credential_synced: Optional[str] = None,
     *,
     dirty_paths: Optional[list] = None,
 ) -> str:
@@ -1391,6 +1508,8 @@ def report_text(
         done_parts.append(f"{short(HOME / '.gemini' / 'config' / 'mcp_config.json')} was synced")
     if blood_skill_synced:
         done_parts.append(f"{short(HOME / '.gemini' / 'config' / 'skills' / 'blood')} was synced")
+    if git_credential_synced:
+        done_parts.append("GitHub HTTPS git credential helper was synced")
     if not done_parts:
         done = "Nothing was changed"
     elif len(done_parts) == 1:
@@ -1484,6 +1603,8 @@ def record_outcome(
         event["gemini_mcp_synced"] = outcome.gemini_mcp_synced
     if outcome.blood_skill_synced:
         event["blood_skill_synced"] = outcome.blood_skill_synced
+    if outcome.git_credential_synced:
+        event["git_credential_synced"] = outcome.git_credential_synced
     signature = sorted({f"{kind}: {detail}" for kind, detail in problems})
     delivery_failed = False
     if not signature:
@@ -1506,6 +1627,7 @@ def record_outcome(
                 outcome.headless_browser_synced,
                 outcome.gemini_mcp_synced,
                 outcome.blood_skill_synced,
+                outcome.git_credential_synced,
                 dirty_paths=outcome.dirty_paths,
             ),
             feedback_sig,
@@ -1518,7 +1640,14 @@ def record_outcome(
         else:
             delivery_failed = True
     entry["head"] = outcome.head
-    if outcome.pulled or outcome.headless_browser_synced or outcome.gemini_mcp_synced or outcome.blood_skill_synced or "reported" in event:
+    if (
+        outcome.pulled
+        or outcome.headless_browser_synced
+        or outcome.gemini_mcp_synced
+        or outcome.blood_skill_synced
+        or outcome.git_credential_synced
+        or "reported" in event
+    ):
         append_event(state_dir, event)
     prefix = "" if primary else f"{short(repo)}: "
     for kind, detail in problems:
@@ -1531,6 +1660,8 @@ def record_outcome(
         print(f"{prefix}synced {short(HOME / '.gemini' / 'config' / 'mcp_config.json')} ({outcome.gemini_mcp_synced})")
     if outcome.blood_skill_synced:
         print(f"{prefix}synced {short(HOME / '.gemini' / 'config' / 'skills' / 'blood')} ({outcome.blood_skill_synced})")
+    if outcome.git_credential_synced:
+        print(f"{prefix}synced git credential helper ({outcome.git_credential_synced})")
     if outcome.pulled:
         print(f"{prefix}pulled {outcome.pulled[0][:12]}..{outcome.pulled[1][:12]}")
 
