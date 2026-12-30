@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,12 +9,14 @@ import {
   createWorktreeInUseChecker,
   defaultBoardDaemonDbPath,
   defaultListBoardActiveWorktrees,
+  defaultListProcessCwds,
   defaultListT3ActiveWorktrees,
   defaultT3StateDbPath,
   isAtOrUnder,
   parseLsofCwdOutput,
   parsePsParentsOutput,
   parseWorktreeRemoveTargets,
+  resolveLsofBinary,
   resolveWorktreeTarget,
 } from "./worktree-in-use.js";
 
@@ -152,6 +154,104 @@ describe("lsof and ps parsers and process tree exclusion", () => {
     expect(tree.has(50)).toBe(false);
     expect(tree.has(60)).toBe(false);
     expect(tree.has(1)).toBe(false);
+  });
+});
+
+describe("resolveLsofBinary and defaultListProcessCwds", () => {
+  test("resolveLsofBinary prefers PATH over fallbacks, skips non-executable/directory fallbacks, and falls back to bare lsof when absent", () => {
+    const binDir = join(root, "lsof-path-bin");
+    const fallbackDir = join(root, "lsof-fallback-bin");
+    const dirNamedLsof = join(fallbackDir, "dir-lsof");
+    const nonExecLsof = join(fallbackDir, "non-exec-lsof");
+    const execFallback = join(fallbackDir, "lsof");
+    const pathLsof = join(binDir, "lsof");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(dirNamedLsof, { recursive: true });
+    writeFileSync(nonExecLsof, "#!/bin/sh\nexit 0\n");
+    chmodSync(nonExecLsof, 0o644);
+    writeFileSync(execFallback, "#!/bin/sh\nexit 0\n");
+    chmodSync(execFallback, 0o755);
+    writeFileSync(pathLsof, "#!/bin/sh\nexit 0\n");
+    chmodSync(pathLsof, 0o755);
+
+    // PATH entry wins over fallback
+    expect(resolveLsofBinary({
+      env: { PATH: binDir },
+      fallbackPaths: [execFallback],
+    })).toBe(pathLsof);
+
+    // Stripped or empty PATH falls back to first executable regular file, skipping missing/dir/non-exec
+    expect(resolveLsofBinary({
+      env: { PATH: "/nonexistent-path-dir" },
+      fallbackPaths: [join(fallbackDir, "missing"), dirNamedLsof, nonExecLsof, execFallback],
+    })).toBe(execFallback);
+    expect(resolveLsofBinary({
+      env: { PATH: "" },
+      fallbackPaths: [execFallback],
+    })).toBe(execFallback);
+    expect(resolveLsofBinary({
+      env: {},
+      fallbackPaths: [execFallback],
+    })).toBe(execFallback);
+
+    // When neither PATH nor any fallback has an executable lsof, return "lsof" so spawn surfaces ENOENT
+    expect(resolveLsofBinary({
+      env: { PATH: "/nonexistent-path-dir" },
+      fallbackPaths: [join(fallbackDir, "missing"), dirNamedLsof, nonExecLsof],
+    })).toBe("lsof");
+  });
+
+  test("defaultListProcessCwds uses fallback binary when PATH lacks lsof, prefers PATH when present, and propagates missing-binary errors", () => {
+    const emptyBinDir = join(root, "lsof-empty-bin");
+    const pathBinDir = join(root, "lsof-override-bin");
+    const fallbackBinDir = join(root, "lsof-fallback-exec");
+    mkdirSync(emptyBinDir, { recursive: true });
+    mkdirSync(pathBinDir, { recursive: true });
+    mkdirSync(fallbackBinDir, { recursive: true });
+
+    const fallbackLsof = join(fallbackBinDir, "lsof");
+    writeFileSync(
+      fallbackLsof,
+      "#!/bin/sh\nprintf 'p412\\nR100\\ncfallback-lsof\\nfcwd\\nn/wt/from-fallback\\n'\n",
+    );
+    chmodSync(fallbackLsof, 0o755);
+
+    const pathLsof = join(pathBinDir, "lsof");
+    writeFileSync(
+      pathLsof,
+      "#!/bin/sh\nprintf 'p512\\nR100\\ncpath-lsof\\nfcwd\\nn/wt/from-path\\n'\n",
+    );
+    chmodSync(pathLsof, 0o755);
+
+    // Stripped PATH without lsof falls back to fallbackLsof
+    expect(defaultListProcessCwds({
+      env: { PATH: emptyBinDir },
+      fallbackPaths: [fallbackLsof],
+    })).toEqual([
+      { pid: 412, ppid: 100, command: "fallback-lsof", cwd: "/wt/from-fallback" },
+    ]);
+
+    // PATH override takes precedence over fallback
+    expect(defaultListProcessCwds({
+      env: { PATH: pathBinDir },
+      fallbackPaths: [fallbackLsof],
+    })).toEqual([
+      { pid: 512, ppid: 100, command: "path-lsof", cwd: "/wt/from-path" },
+    ]);
+
+    // Neither PATH nor fallback has lsof -> throws lsof failed error
+    expect(() => defaultListProcessCwds({
+      env: { PATH: emptyBinDir },
+      fallbackPaths: [join(fallbackBinDir, "does-not-exist")],
+    })).toThrow(/lsof failed:/);
+  });
+
+  test.if(existsSync("/usr/sbin/lsof") && !Bun.which("lsof", { PATH: "/usr/bin:/bin" }))("defaultListProcessCwds falls back to /usr/sbin/lsof when /usr/sbin is absent from PATH", () => {
+    const strippedEnv = { ...process.env, PATH: "/usr/bin:/bin" };
+    expect(resolveLsofBinary({ env: strippedEnv })).toBe("/usr/sbin/lsof");
+    const entries = defaultListProcessCwds({ env: strippedEnv });
+    expect(entries.length).toBeGreaterThan(0);
+    expect(entries.some((entry) => entry.pid === process.pid)).toBe(true);
   });
 });
 

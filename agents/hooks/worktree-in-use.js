@@ -18,7 +18,7 @@
 // an error in one check never prevents the other checks from refusing an active worktree.
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { detectSession } from "../bin/session-env.js";
@@ -31,6 +31,7 @@ const ACTIVE_BOARD_WORKTREE_STATUSES = "'active'";
 const ACTIVE_RUN_STATUSES = "'queued', 'preparing', 'starting', 'running', 'waiting'";
 const ACTIVE_TURN_STATUSES = "'starting', 'running', 'waiting'";
 const LSOF_TIMEOUT_MS = 5000;
+const LSOF_FALLBACK_PATHS = ["/usr/sbin/lsof"];
 const PS_TIMEOUT_MS = 2000;
 const SQLITE_BUSY_TIMEOUT_MS = 1000;
 const MAX_REPORTED_ITEMS = 8;
@@ -236,10 +237,55 @@ export function parsePsParentsOutput(stdout) {
   return map;
 }
 
+function isExecutableFile(filePath) {
+  try {
+    accessSync(filePath, fsConstants.X_OK);
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the `lsof` binary: checks `PATH` first (so user overrides and test shims take
+ * precedence), then falls back to `/usr/sbin/lsof` when executable (for minimal macOS shells
+ * where `/usr/sbin` is absent from `PATH`). Returns `"lsof"` if none is found so `spawnSync`
+ * surfaces the standard missing-executable error.
+ */
+export function resolveLsofBinary({
+  env = process.env,
+  fallbackPaths = LSOF_FALLBACK_PATHS,
+  which = (cmd, pathValue) => Bun.which(cmd, { PATH: pathValue }),
+  isExecutable = isExecutableFile,
+} = {}) {
+  const pathEnv = typeof env?.PATH === "string" ? env.PATH : "";
+  if (pathEnv) {
+    const fromPath = which("lsof", pathEnv);
+    if (typeof fromPath === "string" && fromPath) return fromPath;
+  }
+  for (const candidate of fallbackPaths) {
+    if (typeof candidate === "string" && candidate && isExecutable(candidate)) {
+      return candidate;
+    }
+  }
+  return "lsof";
+}
+
 /** Lists active processes and their cwds using `lsof -n -P -a -d cwd -FpRcn`. Throws on failure. */
-export function defaultListProcessCwds() {
-  const result = spawnSync("lsof", ["-n", "-P", "-a", "-d", "cwd", "-FpRcn"], {
+export function defaultListProcessCwds({
+  env = process.env,
+  fallbackPaths = LSOF_FALLBACK_PATHS,
+  lsofBinary,
+  which,
+  isExecutable,
+  spawn = spawnSync,
+} = {}) {
+  const bin = typeof lsofBinary === "string" && lsofBinary
+    ? lsofBinary
+    : resolveLsofBinary({ env, fallbackPaths, which, isExecutable });
+  const result = spawn(bin, ["-n", "-P", "-a", "-d", "cwd", "-FpRcn"], {
     encoding: "utf8",
+    env,
     stdio: ["ignore", "pipe", "pipe"],
     timeout: LSOF_TIMEOUT_MS,
     maxBuffer: 16 * 1024 * 1024,
@@ -701,7 +747,7 @@ export function createWorktreeInUseChecker(options = {}) {
   if (Array.isArray(options.callerSessionIds)) {
     for (const id of options.callerSessionIds) addSessionKeys(callerSessionKeys, id);
   }
-  const listProcessCwds = options.listProcessCwds ?? defaultListProcessCwds;
+  const listProcessCwds = options.listProcessCwds ?? (() => defaultListProcessCwds({ env }));
   // Only fall back to live `ps` when using real `lsof` (or explicitly passed), so unit tests
   // with mocked `listProcessCwds` never collide with real host PIDs.
   const listProcessParents = options.listProcessParents !== undefined
