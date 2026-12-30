@@ -2,6 +2,7 @@
 // in the state folder under bench/style/.
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { BUDGET_OPTION_DEFS, parseBudgetOptions } from "../../lib/budget.js";
 import { appendJsonl, readJsonl, statePath, writeJsonAtomic } from "../../lib/state.js";
 import { FULL_MODEL_ID, cliVersion, runMatrix } from "../runner.js";
 import { CASES_FILE, VARIANTS, aggregate, loadCases, markdown, runOne } from "./style.js";
@@ -21,6 +22,11 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js bench style <subcomman
       --judge-model M        Judge model (default ${DEFAULT_MODEL})
       --parallel N           Runs at the same time (default 4)
       --max-total-usd X      Stop starting runs that could take spending past X (default 20)
+      --max-calls N          Stop before total calls exceed N (default 80)
+      --max-uncached-input-tokens N
+                             Stop once uncached input tokens reach N (default 4000000)
+      --max-output-tokens N  Stop once output tokens reach N (default 400000)
+      --max-wall-ms N        Stop once elapsed wall time reaches N ms (default 3600000)
       --dry-run              Print the matrix and its worst-case cost
   report                     Facts kept and sentence length per variant, and the decision
       --batch <id>           Only this batch (repeatable; default all)
@@ -40,6 +46,7 @@ const OPTIONS = {
   "judge-model": { type: "string", default: DEFAULT_MODEL },
   parallel: { type: "string", default: "4" },
   "max-total-usd": { type: "string", default: "20" },
+  ...BUDGET_OPTION_DEFS,
   "dry-run": { type: "boolean", default: false },
   batch: { type: "string", multiple: true, default: [] },
   json: { type: "boolean", default: false },
@@ -82,6 +89,18 @@ async function runCommand(values) {
   if (missing.length) throw new UsageError(`Unknown case: ${missing.join(", ")}`);
   const cases = values.case.length ? all.filter((benchCase) => values.case.includes(benchCase.id)) : all;
   const jobs = matrix(cases, variants, trials);
+  let budget;
+  try {
+    budget = parseBudgetOptions(values, {
+      maxCalls: Math.max(80, jobs.length * 2),
+      maxUncachedInputTokens: 4_000_000,
+      maxOutputTokens: 400_000,
+      maxWallMs: 3_600_000,
+      maxUsd: maxTotalUsd,
+    });
+  } catch (error) {
+    throw new UsageError(error.message);
+  }
   const worst = jobs.reduce((sum, job) => sum + job.budgetUsd, 0);
   if (values["dry-run"]) {
     for (const job of jobs) console.log(`${job.benchCase.id} ${job.variant} trial ${job.trial} ${money(job.budgetUsd)}`);
@@ -93,8 +112,8 @@ async function runCommand(values) {
   const results = resultsPath();
   console.log(`Batch ${batch}: ${jobs.length} runs, worst case ${money(worst)}, limit ${money(maxTotalUsd)}, ${version ?? "unknown CLI version"}.`);
   const options = { model: values.model, effort: values.effort, judgeModel: values["judge-model"], batch, budgetUsd: REPORT_BUDGET, judgeBudgetUsd: JUDGE_BUDGET };
-  const { records, spent, skipped } = await runMatrix(jobs, {
-    parallel, maxTotalUsd,
+  const { records, spent, skipped, stopReason } = await runMatrix(jobs, {
+    parallel, maxTotalUsd, budget,
     execute: (job) => runOne(job.benchCase, { ...options, variant: job.variant, trial: job.trial }),
     onRecord(record) {
       appendJsonl(results, { ...record, cliVersion: version });
@@ -103,7 +122,7 @@ async function runCommand(values) {
     },
   });
   console.log(`\nSpent ${money(spent)} on ${records.length} runs; results in ${results}.`);
-  if (skipped) console.log(`Stopped at the ${money(maxTotalUsd)} limit: ${skipped} runs not started.`);
+  if (skipped) console.log(`Stopped at the ${money(maxTotalUsd)} limit${stopReason ? ` (${stopReason})` : ""}: ${skipped} runs not started.`);
   console.log(`\n${markdown(aggregate(records))}`);
   const infra = records.filter((record) => record.infra).length;
   if (infra) console.error(`${infra} runs failed for infrastructure reasons; fix the cause and rerun them.`);

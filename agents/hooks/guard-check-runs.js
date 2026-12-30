@@ -50,8 +50,11 @@ import {
   globMatches,
   parameterExpansion,
   parseScript,
+  readShellWord,
   shellScripts,
+  splitString as splitEnvString,
   substitution,
+  substitutionsIn as findSubstitutionsInText,
   visitCommands,
 } from "./shell.js";
 
@@ -659,40 +662,6 @@ const REDIRECT_WRAPPERS = {
   xcrun: { valueLong: new Set(["--sdk", "--toolchain"]) },
 };
 
-function splitEnvString(value) {
-  const words = [];
-  let word;
-  let quote;
-  const ESCAPES = { n: "\n", t: "\t", r: "\r", f: "\f", v: "\v", _: " " };
-  for (let k = 0; k < value.length; k += 1) {
-    const char = value[k];
-    if (quote === undefined && /\s/.test(char)) {
-      if (word !== undefined) words.push(word);
-      word = undefined;
-    } else if (quote === undefined && char === "#" && word === undefined) {
-      break;
-    } else if (char === quote) {
-      quote = undefined;
-    } else if (quote === undefined && (char === "'" || char === '"')) {
-      quote = char;
-      word ??= "";
-    } else if (char === "\\" && k + 1 < value.length && (quote !== "'" || "\\'".includes(value[k + 1]))) {
-      const next = value[++k];
-      if (next === "c" && quote === undefined) break;
-      if (next === "_" && quote === undefined) {
-        if (word !== undefined) words.push(word);
-        word = undefined;
-      } else {
-        word = (word ?? "") + (ESCAPES[next] ?? next);
-      }
-    } else {
-      word = (word ?? "") + char;
-    }
-  }
-  if (word !== undefined) words.push(word);
-  return words;
-}
-
 function skipWrapperOptions(
   argv,
   start,
@@ -733,34 +702,6 @@ function skipWrapperOptions(
     }
   }
   return { next: i, options };
-}
-
-function findSubstitutionsInText(text) {
-  const found = [];
-  let i = 0;
-  while (i < text.length) {
-    if (text[i] === "\\") {
-      i += 2;
-    } else if (text[i] === "$" && text[i + 1] === "(" && text[i + 2] === "(") {
-      const inner = [];
-      const arithEnd = arithmetic(text, i + 1, inner);
-      if (arithEnd !== undefined) {
-        if (inner.length > 0) found.push({ start: i, end: arithEnd, body: inner.join("\n") });
-        i = arithEnd;
-      } else {
-        const { body, end } = substitution(text, i);
-        found.push({ start: i, end, body });
-        i = end;
-      }
-    } else if ((text[i] === "$" && text[i + 1] === "(") || text[i] === "`") {
-      const { body, end } = substitution(text, i);
-      found.push({ start: i, end, body });
-      i = end;
-    } else {
-      i += 1;
-    }
-  }
-  return found;
 }
 
 const PRINT_SIMPLE_ESCAPES = {
@@ -2398,84 +2339,7 @@ function extractOutputRedirects(source, initialCwd, ctx, depth = 0) {
     }
   };
 
-  const readWord = (startIdx) => {
-    let idx = startIdx;
-    while (idx < source.length && (source[idx] === " " || source[idx] === "\t")) idx += 1;
-    let out = "";
-    let started = false;
-    let quoted = false;
-    while (idx < source.length) {
-      const ch = source[idx];
-      if (
-        ch === " " ||
-        ch === "\t" ||
-        ch === "\n" ||
-        ch === ";" ||
-        ch === "|" ||
-        ch === "&" ||
-        ch === "<" ||
-        ch === ">" ||
-        ch === "(" ||
-        ch === ")"
-      ) {
-        break;
-      }
-      if (ch === "$" && source[idx + 1] === "(") {
-        if (source[idx + 2] === "(") {
-          const arithEnd = arithmetic(source, idx + 1);
-          if (arithEnd !== undefined) {
-            started = true;
-            out += source.slice(idx, arithEnd);
-            idx = arithEnd;
-            continue;
-          }
-        }
-        break;
-      }
-      started = true;
-      if (ch === "$" && source[idx + 1] === "'") {
-        quoted = true;
-        const { text, end } = ansiCQuote(source, idx);
-        out += text;
-        idx = end;
-      } else if (ch === "$" && source[idx + 1] === "{") {
-        const { end } = parameterExpansion(source, idx, false);
-        out += source.slice(idx, end);
-        idx = end;
-      } else if (ch === "`") {
-        const { end } = substitution(source, idx);
-        out += source.slice(idx, end);
-        idx = end;
-      } else if (ch === "'") {
-        quoted = true;
-        const close = source.indexOf("'", idx + 1);
-        if (close === -1) {
-          out += source.slice(idx + 1);
-          idx = source.length;
-        } else {
-          out += source.slice(idx + 1, close);
-          idx = close + 1;
-        }
-      } else if (ch === '"') {
-        quoted = true;
-        const { text, end } = doubleQuote(source, idx);
-        out += text;
-        idx = end;
-      } else if (ch === "\\" && idx + 1 < source.length) {
-        if (source[idx + 1] === "\n") {
-          idx += 2;
-        } else {
-          quoted = true;
-          out += source[idx + 1];
-          idx += 2;
-        }
-      } else {
-        out += ch;
-        idx += 1;
-      }
-    }
-    return { word: started ? out : "", started, quoted, nextIdx: idx };
-  };
+  const readWord = (startIdx) => readShellWord(source, startIdx);
 
   const finishCommand = (terminator) => {
     tracker.finishCommand(cmdTokens, terminator);

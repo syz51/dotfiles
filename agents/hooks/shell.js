@@ -759,7 +759,7 @@ export function substitution(source, start, doubleQuoted = false) {
 }
 
 /** The `$(…)` and `` `…` `` substitutions in text the shell expands outside quotes, such as a heredoc body: { start, end, body } each. */
-function substitutionsIn(text) {
+export function substitutionsIn(text) {
   const found = [];
   let i = 0;
   while (i < text.length) {
@@ -800,6 +800,7 @@ export function parseScript(source) {
     quoted: [],
     spans: [],
     inputs: [],
+    redirects: [],
     substitutions: [],
     substitutionSpans: [],
     processSubs: [],
@@ -878,7 +879,7 @@ export function parseScript(source) {
     else if (destination === "stdin") {
       const inline = processSubScript(word);
       if (inline !== undefined) current.inputs.push(inline);
-    }
+    } else if (destination === "drop") current.redirects.push(word);
     destination = "argv";
     word = undefined;
     wordQuoted = false;
@@ -908,16 +909,18 @@ export function parseScript(source) {
       current = fresh();
     } else if (commands.at(-1)?.next === ")") {
       // Words after `)`, such as a redirection target, belong to the subshell it closed.
+      commands.at(-1).redirects.push(...current.redirects);
       commands.at(-1).substitutions.push(...current.substitutions);
       commands.at(-1).substitutionSpans.push(...current.substitutionSpans);
       commands.at(-1).processSubs.push(...current.processSubs);
       commands.at(-1).processSubSpans.push(...current.processSubSpans);
+      current.redirects = [];
       current.substitutions = [];
       current.substitutionSpans = [];
       current.processSubs = [];
       current.processSubSpans = [];
       commands.at(-1).next = next;
-    } else if (current.substitutions.length > 0 || current.processSubs.length > 0) {
+    } else if (current.redirects.length > 0 || current.substitutions.length > 0 || current.processSubs.length > 0) {
       pushWithCaseEvents(current, next);
       current = fresh();
     } else if (next !== "\n" && next !== "(" && next !== ")") {
@@ -1126,9 +1129,13 @@ export function parseScript(source) {
         operator += source[i++];
       }
       if (source[i] === "&") {
-        // >&2 and <&0 duplicate a descriptor and take no file word.
+        // >&2 and <&0 duplicate a descriptor and take no file word; >&file redirects to a file.
         i += 1;
-        while (i < source.length && /[\d-]/.test(source[i])) i += 1;
+        if (i < source.length && /[\d-]/.test(source[i])) {
+          while (i < source.length && /[\d-]/.test(source[i])) i += 1;
+        } else {
+          destination = operator === "<" ? "stdin" : "drop";
+        }
       } else if (operator === "<<") {
         const heredoc = heredocDelimiter(source, i);
         if (heredoc) {
@@ -1272,12 +1279,88 @@ function skipOptions(argv, start, takesValue) {
 }
 
 /**
+ * Reads one shell word from `source` starting at `startIdx` (skipping leading spaces/tabs)
+ * using the shared quote/expansion/escape rules. Stops before shell operators or unquoted `$(`.
+ */
+export function readShellWord(source, startIdx) {
+  let idx = startIdx;
+  while (idx < source.length && (source[idx] === " " || source[idx] === "\t")) idx += 1;
+  let out = "";
+  let started = false;
+  let quoted = false;
+  while (idx < source.length) {
+    const ch = source[idx];
+    if (
+      ch === " " || ch === "\t" || ch === "\n"
+      || ch === ";" || ch === "|" || ch === "&"
+      || ch === "<" || ch === ">" || ch === "(" || ch === ")"
+    ) {
+      break;
+    }
+    if (ch === "$" && source[idx + 1] === "(") {
+      if (source[idx + 2] === "(") {
+        const arithEnd = arithmetic(source, idx + 1);
+        if (arithEnd !== undefined) {
+          started = true;
+          out += source.slice(idx, arithEnd);
+          idx = arithEnd;
+          continue;
+        }
+      }
+      break;
+    }
+    started = true;
+    if (ch === "$" && source[idx + 1] === "'") {
+      quoted = true;
+      const { text, end } = ansiCQuote(source, idx);
+      out += text;
+      idx = end;
+    } else if (ch === "$" && source[idx + 1] === "{") {
+      const { end } = parameterExpansion(source, idx, false);
+      out += source.slice(idx, end);
+      idx = end;
+    } else if (ch === "`") {
+      const { end } = substitution(source, idx);
+      out += source.slice(idx, end);
+      idx = end;
+    } else if (ch === "'") {
+      quoted = true;
+      const close = source.indexOf("'", idx + 1);
+      if (close === -1) {
+        out += source.slice(idx + 1);
+        idx = source.length;
+      } else {
+        out += source.slice(idx + 1, close);
+        idx = close + 1;
+      }
+    } else if (ch === '"') {
+      quoted = true;
+      const { text, end } = doubleQuote(source, idx);
+      out += text;
+      idx = end;
+    } else if (ch === "\\" && idx + 1 < source.length) {
+      if (source[idx + 1] === "\n") {
+        idx += 2;
+      } else {
+        quoted = true;
+        out += source[idx + 1];
+        idx += 2;
+      }
+    } else {
+      out += ch;
+      idx += 1;
+    }
+  }
+  return { word: started ? out : "", started, quoted, nextIdx: idx };
+}
+
+/**
  * The words of an `env -S` string, as GNU and BSD env split it: blanks separate words, single
  * quotes keep their text, and backslash escapes work outside single quotes. `\c` ends the
  * string and a word that starts with `#` starts a comment. Variables stay unexpanded, so
  * `expands` reports them as unknown.
  */
-function splitString(value) {
+export function splitString(value) {
   const words = [];
   let word;
   let quote;

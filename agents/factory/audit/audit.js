@@ -8,10 +8,15 @@
 // a strict pattern and a transport type from a fixed list. Settings values that may carry
 // secrets (permission rules, hook arguments, env) are summarized, never echoed, apart from
 // the fixed patterns matched below.
+import { constants as sqliteConstants, Database } from "bun:sqlite";
 import { accessSync, constants, existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { parseScript } from "../../hooks/shell.js";
+import { loadCockpitPaths } from "../../lib/cockpit-paths.js";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
+import { loadSetups } from "../setups/cli.js";
 
 export const SEVERITIES = ["info", "low", "medium", "high"];
 export const rank = (severity) => SEVERITIES.indexOf(severity);
@@ -31,6 +36,9 @@ export function auditPaths(env = process.env) {
   const configDir = env.CLAUDE_CONFIG_DIR || join(home, ".claude");
   const geminiConfigDir = env.GEMINI_CONFIG_DIR || join(home, ".gemini", "config");
   const codexHome = env.CODEX_HOME || join(home, ".codex");
+  const dotfilesDir = env.DOTFILES_DIR || join(home, ".config");
+  const launchAgentsDir = env.CLAUDE_FACTORY_LAUNCH_AGENTS || join(home, "Library", "LaunchAgents");
+  const orcaDataDir = env.ORCA_USER_DATA_PATH || join(home, "Library", "Application Support", "orca");
   return {
     home,
     configDir,
@@ -40,6 +48,12 @@ export function auditPaths(env = process.env) {
     geminiMcpConfig: join(geminiConfigDir, "mcp_config.json"),
     codexHome,
     codexHooks: join(codexHome, "hooks.json"),
+    dotfilesDir,
+    agyRunPolicy: join(dotfilesDir, "gemini", "bin", "agy-run-policy.js"),
+    setupsToml: join(dotfilesDir, "setups.toml"),
+    cockpitPathsToml: join(dotfilesDir, "agents", "cockpit-paths.toml"),
+    launchAgentsDir,
+    orcaDataDir,
     hooksTests: [...DEFAULT_HOOKS_TESTS],
   };
 }
@@ -159,133 +173,80 @@ function expandVars(text, vars) {
   return { text: expanded, unresolved };
 }
 
-function readWord(command, start, vars) {
-  let i = start;
-  let text = "";
-  let raw = "";
+function expandShellToken(raw, text, quoted, vars) {
+  // Single-quoted words suppress both ~ and $VAR expansion; unquoted or double-quoted
+  // tokens expand known vars and leading unquoted ~/.
+  let out = "";
   let unresolved = false;
-  let quoted = false;
-  let hasContent = false;
-  while (i < command.length) {
-    const char = command[i];
-    if (/[\s;&|<>()]/.test(char)) break;
-    if (char === "'") {
-      const end = command.indexOf("'", i + 1);
-      const stop = end < 0 ? command.length : end;
-      text += command.slice(i + 1, stop);
-      raw += command.slice(i, end < 0 ? command.length : end + 1);
-      quoted = true;
-      hasContent = true;
-      i = end < 0 ? command.length : end + 1;
-    } else if (char === '"') {
+  let i = 0;
+  let atStart = true;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === "'") {
+      const end = raw.indexOf("'", i + 1);
+      const stop = end < 0 ? raw.length : end;
+      out += raw.slice(i + 1, stop);
+      i = end < 0 ? raw.length : end + 1;
+      atStart = false;
+    } else if (ch === '"') {
       let j = i + 1;
       let part = "";
-      while (j < command.length && command[j] !== '"') {
-        if (command[j] === "\\" && j + 1 < command.length) j++;
-        part += command[j++];
+      while (j < raw.length && raw[j] !== '"') {
+        if (raw[j] === "\\" && j + 1 < raw.length) j++;
+        part += raw[j++];
       }
       const res = expandVars(part, vars);
-      text += res.text;
-      raw += command.slice(i, j < command.length ? j + 1 : j);
+      out += res.text;
       unresolved ||= res.unresolved;
-      quoted = true;
-      hasContent = true;
-      i = j < command.length ? j + 1 : j;
+      i = j < raw.length ? j + 1 : j;
+      atStart = false;
     } else {
       let j = i;
       let escaped = false;
-      while (j < command.length && !/[\s;&|<>()'"]/.test(command[j])) {
-        if (command[j] === "\\") {
+      while (j < raw.length && raw[j] !== "'" && raw[j] !== '"') {
+        if (raw[j] === "\\") {
           escaped = true;
-          j += j + 1 < command.length ? 2 : 1;
+          j += j + 1 < raw.length ? 2 : 1;
         } else {
           j++;
         }
       }
-      const chunkRaw = command.slice(i, j);
-      let chunk = chunkRaw.replace(/\\(.)/g, "$1");
-      if (!hasContent && !escaped && chunk.startsWith("~/")) chunk = vars.HOME + chunk.slice(1);
+      let chunk = raw.slice(i, j).replace(/\\(.)/g, "$1");
+      if (atStart && !escaped && chunk.startsWith("~/") && vars.HOME !== undefined) chunk = vars.HOME + chunk.slice(1);
       const res = expandVars(chunk, vars);
-      text += res.text;
-      raw += chunkRaw;
+      out += res.text;
       unresolved ||= res.unresolved;
-      if (escaped) quoted = true;
-      hasContent = true;
       i = j;
+      atStart = false;
     }
   }
-  return { word: hasContent ? { text, raw, unresolved, quoted } : null, next: i };
+  return { text: out || text, raw, unresolved, quoted };
 }
 
-// Splits a hook command into words: quotes and backslash escapes as in sh, expanding known
-// variables and a leading ~. Stops at the first control operator, so only the first command
-// of a pipeline or list is returned. A word that still holds a variable is returned with
-// unresolved set.
-export function commandWords(command, vars) {
-  const words = [];
-  for (let i = 0; i < command.length;) {
-    const char = command[i];
-    if (/\s/.test(char)) {
-      i++;
-    } else if (/[;&|<>()]/.test(char)) {
-      break;
-    } else {
-      const { word, next } = readWord(command, i, vars);
-      if (word) words.push({ text: word.text, raw: word.raw, unresolved: word.unresolved });
-      i = next > i ? next : i + 1;
-    }
-  }
-  return words;
-}
-
-// Splits a compound shell hook command into simple command segments, skipping redirections
-// and comments so wrapped invocations (e.g. `if [ -n ... ]; then bun script.js; fi`) are
-// inspected alongside plain commands.
-export function commandSegments(command, vars) {
+// Splits a compound shell hook command into simple command segments using the shared
+// parser in `agents/hooks/shell.js` (`parseScript`), skipping redirections and comments.
+export function commandSegments(command, vars = {}) {
+  const source = String(command ?? "");
+  const { commands } = parseScript(source);
   const segments = [];
-  let current = [];
-  const flush = () => {
-    if (current.length) segments.push(current);
-    current = [];
-  };
-  const skipTarget = (pos) => {
-    let i = pos;
-    while (i < command.length && (command[i] === " " || command[i] === "\t")) i++;
-    if (i >= command.length || /[;\n&|<>()]/.test(command[i])) return i;
-    return readWord(command, i, vars).next;
-  };
-  for (let i = 0; i < command.length;) {
-    const char = command[i];
-    if (char === " " || char === "\t" || char === "\r") {
-      i++;
-    } else if (char === "\n") {
-      flush();
-      i++;
-    } else if (char === "#") {
-      const nl = command.indexOf("\n", i);
-      i = nl < 0 ? command.length : nl;
-    } else if (command.startsWith("&>", i) || command.startsWith(">>", i) || command.startsWith("<<", i)
-      || command.startsWith(">&", i) || command.startsWith("<&", i) || command.startsWith("<>", i)
-      || command.startsWith(">|", i)) {
-      i = skipTarget(i + 2);
-    } else if (char === ">" || char === "<") {
-      i = skipTarget(i + 1);
-    } else if (/[;&|()]/.test(char)) {
-      flush();
-      i += (command.startsWith("&&", i) || command.startsWith("||", i) || command.startsWith(";;", i)) ? 2 : 1;
-    } else {
-      const fd = command.slice(i).match(/^(\d+)(?=[<>])/);
-      if (fd) {
-        i += fd[1].length;
-        continue;
-      }
-      const { word, next } = readWord(command, i, vars);
-      if (word) current.push(word);
-      i = next > i ? next : i + 1;
-    }
+  for (const cmd of commands) {
+    if (!cmd.argv.length) continue;
+    const words = cmd.argv.map((text, idx) => {
+      const span = cmd.spans[idx];
+      const raw = span ? source.slice(span.start, span.end) : text;
+      return expandShellToken(raw, text, Boolean(cmd.quoted[idx]), vars);
+    });
+    segments.push(words);
   }
-  flush();
   return segments;
+}
+
+// Splits a hook command into words of its first simple command: quotes and backslash
+// escapes as in sh, expanding known variables and a leading ~. Stops at the first control
+// operator, so only the first command of a pipeline or list is returned.
+export function commandWords(command, vars = {}) {
+  const first = commandSegments(command, vars)[0] ?? [];
+  return first.map(({ text, raw, unresolved }) => ({ text, raw, unresolved }));
 }
 
 const SHELL_KEYWORDS = new Set(["if", "then", "elif", "else", "fi", "do", "done", "while", "until", "case", "esac", "{", "}", "!"]);
@@ -649,6 +610,245 @@ function agentFindings(configDir) {
   return findings;
 }
 
+const REQUIRED_EXCLUDE_SUFFIXES = [
+  "agent-board/secrets",
+  "agent-board/token",
+  "gh/hosts.yml",
+  "orca/antigravity-accounts/vault",
+];
+
+function extractPlistEnvPath(plistXml) {
+  const envMatch = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/i.exec(plistXml);
+  if (!envMatch) return null;
+  const pathMatch = /<key>PATH<\/key>\s*<string>([\s\S]*?)<\/string>/i.exec(envMatch[1]);
+  return pathMatch ? pathMatch[1].trim() : null;
+}
+
+function readOrcaSettingsDb(dbPath) {
+  const open = (target, uri) => {
+    const db = new Database(
+      target,
+      uri ? sqliteConstants.SQLITE_OPEN_READONLY | sqliteConstants.SQLITE_OPEN_URI : { readonly: true },
+    );
+    try {
+      db.run("PRAGMA busy_timeout = 2000");
+      const row = db.query("SELECT payload FROM profile_state_documents WHERE domain = ?").get("settings");
+      if (!row || typeof row.payload !== "string") return { error: "missing settings domain" };
+      const parsed = JSON.parse(row.payload);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { error: "settings payload is not a JSON object" };
+      return { data: parsed };
+    } finally {
+      db.close();
+    }
+  };
+  try {
+    return open(dbPath, false);
+  } catch {
+    try {
+      return open(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`, true);
+    } catch (error) {
+      return { error: error.message };
+    }
+  }
+}
+
+// Local Mac host posture checks (agy-run-policy, setups.toml, cockpit-paths.toml
+// exclude_paths, Orca agentStatusHooksEnabled = false, com.syz51.factory.weekly
+// LaunchAgent installed, and config-sync plist PATH).
+export function hostPostureFindings({ paths, geminiHooks, env = process.env }) {
+  const dotfilesDir = paths.dotfilesDir ?? join(paths.home, ".config");
+  const agyRunPolicy = paths.agyRunPolicy ?? join(dotfilesDir, "gemini", "bin", "agy-run-policy.js");
+  const setupsToml = paths.setupsToml ?? join(dotfilesDir, "setups.toml");
+  const cockpitPathsToml = paths.cockpitPathsToml ?? join(dotfilesDir, "agents", "cockpit-paths.toml");
+  const launchAgentsDir = paths.launchAgentsDir ?? join(paths.home, "Library", "LaunchAgents");
+  const orcaDataDir = paths.orcaDataDir ?? join(paths.home, "Library", "Application Support", "orca");
+
+  const hasHostSignals =
+    paths.hostChecks === true
+    || existsSync(join(dotfilesDir, ".git"))
+    || existsSync(setupsToml)
+    || existsSync(cockpitPathsToml)
+    || existsSync(launchAgentsDir)
+    || existsSync(orcaDataDir);
+  if (paths.hostChecks === false || !hasHostSignals) return [];
+
+  const findings = [];
+
+  // 1. agy-run-policy presence and hook wiring
+  if (!existsSync(agyRunPolicy)) {
+    findings.push(finding(
+      "posture.agy-run-policy.missing",
+      "high",
+      `agy-run policy module missing at ${agyRunPolicy}`,
+      "Restore gemini/bin/agy-run-policy.js so headless agy-run enforces fail-closed tool policies",
+    ));
+  } else if (geminiHooks && !geminiHooks.error) {
+    const serialized = JSON.stringify(geminiHooks.data);
+    if (!serialized.includes("agy-run-policy.js")) {
+      findings.push(finding(
+        "posture.agy-run-policy.unwired",
+        "high",
+        "gemini/hooks.json does not wire agy-run-policy.js in PreToolUse",
+        "Restore the AGY_RUN_POLICY_FILE PreToolUse guard entry in gemini/hooks.json",
+      ));
+    } else {
+      findings.push(finding("posture.agy-run-policy.ok", "info", "agy-run-policy.js is present and wired in gemini/hooks.json", "None needed"));
+    }
+  } else {
+    findings.push(finding("posture.agy-run-policy.ok", "info", "agy-run-policy.js is present", "None needed"));
+  }
+
+  // 2. setups.toml validity
+  if (!existsSync(setupsToml)) {
+    findings.push(finding(
+      "posture.setups-toml.missing",
+      "medium",
+      `setups.toml missing at ${setupsToml}`,
+      "Restore ~/.config/setups.toml so friction capture and evolve can classify setups",
+    ));
+  } else {
+    try {
+      const setups = loadSetups(setupsToml, { paths: false });
+      findings.push(finding("posture.setups-toml.ok", "info", `setups.toml valid (${setups.length} setups)`, "None needed"));
+    } catch (error) {
+      findings.push(finding(
+        "posture.setups-toml.invalid",
+        "medium",
+        `setups.toml failed validation: ${error.message}`,
+        "Fix ~/.config/setups.toml and verify with `bun ~/.config/agents/factory/cli.js setups --check`",
+      ));
+    }
+  }
+
+  // 3. cockpit-paths.toml exclude_paths enforcement
+  if (!existsSync(cockpitPathsToml)) {
+    findings.push(finding(
+      "posture.cockpit-paths.missing",
+      "medium",
+      `cockpit-paths.toml missing at ${cockpitPathsToml}`,
+      "Restore ~/.config/agents/cockpit-paths.toml with [core].exclude_paths",
+    ));
+  } else {
+    try {
+      loadCockpitPaths({ primaryPath: cockpitPathsToml, home: paths.home, env, fallback: false });
+      const rawToml = Bun.TOML.parse(readFileSync(cockpitPathsToml, "utf8"));
+      const excludes = Array.isArray(rawToml?.core?.exclude_paths) ? rawToml.core.exclude_paths : [];
+      const missing = REQUIRED_EXCLUDE_SUFFIXES.filter(
+        (suffix) => !excludes.some((entry) => typeof entry === "string" && entry.replace(/\\/g, "/").includes(suffix)),
+      );
+      if (!excludes.length || missing.length) {
+        findings.push(finding(
+          "posture.cockpit-paths.exclude-paths",
+          "high",
+          `cockpit-paths.toml [core].exclude_paths is missing required secret exclusions: ${missing.join(", ") || "empty"}`,
+          "Add the required secret paths under [core].exclude_paths in ~/.config/agents/cockpit-paths.toml",
+        ));
+      } else {
+        findings.push(finding("posture.cockpit-paths.ok", "info", `cockpit-paths.toml valid (${excludes.length} core exclude_paths)`, "None needed"));
+      }
+    } catch (error) {
+      findings.push(finding(
+        "posture.cockpit-paths.invalid",
+        "medium",
+        `cockpit-paths.toml failed validation: ${error.message}`,
+        "Fix ~/.config/agents/cockpit-paths.toml",
+      ));
+    }
+  }
+
+  // 4. Orca agentStatusHooksEnabled = false (default + browser-sidecar-profile) and clean hooks.json
+  const orcaProfiles = [
+    { name: "default", dbPath: join(orcaDataDir, "profiles", "local-default", "profile-state.db") },
+    { name: "browser-sidecar-profile", dbPath: join(orcaDataDir, "browser-sidecar-profile", "profiles", "local-default", "profile-state.db") },
+  ];
+  let orcaChecked = 0;
+  let orcaBad = 0;
+  for (const profile of orcaProfiles) {
+    if (!existsSync(profile.dbPath)) continue;
+    orcaChecked += 1;
+    const res = readOrcaSettingsDb(profile.dbPath);
+    if (res.error) {
+      orcaBad += 1;
+      findings.push(finding(
+        `posture.orca-hooks:${profile.name}`,
+        "medium",
+        `Orca ${profile.name} profile-state.db could not be checked (${res.error})`,
+        "Verify Orca profile-state.db and run `orca agent hooks off`",
+      ));
+    } else if (res.data.agentStatusHooksEnabled !== false) {
+      orcaBad += 1;
+      findings.push(finding(
+        `posture.orca-hooks:${profile.name}`,
+        "medium",
+        `Orca ${profile.name} has agentStatusHooksEnabled=${JSON.stringify(res.data.agentStatusHooksEnabled)} (expected false)`,
+        profile.name === "default"
+          ? "Run `orca agent hooks off`"
+          : 'Run `ORCA_USER_DATA_PATH="$HOME/Library/Application Support/orca/browser-sidecar-profile" orca agent hooks off`',
+      ));
+    }
+  }
+  if (geminiHooks && !geminiHooks.error) {
+    const serialized = JSON.stringify(geminiHooks.data);
+    if (serialized.includes("orca-status") || serialized.includes(".orca/agent-hooks/")) {
+      orcaBad += 1;
+      findings.push(finding(
+        "posture.orca-hooks.injected",
+        "medium",
+        "gemini/hooks.json contains Orca auto-injected status hooks",
+        "Run `orca agent hooks off` and restore clean tracked gemini/hooks.json",
+      ));
+    }
+  }
+  if (orcaBad === 0) {
+    findings.push(finding(
+      "posture.orca-hooks.ok",
+      "info",
+      orcaChecked > 0
+        ? `Orca managed status hooks disabled across ${orcaChecked} profile${orcaChecked === 1 ? "" : "s"}`
+        : "No Orca profile-state.db found on host",
+      "None needed",
+    ));
+  }
+
+  // 5. com.syz51.factory.weekly LaunchAgent installed
+  const weeklyPlist = join(launchAgentsDir, "com.syz51.factory.weekly.plist");
+  if (!existsSync(weeklyPlist)) {
+    findings.push(finding(
+      "posture.factory-weekly-launchagent.missing",
+      "medium",
+      `com.syz51.factory.weekly LaunchAgent is not installed (${weeklyPlist})`,
+      "Run `bun ~/.config/agents/factory/cli.js weekly install`",
+    ));
+  } else {
+    findings.push(finding("posture.factory-weekly-launchagent.ok", "info", `com.syz51.factory.weekly LaunchAgent installed (${weeklyPlist})`, "None needed"));
+  }
+
+  // 6. com.syz51.config-sync plist PATH includes ~/.bun/bin and ~/.blood/bin
+  const configSyncPlist = join(launchAgentsDir, "com.syz51.config-sync.plist");
+  if (existsSync(configSyncPlist)) {
+    const xml = readFileSync(configSyncPlist, "utf8");
+    const plistPathVal = extractPlistEnvPath(xml) ?? "";
+    const entries = plistPathVal.split(delimiter).filter(Boolean);
+    const missingBins = [".bun/bin", ".blood/bin"].filter(
+      (suffix) => !entries.some((dir) => dir.endsWith(suffix) || dir.includes(`/${suffix}`)),
+    );
+    if (missingBins.length) {
+      findings.push(finding(
+        "posture.config-sync-plist-path",
+        "medium",
+        `com.syz51.config-sync.plist PATH misses ${missingBins.join(", ")}`,
+        "Update config-sync LaunchAgent EnvironmentVariables.PATH to include ~/.bun/bin and ~/.blood/bin and reinstall",
+      ));
+    } else {
+      findings.push(finding("posture.config-sync-plist-path.ok", "info", "com.syz51.config-sync.plist PATH includes ~/.bun/bin and ~/.blood/bin", "None needed"));
+    }
+  } else {
+    findings.push(finding("posture.config-sync-plist-path.absent", "info", "com.syz51.config-sync.plist not installed on this host", "None needed"));
+  }
+
+  return findings;
+}
+
 // All findings for the setup the paths describe, ordered most severe first.
 export async function audit({ paths, env = process.env, withTests = false }) {
   const findings = [];
@@ -693,5 +893,6 @@ export async function audit({ paths, env = process.env, withTests = false }) {
   findings.push(...mcpFindings({ claudeJson: paths.claudeJson, geminiMcpConfig: geminiMcpPath }));
   if (claudeSources.length || existsSync(join(paths.configDir, "agents")))
     findings.push(...agentFindings(paths.configDir));
+  findings.push(...hostPostureFindings({ paths, geminiHooks, env }));
   return findings.sort((a, b) => rank(b.severity) - rank(a.severity) || a.id.localeCompare(b.id));
 }

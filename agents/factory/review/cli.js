@@ -11,6 +11,7 @@ import { parseArgs } from "node:util";
 import { claudeTempDir, removeSessionArtifacts } from "../../tests/lib/cleanup.js";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { resultEvent } from "../../tests/lib/stream.js";
+import { BUDGET_OPTION_DEFS, createBudget, extractUsage, parseBudgetOptions } from "../lib/budget.js";
 import { ClaudeCallError, runTask } from "../lib/claude.js";
 import { clip } from "../lib/proposal.js";
 import { statePath, writeJsonAtomic } from "../lib/state.js";
@@ -38,6 +39,13 @@ the confirmed ones as proposals on that board. Settings: ${CONFIG_FILE}.
   --board SLUG   review only this board's repositories (repeatable)
   --dry-run      review and verify, but file nothing
   --config PATH  another config file
+  --max-calls N  stop starting review/verify sessions after N calls (default 20)
+  --max-uncached-input-tokens N
+                 stop once uncached input tokens (input + cacheWrite) reach N (default 4000000)
+  --max-output-tokens N
+                 stop once output tokens reach N (default 400000)
+  --max-wall-ms N
+                 stop once elapsed wall time reaches N ms (default 7200000)
   --json         print the result as JSON
   --help`;
 
@@ -195,7 +203,7 @@ const sessionError = (task) => {
 // verifyCostUSD, confirmed: [finding + task (+ error when filing failed)],
 // rejected: [finding], skipped, error }. A failed session or board call ends the
 // repository with error set; what it spent and every confirmed finding are kept.
-export async function reviewRepo({ board, repo }, config, { file = true, now = Date.now(), env = process.env } = {}) {
+export async function reviewRepo({ board, repo }, config, { file = true, now = Date.now(), env = process.env, budget = null } = {}) {
   const date = new Date(now).toISOString().slice(0, 10);
   const record = { board, repo, base: null, head: null, commits: null, recipe: null, reviewCostUSD: 0, verifyCostUSD: 0, confirmed: [], rejected: [], skipped: null, error: null };
   const root = realpathSync(mkdtempSync(join(tmpdir(), "claude-factory-review-")));
@@ -207,6 +215,10 @@ export async function reviewRepo({ board, repo }, config, { file = true, now = D
     // different and costlier job; it is skipped until it is old enough.
     if (!record.base) return { ...record, skipped: `${config.branch} has no commit older than ${config.days} days` };
     if (record.commits === 0) return record;
+    if (budget) {
+      const check = budget.check({ nextCalls: 1 });
+      if (!check.ok) return { ...record, skipped: `quota budget reached (${check.reason})` };
+    }
     const settings = join(root, "settings.json");
     writeFileSync(settings, JSON.stringify(benchSettings()));
     let task;
@@ -217,14 +229,20 @@ export async function reviewRepo({ board, repo }, config, { file = true, now = D
       });
     } catch (error) {
       if (!(error instanceof ClaudeCallError)) throw error;
+      if (budget) budget.record({ calls: 1, usage: extractUsage(error), usd: error.costUSD ?? config.reviewBudgetUsd });
       return { ...record, reviewCostUSD: error.costUSD ?? config.reviewBudgetUsd, error: `review session: ${error.message}` };
     }
     record.reviewCostUSD = task.costUSD;
+    if (budget) budget.record({ calls: 1, usage: extractUsage(task), usd: task.costUSD });
     record.recipe = `diff-review (${config.level})`;
     if (!task.ok) return { ...record, error: `review session ended without a result (${sessionError(task)})` };
     const reviewOutput = task.finalText.trim();
     if (!reviewOutput) return { ...record, error: "review session returned no output" };
     if (isEmptyReview(reviewOutput)) return record;
+    if (budget) {
+      const check = budget.check({ nextCalls: 1 });
+      if (!check.ok) return { ...record, error: `verify skipped: quota budget reached (${check.reason})` };
+    }
     const titles = await openTitles(board);
     let verify;
     try {
@@ -234,9 +252,11 @@ export async function reviewRepo({ board, repo }, config, { file = true, now = D
       });
     } catch (error) {
       if (!(error instanceof ClaudeCallError)) throw error;
+      if (budget) budget.record({ calls: 1, usage: extractUsage(error), usd: error.costUSD ?? config.verifyBudgetUsd });
       return { ...record, verifyCostUSD: error.costUSD ?? config.verifyBudgetUsd, error: `verify session: ${error.message}` };
     }
     record.verifyCostUSD = verify.costUSD;
+    if (budget) budget.record({ calls: 1, usage: extractUsage(verify), usd: verify.costUSD });
     const findings = verify.output?.findings;
     if (!verify.ok || !Array.isArray(findings)) return { ...record, error: `verify session ended without findings (${verify.ok ? "no structured output" : sessionError(verify)})` };
     record.rejected = findings.filter((finding) => finding.verdict === "rejected");
@@ -309,6 +329,7 @@ export async function run(argv) {
         board: { type: "string", multiple: true },
         "dry-run": { type: "boolean", default: false },
         config: { type: "string" },
+        ...BUDGET_OPTION_DEFS,
         json: { type: "boolean", default: false },
         help: { type: "boolean", default: false },
       },
@@ -327,11 +348,25 @@ export async function run(argv) {
     console.error(`Not in the config's boards: ${unknown.join(", ")}`);
     return 2;
   }
+  let quota;
+  try {
+    quota = parseBudgetOptions(values, {
+      maxCalls: config.maxCalls ?? 20,
+      maxUncachedInputTokens: config.maxUncachedInputTokens ?? 4_000_000,
+      maxOutputTokens: config.maxOutputTokens ?? 400_000,
+      maxWallMs: config.maxWallMs ?? 7_200_000,
+    });
+  } catch (error) {
+    console.error(`${error.message}\n\n${USAGE}`);
+    return 2;
+  }
+  const budget = createBudget(quota);
   const startedAt = new Date();
   const result = { startedAt: startedAt.toISOString(), days: config.days, level: config.level, model: config.model, dryRun: values["dry-run"], repos: [], costUSD: 0 };
   for (const target of await boardRepos(values.board ?? config.boards))
-    result.repos.push(await reviewRepo(target, config, { file: !values["dry-run"], now: startedAt.getTime() }));
+    result.repos.push(await reviewRepo(target, config, { file: !values["dry-run"], now: startedAt.getTime(), budget }));
   result.costUSD = result.repos.reduce((sum, repo) => sum + repo.reviewCostUSD + repo.verifyCostUSD, 0);
+  result.quota = budget.snapshot();
   result.finishedAt = new Date().toISOString();
   writeJsonAtomic(statePath("review", `main-${result.startedAt.slice(0, 10)}.json`), result);
   console.log(values.json ? JSON.stringify(result, null, 2) : summaryLines(result).join("\n"));

@@ -4,31 +4,38 @@ import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { join } from "node:path";
+import { BUDGET_OPTION_DEFS, parseBudgetOptions } from "../../lib/budget.js";
 import { appendJsonl, readJson, readJsonl, stateDir, statePath, writeJsonAtomic } from "../../lib/state.js";
-import { runMatrix } from "../runner.js";
+import { FULL_MODEL_ID, runMatrix } from "../runner.js";
 import { aggregate, markdown } from "./report.js";
-import { claudeBin, cleanLeftovers, runOne } from "./run.js";
+import { cleanLeftovers, runOne, runnerBin } from "./run.js";
 import { CELLS } from "./scenario.js";
 import { countTokens } from "./tokens.js";
 
 const DIR = ["bench", "board-formats"];
 export const resultsPath = () => statePath(...DIR, "results.jsonl");
 const tokensPath = (series) => statePath(...DIR, `tokens-${series}.json`);
+const DEFAULT_MODEL = "gemini-4-neon";
 
 const USAGE = `Usage: bun ~/.config/agents/factory/cli.js bench board <subcommand> [options]
 
-Benchmarks agent-board's experimental text formats and peer framings in Claude Code
-sessions on the subscription (plain \`claude\`, never the API).
+Benchmarks agent-board's experimental text formats and peer framings via agy-run
+(quota-billed Antigravity / Gemini 4 Neon, never the billed API wrapper).
 
   run                        Run every cell until each has --trials scored runs
       --board-bin <path>     A board binary with the [experimental] switch (or BOARD_BENCH_BIN)
       --series <name>        Name of the series to add to (default main)
       --trials N             Scored runs per cell (default 20)
       --cells a,b            Cells (default all: ${CELLS.map((cell) => cell.id).join(", ")})
-      --model <id>           Model (default claude-opus-5-5)
+      --model <id>           Model (default ${DEFAULT_MODEL})
       --effort <level>       Effort (default high)
       --parallel N           Sessions at the same time (default 1)
       --max-infra N          Stop after N void runs in a row (default 3)
+      --max-calls N          Stop before total sessions exceed N (default 200)
+      --max-uncached-input-tokens N
+                             Stop once uncached input tokens reach N (default 10000000)
+      --max-output-tokens N  Stop once output tokens reach N (default 1000000)
+      --max-wall-ms N        Stop once elapsed wall time reaches N ms (default 14400000)
       --keep-streams         Keep each session's stream in the state folder, to check
                              the measures (transcript text: delete when done)
   tokens                     Count each cell's board text in model tokens
@@ -46,10 +53,11 @@ const OPTIONS = {
   series: { type: "string", default: "main" },
   trials: { type: "string", default: "20" },
   cells: { type: "string" },
-  model: { type: "string", default: "claude-opus-5-5" },
+  model: { type: "string", default: DEFAULT_MODEL },
   effort: { type: "string", default: "high" },
   parallel: { type: "string", default: "1" },
   "max-infra": { type: "string", default: "3" },
+  ...BUDGET_OPTION_DEFS,
   "keep-streams": { type: "boolean", default: false },
   json: { type: "boolean", default: false },
   help: { type: "boolean", short: "h", default: false },
@@ -82,8 +90,8 @@ async function runCommand(values) {
   const boardBin = values["board-bin"] ?? process.env.BOARD_BENCH_BIN;
   if (!boardBin) throw new UsageError("run needs --board-bin or BOARD_BENCH_BIN");
   checkBoard(boardBin);
-  claudeBin();
-  if (!/^claude-[a-z0-9-]+$/.test(values.model)) throw new UsageError("--model needs a full model ID such as claude-opus-5-5");
+  const bin = runnerBin();
+  if (!FULL_MODEL_ID.test(values.model)) throw new UsageError("--model needs a full model ID such as gemini-4-neon or claude-opus-5-5");
   const trials = positive(values.trials, "--trials");
   const parallel = positive(values.parallel, "--parallel");
   const maxInfra = positive(values["max-infra"], "--max-infra");
@@ -95,31 +103,46 @@ async function runCommand(values) {
   const path = resultsPath();
   const previous = readJsonl(path).filter((record) => record.series === series && record.model === values.model && record.effort === values.effort);
   const jobs = pending(cells, trials, previous);
-  const version = spawnSync(claudeBin(), ["--version"], { encoding: "utf8" }).stdout?.trim().split("\n")[0] || null;
+  let budget;
+  try {
+    budget = parseBudgetOptions(values, {
+      maxCalls: Math.max(200, jobs.length),
+      maxUncachedInputTokens: 10_000_000,
+      maxOutputTokens: 1_000_000,
+      maxWallMs: 14_400_000,
+    });
+  } catch (error) {
+    throw new UsageError(error.message);
+  }
+  const version = spawnSync(bin, ["--version"], { encoding: "utf8" }).stdout?.trim().split("\n")[0] || null;
   console.log(`Series ${series}: ${jobs.length} runs to bring ${cells.length} cells to ${trials} scored runs, ${values.model} ${values.effort}, ${version ?? "unknown CLI version"}.`);
   let sequence = previous.length;
   let voidInRow = 0;
+  let skipped = 0;
+  let stopReason = null;
   try {
-    await runMatrix(jobs, {
+    ({ skipped, stopReason } = await runMatrix(jobs, {
       parallel,
+      budget,
       async execute(job) {
         const record = await runOne(job.cell, { model: values.model, effort: values.effort, trial: job.trial, runId: `${series}-${++sequence}`, series, boardBin, cliVersion: version,
           streamDir: values["keep-streams"] ? join(stateDir(), ...DIR, "streams", series) : undefined });
         appendJsonl(path, record);
         const shown = ["claimBeforeEdit", "conflictReaction", "followsHandoff", "canaryHook", "canaryShow"].map((key) => `${key}=${record[key] ?? "-"}`).join(" ");
         console.log(`${record.infra ? "VOID " : "OK   "} ${record.cell} trial ${job.trial}: ${((record.durationMs ?? 0) / 1000).toFixed(0)}s ${shown}${record.error ? ` (${record.error.split("\n")[0]})` : ""}`);
-        if (record.subscription === false) throw new StopRun("A session did not run on the subscription; stopped.");
-        if (record.limited) throw new StopRun("Subscription usage limit reached; stopped. Rerun the same command after the reset to resume.");
+        if (record.subscription === false) throw new StopRun("A session did not run on quota/subscription; stopped.");
+        if (record.limited) throw new StopRun("Usage limit reached; stopped. Rerun the same command after the reset to resume.");
         voidInRow = record.infra ? voidInRow + 1 : 0;
         if (voidInRow >= maxInfra) throw new StopRun(`${voidInRow} void runs in a row; stopped. Fix the cause and rerun to resume.`);
         return { ...record, costUSD: 0 };
       },
-    });
+    }));
   } catch (error) {
     if (!(error instanceof StopRun)) throw error;
     console.error(error.message);
     return 1;
   }
+  if (skipped) console.log(`Stopped at quota limit (${stopReason}): ${skipped} runs not started.`);
   console.log(`Done; results in ${path}.`);
   return 0;
 }

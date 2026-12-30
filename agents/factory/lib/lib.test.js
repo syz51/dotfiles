@@ -834,13 +834,17 @@ console.log(JSON.stringify({
       ]),
     );
 
-    // tools: [] maps to --no-tools without --full-access, still passing --no-session-persistence
-    await runTask({ prompt: "report", cwd, tools: [], strictMcp: true });
+    // tools: [] maps to --no-tools without --full-access, still passing --no-session-persistence;
+    // system passes --system-file and usage is returned on runTask()
+    setEnv({ FAKE_AGY_USAGE: JSON.stringify({ input_tokens: 4000, cache_creation_input_tokens: 500, cache_read_input_tokens: 50000, output_tokens: 150 }) });
+    const withSystem = await runTask({ prompt: "report", system: "System rule override", cwd, tools: [], strictMcp: true });
     const second = agyCalls()[1];
     expect(second.args).not.toContain("--full-access");
     expect(second.args).toEqual(
-      expect.arrayContaining(["--no-session-persistence", "--no-tools", "--tools", "", "--strict-mcp-config"]),
+      expect.arrayContaining(["--no-session-persistence", "--no-tools", "--tools", "", "--strict-mcp-config", "--system-file"]),
     );
+    expect(withSystem.usage).toEqual({ input_tokens: 4000, cache_creation_input_tokens: 500, cache_read_input_tokens: 50000, output_tokens: 150 });
+    setEnv({ FAKE_AGY_USAGE: undefined });
 
     // judge() under useAntigravity() passes --no-tools and --no-session-persistence and returns usage when present
     setEnv({

@@ -19,7 +19,10 @@ import {
   buildAgyCliSettings,
   buildAgyPolicy,
   evaluateToolCall,
+  isMcpToolAllowed,
+  loadMcpConfigObject,
   resolveRealPath,
+  runLifecycleHooks,
   UNRESTRICTED_CLAUDE_TOOLS,
 } from "./agy-run-policy.js";
 import {
@@ -2989,6 +2992,241 @@ describe("agy-run cockpit read-deny paths", () => {
       { path: tildeGhHosts, decision: "deny" },
       { path: tildeXdgHosts, decision: "deny" },
       { path: defaultHosts, decision: "deny" },
+    ]);
+  });
+});
+
+describe("agy-run multi-turn stream-json, --mcp-config, and lifecycle hooks", () => {
+  test("allowedMcpServers permits only declared MCP servers and keeps --strict-mcp-config without --mcp-config deny-all", () => {
+    const work = join(scratch, "work");
+    mkdirSync(work, { recursive: true });
+
+    expect(isMcpToolAllowed("call_mcp_tool", { ServerName: "board", ToolName: "task_claim" }, ["board"])).toBe(true);
+    expect(isMcpToolAllowed("call_mcp_tool", { ServerName: "desktop", ToolName: "screenshot" }, ["board"])).toBe(false);
+    expect(isMcpToolAllowed("call_mcp_tool", {}, ["board"])).toBe(false);
+    expect(isMcpToolAllowed("mcp_board_task_claim", {}, ["board"])).toBe(true);
+    expect(isMcpToolAllowed("mcp__board__task_claim", {}, ["board"])).toBe(true);
+    expect(isMcpToolAllowed("mcp__other__op", {}, ["board"])).toBe(false);
+
+    // Without allowedMcpServers, strictMcp still denies mcp(*) everywhere.
+    const strictOnly = buildAgyPolicy({ cwd: work, fullAccess: true, strictMcp: true });
+    expect(buildAgyCliSettings(strictOnly).permissions.deny).toContain("mcp(*)");
+    expect(evaluateToolCall(strictOnly, { cwd: work, toolCall: { name: "call_mcp_tool", args: { ServerName: "board", ToolName: "task_claim" } } }).decision).toBe("deny");
+
+    // With allowedMcpServers, cliSettings omits blanket mcp(*) while PreToolUse enforces the exact server allowlist.
+    const withBoard = buildAgyPolicy({ cwd: work, fullAccess: true, strictMcp: true, allowedMcpServers: ["board"] });
+    expect(buildAgyCliSettings(withBoard).permissions.deny ?? []).not.toContain("mcp(*)");
+    expect(evaluateToolCall(withBoard, { cwd: work, toolCall: { name: "call_mcp_tool", args: { ServerName: "board", ToolName: "task_claim" } } })).toEqual({ decision: "allow" });
+    expect(evaluateToolCall(withBoard, { cwd: work, toolCall: { name: "mcp__board__task_show", args: { id: "demo-1" } } })).toEqual({ decision: "allow" });
+    expect(evaluateToolCall(withBoard, { cwd: work, toolCall: { name: "call_mcp_tool", args: { ServerName: "desktop", ToolName: "screenshot" } } }).decision).toBe("deny");
+    expect(evaluateToolCall(withBoard, { cwd: work, toolCall: { name: "mcp_t3-code_pull_request_merge", args: {} } }).decision).toBe("deny");
+
+    // --no-tools always denies MCP even if allowedMcpServers was supplied.
+    const noToolsPolicy = buildAgyPolicy({ cwd: work, noTools: true, strictMcp: true, allowedMcpServers: ["board"] });
+    expect(noToolsPolicy.allowedMcpServers).toEqual([]);
+    expect(buildAgyCliSettings(noToolsPolicy).permissions.deny).toContain("mcp(*)");
+    expect(evaluateToolCall(noToolsPolicy, { cwd: work, toolCall: { name: "call_mcp_tool", args: { ServerName: "board", ToolName: "task_claim" } } }).decision).toBe("deny");
+
+    // loadMcpConfigObject validates shape and fails closed on invalid input.
+    expect(loadMcpConfigObject(JSON.stringify({ mcpServers: { board: { command: "/bin/board", args: ["mcp"] } } }))).toEqual({
+      mcpServers: { board: { command: "/bin/board", args: ["mcp"] } },
+    });
+    expect(() => loadMcpConfigObject(JSON.stringify({ mcpServers: { bad: {} } }))).toThrow(/command or url/);
+    expect(() => loadMcpConfigObject(join(scratch, "missing-mcp.json"))).toThrow(/not found/);
+  });
+
+  test("allowLifecycleHooks accepts Claude lifecycle hooks only when opted in and translates them via runLifecycleHooks", () => {
+    const work = join(scratch, "work");
+    mkdirSync(work, { recursive: true });
+    const hookLogPath = join(scratch, "hooks.jsonl");
+    const hookSettings = {
+      hooks: {
+        SessionStart: [{ matcher: "startup|compact", hooks: [{ type: "command", command: `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"<board>hello</board>"}}'` }] }],
+        UserPromptSubmit: [{ hooks: [{ type: "command", command: `printf '{"hookSpecificOutput":{"additionalContext":"alert: peer edited file"}}'` }] }],
+        Stop: [{ hooks: [{ type: "command", command: `exit 2` }] }],
+      },
+    };
+
+    // Default (single-turn) still fails closed on non-PreToolUse hooks.
+    expect(() => buildAgyPolicy({ cwd: work, settings: hookSettings })).toThrow(/Unsupported settings\.hooks event/);
+    // Unknown hook event fails closed even with allowLifecycleHooks.
+    expect(() => buildAgyPolicy({ cwd: work, settings: { hooks: { UnknownEvent: [] } }, allowLifecycleHooks: true })).toThrow(/Unsupported settings\.hooks event/);
+
+    const policy = buildAgyPolicy({
+      cwd: work,
+      fullAccess: true,
+      settings: hookSettings,
+      allowLifecycleHooks: true,
+      sessionId: "sess-42",
+      hookLogPath,
+    });
+    expect(runLifecycleHooks(policy, "SessionStart", { cwd: work, source: "startup" })).toEqual({
+      injectSteps: [{ systemMessage: { systemMessage: "<board>hello</board>" } }],
+    });
+    expect(runLifecycleHooks(policy, "UserPromptSubmit", { cwd: work })).toEqual({
+      injectSteps: [{ systemMessage: { systemMessage: "alert: peer edited file" } }],
+    });
+    expect(runLifecycleHooks(policy, "Stop", { cwd: work })).toEqual({
+      decision: "continue",
+      reason: "Continue before stopping",
+    });
+    const logged = readFileSync(hookLogPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(logged.map((e) => e.hook_event)).toEqual(["SessionStart", "UserPromptSubmit"]);
+    expect(logged[0].stdout).toContain("<board>hello</board>");
+  });
+
+  test("streams multi-turn stream-json sessions with isolated --mcp-config, lifecycle hook_response events, and tool_use/tool_result translation", () => {
+    const work = join(scratch, "work");
+    const home = join(scratch, "stream-home");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(home, { recursive: true });
+
+    const mcpPath = join(scratch, "mcp.json");
+    writeFileSync(mcpPath, JSON.stringify({ mcpServers: { board: { command: "/bin/board", args: ["mcp", "--agent", "claude:s1"] } } }));
+    const settingsPath = join(scratch, "settings.json");
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        permissions: { deny: ["WebFetch", "WebSearch"] },
+        hooks: {
+          SessionStart: [{ matcher: "startup", hooks: [{ type: "command", command: `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"<board>start</board>"}}'` }] }],
+          UserPromptSubmit: [{ hooks: [{ type: "command", command: `printf '{"hookSpecificOutput":{"additionalContext":"prompt-ctx"}}'` }] }],
+          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `cat >/dev/null; printf '{}'` }] }],
+          PostToolUse: [{ matcher: "*", hooks: [{ type: "command", command: `cat >/dev/null` }] }],
+          Stop: [{ hooks: [{ type: "command", command: `cat >/dev/null` }] }],
+        },
+      }),
+    );
+
+    const fakeAgy = join(scratch, "fake-stream-agy");
+    const inspectLog = join(scratch, "stream-inspect.json");
+    writeFileSync(
+      fakeAgy,
+      `#!/usr/bin/env bun
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+const args = process.argv.slice(2);
+if (args[0] === "login" && args[1] === "--status") {
+  console.log("Signed in");
+  process.exit(0);
+}
+const cfgDir = join(process.env.HOME, ".gemini", "config");
+const mcp = JSON.parse(readFileSync(join(cfgDir, "mcp_config.json"), "utf8"));
+const hooks = JSON.parse(readFileSync(join(cfgDir, "hooks.json"), "utf8"));
+const settingsArg = args[args.indexOf("--settings") + 1];
+const cliSettings = JSON.parse(readFileSync(settingsArg, "utf8"));
+const runCmd = (cmd, payload) => {
+  const res = spawnSync("/bin/sh", ["-c", cmd], { cwd: process.cwd(), input: JSON.stringify(payload), encoding: "utf8" });
+  return { status: res.status, stdout: res.stdout.trim() ? JSON.parse(res.stdout.trim()) : null };
+};
+const preCmd = hooks["agy-run-policy"].PreToolUse[0].hooks[0].command;
+const startCmd = hooks["agy-run-lifecycle"].SessionStart[0].hooks[0].command;
+const promptCmd = hooks["agy-run-lifecycle"].PreInvocation[0].hooks[0].command;
+
+const startOut = runCmd(startCmd, { cwd: process.cwd(), conversationId: "conv-stream-1", source: "startup" });
+const allowBoard = runCmd(preCmd, { cwd: process.cwd(), toolCall: { name: "call_mcp_tool", args: { ServerName: "board", ToolName: "task_claim" } } });
+const denyOther = runCmd(preCmd, { cwd: process.cwd(), toolCall: { name: "call_mcp_tool", args: { ServerName: "desktop", ToolName: "screenshot" } } });
+const denyWeb = runCmd(preCmd, { cwd: process.cwd(), toolCall: { name: "search_web", args: { query: "test" } } });
+
+const received = [];
+const emit = (obj) => console.log(JSON.stringify(obj));
+emit({ event: "init", conversation_id: "conv-stream-1", init: { model: "gemini-4-neon", cwd: process.cwd() } });
+
+let turn = 0;
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  received.push(msg);
+  if (turn === 0) {
+    emit({ event: "step_update", step_update: { conversation_id: "conv-stream-1", step_index: 1, state: "DONE", step_type: "tool", tool_name: "call_mcp_tool", tool_info: { name: "call_mcp_tool", parameters: { ServerName: "board", ToolName: "task_claim", Arguments: { id: "demo-1" } }, result: "claimed" } } });
+    emit({ event: "step_update", step_update: { conversation_id: "conv-stream-1", step_index: 2, state: "DONE", step_type: "agent_response", text_delta: "Turn 1 done" } });
+    emit({ event: "result", result: { conversation_id: "conv-stream-1", status: "SUCCESS", response: "Turn 1 done", num_turns: 1, usage: { input_tokens: 50, output_tokens: 10 } } });
+  } else {
+    runCmd(promptCmd, { cwd: process.cwd(), conversationId: "conv-stream-1" });
+    emit({ event: "step_update", step_update: { conversation_id: "conv-stream-1", step_index: 1, state: "DONE", step_type: "agent_response", text_delta: "Turn 2 done" } });
+    emit({ event: "result", result: { conversation_id: "conv-stream-1", status: "SUCCESS", response: "Turn 2 done", num_turns: 1, usage: { input_tokens: 30, output_tokens: 5 } } });
+  }
+  turn++;
+}
+writeFileSync(${JSON.stringify(inspectLog)}, JSON.stringify({ args, mcp, cliSettings, startOut, allowBoard, denyOther, denyWeb, received }, null, 2));
+`,
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const stdinPayload = [
+      JSON.stringify({ type: "user", message: { role: "user", content: "First turn" } }),
+      JSON.stringify({ type: "user", message: { role: "user", content: "Second turn" } }),
+    ].join("\n") + "\n";
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--include-hook-events",
+        "--model", "gemini-4-neon",
+        "--effort", "high",
+        "--full-access",
+        "--settings", settingsPath,
+        "--strict-mcp-config",
+        "--mcp-config", mcpPath,
+        "--session-id", "sess-multi-1",
+      ],
+      {
+        input: stdinPayload,
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, AGY_RUN_BIN: fakeAgy },
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const events = run.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    const hookEvents = events.filter((e) => e.type === "system" && e.subtype === "hook_response");
+    expect(hookEvents.map((e) => e.hook_event)).toEqual(["SessionStart", "UserPromptSubmit"]);
+    expect(hookEvents[0].stdout).toContain("<board>start</board>");
+
+    const init = events.find((e) => e.type === "system" && e.subtype === "init");
+    expect(init).toMatchObject({
+      session_id: "sess-multi-1",
+      model: "gemini-4-neon",
+      apiKeySource: "none",
+      mcp_servers: [{ name: "board", status: "connected" }],
+    });
+
+    const toolUse = events.find((e) => e.type === "assistant" && e.message?.content?.some((b) => b.type === "tool_use"));
+    expect(toolUse.message.content[0]).toMatchObject({
+      type: "tool_use",
+      name: "call_mcp_tool",
+      input: { ServerName: "board", ToolName: "task_claim", Arguments: { id: "demo-1" } },
+    });
+    const toolResult = events.find((e) => e.type === "user" && e.message?.content?.some((b) => b.type === "tool_result"));
+    expect(toolResult.message.content[0]).toMatchObject({ type: "tool_result", content: "claimed", is_error: false });
+
+    const results = events.filter((e) => e.type === "result");
+    expect(results).toHaveLength(2);
+    expect(results.map((r) => r.result)).toEqual(["Turn 1 done", "Turn 2 done"]);
+    expect(results.map((r) => r.usage)).toEqual([
+      { input_tokens: 50, output_tokens: 10 },
+      { input_tokens: 30, output_tokens: 5 },
+    ]);
+
+    const inspected = JSON.parse(readFileSync(inspectLog, "utf8"));
+    expect(inspected.args).toContain("--no-server");
+    expect(inspected.args).toContain("--dangerously-skip-permissions");
+    expect(inspected.args).not.toContain("--disable-slash-commands");
+    expect(Object.keys(inspected.mcp.mcpServers)).toEqual(["board"]);
+    expect(inspected.startOut.stdout).toEqual({ injectSteps: [{ systemMessage: { systemMessage: "<board>start</board>" } }] });
+    expect(inspected.allowBoard.stdout).toEqual({ decision: "allow" });
+    expect(inspected.denyOther.stdout.decision).toBe("deny");
+    expect(inspected.denyWeb.stdout.decision).toBe("deny");
+    expect(inspected.received).toEqual([
+      { event: "user", message: { content: "First turn" } },
+      { event: "user", message: { content: "Second turn" } },
     ]);
   });
 });

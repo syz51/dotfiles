@@ -9,9 +9,23 @@
  * deny rule, tool name, permission mode, or hook payload it cannot faithfully enforce.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { resolve } from "node:path";
+import { expandHome, resolveRealPath } from "../../agents/lib/realpath.js";
+
+export { expandHome, resolveRealPath };
+
+export const LIFECYCLE_HOOK_EVENTS = new Set([
+  "SessionStart",
+  "UserPromptSubmit",
+  "PostToolUse",
+  "PostToolUseFailure",
+  "Stop",
+  "StopFailure",
+  "SessionEnd",
+  "PreCompact",
+]);
 
 export const CLAUDE_TO_AGY = {
   Read: ["read_file", "view_file", "view_file_outline", "view_code_item"],
@@ -75,110 +89,7 @@ const AGY_TO_CLAUDE = {
   ask_question: "AskUserQuestion",
 };
 
-const MAX_SYMLINK_HOPS = 40;
 const CASE_INSENSITIVE = process.platform === "darwin";
-
-export function expandHome(target, home = homedir()) {
-  if (target === "~") return home;
-  if (target.startsWith("~/")) return join(home, target.slice(2));
-  return target;
-}
-
-/**
- * Resolves symlinks and canonical filesystem casing in POSIX traversal order (resolving
- * each symlink BEFORE collapsing any subsequent `..` segment) even when leaf components
- * do not exist yet or when an intermediate/leaf entry is a dangling symlink. Throws on
- * symlink loops or unreadable paths so callers fail closed.
- */
-export function resolveRealPath(rawPath, baseDir = "/") {
-  let cur = "/";
-  let segments;
-  if (isAbsolute(rawPath)) {
-    segments = rawPath.split("/");
-  } else {
-    const resolvedBase = baseDir === "/" ? "/" : resolveRealPath(resolve(baseDir), "/");
-    cur = resolvedBase;
-    segments = rawPath.split("/");
-  }
-
-  let hops = 0;
-
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (!seg || seg === ".") continue;
-    if (seg === "..") {
-      cur = dirname(cur);
-      continue;
-    }
-
-    const next = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
-    let st;
-    try {
-      st = lstatSync(next);
-    } catch (err) {
-      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
-        let base = cur;
-        try {
-          base = realpathSync.native(cur);
-        } catch (baseErr) {
-          if (baseErr?.code !== "ENOENT" && baseErr?.code !== "ENOTDIR") throw baseErr;
-        }
-        const missing = [seg];
-        let resumed = false;
-        for (let j = i + 1; j < segments.length; j++) {
-          const tailSeg = segments[j];
-          if (!tailSeg || tailSeg === ".") continue;
-          if (tailSeg === "..") {
-            if (missing.length > 0) {
-              missing.pop();
-            } else {
-              base = dirname(base);
-            }
-            if (missing.length === 0 && j + 1 < segments.length) {
-              cur = base;
-              i = j;
-              resumed = true;
-              break;
-            }
-          } else {
-            missing.push(tailSeg);
-          }
-        }
-        if (resumed) continue;
-        let tailCur = base;
-        for (const m of missing) {
-          tailCur = tailCur === "/" ? `/${m}` : `${tailCur}/${m}`;
-        }
-        return tailCur;
-      }
-      throw err;
-    }
-
-    if (st.isSymbolicLink()) {
-      hops += 1;
-      if (hops > MAX_SYMLINK_HOPS) {
-        throw new Error(`Too many symlink levels while resolving ${rawPath}`);
-      }
-      const target = readlinkSync(next);
-      const targetSegs = target.split("/");
-      segments = [...targetSegs, ...segments.slice(i + 1)];
-      if (isAbsolute(target)) {
-        cur = "/";
-      }
-      i = -1;
-      continue;
-    }
-
-    cur = next;
-  }
-
-  try {
-    return realpathSync.native(cur);
-  } catch (err) {
-    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return cur;
-    throw err;
-  }
-}
 
 export function resolveCandidatePaths(rawPath, { cwd, home = homedir() }) {
   if (typeof rawPath !== "string" || !rawPath.trim()) {
@@ -331,7 +242,77 @@ export function loadSettingsObject(settingsInput) {
   return parsed;
 }
 
-function parseSettings(settingsObj) {
+export function loadMcpConfigObject(mcpConfigInput) {
+  if (mcpConfigInput === undefined || mcpConfigInput === null || mcpConfigInput === "") return null;
+  let parsed = mcpConfigInput;
+  if (typeof mcpConfigInput === "string") {
+    const trimmed = mcpConfigInput.trim();
+    let raw = trimmed;
+    if (!trimmed.startsWith("{")) {
+      if (!existsSync(trimmed)) {
+        throw new Error(`mcp-config file not found: ${trimmed}`);
+      }
+      raw = readFileSync(trimmed, "utf8");
+    }
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`Invalid mcp-config JSON: ${err.message}`);
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("mcp-config JSON must be an object");
+  }
+  const servers = parsed.mcpServers;
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) {
+    throw new Error("mcp-config JSON must have an mcpServers object");
+  }
+  for (const [name, entry] of Object.entries(servers)) {
+    if (!name.trim() || !entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`Invalid mcp-config server entry: "${name}"`);
+    }
+    const hasCommand = typeof entry.command === "string" && entry.command.trim().length > 0;
+    const hasUrl = typeof entry.url === "string" && entry.url.trim().length > 0;
+    if (!hasCommand && !hasUrl) {
+      throw new Error(`mcp-config server "${name}" must specify a non-empty command or url`);
+    }
+  }
+  return { mcpServers: servers };
+}
+
+function parseHookGroupList(eventName, groups) {
+  if (!Array.isArray(groups)) {
+    throw new Error(`settings.hooks.${eventName} must be an array`);
+  }
+  const parsed = [];
+  for (const group of groups) {
+    if (!group || typeof group !== "object" || !Array.isArray(group.hooks)) {
+      throw new Error(`Each settings.hooks.${eventName} entry must have a hooks array`);
+    }
+    if (group.matcher !== undefined && typeof group.matcher !== "string") {
+      throw new Error(`settings.hooks.${eventName} matcher must be a string`);
+    }
+    for (const handler of group.hooks) {
+      if (
+        !handler ||
+        typeof handler !== "object" ||
+        (handler.type !== undefined && handler.type !== "command") ||
+        typeof handler.command !== "string" ||
+        !handler.command.trim()
+      ) {
+        throw new Error(`Only command hooks with a non-empty command string are supported in settings.hooks.${eventName}`);
+      }
+      parsed.push({
+        matcher: group.matcher ?? "",
+        command: handler.command,
+        timeout: typeof handler.timeout === "number" && handler.timeout > 0 ? handler.timeout : 30,
+      });
+    }
+  }
+  return parsed;
+}
+
+function parseSettings(settingsObj, { allowLifecycleHooks = false } = {}) {
   const result = {
     deniedClaudeTools: new Set(),
     denyReadPatterns: [],
@@ -340,6 +321,7 @@ function parseSettings(settingsObj) {
     blockWritesOutsideWorkingDirectories: false,
     additionalDirectories: [],
     preToolUseHooks: [],
+    lifecycleHooks: {},
   };
   if (!settingsObj) return result;
 
@@ -421,37 +403,17 @@ function parseSettings(settingsObj) {
       throw new Error("settings.hooks must be an object");
     }
     for (const key of Object.keys(hooks)) {
-      if (key !== "PreToolUse") {
-        throw new Error(`Unsupported settings.hooks event for agy-run: "${key}"`);
-      }
+      if (key === "PreToolUse") continue;
+      if (allowLifecycleHooks && LIFECYCLE_HOOK_EVENTS.has(key)) continue;
+      throw new Error(`Unsupported settings.hooks event for agy-run: "${key}"`);
     }
     if (hooks.PreToolUse !== undefined) {
-      if (!Array.isArray(hooks.PreToolUse)) {
-        throw new Error("settings.hooks.PreToolUse must be an array");
-      }
-      for (const group of hooks.PreToolUse) {
-        if (!group || typeof group !== "object" || !Array.isArray(group.hooks)) {
-          throw new Error("Each settings.hooks.PreToolUse entry must have a hooks array");
-        }
-        if (group.matcher !== undefined && typeof group.matcher !== "string") {
-          throw new Error("settings.hooks.PreToolUse matcher must be a string");
-        }
-        for (const handler of group.hooks) {
-          if (
-            !handler ||
-            typeof handler !== "object" ||
-            (handler.type !== undefined && handler.type !== "command") ||
-            typeof handler.command !== "string" ||
-            !handler.command.trim()
-          ) {
-            throw new Error("Only command hooks with a non-empty command string are supported in settings.hooks.PreToolUse");
-          }
-          result.preToolUseHooks.push({
-            matcher: group.matcher ?? "",
-            command: handler.command,
-            timeout: typeof handler.timeout === "number" && handler.timeout > 0 ? handler.timeout : 30,
-          });
-        }
+      result.preToolUseHooks.push(...parseHookGroupList("PreToolUse", hooks.PreToolUse));
+    }
+    if (allowLifecycleHooks) {
+      for (const key of Object.keys(hooks)) {
+        if (key === "PreToolUse" || hooks[key] === undefined) continue;
+        result.lifecycleHooks[key] = parseHookGroupList(key, hooks[key]);
       }
     }
   }
@@ -494,6 +456,10 @@ export function buildAgyPolicy({
   tools,
   settings,
   strictMcp = false,
+  allowedMcpServers = [],
+  allowLifecycleHooks = false,
+  sessionId = null,
+  hookLogPath = null,
   addDirs = [],
   internalDenyPaths = [],
   attachmentReadRoots = [],
@@ -508,15 +474,21 @@ export function buildAgyPolicy({
     throw new Error(`Unsupported --permission-mode for agy-run: "${effectiveMode}"`);
   }
 
+  if (!Array.isArray(allowedMcpServers) || !allowedMcpServers.every((s) => typeof s === "string" && s.trim())) {
+    throw new Error("allowedMcpServers must be an array of non-empty server names");
+  }
+  const normalizedMcpServers = [...new Set(allowedMcpServers.map((s) => s.trim()))];
+
   const parsedTools = parseToolsInput(tools);
   const effectiveNoTools = Boolean(noTools) || (Array.isArray(parsedTools) && parsedTools.length === 0);
   const settingsObj = loadSettingsObject(settings);
-  const parsedSettings = parseSettings(settingsObj);
+  const parsedSettings = parseSettings(settingsObj, { allowLifecycleHooks: Boolean(allowLifecycleHooks) });
 
   const restricted =
     effectiveNoTools ||
     parsedTools !== undefined ||
     Boolean(strictMcp) ||
+    normalizedMcpServers.length > 0 ||
     effectiveMode !== "bypassPermissions" ||
     settingsObj !== null;
 
@@ -559,6 +531,7 @@ export function buildAgyPolicy({
     restricted,
     enforceHook: restricted,
     strictMcp: Boolean(strictMcp) || restricted,
+    allowedMcpServers: effectiveNoTools ? [] : normalizedMcpServers,
     confineWrites,
     allowedWriteRoots,
     attachmentReadRoots: resolvedAttachmentReadRoots,
@@ -568,6 +541,9 @@ export function buildAgyPolicy({
     denyEditPatterns: [...parsedSettings.denyEditPatterns, ...internalPatterns],
     denyWritePatterns: [...parsedSettings.denyWritePatterns, ...internalPatterns],
     preToolUseHooks: parsedSettings.preToolUseHooks,
+    lifecycleHooks: parsedSettings.lifecycleHooks,
+    sessionId: typeof sessionId === "string" && sessionId.trim() ? sessionId.trim() : null,
+    hookLogPath: typeof hookLogPath === "string" && hookLogPath.trim() ? hookLogPath.trim() : null,
   };
 }
 
@@ -607,11 +583,13 @@ export function buildAgyCliSettings(policy) {
   const allowCommand = allowed.has("run_command");
   const allowWeb = allowed.has("read_url") || allowed.has("read_url_content");
 
+  const hasAllowedMcp = Array.isArray(policy.allowedMcpServers) && policy.allowedMcpServers.length > 0;
+
   if (!allowRead) deny.push("read_file(*)");
   if (!allowWrite) deny.push("write_file(*)");
   if (!allowCommand) deny.push("command(*)");
   if (!allowWeb) deny.push("read_url(*)", "execute_url(*)", "download_url(*)");
-  if (policy.strictMcp) deny.push("mcp(*)");
+  if (policy.strictMcp && !hasAllowedMcp) deny.push("mcp(*)");
 
   if (policy.permissionMode === "acceptEdits") {
     for (const root of policy.allowedWriteRoots || []) {
@@ -638,6 +616,37 @@ export function buildAgyCliSettings(policy) {
 
 function isMcpToolName(name) {
   return MCP_TOOLS.has(name) || name.startsWith("mcp_") || name.startsWith("mcp__");
+}
+
+function parseEnvelope(rawArgs) {
+  if (typeof rawArgs === "string") {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : null;
+}
+
+export function isMcpToolAllowed(toolName, args, allowedMcpServers) {
+  if (!Array.isArray(allowedMcpServers) || allowedMcpServers.length === 0) return false;
+  if (MCP_TOOLS.has(toolName)) {
+    const envelope = parseEnvelope(args);
+    if (!envelope) return false;
+    const rawServer = envelope.ServerName !== undefined ? envelope.ServerName : envelope.serverName;
+    return typeof rawServer === "string" && rawServer.trim().length > 0 && allowedMcpServers.includes(rawServer.trim());
+  }
+  if (toolName.startsWith("mcp__")) {
+    const rest = toolName.slice(5);
+    const sep = rest.indexOf("__");
+    return sep > 0 && allowedMcpServers.includes(rest.slice(0, sep));
+  }
+  if (toolName.startsWith("mcp_")) {
+    return allowedMcpServers.some((srv) => toolName.startsWith(`mcp_${srv}_`));
+  }
+  return false;
 }
 
 function extractPathArg(args) {
@@ -685,9 +694,45 @@ function translateToClaudePreToolUse(toolName, args, cwd) {
   return { cwd, tool_name: AGY_TO_CLAUDE[toolName] ?? toolName, tool_input: safeArgs };
 }
 
-function runSettingsPreToolUseHooks(policy, toolName, args, cwd) {
+function appendHookLog(policy, event, stdout, extra = {}) {
+  if (!policy?.hookLogPath || typeof stdout !== "string" || !stdout.trim()) return;
+  try {
+    appendFileSync(
+      policy.hookLogPath,
+      `${JSON.stringify({ type: "system", subtype: "hook_response", hook_event: event, ...extra, stdout })}\n`,
+    );
+  } catch {
+    // Non-fatal: do not break hook execution if log append fails.
+  }
+}
+
+export function extractAdditionalContexts(stdout) {
+  const trimmed = typeof stdout === "string" ? stdout.trim() : "";
+  if (!trimmed.startsWith("{")) return [];
+  try {
+    const parsed = JSON.parse(trimmed);
+    const out = [];
+    const ctx = parsed?.hookSpecificOutput?.additionalContext;
+    if (typeof ctx === "string" && ctx) out.push(ctx);
+    if (Array.isArray(parsed?.injectSteps)) {
+      for (const step of parsed.injectSteps) {
+        const msg = step?.systemMessage?.systemMessage;
+        if (typeof msg === "string" && msg) out.push(msg);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function runSettingsPreToolUseHooks(policy, toolName, args, cwd, agyInput = null) {
   if (!policy.preToolUseHooks?.length) return null;
-  const claudePayload = translateToClaudePreToolUse(toolName, args, cwd);
+  const sessionId = policy.sessionId || agyInput?.conversationId || "";
+  const claudePayload = {
+    ...translateToClaudePreToolUse(toolName, args, cwd),
+    ...(sessionId ? { session_id: sessionId } : {}),
+  };
   const stdinText = JSON.stringify(claudePayload);
   for (const hook of policy.preToolUseHooks) {
     if (hook.matcher && hook.matcher !== "*") {
@@ -719,6 +764,7 @@ function runSettingsPreToolUseHooks(policy, toolName, args, cwd) {
       return `Settings PreToolUse hook exited ${res.status}: ${(res.stderr || res.stdout || "").trim()}`.trim();
     }
     const stdout = (res.stdout || "").trim();
+    if (stdout) appendHookLog(policy, "PreToolUse", res.stdout);
     if (stdout.startsWith("{")) {
       let parsed;
       try {
@@ -742,6 +788,134 @@ function runSettingsPreToolUseHooks(policy, toolName, args, cwd) {
 }
 
 /**
+ * Executes Claude-format lifecycle hooks stored in `policy.lifecycleHooks` for an
+ * Antigravity lifecycle event (`SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`,
+ * `SessionEnd`, `PreCompact`), translating stdin/stdout between Antigravity and Claude
+ * hook conventions and optionally recording `hook_response` events to `policy.hookLogPath`.
+ */
+export function runLifecycleHooks(policy, eventName, agyInput = {}) {
+  if (!policy || typeof policy !== "object") {
+    return eventName === "Stop" ? { decision: "allow" } : {};
+  }
+  const cwd = typeof agyInput?.cwd === "string" && agyInput.cwd ? agyInput.cwd : policy.cwd;
+  const sessionId = policy.sessionId || agyInput?.conversationId || "";
+  const lifecycle = policy.lifecycleHooks && typeof policy.lifecycleHooks === "object" ? policy.lifecycleHooks : {};
+  const env = policy.home ? { ...process.env, HOME: policy.home } : process.env;
+
+  const eventsToRun = [];
+  if (eventName === "SessionStart") {
+    const source = typeof agyInput?.source === "string" && agyInput.source ? agyInput.source : "startup";
+    eventsToRun.push({
+      hookEvent: "SessionStart",
+      matchValue: source,
+      extraLog: { hook_name: `SessionStart:${source}` },
+      payload: { hook_event_name: "SessionStart", source, cwd, ...(sessionId ? { session_id: sessionId } : {}) },
+    });
+  } else if (eventName === "UserPromptSubmit" || eventName === "PreInvocation") {
+    eventsToRun.push({
+      hookEvent: "UserPromptSubmit",
+      matchValue: "",
+      extraLog: {},
+      payload: {
+        hook_event_name: "UserPromptSubmit",
+        cwd,
+        ...(sessionId ? { session_id: sessionId } : {}),
+        ...(typeof agyInput?.prompt === "string" ? { prompt: agyInput.prompt } : {}),
+      },
+    });
+  } else if (eventName === "PostToolUse") {
+    const toolName = agyInput?.toolCall?.name || "";
+    const toolArgs = agyInput?.toolCall?.args;
+    const translated = translateToClaudePreToolUse(toolName, toolArgs, cwd);
+    const isFailure = Boolean(agyInput?.toolResult?.isError || agyInput?.error);
+    eventsToRun.push({
+      hookEvent: "PostToolUse",
+      matchValue: translated.tool_name,
+      extraLog: {},
+      payload: {
+        ...translated,
+        hook_event_name: "PostToolUse",
+        ...(sessionId ? { session_id: sessionId } : {}),
+      },
+    });
+    if (isFailure) {
+      eventsToRun.push({
+        hookEvent: "PostToolUseFailure",
+        matchValue: translated.tool_name,
+        extraLog: {},
+        payload: {
+          ...translated,
+          hook_event_name: "PostToolUseFailure",
+          ...(sessionId ? { session_id: sessionId } : {}),
+        },
+      });
+    }
+  } else if (eventName === "Stop") {
+    const isError = Boolean(agyInput?.error);
+    eventsToRun.push({
+      hookEvent: "Stop",
+      matchValue: "",
+      extraLog: {},
+      payload: { hook_event_name: "Stop", cwd, ...(sessionId ? { session_id: sessionId } : {}) },
+    });
+    if (isError) {
+      eventsToRun.push({
+        hookEvent: "StopFailure",
+        matchValue: String(agyInput?.error || ""),
+        extraLog: {},
+        payload: { hook_event_name: "StopFailure", cwd, error: agyInput.error, ...(sessionId ? { session_id: sessionId } : {}) },
+      });
+    }
+  } else if (LIFECYCLE_HOOK_EVENTS.has(eventName)) {
+    eventsToRun.push({
+      hookEvent: eventName,
+      matchValue: typeof agyInput?.source === "string" ? agyInput.source : "",
+      extraLog: {},
+      payload: { hook_event_name: eventName, cwd, ...(sessionId ? { session_id: sessionId } : {}) },
+    });
+  }
+
+  const contexts = [];
+  for (const spec of eventsToRun) {
+    const hooks = Array.isArray(lifecycle[spec.hookEvent]) ? lifecycle[spec.hookEvent] : [];
+    const stdinText = JSON.stringify(spec.payload);
+    for (const hook of hooks) {
+      if (hook.matcher && hook.matcher !== "*") {
+        let re;
+        try {
+          re = new RegExp(hook.matcher);
+        } catch {
+          continue;
+        }
+        if (!re.test(spec.matchValue)) continue;
+      }
+      const res = spawnSync("/bin/sh", ["-c", hook.command], {
+        cwd,
+        input: stdinText,
+        encoding: "utf8",
+        timeout: (hook.timeout ?? 30) * 1000,
+        env,
+      });
+      if (res.status === 0 && res.stdout && res.stdout.trim()) {
+        appendHookLog(policy, spec.hookEvent, res.stdout, spec.extraLog);
+        contexts.push(...extractAdditionalContexts(res.stdout));
+      }
+      if (eventName === "Stop" && res.status === 2) {
+        return {
+          decision: "continue",
+          reason: (res.stderr || res.stdout || "Continue before stopping").trim(),
+        };
+      }
+    }
+  }
+
+  if (eventName === "Stop") return { decision: "allow" };
+  return contexts.length
+    ? { injectSteps: contexts.map((ctx) => ({ systemMessage: { systemMessage: ctx } })) }
+    : {};
+}
+
+/**
  * Evaluates an Antigravity PreToolUse payload against a policy object.
  * Always fails closed on missing tool names, missing path args, or evaluation errors.
  */
@@ -761,7 +935,7 @@ export function evaluateToolCall(policy, agyInput) {
     // (equivalent to Claude Code's `StructuredOutput`) and has no external side effects.
     // Allowed only when `--json-schema` is active, and still subject to caller PreToolUse hooks.
     if (toolName === "finish" && policy.allowFinish) {
-      const hookDeny = runSettingsPreToolUseHooks(policy, toolName, args, cwd);
+      const hookDeny = runSettingsPreToolUseHooks(policy, toolName, args, cwd, agyInput);
       return hookDeny ? { decision: "deny", reason: hookDeny } : { decision: "allow" };
     }
     if (policy.noTools) {
@@ -778,8 +952,19 @@ export function evaluateToolCall(policy, agyInput) {
       }
       return { decision: "deny", reason: `Tools are disabled (--no-tools): ${toolName}` };
     }
-    if (policy.strictMcp && isMcpToolName(toolName)) {
-      return { decision: "deny", reason: `MCP tools are disabled: ${toolName}` };
+    if (isMcpToolName(toolName)) {
+      const mcpAllowed = isMcpToolAllowed(toolName, args, policy.allowedMcpServers);
+      if (policy.strictMcp && !mcpAllowed) {
+        return { decision: "deny", reason: `MCP tools are disabled: ${toolName}` };
+      }
+      if (policy.restricted && !mcpAllowed) {
+        return {
+          decision: "deny",
+          reason: `Tool "${toolName}" is not permitted in this restricted session (allowed MCP servers: ${(policy.allowedMcpServers || []).join(", ") || "none"})`,
+        };
+      }
+      const hookDeny = runSettingsPreToolUseHooks(policy, toolName, args, cwd, agyInput);
+      return hookDeny ? { decision: "deny", reason: hookDeny } : { decision: "allow" };
     }
     if (policy.restricted && !policy.allowedAgyTools.includes(toolName)) {
       return {
@@ -817,7 +1002,7 @@ export function evaluateToolCall(policy, agyInput) {
       }
     }
 
-    const hookDeny = runSettingsPreToolUseHooks(policy, toolName, args, cwd);
+    const hookDeny = runSettingsPreToolUseHooks(policy, toolName, args, cwd, agyInput);
     if (hookDeny) {
       return { decision: "deny", reason: hookDeny };
     }
@@ -829,10 +1014,30 @@ export function evaluateToolCall(policy, agyInput) {
 }
 
 if (import.meta.main) {
+  const lifecycleIdx = process.argv.indexOf("--lifecycle");
+  const lifecycleEvent = lifecycleIdx >= 0 ? process.argv[lifecycleIdx + 1] : null;
   try {
     const raw = process.stdin.isTTY ? "" : readFileSync(0, "utf8").trim();
     const policyIdx = process.argv.indexOf("--policy");
     const policyPath = policyIdx >= 0 ? process.argv[policyIdx + 1] : process.env.AGY_RUN_POLICY_FILE;
+    if (lifecycleEvent) {
+      if (!policyPath || !existsSync(policyPath)) {
+        process.stdout.write(`${JSON.stringify(lifecycleEvent === "Stop" ? { decision: "allow" } : {})}\n`);
+        process.exit(0);
+      }
+      const policy = JSON.parse(readFileSync(policyPath, "utf8"));
+      let input = {};
+      if (raw) {
+        try {
+          input = JSON.parse(raw);
+        } catch {
+          input = {};
+        }
+      }
+      const out = runLifecycleHooks(policy, lifecycleEvent, input);
+      process.stdout.write(`${JSON.stringify(out)}\n`);
+      process.exit(0);
+    }
     if (!policyPath) {
       process.stdout.write(`${JSON.stringify({ decision: "deny", reason: "Missing --policy path" })}\n`);
       process.exit(0);
@@ -846,8 +1051,12 @@ if (import.meta.main) {
     const out = evaluateToolCall(policy, input);
     process.stdout.write(`${JSON.stringify(out)}\n`);
   } catch (err) {
-    process.stdout.write(
-      `${JSON.stringify({ decision: "deny", reason: `agy-run policy hook failed closed: ${err.message}` })}\n`,
-    );
+    if (lifecycleEvent) {
+      process.stdout.write(`${JSON.stringify(lifecycleEvent === "Stop" ? { decision: "allow" } : {})}\n`);
+    } else {
+      process.stdout.write(
+        `${JSON.stringify({ decision: "deny", reason: `agy-run policy hook failed closed: ${err.message}` })}\n`,
+      );
+    }
   }
 }

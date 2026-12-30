@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../../cli.js";
@@ -135,12 +135,14 @@ describe("judge", () => {
 const STYLE_TIMEOUT = 30_000;
 
 describe("runOne", () => {
-  test("the candidate gets the rule in a project CLAUDE.md and the control none, with no tools or MCP servers", async () => {
+  test("the candidate injects the rule via system prompt (no CLAUDE.md) and the control none, with no tools or MCP servers", async () => {
     const control = await runOne(CASE, { ...options, variant: "control" });
     const candidate = await runOne(CASE, { ...options, variant: "candidate" });
     const [first, second] = readJsonl(process.env.FAKE_STYLE_LOG);
     expect(first.claudeMd).toBeNull();
-    expect(second.claudeMd).toContain(RULE);
+    expect(second.claudeMd).toBeNull();
+    expect(first.system).toBeNull();
+    expect(second.system).toContain(RULE);
     for (const call of [first, second]) {
       expect(call.args).toContain("--strict-mcp-config");
       expect(call.args[call.args.indexOf("--tools") + 1]).toBe("");
@@ -152,6 +154,49 @@ describe("runOne", () => {
     expect(control).toMatchObject({ variant: "control", kept: 3, lost: [], infra: false, reportCostUSD: 0.05, judgeCostUSD: 0.01 });
     expect(control.costUSD).toBeCloseTo(0.06);
     expect(control.stats.sentences).toBe(2);
+    expect(candidate.infra).toBe(false);
+  }, STYLE_TIMEOUT);
+
+  test("under default Antigravity provider, candidate passes --system-file to agy-run without writing CLAUDE.md", async () => {
+    const fakeAgy = join(scratch, "fake-agy-style");
+    const agyLog = join(scratch, "agy-style.jsonl");
+    writeFileSync(
+      fakeAgy,
+      `#!/usr/bin/env bun
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+const args = process.argv.slice(2);
+const opt = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : null);
+const stdin = await Bun.stdin.text();
+if (args.includes("--json-schema")) {
+  console.log(JSON.stringify({ type: "system", subtype: "init", model: "gemini-4-neon", tools: [], mcp_servers: [] }));
+  console.log(JSON.stringify({
+    type: "result", subtype: "success", is_error: false, total_cost_usd: 0, num_turns: 1, result: "{}",
+    structured_output: { facts: [{ index: 1, kept: true, evidence: "ok" }, { index: 2, kept: true, evidence: "ok" }, { index: 3, kept: true, evidence: "ok" }] },
+  }));
+  process.exit(0);
+}
+const sysFile = opt("--system-file");
+const system = sysFile ? readFileSync(sysFile, "utf8") : null;
+const claudeMd = existsSync(join(process.cwd(), "CLAUDE.md"));
+appendFileSync(${JSON.stringify(agyLog)}, JSON.stringify({ args, system, claudeMd, stdin }) + "\\n");
+console.log(JSON.stringify({ type: "system", subtype: "init", model: "gemini-4-neon", tools: [], mcp_servers: [] }));
+console.log(JSON.stringify({
+  type: "result", subtype: "success", is_error: false, total_cost_usd: 0, num_turns: 1,
+  result: "The task succeeded. Tests passed cleanly.",
+  usage: { input_tokens: 100, cache_read_input_tokens: 500, output_tokens: 20 },
+}));
+`,
+    );
+    chmodSync(fakeAgy, 0o755);
+    setEnv({ CLAUDE_FACTORY_BIN: undefined, CLAUDE_FACTORY_PROVIDER: undefined, CLAUDE_FACTORY_AGY_BIN: fakeAgy });
+    const cand = await runOne(CASE, { ...options, model: "gemini-4-neon", judgeModel: "gemini-4-neon", variant: "candidate" });
+    expect(cand).toMatchObject({ infra: false, kept: 3, costUSD: 0 });
+    const [call] = readJsonl(agyLog);
+    expect(call.claudeMd).toBe(false);
+    expect(call.system).toContain(RULE);
+    expect(call.args).toContain("--system-file");
+    expect(call.args).toContain("--no-tools");
   }, STYLE_TIMEOUT);
 
   test("the judge's lost facts are recorded by number", async () => {

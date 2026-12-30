@@ -15,6 +15,7 @@ export const GEMINI_REFERENCE_DIR = join(REPO_ROOT, "gemini", "docs");
 export const REFERENCE_DIR = GEMINI_REFERENCE_DIR;
 export const GEMINI_REFERENCE_FILES = [
   "delegation-and-t3.md",
+  "session-history-and-diagnostics.md",
   "storage-remote-desktop.md",
   "work-board-reference.md",
 ];

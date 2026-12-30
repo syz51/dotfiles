@@ -101,6 +101,7 @@ console.log(JSON.stringify({ task: { id: "board-feedback-" + count, board: "boar
   writeFileSync(judgeScript, `export default ({ stdin, emit, option }) => {
   const model = option("--model") ?? "gemini-4-neon";
   const cost = Number(process.env.FAKE_CLAUDE_COST ?? 0.01);
+  const usage = process.env.FAKE_CLAUDE_USAGE ? JSON.parse(process.env.FAKE_CLAUDE_USAGE) : undefined;
   const schema = option("--json-schema") ?? "";
   const raw = JSON.parse(process.env.FAKE_CLAUDE_OUTPUT ?? "{}");
   let output = raw;
@@ -109,7 +110,7 @@ console.log(JSON.stringify({ task: { id: "board-feedback-" + count, board: "boar
     output = { results: ids.map((turn) => ({ turn, findings: raw.findings ?? [] })) };
   }
   emit({ type: "system", subtype: "init", model, tools: ["StructuredOutput"], mcp_servers: [] });
-  emit({ type: "result", subtype: "success", is_error: false, total_cost_usd: cost, num_turns: 1, result: "", structured_output: output });
+  emit({ type: "result", subtype: "success", is_error: false, total_cost_usd: cost, num_turns: 1, result: "", structured_output: output, ...(usage ? { usage } : {}) });
 };
 `);
   setEnv({
@@ -662,6 +663,20 @@ describe("friction run", () => {
     expect(Date.parse(state.cursor)).toBeLessThan(NOW - 15 * 60_000);
     expect(state.lastRun).toMatchObject({ judged: 1, filed: 1, errors: 0, costUSD: 0.04 });
     expect(await run(["run", "--max-total-usd", "0.06"], context(roots, NOW + 60_000))).toBe(0);
+    expect([log("claude.jsonl").length, feedbackCalls().length]).toEqual([2, 2]);
+  }, FRICTION_TIMEOUT);
+
+  test("enforces quota caps (--max-calls and --max-uncached-input-tokens excluding cacheRead) on $0 runs", async () => {
+    const roots = fixture();
+    setEnv({
+      FAKE_CLAUDE_COST: "0",
+      FAKE_CLAUDE_USAGE: JSON.stringify({ input_tokens: 500, cache_creation_input_tokens: 100, cache_read_input_tokens: 900_000, output_tokens: 40 }),
+    });
+    expect(await run(["run", "--batch-size", "1", "--max-uncached-input-tokens", "550"], context(roots))).toBe(0);
+    expect(log("claude.jsonl")).toHaveLength(1);
+    expect(console.log.mock.calls.flat().join("\n")).toContain("maxUncachedInputTokens");
+    // Second run with --max-calls 1 picks up the remaining turn.
+    expect(await run(["run", "--batch-size", "1", "--max-calls", "1"], context(roots, NOW + 60_000))).toBe(0);
     expect([log("claude.jsonl").length, feedbackCalls().length]).toEqual([2, 2]);
   }, FRICTION_TIMEOUT);
 

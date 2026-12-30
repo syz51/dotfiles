@@ -13,7 +13,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-export default async function session({ args, cwd, emit, option }) {
+export default async function session({ args, cwd, stdin, emit, option }) {
   const env = process.env;
   if (args.includes("--version")) {
     console.log("9.9.9 (Claude Code)");
@@ -43,7 +43,7 @@ export default async function session({ args, cwd, emit, option }) {
   });
   if (env.FAKE_BENCH_LOG)
     appendFileSync(env.FAKE_BENCH_LOG, `${JSON.stringify({
-      args, cwd, agentFile, settings, started, ended: Date.now(),
+      args, cwd, stdin, agentFile, settings, started, ended: Date.now(),
       env: { TMPDIR: env.TMPDIR, UV_OFFLINE: env.UV_OFFLINE, CLAUDE_CODE_TMPDIR: env.CLAUDE_CODE_TMPDIR },
     })}\n`);
 }

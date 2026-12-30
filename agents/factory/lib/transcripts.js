@@ -181,9 +181,26 @@ export const isCodeReview = (call) => call.name === "Skill" && call.input?.skill
 // A tool call that loads a skill, unless it was refused or interrupted.
 export const isSkillCall = (call) => call.name === "Skill" && typeof call.input?.skill === "string" && call.ok !== false;
 
-// A tool call that starts the `reviewer` agent (claude/agents/reviewer.md), which the
-// Review rule has a session start for its review, unless it was refused or interrupted.
-export const isReviewerRun = (call) => ["Agent", "Task"].includes(call.name) && call.input?.subagent_type === "reviewer" && call.ok !== false;
+const AGY_REVIEW_ROLE = /\b(?:diff[- ]?|code[- ]?)?reviewer\b|\bdiff[- ]?review\b/i;
+const AGY_REVIEW_SKILL = /skills\/diff-review\/SKILL\.md/i;
+
+// A tool call that starts a review subagent (historical `reviewer` Agent/Task, Antigravity
+// `invoke_subagent` running diff-review, or T3 `delegate_task` with role "review"), unless
+// it was refused or interrupted.
+export function isReviewerRun(call) {
+  if (!call || call.ok === false) return false;
+  if (["Agent", "Task"].includes(call.name) && call.input?.subagent_type === "reviewer") return true;
+  if (call.name === "invoke_subagent") {
+    const typeName = String(call.input?.TypeName ?? "").toLowerCase();
+    const role = String(call.input?.Role ?? "");
+    const prompt = String(call.input?.Prompt ?? "");
+    return typeName === "reviewer" || AGY_REVIEW_ROLE.test(role) || AGY_REVIEW_SKILL.test(prompt);
+  }
+  if (/^mcp_{1,2}t3[-_]code_{1,2}delegate_task$/.test(call.name) && String(call.input?.role ?? "").trim().toLowerCase() === "review") {
+    return true;
+  }
+  return false;
+}
 
 // The first prompt of the agent /code-review's skill runs forked as: the review recipe.
 const REVIEW_PROMPT = /^(?:Review target: |`\w+ effort → )/;

@@ -348,26 +348,13 @@ describe("allows", () => {
     ["codex-skills daily --config c.json"],
     ["which codex"],
     ["bun claude/factory/metrics/cli.js --codex-home ~/.codex"],
-    // allowed Claude models: Opus, Haiku, and Fable 5.2 (dotfiles-460)
-    ["claude -p --model claude-haiku-5-5 hi"],
-    ["claude -p --model=haiku hi"],
-    ["claude -p --model claude-opus-5-5 hi"],
-    ["claude -p --model=opus hi"],
-    ["claude -p --model claude-fable-5-2 hi"],
-    ["claude -p --model=claude-fable-5-2 hi"],
-    ["claude-api --model claude-fable-5-2-20261112 hi"],
-    ["claude-api --model=fable-5.2 hi"],
-    ["claude-api --model claude-fable-5-2[1m] hi"],
-    ["no-session-env claude-experiment --model claude-haiku-5-5 hi"],
-    ["ANTHROPIC_MODEL=claude-haiku-5-5 claude -p hi"],
-    ["CLAUDE_MODEL=claude-opus-5-5 claude -p hi"],
-    ["ANTHROPIC_MODEL=claude-fable-5-2 claude -p hi"],
-    ["export ANTHROPIC_MODEL=claude-fable-5-2"],
-    ["ANTHROPIC_MODEL= claude -p hi"],
-    ["env -u ANTHROPIC_MODEL claude -p hi"],
+    // allowed non-Claude commands and benign mentions of Claude / models in text, search, git, tests, or after `--`
+    ["ls ~/.claude/projects"],
+    ["grep -rn 'claude -p' ."],
+    ["which claude"],
+    ["agy-run --model gemini-4-neon hi"],
+    ["export ANTHROPIC_MODEL=gemini-4-neon"],
     ["unset ANTHROPIC_MODEL"],
-    ["ANTHROPIC_DEFAULT_SONNET_MODEL=claude-haiku-5-5 claude -p hi"],
-    // benign mentions of disallowed models in text, search, git, tests, or after `--`
     ["echo claude -p --model claude-sonnet-5-5 hi"],
     ["echo ANTHROPIC_MODEL=claude-sonnet-5-5"],
     ["printf '%s\\n' --model sonnet"],
@@ -378,10 +365,10 @@ describe("allows", () => {
     ["git grep -e --model=sonnet"],
     ["git commit -m 'Refuse --model claude-sonnet-5-5'"],
     ['bun test claude/hooks/guard-runtimes.test.js -t "--model=sonnet"'],
-    ['claude -p "Explain why --model claude-sonnet-5-5 is banned"'],
-    ["claude -p -- --model claude-sonnet-5-5"],
+    ['agy-run "Explain why --model claude-sonnet-5-5 is banned"'],
+    ["agy-run -- --model claude-sonnet-5-5"],
     ["cat <<'EOF' > run.sh\nclaude -p --model claude-sonnet-5-5 hi\nEOF"],
-    ["claude -p --model fabled hi"],
+    ["agy-run --model fabled hi"],
   ])("%s", (command) => {
     expect(verdict(command)).toBeUndefined();
   });
@@ -412,18 +399,29 @@ test("the reason names the command and the replacement", () => {
   expect(verdict("codex exec hi")).not.toContain("bun");
   expect(verdict("bunx @openai/codex exec hi")).toContain("runs @openai/codex through bunx");
   for (const command of [
-    "claude -p --model claude-sonnet-5-5 hi",
-    "claude-api --model=sonnet hi",
-    "claude -p --model claude-fable-5-1 hi",
-    "ANTHROPIC_MODEL=claude-sonnet-5-5 claude -p hi",
+    "claude -p hi",
+    "claude-api -p hi",
+    "bunx @anthropic-ai/claude-code hi",
+  ]) {
+    const reason = verdict(command);
+    expect(reason, command).toContain("no Claude plan");
+    expect(reason, command).toContain("Gemini 4 Neon");
+    expect(reason, command).toContain("agy-run");
+  }
+  for (const command of [
+    "agy-run --model claude-sonnet-5-5 hi",
+    "bun scripts/eval.js --model=sonnet",
+    "uv run python scripts/eval.py --model claude-fable-5-1",
+    "ANTHROPIC_MODEL=claude-sonnet-5-5 bun scripts/eval.js",
     "export CLAUDE_MODEL=fable",
   ]) {
     const reason = verdict(command);
-    expect(reason).toContain("Opus, Haiku or Fable 5.2");
-    expect(reason).toContain("claude-opus-5-5");
-    expect(reason).toContain("claude-haiku-5-5");
-    expect(reason).toContain("claude-fable-5-2");
-    expect(reason).toContain("correct the brief");
+    expect(reason, command).toContain("no Claude plan");
+    expect(reason, command).toContain("gemini-4-neon");
+    expect(reason, command).not.toContain("claude-opus-5-5");
+    expect(reason, command).not.toContain("claude-haiku-5-5");
+    expect(reason, command).not.toContain("claude-fable-5-2");
+    expect(reason, command).toContain("correct the brief");
   }
 });
 
@@ -496,7 +494,8 @@ test("python/python3 over ssh is allowed while remote python tools and local pyt
   }
   expect(verdict("ssh host 'cd app && npm ci'")).toContain("`bun install`");
   expect(verdict("ssh host 'python3 -c pass && codex exec hi'")).toContain("no Codex subscription");
-  expect(verdict("ssh host 'python3 -c pass --model claude-sonnet-5-5'")).toContain("Opus, Haiku or Fable 5.2");
+  expect(verdict("ssh host 'python3 -c pass && claude -p hi'")).toContain("no Claude plan");
+  expect(verdict("ssh host 'python3 -c pass --model claude-sonnet-5-5'")).toContain("gemini-4-neon");
   for (const command of [
     "python3 -c 'import json'",
     "ssh host ls; python3 check.py",
@@ -735,24 +734,27 @@ describe("hook process", () => {
     expect(result.stderr).toStartWith("Blocked by the guard-runtimes hook: `codex exec say hi` runs codex.");
   });
 
-  test("blocks disallowed Claude models with exit 2 and allows Haiku, Opus, and Fable 5.2", () => {
+  test("blocks Claude CLI and disallowed Claude models with exit 2 and recommends Gemini 4 Neon", () => {
     for (const command of [
-      "claude -p --model claude-sonnet-5-5 hi",
-      "claude-api --model=sonnet hi",
-      "ANTHROPIC_MODEL=claude-fable-5-1 claude -p hi",
+      "claude -p hi",
+      "claude-api -p hi",
+      "claude -p --model claude-haiku-5-5 hi",
+      "claude -p --model claude-opus-5-5 hi",
+      "bun scripts/eval.js --model claude-sonnet-5-5",
+      "ANTHROPIC_MODEL=claude-fable-5-1 bun scripts/eval.js",
     ]) {
       const result = bash(command);
-      expect(result.code).toBe(2);
-      expect(result.stderr).toStartWith("Blocked by the guard-runtimes hook:");
-      expect(result.stderr).toContain("Opus, Haiku or Fable 5.2");
-      expect(result.stderr).toContain("correct the brief");
+      expect(result.code, command).toBe(2);
+      expect(result.stderr, command).toStartWith("Blocked by the guard-runtimes hook:");
+      expect(result.stderr, command).toContain("no Claude plan");
+      expect(result.stderr, command).not.toContain("Opus, Haiku or Fable 5.2");
+      expect(result.stderr, command).not.toContain("such as `claude-opus-5-5`");
     }
     for (const command of [
-      "claude -p --model claude-haiku-5-5 hi",
-      "claude -p --model claude-fable-5-2 hi",
-      "ANTHROPIC_MODEL=claude-opus-5-5 claude -p hi",
+      "agy-run --model gemini-4-neon hi",
+      "bun scripts/eval.js --model gemini-4-neon",
     ]) {
-      expect(bash(command)).toEqual({ code: 0, stderr: "" });
+      expect(bash(command), command).toEqual({ code: 0, stderr: "" });
     }
   });
 
@@ -1149,9 +1151,7 @@ describe("opaque xargs, bare launcher xargs, and appended version probes (dotfil
     `echo "pipx" | xargs -I{} sh -c "echo {}"`,
     `echo "nodemon" | xargs -I{} sh -c "echo {}"`,
     `echo "fabled" | xargs -I{} sh -c "echo {}"`,
-    `echo "claude-fable-5-2" | xargs -I{} sh -c "echo {}"`,
-    `echo "claude-haiku-5-5" | xargs -I{} claude -p --model {} hi`,
-    `echo "claude-fable-5-2" | xargs -I{} claude -p --model {} hi`,
+    `echo "gemini-4-neon" | xargs -I{} agy-run --model {} hi`,
     // benign xargs invocations with explicit allowed launcher targets or safe argument passing
     `echo "foo.ts" | xargs bunx tsc`,
     `echo "foo.ts" | xargs bun x tsc`,

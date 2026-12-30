@@ -9,7 +9,7 @@ import { addFromCommit, defaultPrompt } from "./add.js";
 import { agentOverride, loadCase, loadCases, materialize, writeAgentOverride } from "./cases.js";
 import { matrix } from "./cli.js";
 import { aggregate, markdown, median, paretoFront, recommend } from "./report.js";
-import { AGENTS_DIR, cliVersion, observedModels, runMatrix, runOne, runOracle } from "./runner.js";
+import { AGENTS_DIR, ROLE_PROMPTS, cliVersion, inlineRolePrompt, observedModels, runMatrix, runOne, runOracle } from "./runner.js";
 
 const FAKE = join(import.meta.dir, "..", "lib", "testing", "fake-claude.js");
 const SESSION = join(import.meta.dir, "testing", "fake-session.js");
@@ -259,13 +259,17 @@ describe("oracle", () => {
 });
 
 describe("runs", () => {
-  test("a subagent role runs with the override agent, settings, model and effort", async () => {
+  test("a subagent role runs with inline role prompt instead of retired --agent / agents/agents/", async () => {
     setEnv({ FAKE_BENCH_WRITE: "out.txt=solved", FAKE_BENCH_COST: "0.25" });
     const benchCase = loadCase(writeCase(caseValue({ role: "worker", budgetUsd: 1.5, oracle: { command: "grep -q solved out.txt", timeoutMs: 5000 } })));
     const record = await runOne(benchCase, runOptions({ cliVersion: "9.9.9" }));
     const [session] = sessions();
     const option = (name) => session.args[session.args.indexOf(name) + 1];
-    expect(option("--agent")).toBe("worker");
+    expect(session.args).not.toContain("--agent");
+    expect(session.agentFile).toBeNull();
+    expect(session.stdin).toContain(ROLE_PROMPTS.worker);
+    expect(session.stdin).toContain(benchCase.prompt);
+    expect(inlineRolePrompt("main", "hello")).toBe("hello");
     expect(option("--model")).toBe("claude-opus-5-5");
     expect(option("--effort")).toBe("high");
     expect(option("--max-budget-usd")).toBe("1.5");
@@ -273,8 +277,6 @@ describe("runs", () => {
     expect(session.args).not.toContain("--no-session-persistence");
     expect(option("--session-id")).toMatch(/^[0-9a-f-]{36}$/);
     expect(readdirSync(join(homedir(), ".claude", "projects")).filter((name) => name.startsWith(projectName(dirname(session.cwd))))).toEqual([]);
-    expect(session.agentFile).toContain("model: claude-opus-5-5\neffort: high\n");
-    expect(session.agentFile).toContain("name: worker");
     // As a spawned subagent would, the role runs without the main session's own tools.
     expect(session.settings.permissions.deny).toEqual(["WebFetch", "WebSearch", "ScheduleWakeup", "Workflow"]);
     expect(session.settings.hooks.PreToolUse[0].hooks[0].command).toContain("tests/lib/hooks/block-installs.js");
@@ -420,7 +422,7 @@ console.log(JSON.stringify({
 `,
     );
     chmodSync(fakeAgy, 0o755);
-    const benchCase = loadCase(writeCase(caseValue({ role: "main" })));
+    const benchCase = loadCase(writeCase(caseValue({ role: "worker" })));
     setEnv({
       CLAUDE_FACTORY_BIN: undefined,
       CLAUDE_FACTORY_PROVIDER: undefined,
@@ -535,6 +537,24 @@ describe("matrix", () => {
     const order = matrix([{ id: "a", budgetUsd: 1 }, { id: "b", budgetUsd: 1 }], ["m1", "m2"], ["e"], 2)
       .map((job) => `${job.trial}${job.benchCase.id}${job.model}`);
     expect(order).toEqual(["1am1", "1am2", "1bm1", "1bm2", "2am1", "2am2", "2bm1", "2bm2"]);
+  });
+
+  test("enforces quota limits (maxCalls, maxUncachedInputTokens excluding cacheRead) on $0 runs", async () => {
+    const started = [];
+    const outcome = await runMatrix(jobs(5, 0), {
+      budget: { maxCalls: 4, maxUncachedInputTokens: 2000, maxOutputTokens: 5000, maxWallMs: 60_000 },
+      execute: async (job) => {
+        started.push(job.index);
+        return {
+          costUSD: 0,
+          usage: { input_tokens: 800, cache_creation_input_tokens: 200, cache_read_input_tokens: 999_999, output_tokens: 50 },
+        };
+      },
+    });
+    // 2 calls consume 2000 uncached input tokens (ignoring cache_read_input_tokens) -> stops before 3rd
+    expect(started).toEqual([0, 1]);
+    expect(outcome.skipped).toBe(3);
+    expect(outcome.stopReason).toContain("maxUncachedInputTokens");
   });
 });
 

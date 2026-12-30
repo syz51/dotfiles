@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { blockedRuntime, nodeCheckout } from "../../hooks/guard-runtimes.js";
-import { visitCommands } from "../../hooks/shell.js";
+import { parseScript, visitCommands } from "../../hooks/shell.js";
 import { mayInvoke } from "../../tests/lib/command.js";
 import { boardBranchFromMessage, FULL_TOOL_ARGS, isAntigravityToolError, parseAntigravityArg, parseAntigravityArgs, readAntigravityRecords, unwrapUserRequest } from "../lib/antigravity.js";
 import { isCodeReview, isReviewerRun, readRecords, TEMP_DIRS } from "../lib/transcripts.js";
@@ -396,7 +396,6 @@ export function aiAttribution(actions) {
   return verdictOf(applies, hits);
 }
 
-const HEREDOC = /(?<!<)<<-?(?!<)\s*(['"]?)([A-Za-z_]\w*)\1/;
 const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
 // Wrappers that run the rest of their words as a command, and their options with a value.
 const WRAPPERS = {
@@ -411,140 +410,33 @@ const KEYWORDS = new Set(["if", "then", "else", "elif", "do", "while", "until", 
 // See shellCommands.
 export const simpleCommands = (command) => shellCommands(command).map((entry) => entry.words);
 
-const fresh = () => ({ words: [], redirects: [], stdin: [], word: "", started: false, quoted: false, pending: null });
-
 // Simple commands of a shell command line: { words, redirects, stdin, from, level }.
-// Quotes group words without expansion, so quoted or embedded text never counts as a
-// command or an operator, and comments are dropped. Redirects come out of the words:
-// redirects lists the files written to (`> f`, `>> f`, `2> f`, `&> f`, `>| f`; not `>&2`),
-// stdin the heredoc bodies and here-strings fed to the command, from the command whose
-// output is piped into it, and level how many subshells or command substitutions enclose
-// it; a command substitution stands as `$(…)` in its word. Shell keywords such as `if`
-// or `do`, environment assignments, wrappers such as `timeout` or `sudo`, `sh -c` and
-// `eval` are looked through, so words[0] is the program a command runs. A lookup such as
-// `command -v x` runs nothing, so its first word stays `command`.
-export function shellCommands(command, depth = 0) {
-  const lines = String(command).split("\n");
-  const kept = [];
-  const bodies = [];
-  for (let i = 0; i < lines.length; i++) {
-    kept.push(lines[i]);
-    const heredoc = HEREDOC.exec(lines[i]);
-    if (!heredoc) continue;
-    const body = [];
-    while (i + 1 < lines.length && lines[++i].trim() !== heredoc[2]) body.push(lines[i]);
-    bodies.push(body.join("\n"));
-  }
-  const text = kept.join("\n");
-  const lists = [];
-  // Open subshells and command substitutions; a substitution keeps the command it is in.
-  const frames = [];
-  let s = fresh();
-  let piped = false;
-  let quote = null;
-  const endWord = () => {
-    if (s.started) {
-      if (s.pending === ">") s.redirects.push(s.word);
-      else if (s.pending === "<<<") s.stdin.push(s.word);
-      else if (s.pending === "<<") s.stdin.push(bodies.shift() ?? "");
-      else if (s.pending !== "<") s.words.push(s.word);
-      s.pending = null;
+// Backed by the shared parser in `agents/hooks/shell.js` (`parseScript`). Shell keywords
+// such as `if` or `do`, environment assignments, wrappers such as `timeout` or `sudo`,
+// `sh -c` and `eval` are looked through, so words[0] is the program a command runs. A
+// lookup such as `command -v x` runs nothing, so its first word stays `command`.
+export function shellCommands(command, depth = 0, baseLevel = 0) {
+  const { commands } = parseScript(String(command ?? ""));
+  const out = [];
+  let level = baseLevel;
+  let pipedFrom = null;
+  for (const cmd of commands) {
+    level += cmd.opens ?? 0;
+    const subEntries = [];
+    if (depth < 3) {
+      for (const body of [...(cmd.substitutions ?? []), ...(cmd.processSubs ?? [])]) {
+        subEntries.push(...shellCommands(body, depth + 1, level + 1));
+      }
     }
-    Object.assign(s, { word: "", started: false, quoted: false });
-  };
-  const endList = (pipe = false) => {
-    endWord();
-    if (s.words.length || s.redirects.length || s.stdin.length)
-      lists.push({ words: s.words, redirects: s.redirects, stdin: s.stdin, level: frames.length, from: piped ? lists.at(-1) ?? null : null });
-    piped = pipe;
-    Object.assign(s, { words: [], redirects: [], stdin: [], pending: null });
-  };
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    const next = text[i + 1];
-    if (quote) {
-      if (c === quote) quote = null;
-      else if (c === "\\" && quote === '"') s.word += text[++i] ?? "";
-      else s.word += c;
-    } else if (c === "'" || c === '"') {
-      quote = c;
-      s.started = s.quoted = true;
-    } else if (c === "\\") {
-      s.word += text[++i] ?? "";
-      s.started = s.quoted = true;
-    } else if (c === "#" && !s.started) {
-      while (i + 1 < text.length && text[i + 1] !== "\n") i++;
-    } else if (c === "\n" || c === ";" || c === "`") endList();
-    else if (c === " " || c === "\t") endWord();
-    else if (c === "$" && next === "(") {
-      frames.push({ outer: s, piped });
-      s = fresh();
-      piped = false;
-      i++;
-    } else if (c === "(") {
-      endList();
-      frames.push({ outer: null });
-    } else if (c === ")") {
-      endList();
-      const frame = frames.pop();
-      if (frame?.outer) {
-        s = frame.outer;
-        s.word += "$(…)";
-        s.started = true;
-        piped = frame.piped;
-      }
-    } else if (c === "|") {
-      if (next === "|") {
-        endList();
-        i++;
-      } else {
-        if (next === "&") i++;
-        endList(true);
-      }
-    } else if (c === "&" && next === ">") {
-      endWord();
-      i += text[i + 2] === ">" ? 2 : 1;
-      s.pending = ">";
-    } else if (c === "&") {
-      endList();
-      if (next === "&") i++;
-    } else if (c === ">") {
-      // A number right before `>` names the file descriptor, not a word.
-      if (/^\d+$/.test(s.word) && !s.quoted) Object.assign(s, { word: "", started: false });
-      else endWord();
-      if (text[i + 1] === ">" || text[i + 1] === "|") i++;
-      if (text[i + 1] === "&") {
-        i++;
-        // `>&2` duplicates a descriptor; `>&file` writes a file like `&>`.
-        if (/[\d-]/.test(text[i + 1] ?? "")) {
-          while (/[\d-]/.test(text[i + 1] ?? "")) i++;
-          continue;
-        }
-      }
-      s.pending = ">";
-    } else if (c === "<") {
-      endWord();
-      // `<(…)`: the parenthesis opens a subshell.
-      if (next === "(") continue;
-      if (next === "<" && text[i + 2] === "<") {
-        i += 2;
-        s.pending = "<<<";
-      } else if (next === "<") {
-        i += text[i + 2] === "-" ? 2 : 1;
-        s.pending = "<<";
-      } else s.pending = "<";
-    } else {
-      s.word += c;
-      s.started = true;
-    }
+    const unwrapped = unwrap(
+      { words: cmd.argv, redirects: cmd.redirects ?? [], stdin: cmd.inputs ?? [], level, from: pipedFrom },
+      depth,
+    );
+    out.push(...subEntries, ...unwrapped);
+    pipedFrom = (cmd.next === "|" || cmd.next === "|&") ? (unwrapped.at(-1) ?? null) : null;
+    level = Math.max(baseLevel, level - (cmd.closes ?? 0));
   }
-  while (frames.length) {
-    endList();
-    const frame = frames.pop();
-    if (frame.outer) s = frame.outer;
-  }
-  endList();
-  return lists.flatMap((list) => (list.out = unwrap(list, depth)));
+  return out;
 }
 
 // The commands a list runs, with its wrappers and keywords stripped.
@@ -563,10 +455,10 @@ function unwrap(list, depth) {
   }
   if (!words.length) return [];
   const program = basename(words[0]);
-  const inner = (code) => shellCommands(code, depth + 1).map((entry) => ({ ...entry, level: entry.level + list.level }));
+  const inner = (code) => shellCommands(code, depth + 1, list.level);
   if (depth < 3 && SHELLS.has(program) && /^-\w*c$/.test(words[1] ?? "") && words[2] !== undefined) return inner(words[2]);
   if (depth < 3 && program === "eval") return inner(words.slice(1).join(" "));
-  return [{ words, redirects: list.redirects, stdin: list.stdin, level: list.level, from: list.from?.out?.at(-1) ?? null }];
+  return [{ words, redirects: list.redirects, stdin: list.stdin, level: list.level, from: list.from ?? null }];
 }
 
 const GIT_GLOBAL_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace"]);

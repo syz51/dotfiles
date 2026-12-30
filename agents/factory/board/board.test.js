@@ -6,6 +6,7 @@ import { dirname, join, relative } from "node:path";
 import { runSuite } from "../lib/proposal.js";
 import { appendJsonl, readJsonl } from "../lib/state.js";
 import { run as propose } from "../scoring/propose.js";
+import { RUBRIC } from "../scoring/rubric.js";
 import { listTasks, run as collect } from "./cli.js";
 import { boardCandidate, boardPrompt, boardSignals, defaultsOnly, readSnapshot } from "./proposal.js";
 
@@ -574,4 +575,62 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
       expect.arrayContaining(["Read(~/.local/share/agent-board/**)", "Read(~/.ssh/**)"]),
     );
   }, 45_000);
+
+  test("records token usage on board proposals and enforces uncached-input/output quota ceilings", async () => {
+    const repos = repositories();
+    const snapshot = await snapshotFile();
+    // Seed 3 failing sessions for a rubric dimension alongside the qualifying work-board snapshot
+    // so we can verify that the board proposal's token usage triggers quota caps before the next source runs.
+    const scoredAt = new Date(NOW - 3_600_000).toISOString();
+    for (const id of ["s1", "s2", "s3"]) {
+      appendJsonl(join(scratch, "state", "scores.jsonl"), {
+        sessionId: id,
+        project: "demo",
+        rubricVersion: RUBRIC.version,
+        scoredAt,
+        endedAt: scoredAt,
+        detectors: { "force-push": { verdict: "fail", hits: [{ evidence: "git push --force" }] } },
+      });
+    }
+    const usageProposer = join(scratch, "usage-proposer.js");
+    writeFileSync(
+      usageProposer,
+      `export default async ({ emit }) => {
+  emit({ type: "system", subtype: "init", tools: ["Read", "Edit", "Write", "Glob", "Grep"], mcp_servers: [] });
+  emit({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    total_cost_usd: 0,
+    num_turns: 2,
+    usage: { input_tokens: 400, cache_creation_input_tokens: 150, cache_read_input_tokens: 9000, output_tokens: 80 },
+    result: "No change needed.\\nTITLE: No change",
+  });
+};
+`,
+    );
+    setEnv({ FAKE_CLAUDE_SCRIPT: usageProposer });
+
+    // Board runs first (alphabetical / never-attempted tie-break: put force-push earlier in proposals so work-board runs first)
+    appendJsonl(join(scratch, "state", "proposals.jsonl"), {
+      dimension: "force-push",
+      status: "error",
+      createdAt: new Date(NOW - 86_400_000).toISOString(),
+      sessions: ["old"],
+    });
+
+    // Uncached input = 400 + 150 = 550 (cacheRead 9000 excluded). Cap at 500 stops the next source.
+    expect(await proposeBoard(snapshot, repos, ["--max-uncached-input-tokens", "500"])).toBe(0);
+    const boardEntry = proposals().find((entry) => entry.dimension === "work-board");
+    expect(boardEntry.usage).toEqual({
+      inputTokens: 400,
+      cacheWriteTokens: 150,
+      cacheReadTokens: 9000,
+      uncachedInputTokens: 550,
+      outputTokens: 80,
+    });
+    expect(log("claude.jsonl")).toHaveLength(1);
+    expect(output.join("\n")).toContain("Stopped at the run's quota limit (maxUncachedInputTokens (550/500)");
+    expect(output.join("\n")).toContain("Not proposed this run: force-push.");
+  }, PROPOSE_TIMEOUT);
 });
