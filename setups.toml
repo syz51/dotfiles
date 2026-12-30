@@ -284,6 +284,17 @@ change = "A PR on knowledge-base-rag/kb-rag tracked on the kb-rag board"
 verify = ["cargo test --workspace -- --test-threads=1", "bun run test"]
 
 [[setup]]
+id = "fleet-hub"
+title = "Fleet observability hub (fleet-hub)"
+covers = [
+  "the fleet-hub observability server, anomaly engine, HTTP query API, anomaly-only web UI, and fleet collectors (github.com/syz51/fleet-hub)",
+]
+owner = { repo = "github.com/syz51/fleet-hub", board = "fleet-hub" }
+channel = "board"
+change = "A PR on syz51/fleet-hub, tracked on the fleet-hub board; host-specific deployment configs belong on the vps board"
+verify = ["blood check", "blood lint", "blood test", "uv run --no-project python -B scripts/check_public_hygiene.py"]
+
+[[setup]]
 id = "ci"
 title = "A repository's CI and merge rules"
 covers = ["a repository's GitHub Actions workflows, required checks, branch protection, merge queue and auto-merge rules"]

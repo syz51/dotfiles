@@ -80,6 +80,13 @@ describe("setups", () => {
       change: expect.stringContaining("knowledge-base-rag/kb-rag"),
     });
     expect(kbRag.covers.filter(isPath)).toEqual([]);
+    const fleetHub = loadSetups().find((entry) => entry.id === "fleet-hub");
+    expect(fleetHub).toMatchObject({
+      owner: { repo: "github.com/syz51/fleet-hub", board: "fleet-hub" },
+      channel: "board",
+      change: expect.stringContaining("syz51/fleet-hub"),
+    });
+    expect(fleetHub.covers.filter(isPath)).toEqual([]);
   });
 
   test("every tracked top-level directory and agents/skills directory has a setup", () => {

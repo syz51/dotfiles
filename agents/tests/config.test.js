@@ -726,6 +726,8 @@ describe("work board", () => {
     expect(setups["t3-scripts"]).toMatchObject({ covers: ["t3code", "the thread cleanup and branch pruning routines kept in dotfiles, not the T3 Code app"], owner: { repo: "github.com/syz51/dotfiles", board: "dotfiles" } });
     expect(setups["agent-desktop"].owner).toEqual({ repo: "github.com/syz51/agent-desktop", board: "agent-desktop" });
     expect(setups["agent-desktop"].covers.filter(isPath)).toEqual([]);
+    expect(setups["fleet-hub"].owner).toEqual({ repo: "github.com/syz51/fleet-hub", board: "fleet-hub" });
+    expect(setups["fleet-hub"].covers.filter(isPath)).toEqual([]);
     expect(setups.skills).toBeUndefined();
     expect(setups["computer-use"]).toBeUndefined();
     expect(setups["lean-prompt"]).toBeUndefined();
