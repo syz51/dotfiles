@@ -955,8 +955,12 @@ Review-judge and worker hosts need four additional prerequisites alongside `boar
   build with `cargo install --locked --force cargo-deny`.
 - **Local Postgres 17 for DB-backed test suites (e.g. `kb-rag`):** listen on
   `127.0.0.1:54329` (database `kbrag`, superuser `kbrag`), either via Docker/Colima
-  (`docker compose up -d`) or a native Postgres 17 `LaunchAgent` (e.g., Postgres.app
-  universal binaries), plus a host-local `0600` `.env` in the primary checkout.
+  (`docker compose up -d`), a native Postgres 17 `LaunchAgent` on macOS (e.g., Postgres.app
+  universal binaries), or a persistent host-managed `postgres:17-alpine` container bound to
+  `127.0.0.1:54329:5432` (`--restart unless-stopped`) / local PostgreSQL 17 service on
+  Linux workers (so unprivileged `board watch` workers do not need `/var/run/docker.sock`
+  access), plus a host-local `0600` `.env` in the primary checkout and optional `0600`
+  `~/.pgpass` so `check_host.py` verifies `SHOW server_version` (`17.x`) via `psql -w`.
 
 Verify a host's readiness with:
 
