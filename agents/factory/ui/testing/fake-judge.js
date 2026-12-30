@@ -113,6 +113,7 @@ export default async function ({ stdin, emit, option }) {
     );
   }
 
+  const usage = env.FAKE_UI_USAGE ? JSON.parse(env.FAKE_UI_USAGE) : null;
   emit({ type: "system", subtype: "init", model: option("--model"), tools: ["StructuredOutput"], mcp_servers: [] });
   emit({
     type: "result",
@@ -122,5 +123,6 @@ export default async function ({ stdin, emit, option }) {
     num_turns: 1,
     result: "",
     structured_output: output,
+    ...(usage ? { usage } : {}),
   });
 }

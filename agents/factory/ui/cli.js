@@ -12,7 +12,16 @@ import { runProcess } from "../../tests/lib/process.js";
 import { appendJsonl, writeJsonAtomic } from "../lib/state.js";
 import { CaptureError, commitSubject, repoRoot, resolveRev, runChecks, treeState } from "./capture.js";
 import { ConfigError, isRawCommitSha, loadConfig, selectCaptureTargets } from "./config.js";
-import { decideRound, JudgeFailedError, judgeKey, money, runSwappedPairwise } from "./council.js";
+import {
+  decideRound,
+  formatDuration,
+  formatTokens,
+  JudgeFailedError,
+  judgeKey,
+  money,
+  runSwappedPairwise,
+  sumTokenUsage,
+} from "./council.js";
 import { evaluateGates } from "./gates.js";
 import { HubError, publishTsvRun, publishUiRun } from "./hub.js";
 import { appendDecisionRow, jobLedger, markJobChecks, readDecisions, sanitizeTsv, settledFixes } from "./ledger.js";
@@ -424,9 +433,13 @@ export function printVerifyJudge(payload, { json = false, write = console.log } 
     write(JSON.stringify(payload, null, 2));
     return;
   }
+  const telemetry = [];
+  if (typeof payload.durationMs === "number") telemetry.push(formatDuration(payload.durationMs));
+  if (payload.usage) telemetry.push(formatTokens(payload.usage));
   write(
     `Judge verify (${payload.judge}): pairwise=${payload.orderFlip ? "tie(flip)" : payload.pairwiseVerdict}` +
-      ` (pass1=${payload.pass1Winner}, pass2=${payload.pass2Winner}) · jobChecks=${payload.candidatePassed}/${payload.totalChecks} · ${money(payload.costUSD)}`,
+      ` (pass1=${payload.pass1Winner}, pass2=${payload.pass2Winner}) · jobChecks=${payload.candidatePassed}/${payload.totalChecks} · ${money(payload.costUSD)}` +
+      (telemetry.length ? ` · ${telemetry.join(" · ")}` : ""),
   );
   printJobChecks(payload.jobChecks, write);
   if (payload.resultFile) write(`\nResult: ${payload.resultFile}`);
@@ -698,7 +711,21 @@ async function roundCommand(config, values) {
     appendJsonl(roundsPath(run), {
       ...restSummary,
       gates: { ok: gates.ok, physicsDefects: gates.physicsDefects, runtimeErrors: gates.runtimeErrors, captureErrors: gates.captureErrors, failures: gates.failures, totals: gates.totals },
-      pairwise: pw ? { judge: pw.judge, pairwiseVerdict: pw.pairwiseVerdict, orderFlip: pw.orderFlip, shortCircuited: Boolean(pw.shortCircuited), pass1Winner: pw.pass1Winner, pass2Winner: pw.pass2Winner, candidatePassed: pw.candidatePassed, championPassed: pw.championPassed, totalChecks: pw.totalChecks } : null,
+      pairwise: pw
+        ? {
+            judge: pw.judge,
+            pairwiseVerdict: pw.pairwiseVerdict,
+            orderFlip: pw.orderFlip,
+            shortCircuited: Boolean(pw.shortCircuited),
+            pass1Winner: pw.pass1Winner,
+            pass2Winner: pw.pass2Winner,
+            candidatePassed: pw.candidatePassed,
+            championPassed: pw.championPassed,
+            totalChecks: pw.totalChecks,
+            ...(typeof pw.durationMs === "number" ? { durationMs: pw.durationMs } : {}),
+            ...(pw.usage ? { usage: pw.usage } : {}),
+          }
+        : null,
     });
     appendDecisionRow(decisionPath(run), {
       id: result.id,
@@ -747,6 +774,16 @@ function printRound(result, config, run, json, pub = null) {
       );
       if (p.passes?.[0]?.rationale) console.log(`  Pass 1 rationale: ${p.passes[0].rationale}`);
       if (p.passes?.[1]?.rationale) console.log(`  Pass 2 rationale: ${p.passes[1].rationale}`);
+      const telemetry = [];
+      if (typeof p.durationMs === "number") telemetry.push(formatDuration(p.durationMs));
+      if (p.usage) telemetry.push(formatTokens(p.usage));
+      const passTimes = (p.passes ?? [])
+        .filter((pass) => typeof pass?.durationMs === "number")
+        .map((pass) => `pass${pass.pass} ${formatDuration(pass.durationMs)}`)
+        .join(", ");
+      if (telemetry.length) {
+        console.log(`  Judge telemetry: ${telemetry.join(" · ")}${passTimes ? ` (${passTimes})` : ""}`);
+      }
     }
   }
   printJobChecks(result.jobChecks);
@@ -771,6 +808,7 @@ function printRound(result, config, run, json, pub = null) {
 async function statusCommand(config, values) {
   const run = existingRun(config, values);
   const list = rounds(run);
+  const fullList = fullRounds(run, list);
   const decisions = readDecisions(decisionPath(run));
   const champion = championOf(list, run);
   const spentUSD = spent(run);
@@ -778,12 +816,24 @@ async function statusCommand(config, values) {
   const structural = structuralTried(list, plat.lastPromotedAt);
   const repo = await repoRoot(config.rootDir);
   const restore = champion.round === null ? null : restoreCommand(champion, config, repo);
+  const judgeDurationMs = fullList.reduce(
+    (sum, r) => sum + (typeof r.pairwise?.durationMs === "number" ? r.pairwise.durationMs : 0),
+    0,
+  );
+  const hasJudgeTiming = fullList.some(
+    (r) => typeof r.pairwise?.durationMs === "number" && !r.pairwise?.shortCircuited,
+  );
+  const judgeUsage = sumTokenUsage(
+    fullList.map((r) => r.pairwise?.usage ?? sumTokenUsage((r.pairwise?.passes ?? []).map((p) => p?.usage))),
+  );
   const status = {
     run: run.id,
     baseline: run.baseline,
     judge: judgeKey(config.judge),
     spentUSD,
     budgetUSD: config.budgetUsd.run,
+    ...(hasJudgeTiming ? { judgeDurationMs } : {}),
+    ...(judgeUsage ? { judgeUsage } : {}),
     champion: { ...champion, restore },
     passed: list.some((r) => r.pass && !r.dirty),
     plateau: plat,
@@ -796,8 +846,12 @@ async function statusCommand(config, values) {
     console.log(JSON.stringify(status, null, 2));
     return 0;
   }
+  const judgeStats = [];
+  if (hasJudgeTiming) judgeStats.push(`judge ${formatDuration(judgeDurationMs)}`);
+  if (judgeUsage) judgeStats.push(formatTokens(judgeUsage));
   console.log(
-    `Run ${run.id} · baseline ${short(run.baseline.sha)} · judge ${status.judge} · spent ${money(spentUSD)} of ${money(config.budgetUsd.run)}`,
+    `Run ${run.id} · baseline ${short(run.baseline.sha)} · judge ${status.judge} · spent ${money(spentUSD)} of ${money(config.budgetUsd.run)}` +
+      (judgeStats.length ? ` · ${judgeStats.join(" · ")}` : ""),
   );
   console.log(
     champion.round === null

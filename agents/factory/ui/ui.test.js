@@ -23,6 +23,8 @@ import {
   decideRound,
   diffVersions,
   encodeImages,
+  formatDuration,
+  formatTokens,
   JudgeFailedError,
   JudgeOutputError,
   MAX_IMAGE_BYTES,
@@ -31,10 +33,11 @@ import {
   planPairwiseDiff,
   readPairwiseOutput,
   runSwappedPairwise,
+  sumTokenUsage,
   systemPrompt,
 } from "./council.js";
 import { ClaudeCallError } from "../lib/claude.js";
-import { compositeFilmstrip, decodePng, encodePng } from "./filmstrip.js";
+import { compositeFilmstrip, decodePng, DEFAULT_FILMSTRIP_MAX_WIDTH, downscaleRgba, downscaleToFit, encodePng } from "./filmstrip.js";
 import { evaluateGates } from "./gates.js";
 import {
   analyzeTsv,
@@ -358,6 +361,65 @@ describe("filmstrip PNG compositor", () => {
     const decoded4 = decodePng(readFileSync(grid4.file));
     expect(decoded4.height).toBeGreaterThan(decoded3.height);
   });
+
+  test("downscales Retina images cleanly and packs wide 3-panel filmstrips into a capped 2x2 grid", () => {
+    const dir = join(scratch, "filmstrips-retina");
+    mkdirSync(dir, { recursive: true });
+
+    // Exact 2x box-average fast path: 4x4 checkerboard of (0,0,0,255) & (200,100,40,255) -> 2x2 exact average (100,50,20,255)
+    const src4x4 = new Uint8Array(4 * 4 * 4);
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        const i = (y * 4 + x) * 4;
+        const on = (x + y) % 2 === 0;
+        src4x4[i] = on ? 200 : 0;
+        src4x4[i + 1] = on ? 100 : 0;
+        src4x4[i + 2] = on ? 40 : 0;
+        src4x4[i + 3] = 255;
+      }
+    }
+    const half = downscaleRgba({ width: 4, height: 4, data: src4x4 }, 2, 2);
+    expect(half.width).toBe(2);
+    expect(half.height).toBe(2);
+    expect([...half.data.subarray(0, 4)]).toEqual([100, 50, 20, 255]);
+
+    // Never upscales; non-2x area-averaging preserves aspect ratio inside bounds.
+    const noUp = downscaleToFit(half, 10, 10);
+    expect(noUp.scaled).toBe(false);
+    expect(noUp.img.width).toBe(2);
+
+    const rect = decodePng(makeSolidPng(300, 150, [80, 120, 160]));
+    const fitted = downscaleToFit(rect, 100, 100);
+    expect(fitted.scaled).toBe(true);
+    expect(fitted.img.width).toBe(100);
+    expect(fitted.img.height).toBe(50);
+
+    // Wide 3-panel strip whose 3-across width exceeds maxWidth packs into 2x2 instead of 3x1.
+    const w1 = join(dir, "w1.png");
+    const w2 = join(dir, "w2.png");
+    const w3 = join(dir, "w3.png");
+    writeFileSync(w1, makeSolidPng(600, 340, [40, 60, 80]));
+    writeFileSync(w2, makeSolidPng(600, 340, [60, 80, 100]));
+    writeFileSync(w3, makeSolidPng(600, 340, [80, 100, 120]));
+
+    const packed = compositeFilmstrip([w1, w2, w3], join(dir, "packed.png"), { maxWidth: 1200 });
+    expect(packed.cols).toBe(2);
+    expect(packed.rows).toBe(2);
+    expect(packed.width).toBe(24 + 2 * 600 + 12); // crisp 1x panels, no fractional blur
+
+    // Oversized 3-panel Retina strip (each panel 1200px wide, cap 1200px) packs to 2x2 AND downscales 2x.
+    const r1 = join(dir, "r1.png");
+    const r2 = join(dir, "r2.png");
+    const r3 = join(dir, "r3.png");
+    writeFileSync(r1, makeSolidPng(1200, 680, [40, 60, 80]));
+    writeFileSync(r2, makeSolidPng(1200, 680, [60, 80, 100]));
+    writeFileSync(r3, makeSolidPng(1200, 680, [80, 100, 120]));
+    const capped = compositeFilmstrip([r1, r2, r3], join(dir, "capped.png"), { maxWidth: 1200 });
+    expect(capped.cols).toBe(2);
+    expect(capped.rows).toBe(2);
+    expect(capped.width).toBe(24 + 2 * 600 + 12);
+    expect(DEFAULT_FILMSTRIP_MAX_WIDTH).toBe(3840);
+  });
 });
 
 describe("Layer 1 UX physics & gates", () => {
@@ -642,6 +704,95 @@ describe("Layer 3 binary jobChecks + 2-pass swapped pairwise A/B", () => {
     expect(seenOrders).toContain("champ-first");
     expect(seenOrders).toContain("cand-first");
     expect(attempt).toBe(3); // 1 failed output + 1 retry + 1 swapped pass
+    expect(typeof outcome.durationMs).toBe("number");
+    expect(outcome.durationMs).toBeGreaterThanOrEqual(0);
+    expect(outcome.usage).toBeUndefined();
+    expect(outcome.passes.every((p) => typeof p.durationMs === "number" && p.durationMs >= 0)).toBe(true);
+    expect(outcome.passes.every((p) => p.usage === undefined)).toBe(true);
+  });
+
+  test("runSwappedPairwise records per-pass durationMs and usage without changing councilVersion()", async () => {
+    // Pin councilVersion() so telemetry changes never invalidate existing runs.
+    expect(councilVersion()).toBe("2d6a2519519d");
+
+    expect(formatDuration(450)).toBe("450ms");
+    expect(formatDuration(12_340)).toBe("12.3s");
+    expect(formatDuration(149_000)).toBe("2m 29s");
+    expect(
+      sumTokenUsage([
+        { input_tokens: 12_000, output_tokens: 200, cache_read_tokens: 4000, total_tokens: 12_200 },
+        { input_tokens: 10_000, output_tokens: 300, cache_read_tokens: 2000, total_tokens: 10_300 },
+      ]),
+    ).toEqual({
+      input_tokens: 22_000,
+      output_tokens: 500,
+      cache_read_tokens: 6000,
+      total_tokens: 22_500,
+    });
+    // Claude CLI usage shape (no total_tokens, uses cache_read_input_tokens / cache_creation_input_tokens).
+    const claudeAgg = sumTokenUsage([
+      { input_tokens: 500, output_tokens: 100, cache_read_input_tokens: 2000, cache_creation_input_tokens: 400 },
+    ]);
+    expect(claudeAgg).toEqual({
+      input_tokens: 500,
+      output_tokens: 100,
+      cache_read_tokens: 2000,
+      cache_creation_tokens: 400,
+      total_tokens: 3000,
+    });
+    // Closed under composition across rounds.
+    expect(sumTokenUsage([claudeAgg, claudeAgg])).toEqual({
+      input_tokens: 1000,
+      output_tokens: 200,
+      cache_read_tokens: 4000,
+      cache_creation_tokens: 800,
+      total_tokens: 6000,
+    });
+    expect(formatTokens(claudeAgg)).toContain("3.0k tok");
+    expect(formatTokens(claudeAgg)).toContain("2.0k cached");
+
+    const imgA = join(scratch, "tel-a.png");
+    const imgB = join(scratch, "tel-b.png");
+    writeFileSync(imgA, makeSolidPng(8, 8, [10, 20, 30]));
+    writeFileSync(imgB, makeSolidPng(8, 8, [200, 100, 50]));
+    const champ = { key: "champion", shots: [{ id: "home.desktop-light", kind: "screen", title: "Home", view: "desktop-light", scheme: "light", width: 1280, height: 800, file: imgA }] };
+    const cand = { key: "candidate", shots: [{ id: "home.desktop-light", kind: "screen", title: "Home", view: "desktop-light", scheme: "light", width: 1280, height: 800, file: imgB }] };
+
+    let callNum = 0;
+    const res = await runSwappedPairwise({
+      judge: config.judge,
+      championVersion: champ,
+      candidateVersion: cand,
+      config,
+      budgetUsd: 1,
+      spend: () => {},
+      avoid: [],
+      call: async () => {
+        const idx = ++callNum;
+        return {
+          costUSD: 0,
+          durationMs: idx === 1 ? 1200 : 1500,
+          usage: { input_tokens: 10_000 * idx, output_tokens: 250 * idx, cache_read_tokens: 1000, total_tokens: 10_250 * idx },
+          output: {
+            winner: "tie",
+            confidence: "clear",
+            rationale: "Equal",
+            improvements: [],
+            regressions: [],
+            jobChecks: [
+              { id: "cta-clear", designA: { pass: true, region: "", reason: "", fix: "" }, designB: { pass: true, region: "", reason: "", fix: "" } },
+              { id: "flow-smooth", designA: { pass: true, region: "", reason: "", fix: "" }, designB: { pass: true, region: "", reason: "", fix: "" } },
+            ],
+          },
+        };
+      },
+    });
+    expect(res.durationMs).toBeGreaterThanOrEqual(1500);
+    expect(res.passes[0].durationMs).toBe(1200);
+    expect(res.passes[1].durationMs).toBe(1500);
+    expect(res.passes[0].usage).toEqual({ input_tokens: 10_000, output_tokens: 250, cache_read_tokens: 1000, total_tokens: 10_250 });
+    expect(res.passes[1].usage).toEqual({ input_tokens: 20_000, output_tokens: 500, cache_read_tokens: 1000, total_tokens: 20_500 });
+    expect(res.usage).toEqual({ input_tokens: 30_000, output_tokens: 750, cache_read_tokens: 2000, total_tokens: 30_750 });
   });
 
   test("checkRequestSize rejects oversized single image or total payload and shotCaption omits steps on single screens", () => {
@@ -3630,6 +3781,15 @@ describe("native capture adapter", () => {
     expect(cfg.capture.command).toEqual(["bun", "capture.js", "--request", "{request}", "--manifest", "{manifest}"]);
     expect(cfg.capture.timeoutMs).toBe(120_000);
     expect(cfg.capture.env).toEqual({ APP_FIXTURE: "deterministic" });
+    expect(cfg.capture.maxScale).toBe(1);
+    expect(validateConfig(nativeBase({ capture: { command: ["bun", "c.js"], maxScale: 2 } }), FILE, { briefText: BRIEF }).capture.maxScale).toBe(2);
+    expect(validateConfig(nativeBase({ capture: { command: ["bun", "c.js"], maxScale: null } }), FILE, { briefText: BRIEF }).capture.maxScale).toBeNull();
+    expect(() =>
+      validateConfig(nativeBase({ capture: { command: ["bun", "c.js"], maxScale: 0 } }), FILE, { briefText: BRIEF }),
+    ).toThrow(/capture\.maxScale/);
+    expect(() =>
+      validateConfig(nativeBase({ capture: { command: ["bun", "c.js"], maxScale: 5 } }), FILE, { briefText: BRIEF }),
+    ).toThrow(/capture\.maxScale/);
     expect(cfg.screens[0].scene).toBe("welcome-stage");
     expect(cfg.screens[0].params).toEqual({ locale: "en" });
     expect(cfg.journeys[0].scene).toBe("demo-qa");
@@ -4143,12 +4303,53 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     expect(r1.stdout).toContain("$0.00");
 
     // 3. Round 2 fixes physics and wins pairwise A/B -> promoted to Champion.
+    //    Inject FAKE_UI_USAGE to verify per-pass usage & durationMs persist to rounds/round-2.json and ui status.
     writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [24, 30, 42], defect: false }, null, 2));
     await git(["add", "theme.json"]);
     await git(["commit", "-m", "Refine native studio surface"]);
-    const r2 = await runUi(["round", "-m", "refine surface"], { FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }) });
+    const sampleUsage = { input_tokens: 12_000, output_tokens: 250, cache_read_tokens: 3000, total_tokens: 12_250 };
+    const r2 = await runUi(["round", "-m", "refine surface"], {
+      FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
+      FAKE_UI_USAGE: JSON.stringify(sampleUsage),
+    });
     expect(r2.code).toBe(0);
     expect(r2.stdout).toContain("Champion updated: round-2");
+    expect(r2.stdout).toContain("Judge telemetry:");
+    expect(r2.stdout).toContain("24.5k tok");
+
+    const runsDir = join(xdg, "claude-factory", "ui", "native-e2e-app", "runs");
+    const runId = readdirSync(runsDir).sort().at(-1);
+    const round2Json = JSON.parse(readFileSync(join(runsDir, runId, "rounds", "round-2.json"), "utf8"));
+    expect(typeof round2Json.pairwise.durationMs).toBe("number");
+    expect(round2Json.pairwise.durationMs).toBeGreaterThanOrEqual(0);
+    expect(round2Json.pairwise.usage).toEqual({
+      input_tokens: 24_000,
+      output_tokens: 500,
+      cache_read_tokens: 6000,
+      total_tokens: 24_500,
+    });
+    expect(round2Json.pairwise.passes).toHaveLength(2);
+    for (const pass of round2Json.pairwise.passes) {
+      expect(typeof pass.durationMs).toBe("number");
+      expect(pass.durationMs).toBeGreaterThanOrEqual(0);
+      expect(pass.usage).toEqual(sampleUsage);
+    }
+
+    const stText = await runUi(["status"]);
+    expect(stText.code).toBe(0);
+    expect(stText.stdout).toContain("24.5k tok");
+    expect(stText.stdout).toMatch(/judge \d+/);
+
+    const stJsonRes = await runUi(["status", "--json"]);
+    expect(stJsonRes.code).toBe(0);
+    const stJson = JSON.parse(stJsonRes.stdout);
+    expect(typeof stJson.judgeDurationMs).toBe("number");
+    expect(stJson.judgeUsage).toEqual({
+      input_tokens: 24_000,
+      output_tokens: 500,
+      cache_read_tokens: 6000,
+      total_tokens: 24_500,
+    });
 
     // 4. Round 3 regresses -> auto-reverts to round-2 Champion while preserving ui-climb.json.
     writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [200, 10, 10], defect: false }, null, 2));
@@ -4160,7 +4361,7 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     expect(JSON.parse(readFileSync(join(repo, "theme.json"), "utf8")).bg).toEqual([24, 30, 42]);
     expect(existsSync(leaksFile)).toBe(false);
 
-    // 5. Self-contained HTML report renders cleanly.
+    // 5. Self-contained HTML report renders cleanly with non-DOM telemetry wording and judge telemetry.
     const reportOut = join(repo, "native-report.html");
     const rep = await runUi(["report", "--out", reportOut]);
     expect(rep.code).toBe(0);
@@ -4168,5 +4369,161 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     expect(html).toContain("native-e2e-app");
     expect(html).toContain("welcome.desktop-dark");
     expect(html).toContain("flow.desktop-dark");
+    expect(html).toContain("layout telemetry");
+    expect(html).not.toContain("DOM telemetry");
+    expect(html).toContain("Judge telemetry:");
+    expect(html).toContain("24.5k tok");
   }, 60_000);
+
+  test("native Retina downscaling + compact 2x2 filmstrips shrink judge payloads and standalone HTML reports >50%", async () => {
+    const work = mkdtempSync(join(scratch, "native-retina-"));
+    const scriptPath = join(work, "retina-capture.js");
+    const fixturesDir = join(work, "fixtures");
+    const externalDir = join(work, "external-src");
+    mkdirSync(fixturesDir, { recursive: true });
+    mkdirSync(externalDir, { recursive: true });
+
+    const makePattern = (w, h, seed) => {
+      const data = new Uint8Array(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        const band = (y >> 4) & 3;
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          const cell = ((x >> 5) ^ (y >> 5)) & 7;
+          data[i] = (30 + cell * 24 + seed * 19 + (x & 31)) & 255;
+          data[i + 1] = (40 + band * 35 + ((x + y) & 63)) & 255;
+          data[i + 2] = (55 + ((x * 3 + y * 5 + seed * 41) & 127)) & 255;
+          data[i + 3] = 255;
+        }
+      }
+      return encodePng({ width: w, height: h, data });
+    };
+    // Pre-generate 2x Retina fixtures once (2560x1600 screen, 3 x 3840x2160 journey steps).
+    writeFileSync(join(fixturesDir, "home.png"), makePattern(2560, 1600, 7));
+    writeFileSync(join(fixturesDir, "s1.png"), makePattern(3840, 2160, 1));
+    writeFileSync(join(fixturesDir, "s2.png"), makePattern(3840, 2160, 2));
+    writeFileSync(join(fixturesDir, "s3.png"), makePattern(3840, 2160, 3));
+
+    writeFileSync(
+      scriptPath,
+      `import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.UI_CLIMB_REQUEST, "utf8"));
+const fixtures = ${JSON.stringify(fixturesDir)};
+const externalOut = process.env.EXTERNAL_SCREEN || "";
+const shots = req.shots.map((shot) => {
+  if (shot.kind === "journey") {
+    const steps = shot.steps.map((s) => {
+      copyFileSync(join(fixtures, s.id + ".png"), s.out);
+      return { id: s.id, file: s.out, checks: { overflowX: false } };
+    });
+    return { id: shot.id, steps };
+  }
+  const dest = externalOut || shot.out;
+  copyFileSync(join(fixtures, "home.png"), dest);
+  return { id: shot.id, file: dest, checks: { overflowX: false } };
+});
+writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots }));
+`,
+    );
+
+    const makeWideCfg = (maxScale, extraEnv = {}) =>
+      validateConfig(
+        {
+          version: 2,
+          name: "retina-wide-app",
+          root: work,
+          capture: {
+            command: ["bun", scriptPath, "--request", "{request}", "--manifest", "{manifest}"],
+            ...(maxScale !== undefined ? { maxScale } : {}),
+            env: extraEnv,
+          },
+          viewports: { desktop: { width: 1280, height: 800 }, wide: { width: 1920, height: 1080 } },
+          screens: [{ id: "home", title: "Home", views: ["desktop-dark"] }],
+          journeys: [
+            {
+              id: "three-step",
+              title: "Three Step Wide Flow",
+              views: ["wide-dark"],
+              steps: [
+                { id: "s1", label: "Step 1" },
+                { id: "s2", label: "Step 2" },
+                { id: "s3", label: "Step 3" },
+              ],
+            },
+          ],
+          jobChecks: [],
+        },
+        join(work, "ui-climb.json"),
+        { briefText: BRIEF },
+      );
+
+    // 1. Default maxScale=1 downscales Retina captures to logical pixels and packs 3-panel 1920x1080 into 2x2.
+    const externalFile = join(externalDir, "ext-home.png");
+    const cfgLogical = makeWideCfg(undefined, { EXTERNAL_SCREEN: externalFile });
+    const logicalDir = join(work, "out-logical");
+    const logicalRecords = await captureNative(cfgLogical, work, captureTargets(cfgLogical), {
+      dir: logicalDir,
+      ErrorClass: CaptureError,
+    });
+    const logicalHome = logicalRecords.find((r) => r.id === "home.desktop-dark");
+    const logicalJourney = logicalRecords.find((r) => r.id === "three-step.wide-dark");
+    const decodedHome = decodePng(readFileSync(logicalHome.file));
+    expect(decodedHome.width).toBe(1280);
+    expect(decodedHome.height).toBe(800);
+    // External manifest file was NOT mutated in place (downscaled copy lives inside logicalDir).
+    expect(logicalHome.file.startsWith(logicalDir)).toBe(true);
+    const decodedExternal = decodePng(readFileSync(externalFile));
+    expect(decodedExternal.width).toBe(2560);
+    expect(decodedExternal.height).toBe(1600);
+
+    for (const step of logicalJourney.steps) {
+      const ds = decodePng(readFileSync(step.file));
+      expect(ds.width).toBe(1920);
+      expect(ds.height).toBe(1080);
+    }
+    const decodedStrip = decodePng(readFileSync(logicalJourney.file));
+    expect(decodedStrip.width).toBe(3876); // 2x2 grid of 1920x1080 panels + 36px padding/gap
+    expect(decodedStrip.height).toBe(2244);
+
+    // 2. Compare against raw 2x Retina + uncapped 3-across filmstrip (old behavior) on both judge payload & standalone HTML.
+    const cfgRaw = makeWideCfg(null);
+    const rawDir = join(work, "out-raw");
+    const rawRecords = await captureNative(cfgRaw, work, captureTargets(cfgRaw), {
+      dir: rawDir,
+      ErrorClass: CaptureError,
+    });
+    const rawHome = rawRecords.find((r) => r.id === "home.desktop-dark");
+    const rawJourney = rawRecords.find((r) => r.id === "three-step.wide-dark");
+    expect(decodePng(readFileSync(rawHome.file)).width).toBe(2560);
+    expect(decodePng(readFileSync(rawJourney.steps[0].file)).width).toBe(3840);
+    // Re-composite uncapped 3-across Retina strip to represent legacy baseline.
+    const legacyStripFile = join(rawDir, "legacy-uncapped.png");
+    const legacyStrip = compositeFilmstrip(
+      rawJourney.steps.map((s) => s.file),
+      legacyStripFile,
+      { maxWidth: null },
+    );
+    expect(legacyStrip.width).toBe(11568);
+    expect(legacyStrip.height).toBe(2208);
+
+    const legacyShots = [rawHome, { ...rawJourney, file: legacyStripFile }];
+    const legacyEncoded = encodeImages([{ key: "a", shots: legacyShots }]);
+    const logicalEncoded = encodeImages([{ key: "a", shots: logicalRecords }]);
+    const legacyJudgeBytes = [...legacyEncoded.values()].reduce((sum, img) => sum + img.data.length, 0);
+    const logicalJudgeBytes = [...logicalEncoded.values()].reduce((sum, img) => sum + img.data.length, 0);
+    expect(logicalJudgeBytes).toBeLessThan(legacyJudgeBytes * 0.5);
+
+    const runMeta = { id: "retina-run", baseline: { rev: "main", sha: "a".repeat(40) } };
+    const legacyHtml = renderReport({ config: cfgRaw, run: runMeta, versions: { baseline: legacyShots } });
+    const logicalHtml = renderReport({ config: cfgLogical, run: runMeta, versions: { baseline: logicalRecords } });
+    expect(logicalHtml.length).toBeLessThan(legacyHtml.length * 0.5);
+    expect(logicalHtml).toContain("layout telemetry");
+    expect(logicalHtml).not.toContain("DOM telemetry");
+
+    // Web report keeps DOM telemetry wording.
+    const webCfg = validateConfig(base(), FILE, { briefText: BRIEF });
+    const webHtml = renderReport({ config: webCfg, run: runMeta, versions: { baseline: logicalRecords } });
+    expect(webHtml).toContain("DOM telemetry");
+  }, 30_000);
 });

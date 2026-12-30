@@ -6,10 +6,10 @@
 // normalizes optional Layer-1 UX physics telemetry, evaluates cross-step scroll stability,
 // and propagates `runtimeErrors` to Layer-1 gates.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { aggregateJourneyChecks, evaluateScrollStability, MIN_MOBILE_TAP_PX } from "./checks.js";
-import { compositeFilmstrip, decodePng } from "./filmstrip.js";
+import { compositeFilmstrip, decodePng, DEFAULT_FILMSTRIP_MAX_WIDTH, downscaleToFit, encodePng } from "./filmstrip.js";
 
 export const NATIVE_REQUEST_VERSION = 1;
 export const NATIVE_MANIFEST_VERSION = 1;
@@ -188,6 +188,7 @@ export function buildNativeRequest(config, shots, { root, dir }) {
     outDir: dir,
     manifest: manifestPath,
     settleMs: config.settleMs,
+    maxScale: config.capture?.maxScale === undefined ? 1 : config.capture.maxScale,
     shots: reqShots,
   };
   writeFileSync(requestPath, `${JSON.stringify(request, null, 2)}\n`, "utf8");
@@ -205,6 +206,11 @@ export function resolveNativeCommand(command, { requestPath, dir, manifestPath }
   return { argv, expectsManifestFile };
 }
 
+function isPathInsideDir(file, dir) {
+  const rel = relative(resolve(dir), resolve(file));
+  return rel !== "" && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !isAbsolute(rel);
+}
+
 export function validatePngFile(file, label) {
   if (!file || !existsSync(file)) return `screenshot file was not written (${file || label})`;
   try {
@@ -216,6 +222,33 @@ export function validatePngFile(file, label) {
   } catch (err) {
     return `invalid PNG for ${label}: ${err.message}`;
   }
+}
+
+function validateAndNormalizePng(file, label, { maxWidth = null, maxHeight = null, fallbackOut = file, dir = null } = {}) {
+  if (!file || !existsSync(file)) {
+    return { error: `screenshot file was not written (${file || label})`, file, img: null };
+  }
+  let img;
+  try {
+    const buf = readFileSync(file);
+    if (!buf.length) return { error: `screenshot file is empty (${file})`, file, img: null };
+    img = decodePng(buf);
+    if (!(img.width > 0 && img.height > 0)) {
+      return { error: `screenshot has zero dimensions (${img.width}x${img.height})`, file, img: null };
+    }
+  } catch (err) {
+    return { error: `invalid PNG for ${label}: ${err.message}`, file, img: null };
+  }
+
+  if (maxWidth || maxHeight) {
+    const { img: scaledImg, scaled } = downscaleToFit(img, maxWidth, maxHeight);
+    if (scaled) {
+      const targetFile = dir && !isPathInsideDir(file, dir) ? fallbackOut : file;
+      writeFileSync(targetFile, encodePng(scaledImg));
+      return { error: null, file: targetFile, img: scaledImg };
+    }
+  }
+  return { error: null, file, img };
 }
 
 function parseManifest(manifestPath, stdout, expectsManifestFile, reqShots, ErrorClass) {
@@ -384,10 +417,13 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
     }
   }
 
+  const maxScale = config.capture?.maxScale === undefined ? 1 : config.capture.maxScale;
   const records = [];
   for (let i = 0; i < shots.length; i++) {
     const shot = shots[i];
     const reqShot = request.shots[i];
+    const maxW = maxScale !== null ? Math.max(1, Math.round(shot.width * maxScale)) : null;
+    const maxH = maxScale !== null ? Math.max(1, Math.round(shot.height * maxScale)) : null;
     const entry = byId.get(shot.id) ?? null;
     const runtimeErrors = parseRuntimeErrors(entry?.runtimeErrors, `${shot.id}.runtimeErrors`, ErrorClass);
     const pageErrors = parseRuntimeErrors(entry?.pageErrors, `${shot.id}.pageErrors`, ErrorClass);
@@ -406,13 +442,14 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
       const manifestStepsById = entryError ? new Map() : indexManifestSteps(entry?.steps, shot.journeySteps, shot.id, ErrorClass);
       const stepRecords = [];
       const stepFiles = [];
+      const stepImgs = [];
       let stepError = null;
 
       for (let idx = 0; idx < shot.journeySteps.length; idx++) {
         const stepDef = shot.journeySteps[idx];
         const reqStep = reqShot.steps[idx];
         const mStep = manifestStepsById.get(stepDef.id) ?? null;
-        const file = resolveManifestFile(mStep?.file, dir, reqStep.out, `${shot.id}.steps[${idx}].file`, ErrorClass);
+        let file = resolveManifestFile(mStep?.file, dir, reqStep.out, `${shot.id}.steps[${idx}].file`, ErrorClass);
         let checks = null;
         if (!entryError && mStep?.checks !== undefined && mStep?.checks !== null) {
           try {
@@ -422,8 +459,18 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
           }
         }
         if (!entryError && !stepError) {
-          const pngErr = validatePngFile(file, `${shot.id}/${stepDef.id}`);
-          if (pngErr) stepError = `step "${stepDef.id}": ${pngErr}`;
+          const normalized = validateAndNormalizePng(file, `${shot.id}/${stepDef.id}`, {
+            maxWidth: maxW,
+            maxHeight: maxH,
+            fallbackOut: reqStep.out,
+            dir,
+          });
+          if (normalized.error) {
+            stepError = `step "${stepDef.id}": ${normalized.error}`;
+          } else {
+            file = normalized.file;
+            stepImgs.push(normalized.img);
+          }
         }
         stepFiles.push(file);
         stepRecords.push({
@@ -439,15 +486,22 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
       if (!error) {
         if (entry?.file !== undefined && entry?.file !== null) {
           const explicitOut = resolveManifestFile(entry.file, dir, reqShot.out, `${shot.id}.file`, ErrorClass);
-          const explicitErr = validatePngFile(explicitOut, shot.id);
-          if (explicitErr) {
-            error = explicitErr;
+          const filmstripMaxW =
+            maxScale !== null ? Math.max(maxW ?? 0, Math.round(DEFAULT_FILMSTRIP_MAX_WIDTH * maxScale)) + 64 : null;
+          const explicitNorm = validateAndNormalizePng(explicitOut, shot.id, {
+            maxWidth: filmstripMaxW,
+            maxHeight: null,
+            fallbackOut: reqShot.out,
+            dir,
+          });
+          if (explicitNorm.error) {
+            error = explicitNorm.error;
           } else {
-            out = explicitOut;
+            out = explicitNorm.file;
           }
         } else {
           try {
-            compositeFilmstrip(stepFiles, out);
+            compositeFilmstrip(stepFiles, out, { panels: stepImgs });
           } catch (err) {
             error = `filmstrip compositing failed: ${err.message}`;
           }
@@ -530,8 +584,18 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
         failedRequests,
       });
     } else {
-      const file = resolveManifestFile(entry?.file, dir, reqShot.out, `${shot.id}.file`, ErrorClass);
-      const error = entryError ?? validatePngFile(file, shot.id);
+      let file = resolveManifestFile(entry?.file, dir, reqShot.out, `${shot.id}.file`, ErrorClass);
+      let error = entryError;
+      if (!error) {
+        const normalized = validateAndNormalizePng(file, shot.id, {
+          maxWidth: maxW,
+          maxHeight: maxH,
+          fallbackOut: reqShot.out,
+          dir,
+        });
+        error = normalized.error;
+        file = normalized.file;
+      }
       let checks = null;
       if (!error) {
         let entryChecks = null;
