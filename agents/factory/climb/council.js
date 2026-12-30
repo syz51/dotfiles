@@ -364,6 +364,10 @@ function lookupChampionCheck(championJobChecks, id) {
   return Object.hasOwn(championJobChecks, id) ? championJobChecks[id] : null;
 }
 
+// Plans which shots can be omitted from pairwise judging and which screen-scoped jobChecks
+// can be carried forward deterministically from Champion's known outcomes.
+// When any capture changed, only prior PASS checks on unchanged screens are carried forward;
+// prior FAIL checks are always re-evaluated so cross-screen fixes are never masked by stale FAILs.
 export function planPairwiseDiff(championVersion, candidateVersion, config, championJobChecks = null) {
   const diff = diffVersions(championVersion, candidateVersion);
   const allChecks = config.jobChecks ?? [];
@@ -396,9 +400,9 @@ export function planPairwiseDiff(championVersion, candidateVersion, config, cham
     const isUnchangedScreen =
       screen !== "all" && (diff.identicalShotIds.has(screen) || diff.unchangedTargetIds.has(screen));
     const prev = isUnchangedScreen ? lookupChampionCheck(championJobChecks, def.id) : null;
-    if (isUnchangedScreen && prev && typeof prev.pass === "boolean") {
+    if (isUnchangedScreen && prev?.pass === true && !prev.unjudged) {
       carriedChecks.set(def.id, {
-        pass: prev.pass,
+        pass: true,
         region: prev.region ?? "",
         reason: prev.reason ?? "",
         fix: prev.fix ?? "",

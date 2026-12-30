@@ -1109,6 +1109,199 @@ describe("Layer 3 binary jobChecks + 2-pass swapped pairwise A/B", () => {
     expect(multiPlan.activeJobChecks.map((c) => c.id)).toEqual(["cta-clear"]);
   });
 
+  test("partial pixel-diff never carries forward prior FAIL jobChecks when any capture changed", async () => {
+    const dir = mkdtempSync(join(scratch, "partial-recheck-fail-"));
+    const patOld = join(dir, "pat-old.png");
+    const patFixed = join(dir, "pat-fixed.png");
+    const flowSameA = join(dir, "flow-a.png");
+    const flowSameB = join(dir, "flow-b.png");
+    const settingsSameA = join(dir, "settings-a.png");
+    const settingsSameB = join(dir, "settings-b.png");
+    writeFileSync(patOld, makeSolidPng(16, 16, [20, 30, 40]));
+    writeFileSync(patFixed, makeSolidPng(16, 16, [230, 210, 40]));
+    const flowBuf = makeSolidPng(16, 16, [90, 95, 100]);
+    writeFileSync(flowSameA, flowBuf);
+    writeFileSync(flowSameB, flowBuf);
+    const settingsBuf = makeSolidPng(16, 16, [140, 145, 150]);
+    writeFileSync(settingsSameA, settingsBuf);
+    writeFileSync(settingsSameB, settingsBuf);
+
+    const cfg = validateConfig(
+      base({
+        screens: [
+          { id: "api-access-pat", title: "API Access PAT", path: "/pat", views: ["phone-light"] },
+          { id: "settings", title: "Settings", path: "/settings", views: ["desktop-light"] },
+        ],
+        journeys: [
+          {
+            id: "workspace-mobile-flow",
+            title: "Workspace mobile flow",
+            path: "/workspace",
+            views: ["phone-light"],
+            steps: [
+              { id: "initial", label: "Open workspace", actions: [] },
+              { id: "panel", label: "Open panel", actions: [{ click: "button" }] },
+            ],
+          },
+        ],
+        jobChecks: [
+          { id: "mobile-ergonomics", screen: "workspace-mobile-flow", assertion: "Mobile flows and controls stay ergonomic." },
+          { id: "settings-ok", screen: "settings", assertion: "Settings form stays legible." },
+        ],
+      }),
+      FILE,
+      { briefText: BRIEF },
+    );
+
+    const champ = {
+      key: "champion",
+      shots: [
+        { id: "api-access-pat.phone-light", targetId: "api-access-pat", kind: "screen", title: "API Access PAT", view: "phone-light", scheme: "light", width: 390, height: 844, file: patOld },
+        { id: "workspace-mobile-flow.phone-light", targetId: "workspace-mobile-flow", kind: "journey", title: "Workspace mobile flow", view: "phone-light", scheme: "light", width: 390, height: 844, file: flowSameA },
+        { id: "settings.desktop-light", targetId: "settings", kind: "screen", title: "Settings", view: "desktop-light", scheme: "light", width: 1280, height: 800, file: settingsSameA },
+      ],
+    };
+    const cand = {
+      key: "candidate",
+      shots: [
+        { ...champ.shots[0], file: patFixed },
+        { ...champ.shots[1], file: flowSameB },
+        { ...champ.shots[2], file: settingsSameB },
+      ],
+    };
+
+    // Round 1 failed mobile-ergonomics citing api-access-pat.phone-light while settings-ok passed.
+    const champHistory = championJobChecksOf(
+      [
+        {
+          round: 1,
+          sha: "1111",
+          jobChecks: [
+            {
+              id: "mobile-ergonomics",
+              pass: false,
+              region: "api-access-pat.phone-light token button",
+              reason: "crowded mobile action row",
+              fix: "stack token actions vertically on phone",
+            },
+            { id: "settings-ok", pass: true, region: "", reason: "", fix: "" },
+          ],
+        },
+      ],
+      { round: 1, sha: "1111" },
+    );
+
+    // Even though workspace-mobile-flow.phone-light is pixel-identical, mobile-ergonomics must NOT be carried forward!
+    const plan = planPairwiseDiff(champ, cand, cfg, champHistory);
+    expect(plan.allIdentical).toBe(false);
+    expect(plan.activeJobChecks.map((c) => c.id)).toEqual(["mobile-ergonomics"]);
+    expect([...plan.carriedChecks.keys()]).toEqual(["settings-ok"]);
+    expect(plan.carriedChecks.get("settings-ok").pass).toBe(true);
+    expect(plan.omittedShotIds.has("workspace-mobile-flow.phone-light")).toBe(false);
+    expect(plan.omittedShotIds.has("api-access-pat.phone-light")).toBe(false);
+    expect(plan.omittedShotIds.has("settings.desktop-light")).toBe(true);
+
+    // Also verify shot-id-scoped prior FAIL check is never carried forward when another shot changed.
+    const shotScopedCfg = validateConfig(
+      base({
+        screens: [
+          { id: "api-access-pat", title: "API Access PAT", path: "/pat", views: ["phone-light"] },
+          { id: "settings", title: "Settings", path: "/settings", views: ["desktop-light"] },
+        ],
+        journeys: [
+          {
+            id: "workspace-mobile-flow",
+            title: "Workspace mobile flow",
+            path: "/workspace",
+            views: ["phone-light"],
+            steps: [
+              { id: "initial", label: "Open workspace", actions: [] },
+              { id: "panel", label: "Open panel", actions: [{ click: "button" }] },
+            ],
+          },
+        ],
+        jobChecks: [
+          { id: "mobile-ergonomics", screen: "workspace-mobile-flow.phone-light", assertion: "Mobile flow ergonomic." },
+          { id: "settings-ok", screen: "settings.desktop-light", assertion: "Settings legible." },
+        ],
+      }),
+      FILE,
+      { briefText: BRIEF },
+    );
+    const shotScopedPlan = planPairwiseDiff(champ, cand, shotScopedCfg, champHistory);
+    expect(shotScopedPlan.activeJobChecks.map((c) => c.id)).toEqual(["mobile-ergonomics"]);
+    expect([...shotScopedPlan.carriedChecks.keys()]).toEqual(["settings-ok"]);
+    expect(shotScopedPlan.omittedShotIds.has("workspace-mobile-flow.phone-light")).toBe(false);
+    expect(shotScopedPlan.omittedShotIds.has("settings.desktop-light")).toBe(true);
+
+    // End-to-end swapped pairwise run: judge re-evaluates mobile-ergonomics and sees the cross-screen fix pass!
+    const seenSchemas = [];
+    const seenImageCounts = [];
+    const seenTexts = [];
+    const expectedPatFixedB64 = encodeImages([{ shots: [cand.shots[0]] }]).get(patFixed).data;
+
+    const outcome = await runSwappedPairwise({
+      judge: cfg.judge,
+      championVersion: champ,
+      candidateVersion: cand,
+      config: cfg,
+      budgetUsd: 1,
+      spend: () => {},
+      avoid: [],
+      championJobChecks: champHistory,
+      call: async ({ content, schema }) => {
+        const imgs = content.filter((b) => b.type === "image");
+        seenImageCounts.push(imgs.length);
+        seenSchemas.push(schema.properties.jobChecks.items.properties.id.enum);
+        seenTexts.push(content.filter((b) => b.type === "text").map((b) => b.text).join("\n"));
+        const firstIsCand = imgs[0].source.data === expectedPatFixedB64;
+        return {
+          costUSD: 0.01,
+          output: {
+            winner: firstIsCand ? "A" : "B",
+            confidence: "clear",
+            rationale: "Fixed api-access-pat mobile action row resolves mobile ergonomics",
+            improvements: [],
+            regressions: [],
+            jobChecks: [
+              {
+                id: "mobile-ergonomics",
+                designA: firstIsCand
+                  ? { pass: true, region: "", reason: "", fix: "" }
+                  : { pass: false, region: "api-access-pat.phone-light token button", reason: "crowded", fix: "stack vertically" },
+                designB: firstIsCand
+                  ? { pass: false, region: "api-access-pat.phone-light token button", reason: "crowded", fix: "stack vertically" }
+                  : { pass: true, region: "", reason: "", fix: "" },
+              },
+            ],
+          },
+        };
+      },
+    });
+
+    // Changed shot (api-access-pat) + re-evaluated FAIL screen (workspace-mobile-flow) = 2 shots per design = 4 images
+    expect(seenImageCounts).toEqual([4, 4]);
+    expect(seenSchemas).toEqual([["mobile-ergonomics"], ["mobile-ergonomics"]]);
+    expect(seenTexts[0]).toContain("Unchanged captures omitted (pixel-identical between Design A and Design B): settings.desktop-light");
+    expect(seenTexts[0]).toContain("- mobile-ergonomics");
+    expect(seenTexts[0]).not.toContain("- settings-ok");
+    expect(outcome.shortCircuited).toBe(false);
+    expect(outcome.omittedShots).toEqual(["settings.desktop-light"]);
+    expect(outcome.pairwiseVerdict).toBe("candidate");
+    expect(outcome.candidatePassed).toBe(2);
+    expect(outcome.championPassed).toBe(1);
+    expect(outcome.totalChecks).toBe(2);
+    expect(outcome.jobChecks.map((c) => [c.id, c.pass, c.championPass, Boolean(c.carriedForward)])).toEqual([
+      ["mobile-ergonomics", true, false, false],
+      ["settings-ok", true, true, true],
+    ]);
+    expect(decideRound({ ...outcome, eligible: true })).toEqual({
+      verdict: "pass",
+      pass: true,
+      promoteChampion: true,
+    });
+  });
+
   test("championJobChecksOf ignores unjudged short-circuited baseline rounds and preserves citations across carried-forward rounds", () => {
     // Round 1 short-circuited against baseline before baseline was ever judged -> must return null (no fabricated FAILs!)
     const onlyShortCircuited = [
