@@ -2366,10 +2366,13 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
       CLAUDE_FACTORY_BROWSE: browsePath,
       FAKE_CLAUDE_MODE: "script",
       FAKE_CLAUDE_SCRIPT: FAKE_JUDGE,
-      FAKE_UI_RUNS: join(state, "claude-factory", "ui", "demo-e2e", "runs"),
+      FAKE_UI_RUNS: join(state, "agent-factory", "ui", "demo-e2e", "runs"),
       FAKE_CLAUDE_COST: "0.02",
     };
     await git("init", "-b", "main");
+    await git("config", "user.name", "Test");
+    await git("config", "user.email", "test@example.invalid");
+    await git("config", "commit.gpgsign", "false");
     write("server.ts", SERVER);
     write("index.html", cleanPage("Baseline App", { accent: "#1e293b" }));
     write("modal.html", modalPage({ clipped: false, restoreFocus: true }));
@@ -2549,7 +2552,7 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(st.decisions[1].commit).toBe(shaR2.slice(0, 12));
 
     // Verify ui round automatically refreshed the Climb Observatory hub bundle WITHOUT calling `ui report`!
-    const hubRoot = join(state, "claude-factory", "hub");
+    const hubRoot = join(state, "agent-factory", "hub");
     const hubRunDir = join(hubRoot, "runs", "demo-e2e", st.run);
     expect(existsSync(join(hubRunDir, "report.html"))).toBe(true);
     expect(existsSync(join(hubRunDir, "run-manifest.json"))).toBe(true);
@@ -2667,7 +2670,7 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
     expect(vj.stdout).toContain("  PASS  clear-cta (home)");
     expect(vj.stdout).toContain("  FAIL  clean-expand (expand-flow) [0/2]: toolbar details drawer — Expanded panel lacks spacing below toolbar");
     expect(vj.stdout).toContain("        fix: Add 16px margin-top on #details");
-    const vjFile = join(state, "claude-factory", "ui", "demo-e2e", "runs", st.run, "verify-judge.json");
+    const vjFile = join(state, "agent-factory", "ui", "demo-e2e", "runs", st.run, "verify-judge.json");
     expect(vj.stdout).toContain(`Result: ${vjFile}`);
     expect(existsSync(vjFile)).toBe(true);
     const persistedVj = JSON.parse(readFileSync(vjFile, "utf8"));
@@ -4727,7 +4730,7 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
       CLAUDE_FACTORY_BIN: FAKE,
       FAKE_CLAUDE_MODE: "script",
       FAKE_CLAUDE_SCRIPT: FAKE_JUDGE,
-      FAKE_UI_RUNS: join(xdg, "claude-factory", "ui", "native-e2e-app", "runs"),
+      FAKE_UI_RUNS: join(xdg, "agent-factory", "ui", "native-e2e-app", "runs"),
       FAKE_UI_LEAKS: leaksFile,
       FAKE_CLAUDE_COST: "0.02",
     };
@@ -4777,7 +4780,7 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     expect(r2.stdout).toContain("28.0k tok");
     expect(r2.stdout).toContain("3.2k thinking");
 
-    const runsDir = join(xdg, "claude-factory", "ui", "native-e2e-app", "runs");
+    const runsDir = join(xdg, "agent-factory", "ui", "native-e2e-app", "runs");
     const runId = readdirSync(runsDir).sort().at(-1);
     const round2Json = JSON.parse(readFileSync(join(runsDir, runId, "rounds", "round-2.json"), "utf8"));
     expect(typeof round2Json.pairwise.durationMs).toBe("number");
@@ -5117,7 +5120,7 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
       CLAUDE_FACTORY_BIN: FAKE,
       FAKE_CLAUDE_MODE: "script",
       FAKE_CLAUDE_SCRIPT: FAKE_JUDGE,
-      FAKE_UI_RUNS: join(xdg, "claude-factory", "ui", "clean-head-app", "runs"),
+      FAKE_UI_RUNS: join(xdg, "agent-factory", "ui", "clean-head-app", "runs"),
       FAKE_UI_CALLS: callsFile,
       FAKE_CLAUDE_COST: "0.02",
       TRACE_FILE: traceFile,
@@ -5429,7 +5432,7 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
       CLAUDE_FACTORY_BIN: FAKE,
       FAKE_CLAUDE_MODE: "script",
       FAKE_CLAUDE_SCRIPT: FAKE_JUDGE,
-      FAKE_UI_RUNS: join(xdg, "claude-factory", "ui", "e2e-1216-app", "runs"),
+      FAKE_UI_RUNS: join(xdg, "agent-factory", "ui", "e2e-1216-app", "runs"),
       FAKE_UI_CALLS: callsFile,
       FAKE_CLAUDE_COST: "0.02",
     };
@@ -5616,7 +5619,7 @@ export default async function (ctx) {
       CLAUDE_FACTORY_BIN: FAKE,
       FAKE_CLAUDE_MODE: "script",
       FAKE_CLAUDE_SCRIPT: judgeWrapper,
-      FAKE_UI_RUNS: join(xdg, "claude-factory", "ui", "e2e-revert-guard", "runs"),
+      FAKE_UI_RUNS: join(xdg, "agent-factory", "ui", "e2e-revert-guard", "runs"),
       FAKE_CLAUDE_COST: "0.02",
       TEST_JUDGE_REPO: repo,
     };
@@ -5650,7 +5653,7 @@ export default async function (ctx) {
     expect(readFileSync(join(repo, "staged-wip.txt"), "utf8")).toBe("staged during judge wait\n");
     expect(readFileSync(join(repo, "untracked-wip.txt"), "utf8")).toBe("untracked during judge wait\n");
 
-    const runsDir = join(xdg, "claude-factory", "ui", "e2e-revert-guard", "runs");
+    const runsDir = join(xdg, "agent-factory", "ui", "e2e-revert-guard", "runs");
     const runId = readdirSync(runsDir).sort().at(-1);
     const round1Json = JSON.parse(readFileSync(join(runsDir, runId, "rounds", "round-1.json"), "utf8"));
     expect(round1Json.verdict).toBe("revert");
