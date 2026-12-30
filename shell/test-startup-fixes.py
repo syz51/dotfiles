@@ -882,7 +882,7 @@ class LinuxEnvInstallerTests(ScratchTest):
         return result
 
     def test_dry_run_apply_idempotence_and_noninteractive_bash_resolution(self):
-        for tool in ('cargo', 'rustc', 'rustup', 'board', 'agentprof'):
+        for tool in ('cargo', 'rustc', 'rustup', 'board', 'agentprof', 'cargo-deny'):
             self.make_tool(f'.cargo/bin/{tool}', tool)
         self.make_tool('.blood/bin/blood', 'blood')
 
@@ -891,6 +891,7 @@ class LinuxEnvInstallerTests(ScratchTest):
         self.assertIn('.config/environment.d/10-fleet-path.conf', dry.stdout)
         self.assertIn('.bashrc', dry.stdout)
         self.assertIn('.local/bin/cargo', dry.stdout)
+        self.assertIn('.local/bin/cargo-deny', dry.stdout)
         self.assertFalse((self.home / '.config' / 'environment.d').exists())
         self.assertFalse((self.home / '.local' / 'bin').exists())
         self.assertEqual(self.bashrc.read_text(), OMARCHY_BASHRC)
@@ -899,6 +900,7 @@ class LinuxEnvInstallerTests(ScratchTest):
         self.assertIn('Created .config/environment.d/10-fleet-path.conf', applied.stdout)
         self.assertIn('Updated .bashrc', applied.stdout)
         self.assertIn('Linked .local/bin/cargo', applied.stdout)
+        self.assertIn('Linked .local/bin/cargo-deny', applied.stdout)
         self.assertIn('Linked .local/bin/blood', applied.stdout)
 
         env_d = self.home / '.config' / 'environment.d' / '10-fleet-path.conf'
@@ -921,7 +923,7 @@ class LinuxEnvInstallerTests(ScratchTest):
         self.assertIn('already installed', again.stdout)
         self.assertEqual(len(list(self.home.glob('.bashrc.startup-backup-*'))), 1)
 
-        # Non-interactive bash -c with PAM-style ~/.local/bin PATH resolves all 5 tools.
+        # Non-interactive bash -c with PAM-style ~/.local/bin PATH resolves all 6 tools.
         pam_env = {
             'HOME': str(self.home),
             'PATH': f'{self.home / ".local" / "bin"}:/usr/bin:/bin',
@@ -929,12 +931,12 @@ class LinuxEnvInstallerTests(ScratchTest):
         }
         res = subprocess.run(
             ['/bin/bash', '-c',
-             'for t in cargo rustc board agentprof blood; do printf "%s=%s\\n" "$t" "$(command -v "$t")"; done; '
-             'cargo --version; rustc --version; board --version; agentprof --version; blood --version'],
+             'for t in cargo rustc board agentprof cargo-deny blood; do printf "%s=%s\\n" "$t" "$(command -v "$t")"; done; '
+             'cargo --version; rustc --version; board --version; agentprof --version; cargo-deny --version; blood --version'],
             env=pam_env, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
-        for tool in ('cargo', 'rustc', 'board', 'agentprof', 'blood'):
+        for tool in ('cargo', 'rustc', 'board', 'agentprof', 'cargo-deny', 'blood'):
             self.assertIn(f'{tool}={self.home / ".local" / "bin" / tool}\n', res.stdout)
             self.assertIn(f'{tool}:--version\n', res.stdout)
 
