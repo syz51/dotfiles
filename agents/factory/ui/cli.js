@@ -248,13 +248,50 @@ export function restoreCommand(champion, config, repo) {
   return `git restore --source=${short(champion.sha)} --staged --worktree -- :/${keepPart} && git commit -m ${JSON.stringify(`Revert to champion (${championName(champion)})`)}`;
 }
 
+async function dirtyStatusSample(dir) {
+  const status = await runProcess(["git", "-C", dir, "status", "--porcelain", "--untracked-files=normal"], {
+    cwd: dir,
+    env: process.env,
+    timeout: 60_000,
+  });
+  if (status.code !== 0) return "";
+  const lines = status.stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) return "";
+  const sample = lines.slice(0, 5).join(", ");
+  return lines.length > 5 ? `${sample} (+${lines.length - 5} more)` : sample;
+}
+
 // Non-destructive auto-revert commit back to Champion while keeping tracked ui-climb.json
-// & ui-brief.md. Rolls back cleanly to HEAD if any step fails so the tree is never left dirty.
-export async function applyAutoRevert(champion, config, repo) {
+// & ui-brief.md. Re-verifies clean HEAD against expectedCommit before touching the working
+// tree or index, and rolls back cleanly to HEAD if any step fails.
+export async function applyAutoRevert(champion, config, repo, { expectedCommit = null } = {}) {
+  let state;
+  try {
+    state = await treeState(repo);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  if (expectedCommit && state.commit !== expectedCommit) {
+    return {
+      ok: false,
+      error: `HEAD moved (${short(expectedCommit)} -> ${short(state.commit)}); refusing auto-revert`,
+    };
+  }
+  if (state.dirty) {
+    const sample = await dirtyStatusSample(repo);
+    return {
+      ok: false,
+      error: `working tree is dirty${sample ? ` (${sample})` : ""}; refusing auto-revert`,
+    };
+  }
+
   const git = (args) => runProcess(["git", "-C", repo, ...args], { cwd: repo, env: process.env, timeout: 60_000 });
   const rollback = () => git(["restore", "--source=HEAD", "--staged", "--worktree", "--", ":/"]);
 
-  // Only restore preserved files present in HEAD (untracked, gitignored, or newly-staged files are omitted).
+  // Only restore preserved files present in HEAD (gitignored or external config/brief files are omitted).
   const keep = preservedPathsInHead(config, repo);
 
   const r1 = await git(["restore", `--source=${champion.sha}`, "--staged", "--worktree", "--", ":/"]);
@@ -544,21 +581,9 @@ export async function verifyCleanTree(rootDir, expectedCommit) {
     );
   }
   if (after.dirty) {
-    const status = await runProcess(["git", "-C", rootDir, "status", "--porcelain", "--untracked-files=normal"], {
-      cwd: rootDir,
-      env: process.env,
-      timeout: 60_000,
-    });
-    const lines = status.code === 0
-      ? status.stdout
-          .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean)
-      : [];
-    const sample = lines.slice(0, 5).join(", ");
-    const more = lines.length > 5 ? ` (+${lines.length - 5} more)` : "";
+    const sample = await dirtyStatusSample(rootDir);
     throw new RunError(
-      `working tree became dirty during round checks/capture${sample ? ` (${sample}${more})` : ""}: keep setup/checks/capture read-only or gitignore build outputs, then re-run`,
+      `working tree became dirty during round checks/capture${sample ? ` (${sample})` : ""}: keep setup/checks/capture read-only or gitignore build outputs, then re-run`,
     );
   }
 }
@@ -710,7 +735,7 @@ async function roundCommand(config, values) {
           let revertSha = null;
           let revertError = null;
           if (decision.verdict === "revert" && !values["no-auto-revert"] && !tree.dirty && champion.sha !== tree.commit) {
-            const applied = await applyAutoRevert(champion, config, repo);
+            const applied = await applyAutoRevert(champion, config, repo, { expectedCommit: tree.commit });
             if (applied.ok) {
               reverted = !applied.unchanged;
               revertSha = applied.sha;
@@ -851,6 +876,9 @@ function printRound(result, config, run, json, pub = null) {
     if (result.reverted) {
       console.log(`\nREVERTED: regression vs ${championName(result.champion)} was auto-reverted in commit ${short(result.revertSha)}.`);
     } else {
+      if (result.revertError) {
+        console.log(`\nAuto-revert skipped: ${result.revertError}`);
+      }
       console.log(`\nREVERT: regression vs ${championName(result.champion)}. Restore Champion with:\n  ${result.restoreCommand}`);
     }
   }

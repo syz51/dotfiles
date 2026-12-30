@@ -1805,7 +1805,7 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
     expect(await runCli(["--help"])).toBe(0);
   });
 
-  test("applyAutoRevert skips untracked config files and rolls back cleanly if commit fails", async () => {
+  test("applyAutoRevert skips gitignored config files and rolls back cleanly if commit fails", async () => {
     const tmpRepo = mkdtempSync(join(scratch, "revert-rollback-"));
     const git = async (...args) => {
       const r = await runProcess(["git", "-C", tmpRepo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: tmpRepo, env: process.env });
@@ -1815,15 +1815,17 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
     expect((await git("config", "user.name", "t")).code).toBe(0);
     expect((await git("config", "user.email", "t@example.invalid")).code).toBe(0);
     expect((await git("config", "commit.gpgsign", "false")).code).toBe(0);
+    writeFileSync(join(tmpRepo, ".gitignore"), "ui-climb.json\nui-brief.md\n");
     writeFileSync(join(tmpRepo, "app.txt"), "champion\n");
-    expect((await git("add", "app.txt")).code).toBe(0);
+    expect((await git("add", ".gitignore", "app.txt")).code).toBe(0);
     expect((await git("commit", "-m", "champ")).code).toBe(0);
     const champSha = (await git("rev-parse", "HEAD")).stdout.trim();
 
     writeFileSync(join(tmpRepo, "app.txt"), "regressed\n");
     expect((await git("add", "app.txt")).code).toBe(0);
     expect((await git("commit", "-m", "regress")).code).toBe(0);
-    // Untracked ui-climb.json beside repo (e.g. gitignored) must not break restore!
+    const regressSha = (await git("rev-parse", "HEAD")).stdout.trim();
+    // Untracked gitignored ui-climb.json & ui-brief.md beside repo must not break restore!
     writeFileSync(join(tmpRepo, "ui-climb.json"), '{"version":2}');
     writeFileSync(join(tmpRepo, "ui-brief.md"), "# Brief\n");
 
@@ -1831,18 +1833,97 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
     // Force a failing commit via pre-commit hook to verify clean rollback.
     const hook = join(tmpRepo, ".git", "hooks", "pre-commit");
     writeFileSync(hook, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    const failed = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo);
+    const failed = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo, { expectedCommit: regressSha });
     expect(failed.ok).toBe(false);
     // Working tree must remain cleanly at HEAD ("regressed") with no staged changes left behind!
     expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("regressed\n");
     expect((await git("diff", "--cached")).stdout.trim()).toBe("");
     rmSync(hook);
 
-    // Without failing hook, auto-revert succeeds even when config/brief are untracked.
-    const ok = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo);
+    // Without failing hook, auto-revert succeeds even when config/brief are gitignored/untracked.
+    const ok = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo, { expectedCommit: regressSha });
     expect(ok.ok).toBe(true);
     expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("champion\n");
     expect(readFileSync(join(tmpRepo, "ui-climb.json"), "utf8")).toBe('{"version":2}');
+  });
+
+  test("applyAutoRevert refuses dirty working tree or moved HEAD without modifying worktree, index, or HEAD", async () => {
+    const tmpRepo = mkdtempSync(join(scratch, "revert-guard-"));
+    const git = (...args) =>
+      runProcess(["git", "-C", tmpRepo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], {
+        cwd: tmpRepo,
+        env: process.env,
+      });
+    expect((await git("init", "-b", "main")).code).toBe(0);
+    expect((await git("config", "user.name", "t")).code).toBe(0);
+    expect((await git("config", "user.email", "t@example.invalid")).code).toBe(0);
+    expect((await git("config", "commit.gpgsign", "false")).code).toBe(0);
+    writeFileSync(join(tmpRepo, "app.txt"), "champion\n");
+    writeFileSync(join(tmpRepo, "ui-climb.json"), '{"version":2}');
+    writeFileSync(join(tmpRepo, "ui-brief.md"), "# Brief\n");
+    expect((await git("add", "app.txt", "ui-climb.json", "ui-brief.md")).code).toBe(0);
+    expect((await git("commit", "-m", "champ")).code).toBe(0);
+    const champSha = (await git("rev-parse", "HEAD")).stdout.trim();
+
+    writeFileSync(join(tmpRepo, "app.txt"), "regressed\n");
+    expect((await git("add", "app.txt")).code).toBe(0);
+    expect((await git("commit", "-m", "regress")).code).toBe(0);
+    const regressSha = (await git("rev-parse", "HEAD")).stdout.trim();
+    const cfg = { file: join(tmpRepo, "ui-climb.json"), briefFile: join(tmpRepo, "ui-brief.md") };
+
+    // 1. Dirty unstaged edit + staged edit + untracked file -> refused both with and without expectedCommit.
+    writeFileSync(join(tmpRepo, "app.txt"), "uncommitted wip edit\n");
+    writeFileSync(join(tmpRepo, "staged.txt"), "staged wip\n");
+    expect((await git("add", "staged.txt")).code).toBe(0);
+    writeFileSync(join(tmpRepo, "notes.tmp"), "untracked wip\n");
+
+    const dirtyWithExpected = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo, { expectedCommit: regressSha });
+    expect(dirtyWithExpected.ok).toBe(false);
+    expect(dirtyWithExpected.error).toContain("working tree is dirty");
+    expect(dirtyWithExpected.error).toContain("app.txt");
+    expect((await git("rev-parse", "HEAD")).stdout.trim()).toBe(regressSha);
+    expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("uncommitted wip edit\n");
+    expect((await git("diff", "--cached", "--name-only")).stdout.trim()).toBe("staged.txt");
+    expect(readFileSync(join(tmpRepo, "staged.txt"), "utf8")).toBe("staged wip\n");
+    expect(readFileSync(join(tmpRepo, "notes.tmp"), "utf8")).toBe("untracked wip\n");
+
+    const dirtyWithoutExpected = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo);
+    expect(dirtyWithoutExpected.ok).toBe(false);
+    expect(dirtyWithoutExpected.error).toContain("working tree is dirty");
+    expect((await git("rev-parse", "HEAD")).stdout.trim()).toBe(regressSha);
+    expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("uncommitted wip edit\n");
+
+    // Clean up dirty changes and verify an untracked file alone also refuses auto-revert.
+    expect((await git("reset", "--hard", regressSha)).code).toBe(0);
+    const untrackedOnly = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo, { expectedCommit: regressSha });
+    expect(untrackedOnly.ok).toBe(false);
+    expect(untrackedOnly.error).toContain("working tree is dirty");
+    expect(untrackedOnly.error).toContain("notes.tmp");
+    expect((await git("rev-parse", "HEAD")).stdout.trim()).toBe(regressSha);
+    expect(readFileSync(join(tmpRepo, "notes.tmp"), "utf8")).toBe("untracked wip\n");
+    rmSync(join(tmpRepo, "notes.tmp"));
+
+    // 2. Clean tree, but HEAD moved to a newer commit than expectedCommit -> refused without touching HEAD or worktree.
+    writeFileSync(join(tmpRepo, "app.txt"), "newer committed work\n");
+    expect((await git("add", "app.txt")).code).toBe(0);
+    expect((await git("commit", "-m", "newer work")).code).toBe(0);
+    const newerSha = (await git("rev-parse", "HEAD")).stdout.trim();
+
+    const moved = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo, { expectedCommit: regressSha });
+    expect(moved.ok).toBe(false);
+    expect(moved.error).toContain("HEAD moved");
+    expect(moved.error).toContain(regressSha.slice(0, 12));
+    expect(moved.error).toContain(newerSha.slice(0, 12));
+    expect((await git("rev-parse", "HEAD")).stdout.trim()).toBe(newerSha);
+    expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("newer committed work\n");
+    expect((await git("status", "--porcelain")).stdout.trim()).toBe("");
+
+    // 3. Matching clean HEAD succeeds and reverts cleanly to champion.
+    const reverted = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo, { expectedCommit: newerSha });
+    expect(reverted.ok).toBe(true);
+    expect(reverted.sha).toBeTruthy();
+    expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("champion\n");
+    expect((await git("status", "--porcelain")).stdout.trim()).toBe("");
   });
 
   test("restoreCommand filters preserved paths to files present in HEAD and generated commands run cleanly", async () => {
@@ -1890,7 +1971,7 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
       expect((await git("log", "-1", "--pretty=%s")).stdout.trim()).toBe("Revert to champion (round 1)");
     }
 
-    // 2. Newly-staged (not in HEAD) config + untracked brief: both restoreCommand and applyAutoRevert omit them.
+    // 2. Newly-staged (not in HEAD) config + untracked brief: restoreCommand omits them; applyAutoRevert refuses dirty index/worktree.
     {
       const { tmpRepo, git } = await initRepo("restore-cmd-staged-");
       writeFileSync(join(tmpRepo, "app.txt"), "champion\n");
@@ -1916,15 +1997,19 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
       expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("champion\n");
       expect((await git("log", "-1", "--pretty=%s")).stdout.trim()).toBe("Revert to champion (round 1)");
 
-      // Also verify applyAutoRevert succeeds when a preserved file is newly staged but not in HEAD.
+      // applyAutoRevert refuses when a preserved file is newly staged (index is dirty) without disturbing staged changes.
       writeFileSync(join(tmpRepo, "app.txt"), "regressed-again\n");
       expect((await git("add", "app.txt")).code).toBe(0);
       expect((await git("commit", "-m", "regress2")).code).toBe(0);
+      const regress2Sha = (await git("rev-parse", "HEAD")).stdout.trim();
       writeFileSync(join(tmpRepo, "ui-climb.json"), '{"version":2,"staged":true}');
       expect((await git("add", "ui-climb.json")).code).toBe(0);
-      const ok = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo);
-      expect(ok.ok).toBe(true);
-      expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("champion\n");
+      const refused = await applyAutoRevert({ round: 1, sha: champSha }, cfg, tmpRepo, { expectedCommit: regress2Sha });
+      expect(refused.ok).toBe(false);
+      expect(refused.error).toContain("working tree is dirty");
+      expect((await git("rev-parse", "HEAD")).stdout.trim()).toBe(regress2Sha);
+      expect(readFileSync(join(tmpRepo, "app.txt"), "utf8")).toBe("regressed-again\n");
+      expect((await git("diff", "--cached", "--name-only")).stdout.trim()).toBe("ui-climb.json");
     }
 
     // 3. Mixed (tracked config in HEAD + gitignored brief) and both tracked in HEAD: only HEAD files are restored from HEAD.
@@ -5216,5 +5301,205 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     expect((await runUi(["round", "--effort", "turbo"])).code).toBe(2);
     expect((await runUi(["capture", "--effort", "medium"])).code).toBe(2);
     expect((await runUi(["status", "--compact"])).code).toBe(2);
+  }, 60_000);
+
+  test("roundCommand refuses auto-revert and prints restoreCommand when tree becomes dirty or HEAD moves during judge wait", async () => {
+    const work = mkdtempSync(join(scratch, "e2e-revert-guard-"));
+    const repo = join(work, "repo");
+    const xdg = join(work, "xdg");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(xdg, { recursive: true });
+
+    const git = async (args) => {
+      const r = await runProcess(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], {
+        cwd: repo,
+        env: process.env,
+      });
+      if (r.code !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+      return r.stdout.trim();
+    };
+
+    await git(["init", "-b", "main"]);
+    await git(["config", "user.name", "t"]);
+    await git(["config", "user.email", "t@example.invalid"]);
+    await git(["config", "commit.gpgsign", "false"]);
+
+    writeFileSync(join(repo, "ui-brief.md"), "# Auto-Revert Guard Brief\nKeep user edits safe during judge waits.\n");
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [14, 24, 38] }));
+    const filmstripModule = join(import.meta.dir, "filmstrip.js");
+    writeFileSync(
+      join(repo, "capture-native.js"),
+      `import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { encodePng } from ${JSON.stringify(filmstripModule)};
+const req = JSON.parse(readFileSync(process.env.UI_CLIMB_REQUEST, "utf8"));
+const theme = JSON.parse(readFileSync(join(req.root, "theme.json"), "utf8"));
+const data = new Uint8Array(120 * 80 * 4);
+for (let i = 0; i < 120 * 80; i++) {
+  data[i * 4] = theme.bg[0]; data[i * 4 + 1] = theme.bg[1]; data[i * 4 + 2] = theme.bg[2]; data[i * 4 + 3] = 255;
+}
+const png = encodePng({ width: 120, height: 80, data });
+const shots = req.shots.map((shot) => {
+  writeFileSync(shot.out, png);
+  return { id: shot.id, file: shot.out, checks: { overflowX: false }, runtimeErrors: [] };
+});
+writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots }, null, 2));
+`,
+    );
+    writeFileSync(
+      join(repo, "ui-climb.json"),
+      JSON.stringify(
+        {
+          version: 2,
+          name: "e2e-revert-guard",
+          brief: "ui-brief.md",
+          root: ".",
+          capture: {
+            command: ["bun", "capture-native.js", "--request", "{request}", "--manifest", "{manifest}"],
+          },
+          viewports: { desktop: { width: 1280, height: 800 } },
+          screens: [{ id: "home", title: "Home", views: ["desktop-dark"] }],
+          journeys: [],
+          jobChecks: [{ id: "calm", screen: "all", assertion: "Calm hierarchy." }],
+          judge: { model: "gemini-4-neon", effort: "high" },
+          budgetUsd: { call: 1, round: 5, run: 20 },
+          baseline: "main",
+        },
+        null,
+        2,
+      ),
+    );
+    await git(["add", "."]);
+    await git(["commit", "-m", "Baseline"]);
+    const baselineSha = await git(["rev-parse", "HEAD"]);
+
+    await git(["checkout", "-b", "climb"]);
+
+    // Wrapper judge script that mutates the repo once during Layer 3 pairwise judging before returning a regression verdict.
+    const judgeWrapper = join(work, "mutating-judge.js");
+    writeFileSync(
+      judgeWrapper,
+      `import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import fakeJudge from ${JSON.stringify(FAKE_JUDGE)};
+
+export default async function (ctx) {
+  const action = process.env.TEST_JUDGE_MUTATE;
+  const targetRepo = process.env.TEST_JUDGE_REPO;
+  const marker = process.env.TEST_JUDGE_MARKER;
+  if (action && targetRepo && marker && !existsSync(marker)) {
+    writeFileSync(marker, action);
+    if (action === "dirty") {
+      writeFileSync(join(targetRepo, "theme.json"), JSON.stringify({ bg: [77, 88, 99], wip: true }));
+      writeFileSync(join(targetRepo, "staged-wip.txt"), "staged during judge wait\\n");
+      const add = Bun.spawnSync(["git", "-C", targetRepo, "add", "staged-wip.txt"]);
+      if (add.exitCode !== 0) throw new Error(add.stderr.toString());
+      writeFileSync(join(targetRepo, "untracked-wip.txt"), "untracked during judge wait\\n");
+    } else if (action === "move-head") {
+      writeFileSync(join(targetRepo, "theme.json"), JSON.stringify({ bg: [40, 180, 90], newer: true }));
+      const add = Bun.spawnSync(["git", "-C", targetRepo, "add", "theme.json"]);
+      if (add.exitCode !== 0) throw new Error(add.stderr.toString());
+      const commit = Bun.spawnSync([
+        "git", "-C", targetRepo,
+        "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "-m", "Newer work committed during judge wait",
+      ]);
+      if (commit.exitCode !== 0) throw new Error(commit.stderr.toString());
+    }
+  }
+  return fakeJudge(ctx);
+}
+`,
+    );
+
+    const env = {
+      ...process.env,
+      XDG_DATA_HOME: xdg,
+      CLAUDE_FACTORY_STATE: "",
+      CLIMB_HUB_CONFIG: join(xdg, "no-climb-hub.json"),
+      CLIMB_HUB_TARGET: "",
+      CLIMB_HUB_URL: "",
+      CLIMB_HUB_SYNC: "",
+      CLAUDE_FACTORY_BIN: FAKE,
+      FAKE_CLAUDE_MODE: "script",
+      FAKE_CLAUDE_SCRIPT: judgeWrapper,
+      FAKE_UI_RUNS: join(xdg, "claude-factory", "ui", "e2e-revert-guard", "runs"),
+      FAKE_CLAUDE_COST: "0.02",
+      TEST_JUDGE_REPO: repo,
+    };
+    const runUi = (args, extraEnv = {}) =>
+      runProcess(["bun", CLI, "ui", ...args, "--config", join(repo, "ui-climb.json"), "--no-sync"], {
+        cwd: repo,
+        env: { ...env, ...extraEnv },
+      });
+
+    // Case 1: working tree becomes dirty during judge wait -> auto-revert refused, edits preserved, restoreCommand printed.
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [200, 10, 10] }));
+    await git(["add", "theme.json"]);
+    await git(["commit", "-m", "Regressed red"]);
+    const r1Sha = await git(["rev-parse", "HEAD"]);
+
+    const r1 = await runUi(["round", "-m", "regressed red"], {
+      FAKE_UI_PLAN: JSON.stringify({ winner: "champion" }),
+      TEST_JUDGE_MUTATE: "dirty",
+      TEST_JUDGE_MARKER: join(work, "mutated-dirty"),
+    });
+    expect(r1.code, `${r1.stderr}\n${r1.stdout}`).toBe(1);
+    expect(r1.stdout).toContain("Auto-revert skipped: working tree is dirty");
+    expect(r1.stdout).toContain("REVERT: regression vs baseline (main). Restore Champion with:");
+    expect(r1.stdout).toContain(`git restore --source=${baselineSha.slice(0, 12)}`);
+    expect(r1.stdout).not.toContain("REVERTED:");
+
+    // HEAD, staged change, unstaged edit, and untracked file must all be completely intact.
+    expect(await git(["rev-parse", "HEAD"])).toBe(r1Sha);
+    expect(JSON.parse(readFileSync(join(repo, "theme.json"), "utf8"))).toEqual({ bg: [77, 88, 99], wip: true });
+    expect(await git(["diff", "--cached", "--name-only"])).toBe("staged-wip.txt");
+    expect(readFileSync(join(repo, "staged-wip.txt"), "utf8")).toBe("staged during judge wait\n");
+    expect(readFileSync(join(repo, "untracked-wip.txt"), "utf8")).toBe("untracked during judge wait\n");
+
+    const runsDir = join(xdg, "claude-factory", "ui", "e2e-revert-guard", "runs");
+    const runId = readdirSync(runsDir).sort().at(-1);
+    const round1Json = JSON.parse(readFileSync(join(runsDir, runId, "rounds", "round-1.json"), "utf8"));
+    expect(round1Json.verdict).toBe("revert");
+    expect(round1Json.reverted).toBeUndefined();
+    expect(round1Json.revertError).toContain("working tree is dirty");
+    expect(round1Json.restoreCommand).toContain(`git restore --source=${baselineSha.slice(0, 12)}`);
+    expect(round1Json.note).toContain("auto-revert failed: working tree is dirty");
+
+    // Clean repo back to committed state before Case 2.
+    await git(["reset", "--hard", r1Sha]);
+    rmSync(join(repo, "untracked-wip.txt"));
+
+    // Case 2: HEAD advances to a newer commit during judge wait -> auto-revert refused, newer commit preserved, restoreCommand printed.
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [180, 30, 30] }));
+    await git(["add", "theme.json"]);
+    await git(["commit", "-m", "Regressed crimson"]);
+    const r2Sha = await git(["rev-parse", "HEAD"]);
+
+    const r2 = await runUi(["round", "-m", "regressed crimson"], {
+      FAKE_UI_PLAN: JSON.stringify({ winner: "champion" }),
+      TEST_JUDGE_MUTATE: "move-head",
+      TEST_JUDGE_MARKER: join(work, "mutated-head"),
+    });
+    expect(r2.code, `${r2.stderr}\n${r2.stdout}`).toBe(1);
+    const newerSha = await git(["rev-parse", "HEAD"]);
+    expect(newerSha).not.toBe(r2Sha);
+    expect(await git(["log", "-1", "--format=%s"])).toBe("Newer work committed during judge wait");
+    expect(JSON.parse(readFileSync(join(repo, "theme.json"), "utf8"))).toEqual({ bg: [40, 180, 90], newer: true });
+    expect(await git(["status", "--porcelain"])).toBe("");
+
+    expect(r2.stdout).toContain(`Auto-revert skipped: HEAD moved (${r2Sha.slice(0, 12)} -> ${newerSha.slice(0, 12)})`);
+    expect(r2.stdout).toContain("REVERT: regression vs baseline (main). Restore Champion with:");
+    expect(r2.stdout).toContain(`git restore --source=${baselineSha.slice(0, 12)}`);
+    expect(r2.stdout).not.toContain("REVERTED:");
+
+    const round2Json = JSON.parse(readFileSync(join(runsDir, runId, "rounds", "round-2.json"), "utf8"));
+    expect(round2Json.verdict).toBe("revert");
+    expect(round2Json.reverted).toBeUndefined();
+    expect(round2Json.revertError).toContain("HEAD moved");
+    expect(round2Json.revertError).toContain(r2Sha.slice(0, 12));
+    expect(round2Json.revertError).toContain(newerSha.slice(0, 12));
+    expect(round2Json.restoreCommand).toContain(`git restore --source=${baselineSha.slice(0, 12)}`);
+    expect(round2Json.note).toContain("auto-revert failed: HEAD moved");
   }, 60_000);
 });
