@@ -877,6 +877,10 @@ describe("full stop and ui-climb", () => {
     expect(climb).toContain("exempts inline `<a>` links and inline `<button>` controls inside `[data-ui-role=\"prose\"]`");
     expect(climb).toContain("--skip-baseline");
     expect(climb).toContain("--champions-only");
+    expect(climb).toContain("--compact");
+    expect(climb).toContain("--effort");
+    expect(climb).toContain("structuralEffort");
+    expect(climb).toContain("thinking_tokens");
     expect(climb).toContain("WebP q=85");
     expect(climb).toContain("WebP q=82");
     expect(climb).toContain("capture-request.json");

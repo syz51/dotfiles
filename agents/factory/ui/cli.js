@@ -11,7 +11,7 @@ import { parseArgs } from "node:util";
 import { runProcess } from "../../tests/lib/process.js";
 import { appendJsonl, writeJsonAtomic } from "../lib/state.js";
 import { CaptureError, commitSubject, repoRoot, resolveRev, runChecks, treeState } from "./capture.js";
-import { ConfigError, isRawCommitSha, loadConfig, selectCaptureTargets } from "./config.js";
+import { ConfigError, EFFORTS, isRawCommitSha, loadConfig, selectCaptureTargets } from "./config.js";
 import {
   decideRound,
   formatDuration,
@@ -70,10 +70,12 @@ Options
   --checks            capture: run config.checks[] too
   -m, --hypothesis T  round: hypothesis logged to decision.tsv (defaults to commit subject)
   --structural        round: mark as an unrestricted structural redesign round
+  --effort LEVEL      round, verify-judge: override judge effort (low|medium|high|xhigh|max)
   --allow-dirty       round: judge uncommitted changes (never replaces Champion / no auto-revert)
   --no-auto-revert    round: print revert command on regression instead of applying it
   --out PATH          report: output HTML path (default <runDir>/report.html)
   --champions-only    report: embed only Baseline + Champion-promoting rounds (skips physics_fail/revert clutter and redundant step frames)
+  --compact           report: omit redundant individual step frames when composited journey filmstrips are embedded
   --project NAME      publish-tsv: project name
   --kind eval|bench   publish-tsv: climb kind ("eval" or "bench")
   --tsv PATH          publish-tsv: path to decision.tsv
@@ -98,10 +100,12 @@ const OPTIONS = {
   checks: { type: "boolean", default: false },
   hypothesis: { type: "string", short: "m" },
   structural: { type: "boolean", default: false },
+  effort: { type: "string" },
   "allow-dirty": { type: "boolean", default: false },
   "no-auto-revert": { type: "boolean", default: false },
   out: { type: "string" },
   "champions-only": { type: "boolean", default: false },
+  compact: { type: "boolean", default: false },
   project: { type: "string" },
   kind: { type: "string" },
   tsv: { type: "string" },
@@ -182,6 +186,22 @@ function normalizeBaselineArg(raw) {
   const trimmed = String(raw).trim();
   if (!trimmed) throw new UsageError("--baseline requires a non-empty git ref");
   return trimmed;
+}
+
+export function resolveRoundJudge(config, { structural = false, effort = null } = {}) {
+  let resolvedEffort;
+  if (effort !== undefined && effort !== null) {
+    const normalized = String(effort).trim();
+    if (!EFFORTS.includes(normalized)) {
+      throw new UsageError(`--effort must be one of ${EFFORTS.join(", ")}`);
+    }
+    resolvedEffort = normalized;
+  } else if (structural && config.judge.structuralEffort) {
+    resolvedEffort = config.judge.structuralEffort;
+  } else {
+    resolvedEffort = config.judge.effort;
+  }
+  return { model: config.judge.model, effort: resolvedEffort };
 }
 
 function warnIfRawShaBaseline(config) {
@@ -351,6 +371,8 @@ export async function refreshObservatory(config, run, { preview = null, baseline
 }
 
 async function captureCommand(config, values) {
+  if (values.effort !== undefined) throw new UsageError("--effort is only supported with `ui round` and `ui verify-judge`");
+  if (values.compact) throw new UsageError("--compact is only supported with `ui report`");
   const baselineArg = normalizeBaselineArg(values.baseline);
   const onlyTargets = values.only !== undefined ? selectCaptureTargets(config, values.only) : null;
   const skipBaseline = Boolean(values["skip-baseline"]) || Boolean(onlyTargets);
@@ -449,7 +471,9 @@ export function printVerifyJudge(payload, { json = false, write = console.log } 
 }
 
 async function verifyJudgeCommand(config, values) {
+  if (values.compact) throw new UsageError("--compact is only supported with `ui report`");
   const baselineArg = normalizeBaselineArg(values.baseline);
+  const judge = resolveRoundJudge(config, { structural: Boolean(values.structural), effort: values.effort });
   const run = await openRun(config, { id: values.run, fresh: values["new-run"], baseline: baselineArg });
   const unlock = lockRun(run);
   try {
@@ -475,11 +499,11 @@ async function verifyJudgeCommand(config, values) {
       return 3;
     }
     const { baseline } = await baselineVersions(config, run, { log });
-    log(`Verifying judge ${judgeKey(config.judge)} on a baseline-vs-baseline swapped pair…`);
+    log(`Verifying judge ${judgeKey(judge)} on a baseline-vs-baseline swapped pair…`);
     let cost = 0;
     const version = { key: "baseline", shots: baseline };
     const result = await runSwappedPairwise({
-      judge: config.judge,
+      judge,
       championVersion: version,
       candidateVersion: version,
       config,
@@ -488,7 +512,7 @@ async function verifyJudgeCommand(config, values) {
       room: () => config.budgetUsd.run - spent(run),
       spend: (usd) => {
         cost += usd;
-        record(run, `verify-judge ${judgeKey(config.judge)}`, usd);
+        record(run, `verify-judge ${judgeKey(judge)}`, usd);
       },
     });
     const ok = result.pairwiseVerdict === "tie";
@@ -542,7 +566,9 @@ export async function verifyCleanTree(rootDir, expectedCommit) {
 async function roundCommand(config, values) {
   if (values.only !== undefined) throw new UsageError("--only is only supported with `ui capture`");
   if (values["skip-baseline"]) throw new UsageError("--skip-baseline is only supported with `ui capture`");
+  if (values.compact) throw new UsageError("--compact is only supported with `ui report`");
   const baselineArg = normalizeBaselineArg(values.baseline);
+  const roundJudge = resolveRoundJudge(config, { structural: Boolean(values.structural), effort: values.effort });
   const run = await openRun(config, { id: values.run, fresh: values["new-run"], baseline: baselineArg });
   const unlock = lockRun(run);
   try {
@@ -624,14 +650,14 @@ async function roundCommand(config, values) {
         if (!champShots)
           throw new RunError(`champion round ${champion.round} has no complete captures in ${versionDir(run, `round-${champion.round}`)}`);
 
-        log(`Round ${number}: Layer 3 2-pass swapped pairwise A/B + binary jobChecks (${judgeKey(config.judge)})…`);
+        log(`Round ${number}: Layer 3 2-pass swapped pairwise A/B + binary jobChecks (${judgeKey(roundJudge)})…`);
         let cost = 0;
         let pairwise = null;
         let stage = "judges";
         let error = null;
         try {
           pairwise = await runSwappedPairwise({
-            judge: config.judge,
+            judge: roundJudge,
             championVersion: { key: "champion", shots: champShots },
             candidateVersion: { key: "candidate", shots },
             config,
@@ -639,7 +665,7 @@ async function roundCommand(config, values) {
             room: () => Math.min(config.budgetUsd.round - cost, config.budgetUsd.run - spent(run)),
             spend: (usd) => {
               cost += usd;
-              record(run, `${roundId} ${judgeKey(config.judge)}`, usd);
+              record(run, `${roundId} ${judgeKey(roundJudge)}`, usd);
             },
             settled,
             championJobChecks,
@@ -807,7 +833,8 @@ function printRound(result, config, run, json, pub = null) {
       if (p.passes?.[1]?.rationale) console.log(`  Pass 2 rationale: ${p.passes[1].rationale}`);
       const telemetry = [];
       if (typeof p.durationMs === "number") telemetry.push(formatDuration(p.durationMs));
-      if (p.usage) telemetry.push(formatTokens(p.usage));
+      const usage = sumTokenUsage((p.passes ?? []).map((pass) => pass?.usage)) ?? p.usage;
+      if (usage) telemetry.push(formatTokens(usage));
       const passTimes = (p.passes ?? [])
         .filter((pass) => typeof pass?.durationMs === "number")
         .map((pass) => `pass${pass.pass} ${formatDuration(pass.durationMs)}`)
@@ -837,6 +864,8 @@ function printRound(result, config, run, json, pub = null) {
 }
 
 async function statusCommand(config, values) {
+  if (values.effort !== undefined) throw new UsageError("--effort is only supported with `ui round` and `ui verify-judge`");
+  if (values.compact) throw new UsageError("--compact is only supported with `ui report`");
   const run = existingRun(config, values);
   const list = rounds(run);
   const fullList = fullRounds(run, list);
@@ -910,6 +939,7 @@ async function statusCommand(config, values) {
 }
 
 async function reportCommand(config, values) {
+  if (values.effort !== undefined) throw new UsageError("--effort is only supported with `ui round` and `ui verify-judge`");
   const run = existingRun(config, values);
   const list = fullRounds(run);
   const decisions = readDecisions(decisionPath(run));
@@ -929,6 +959,7 @@ async function reportCommand(config, values) {
       champion,
       mode: "inline",
       championsOnly: Boolean(values["champions-only"]),
+      compact: Boolean(values.compact),
     }),
     "utf8",
   );

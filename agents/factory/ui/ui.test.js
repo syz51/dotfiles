@@ -13,7 +13,7 @@ import {
   MIN_MOBILE_TAP_PX,
   sumPhysicsDefects,
 } from "./checks.js";
-import { applyAutoRevert, championJobChecksOf, championOf, plateau, printVerifyJudge, restoreCommand, run as runCli, scoreLine, structuralTried } from "./cli.js";
+import { applyAutoRevert, championJobChecksOf, championOf, plateau, printVerifyJudge, resolveRoundJudge, restoreCommand, run as runCli, scoreLine, structuralTried } from "./cli.js";
 import { canonicalJson, captureTargets, ConfigError, isRawCommitSha, loadConfig, MAX_IMAGES, selectCaptureTargets, validateConfig } from "./config.js";
 import {
   buildPairwiseContent,
@@ -4924,5 +4924,297 @@ writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots 
     expect(allowDirtyRes.code, `${allowDirtyRes.stderr}\n${allowDirtyRes.stdout}`).toBe(1); // dirty trial is ineligible for pass/promotion
     const traceAfterDirty = readTrace();
     expect(traceAfterDirty.at(-1).realRoot).toBe(realRepo);
+  }, 60_000);
+
+  test("per-mode judge effort (structuralEffort + --effort) and single-copy inline report deduplication / --compact (dotfiles-1216)", async () => {
+    expect(councilVersion()).toBe("2d6a2519519d");
+
+    // 1. config.js judge.structuralEffort & cli.js resolveRoundJudge().
+    const tieredCfg = validateConfig(
+      base({ judge: { model: "gemini-4-neon", effort: "medium", structuralEffort: "high" } }),
+      FILE,
+      { briefText: BRIEF },
+    );
+    expect(tieredCfg.judge).toEqual({ model: "gemini-4-neon", effort: "medium", structuralEffort: "high" });
+    expect(resolveRoundJudge(tieredCfg)).toEqual({ model: "gemini-4-neon", effort: "medium" });
+    expect(resolveRoundJudge(tieredCfg, { structural: true })).toEqual({ model: "gemini-4-neon", effort: "high" });
+    expect(resolveRoundJudge(tieredCfg, { structural: true, effort: "low" })).toEqual({ model: "gemini-4-neon", effort: "low" });
+    expect(() => resolveRoundJudge(tieredCfg, { effort: "turbo" })).toThrow(/--effort must be one of/);
+    expect(() =>
+      validateConfig(base({ judge: { model: "gemini-4-neon", effort: "medium", structuralEffort: "turbo" } }), FILE, { briefText: BRIEF }),
+    ).toThrow(/judge\.structuralEffort must be one of/);
+    expect(() =>
+      validateConfig(base({ judge: { model: "gemini-4-neon", effort: "medium", bogus: true } }), FILE, { briefText: BRIEF }),
+    ).toThrow(/judge: unknown field "bogus"/);
+
+    // 2. report.js single-copy inline base64 deduplication + --compact mode for full multi-round reports.
+    const repDir = mkdtempSync(join(scratch, "report-dedup-compact-"));
+    const makeRichPng = (w, h, seed) => {
+      const data = new Uint8Array(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          data[i] = ((x * 7 + y * 3 + seed * 53) ^ (y >> 2)) & 255;
+          data[i + 1] = ((x * 5 + y * 11 + seed * 29) ^ (x >> 2)) & 255;
+          data[i + 2] = ((x * 13 + y * 17 + seed * 71) ^ ((x + y) >> 3)) & 255;
+          data[i + 3] = 255;
+        }
+      }
+      return encodePng({ width: w, height: h, data });
+    };
+    const bSteps = [1, 2, 3].map((n) => {
+      const p = join(repDir, `b-s${n}.png`);
+      writeFileSync(p, makeRichPng(320, 200, n));
+      return p;
+    });
+    const cSteps = [1, 2, 3].map((n) => {
+      const p = join(repDir, `c-s${n}.png`);
+      writeFileSync(p, makeRichPng(320, 200, n + 10));
+      return p;
+    });
+    const bStrip = join(repDir, "b-strip.png");
+    const cStrip = join(repDir, "c-strip.png");
+    compositeFilmstrip(bSteps, bStrip);
+    compositeFilmstrip(cSteps, cStrip);
+
+    const repCfg = validateConfig(base(), FILE, { briefText: BRIEF });
+    const agyUsage = sumTokenUsage([
+      { input_tokens: 20_000, output_tokens: 19_000, thinking_tokens: 15_270, cache_read_tokens: 4000, total_tokens: 39_000 },
+      { input_tokens: 21_000, output_tokens: 20_100, thinking_tokens: 16_040, cache_read_tokens: 5000, total_tokens: 41_100 },
+    ]);
+    const repArgs = {
+      config: repCfg,
+      run: { id: "r-dedup", baseline: { rev: "origin/main", sha: "000000000000" }, council: "c1" },
+      champion: { round: 1, sha: "111111111111" },
+      spentUSD: 0,
+      rounds: [
+        {
+          round: 1,
+          id: "round-1",
+          sha: "111111111111",
+          hypothesis: "Polish journey",
+          verdict: "pass",
+          pass: true,
+          champion: { promoted: true },
+          gates: { ok: true, physicsDefects: 0, totals: { candidate: checkTotals([]), baseline: checkTotals([]) } },
+          pairwise: {
+            judge: "gemini-4-neon@medium",
+            pairwiseVerdict: "candidate",
+            orderFlip: false,
+            pass1Winner: "candidate",
+            pass2Winner: "candidate",
+            candidatePassed: 2,
+            championPassed: 1,
+            totalChecks: 2,
+            durationMs: 42_000,
+            usage: agyUsage,
+            passes: [],
+          },
+        },
+      ],
+      versions: {
+        baseline: [
+          {
+            id: "search-flow.desktop-light",
+            kind: "journey",
+            file: bStrip,
+            steps: bSteps.map((file, idx) => ({ id: `s${idx + 1}`, label: `Base Step ${idx + 1}`, file, checks: { overflowX: false } })),
+          },
+        ],
+        "round-1": [
+          {
+            id: "search-flow.desktop-light",
+            kind: "journey",
+            file: cStrip,
+            steps: cSteps.map((file, idx) => ({ id: `s${idx + 1}`, label: `Cand Step ${idx + 1}`, file, checks: { overflowX: false } })),
+          },
+        ],
+      },
+      encoder: "none",
+    };
+
+    const fullHtml = renderReport(repArgs);
+    const compactHtml = renderReport({ ...repArgs, compact: true });
+
+    // Single-copy asset embedding in inline mode: each base64 data URI appears once (in #observatory-data), not duplicated in #visual-compare.
+    const fullMarkup = fullHtml.split('<script id="observatory-data"')[0];
+    expect(fullMarkup).not.toContain("data:image/png;base64,");
+    expect(fullMarkup).toContain('data-asset-key="a0"');
+    expect((fullHtml.match(/data:image\/png;base64,/g) ?? []).length).toBe(8); // 2 filmstrips + 6 unique steps, embedded once each (not 16!)
+    expect((compactHtml.match(/data:image\/png;base64,/g) ?? []).length).toBe(2); // 2 composited filmstrips only; 6 redundant step frames omitted!
+    expect(compactHtml.length).toBeLessThan(fullHtml.length * 0.65);
+
+    const compactMarkup = compactHtml.split('<script id="observatory-data"')[0];
+    expect(compactMarkup).toContain('data-steps-omitted="true"');
+    expect(compactMarkup).toContain("frames in filmstrip above");
+    expect(compactMarkup).toContain("Base Step 1");
+    expect(compactMarkup).toContain("Cand Step 3");
+    expect(compactMarkup).not.toContain('<p class="muted">missing</p>');
+    expect(compactMarkup).toContain("gemini-4-neon@medium");
+    expect(compactMarkup).toContain("31.3k thinking");
+
+    // 3. End-to-end native CLI test: per-mode effort (medium iterative, high --structural, --effort override),
+    //    thinking_tokens in round/status/report, and ui report --compact.
+    const repo = mkdtempSync(join(scratch, "e2e-1216-repo-"));
+    const xdg = mkdtempSync(join(scratch, "e2e-1216-xdg-"));
+    const callsFile = join(xdg, "calls.jsonl");
+    const pngHelper = join(import.meta.dir, "filmstrip.js");
+    const git = async (args) => {
+      const res = await runProcess(["git", "-C", repo, ...args], { cwd: repo, env: process.env });
+      expect(res.code, res.stderr).toBe(0);
+      return res;
+    };
+
+    await git(["init", "-b", "main"]);
+    await git(["config", "user.email", "test@example.com"]);
+    await git(["config", "user.name", "Test"]);
+    await git(["config", "commit.gpgsign", "false"]);
+    writeFileSync(join(repo, "ui-brief.md"), "# Native Brief\nCalm studio.\n");
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [40, 40, 48] }));
+    writeFileSync(
+      join(repo, "capture-native.js"),
+      `import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { encodePng } from ${JSON.stringify(pngHelper)};
+const req = JSON.parse(readFileSync(process.env.UI_CLIMB_REQUEST, "utf8"));
+const theme = JSON.parse(readFileSync(join(req.root, "theme.json"), "utf8"));
+const makePng = (w, h, rgb) => {
+  const data = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    data[i * 4] = rgb[0]; data[i * 4 + 1] = rgb[1]; data[i * 4 + 2] = rgb[2]; data[i * 4 + 3] = 255;
+  }
+  return encodePng({ width: w, height: h, data });
+};
+const shots = req.shots.map((shot) => {
+  if (shot.kind === "journey") {
+    const steps = shot.steps.map((s, idx) => {
+      writeFileSync(s.out, makePng(160, 100, [theme.bg[0] + idx * 10, theme.bg[1], theme.bg[2]]));
+      return { id: s.id, file: s.out, checks: { overflowX: false } };
+    });
+    return { id: shot.id, steps, runtimeErrors: [] };
+  }
+  writeFileSync(shot.out, makePng(120, 80, theme.bg));
+  return { id: shot.id, file: shot.out, checks: { overflowX: false }, runtimeErrors: [] };
+});
+writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots }, null, 2));
+`,
+    );
+    writeFileSync(
+      join(repo, "ui-climb.json"),
+      JSON.stringify(
+        {
+          version: 2,
+          name: "e2e-1216-app",
+          brief: "ui-brief.md",
+          root: ".",
+          capture: {
+            command: ["bun", "capture-native.js", "--request", "{request}", "--manifest", "{manifest}"],
+          },
+          viewports: { desktop: { width: 1280, height: 800 } },
+          screens: [{ id: "home", title: "Home", views: ["desktop-dark"] }],
+          journeys: [
+            {
+              id: "flow",
+              title: "Flow",
+              views: ["desktop-dark"],
+              steps: [
+                { id: "s1", label: "Step 1" },
+                { id: "s2", label: "Step 2" },
+              ],
+            },
+          ],
+          jobChecks: [{ id: "calm", screen: "all", assertion: "Calm hierarchy." }],
+          judge: { model: "gemini-4-neon", effort: "medium", structuralEffort: "high" },
+          budgetUsd: { call: 1, round: 5, run: 20 },
+          baseline: "main",
+        },
+        null,
+        2,
+      ),
+    );
+    await git(["add", "."]);
+    await git(["commit", "-m", "Baseline"]);
+
+    await git(["checkout", "-b", "climb"]);
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [24, 34, 52] }));
+    await git(["add", "theme.json"]);
+    await git(["commit", "-m", "Iterative polish"]);
+
+    const env = {
+      ...process.env,
+      XDG_DATA_HOME: xdg,
+      CLAUDE_FACTORY_STATE: "",
+      CLIMB_HUB_CONFIG: join(xdg, "no-climb-hub.json"),
+      CLIMB_HUB_TARGET: "",
+      CLIMB_HUB_URL: "",
+      CLIMB_HUB_SYNC: "",
+      CLAUDE_FACTORY_BIN: FAKE,
+      FAKE_CLAUDE_MODE: "script",
+      FAKE_CLAUDE_SCRIPT: FAKE_JUDGE,
+      FAKE_UI_RUNS: join(xdg, "claude-factory", "ui", "e2e-1216-app", "runs"),
+      FAKE_UI_CALLS: callsFile,
+      FAKE_CLAUDE_COST: "0.02",
+    };
+    const runUi = (args, extraEnv = {}) =>
+      runProcess(["bun", CLI, "ui", ...args, "--config", join(repo, "ui-climb.json"), "--no-sync"], {
+        cwd: repo,
+        env: { ...env, ...extraEnv },
+      });
+
+    const passUsage = { input_tokens: 20_000, output_tokens: 19_550, thinking_tokens: 15_655, cache_read_tokens: 3000, total_tokens: 39_550 };
+    // Round 1 (iterative): uses judge.effort ("medium") and preserves thinking_tokens.
+    const r1 = await runUi(["round", "-m", "iterative polish"], {
+      FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
+      FAKE_UI_USAGE: JSON.stringify(passUsage),
+    });
+    expect(r1.code, `${r1.stderr}\n${r1.stdout}`).toBe(0);
+    expect(r1.stdout).toContain("gemini-4-neon@medium");
+    expect(r1.stdout).toContain("31.3k thinking");
+
+    // Round 2 (--structural): automatically uses judge.structuralEffort ("high").
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [18, 42, 68] }));
+    await git(["add", "theme.json"]);
+    await git(["commit", "-m", "Structural rethink"]);
+    const r2 = await runUi(["round", "--structural", "-m", "structural rethink"], {
+      FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
+      FAKE_UI_USAGE: JSON.stringify(passUsage),
+    });
+    expect(r2.code, `${r2.stderr}\n${r2.stdout}`).toBe(0);
+    expect(r2.stdout).toContain("gemini-4-neon@high");
+
+    // Round 3 (--effort low): CLI override takes precedence over both effort & structuralEffort.
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [12, 50, 82] }));
+    await git(["add", "theme.json"]);
+    await git(["commit", "-m", "CLI effort override"]);
+    const r3 = await runUi(["round", "--structural", "--effort", "low", "-m", "effort override"], {
+      FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }),
+      FAKE_UI_USAGE: JSON.stringify(passUsage),
+    });
+    expect(r3.code, `${r3.stderr}\n${r3.stdout}`).toBe(0);
+    expect(r3.stdout).toContain("gemini-4-neon@low");
+
+    const callEfforts = readFileSync(callsFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l).effort);
+    expect(callEfforts).toEqual(["medium", "medium", "high", "high", "low", "low"]);
+
+    // ui report --compact omits redundant step frames even on full multi-round reports (without --champions-only).
+    const fullRepFile = join(xdg, "full.html");
+    const compactRepFile = join(xdg, "compact.html");
+    expect((await runUi(["report", "--out", fullRepFile])).code).toBe(0);
+    expect((await runUi(["report", "--compact", "--out", compactRepFile])).code).toBe(0);
+    const fullRepHtml = readFileSync(fullRepFile, "utf8");
+    const compactRepHtml = readFileSync(compactRepFile, "utf8");
+    expect(compactRepHtml).toContain("31.3k thinking");
+    expect(compactRepHtml).toContain('data-steps-omitted="true"');
+    expect(compactRepHtml).toContain('data-round-key="round-1"');
+    expect(compactRepHtml).toContain('data-round-key="round-3"');
+    expect(compactRepHtml.length).toBeLessThan(fullRepHtml.length);
+
+    // Invalid flag combinations exit 2.
+    expect((await runUi(["round", "--effort", "turbo"])).code).toBe(2);
+    expect((await runUi(["capture", "--effort", "medium"])).code).toBe(2);
+    expect((await runUi(["status", "--compact"])).code).toBe(2);
   }, 60_000);
 });
