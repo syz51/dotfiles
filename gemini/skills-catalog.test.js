@@ -10,6 +10,7 @@ const DOTFILES_SKILLS = [
   "diff-review",
   "full-stop",
   "headless-browser",
+  "project-bootstrap",
   "ui-climb",
   "work-stages",
 ];
@@ -27,7 +28,7 @@ describe("gemini skills catalog and cross-machine skill hygiene", () => {
   const catalog = read("gemini/SKILLS_CATALOG.md");
   const geminiMd = read("gemini/GEMINI.md");
 
-  test("catalog lists all 6 dotfiles global skills and the optional local blood skill under ~/.gemini/config/skills/ without retired agent-skills", () => {
+  test("catalog lists all 7 dotfiles global skills and the optional local blood and research-factory skills under ~/.gemini/config/skills/ without retired agent-skills", () => {
     for (const name of DOTFILES_SKILLS) {
       expect(catalog).toContain(`\`${name}\``);
       expect(catalog).toContain(`\`~/.gemini/config/skills/${name}\``);
@@ -36,6 +37,8 @@ describe("gemini skills catalog and cross-machine skill hygiene", () => {
     expect(catalog).toContain("`~/.gemini/config/skills/blood`");
     expect(catalog).toContain("`~/.blood/default/share/skill`");
     expect(catalog).toContain("ln -sfn ~/.blood/default/share/skill ~/.gemini/config/skills/blood");
+    expect(catalog).toContain("`research-factory`");
+    expect(catalog).toContain("`~/.gemini/config/skills/research-factory`");
     for (const name of RETIRED_AGENT_SKILLS) {
       expect(catalog).not.toContain(`\`~/.gemini/config/skills/${name}\``);
     }

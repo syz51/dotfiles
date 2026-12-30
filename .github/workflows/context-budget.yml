@@ -1,0 +1,64 @@
+name: Global Context Budget
+
+# Fails when a PR raises any byte cap in globalContextBudget.json above main's without
+# either a `Loosens:` justification in the PR body / commit messages or the
+# `agent-context-increase` label. agents/lib/context-budget.js enforces that the live
+# files stay <= globalContextBudget.json.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  budget:
+    name: Global context budget
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BUDGET: globalContextBudget.json
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compare globalContextBudget.json with main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "HEAD^1:$BUDGET" 2>/dev/null; then
+            echo "main has no globalContextBudget.json yet."
+            exit 0
+          fi
+          git show "HEAD^1:$BUDGET" > "$RUNNER_TEMP/main.json"
+          grown=$(jq -r --slurpfile main "$RUNNER_TEMP/main.json" '
+            to_entries[]
+            | select($main[0][.key] != null and .value > $main[0][.key])
+            | "\(.key): \($main[0][.key]) -> \(.value) (+\(.value - $main[0][.key]))"
+          ' "$BUDGET")
+          if [ -z "$grown" ]; then
+            echo "Global context budget did not grow compared to main."
+            exit 0
+          fi
+          printf 'Global context budget grew compared to main:\n%s\n' "$grown"
+          allow_increase=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+            --jq 'any(.labels[]?; .name == "agent-context-increase")')
+          if [ "$allow_increase" = "true" ]; then
+            echo "Accepted by the agent-context-increase label."
+            exit 0
+          fi
+          pr_body=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.body // ""')
+          commit_log=$(git log --format=%B HEAD^1..HEAD)
+          if printf '%s\n%s\n' "$pr_body" "$commit_log" | grep -Eq '^Loosens:[[:space:]]+\S'; then
+            echo "Accepted via explicit Loosens: justification."
+            exit 0
+          fi
+          echo "::error file=$BUDGET::Global context budget grew compared to main. Compensate by pruning redundant prose, or document the raise with a Loosens: line / agent-context-increase label."
+          exit 1

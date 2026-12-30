@@ -1,0 +1,11 @@
+#!/bin/sh
+# Tier-2 local pre-push public-repository hygiene checker.
+# Reads host-local private deny-patterns from ~/.local/state/agents/public-hygiene-deny.json
+# (never committed to public repos) and scans outgoing diffs to public remotes.
+# Link it on each Mac:
+#   ln -sfn ~/.config/agents/bin/check-public-hygiene ~/.local/bin/check-public-hygiene
+set -eu
+
+here=$(dirname -- "$(realpath -- "$0")")
+bun=$(command -v bun 2>/dev/null || printf '%s' "$HOME/.bun/bin/bun")
+exec "$bun" "$here/check-public-hygiene.js" "$@"

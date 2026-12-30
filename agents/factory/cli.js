@@ -2,6 +2,7 @@
 // Entry point: bun ~/.config/agents/factory/cli.js <command> [options]. Each command lives in its
 // own folder and exports run(argv), which returns the process exit code.
 const COMMANDS = {
+  init: ["./init/cli.js", "Bootstrap a repo with Day-0 $0 oracle, SHA-pinned CI, archetype config, and worktree helpers"],
   metrics: ["./metrics/cli.js", "Outcome metrics per session and PR, with trends"],
   score: ["./scoring/score.js", "Score recent sessions against the rubric"],
   propose: ["./scoring/propose.js", "Propose configuration fixes for repeated failures"],

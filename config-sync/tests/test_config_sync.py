@@ -1067,12 +1067,14 @@ class InstallTests(unittest.TestCase):
             (Path.home() / ".gemini/config/skills/diff-review", Path("/r/agents/skills/diff-review")),
             (Path.home() / ".gemini/config/skills/full-stop", Path("/r/agents/skills/full-stop")),
             (Path.home() / ".gemini/config/skills/headless-browser", Path("/r/agents/skills/headless-browser")),
+            (Path.home() / ".gemini/config/skills/project-bootstrap", Path("/r/agents/skills/project-bootstrap")),
             (Path.home() / ".gemini/config/skills/ui-climb", Path("/r/agents/skills/ui-climb")),
             (Path.home() / ".gemini/config/skills/work-stages", Path("/r/agents/skills/work-stages")),
             (Path.home() / ".local/bin/agent-schedule", Path("/r/gemini/bin/agent-schedule")),
             (Path.home() / ".local/bin/agy-run", Path("/r/gemini/bin/agy-run")),
             (Path.home() / ".local/bin/gnotebook", Path("/r/gemini/bin/gnotebook")),
             (Path.home() / ".local/bin/gnotebook-monitor", Path("/r/gemini/bin/gnotebook-monitor")),
+            (Path.home() / ".local/bin/check-public-hygiene", Path("/r/agents/bin/check-public-hygiene")),
             (Path.home() / ".local/bin/deck-view", Path("/r/agents/bin/deck-view")),
             (Path.home() / ".local/bin/no-session-env", Path("/r/agents/bin/no-session-env")),
             (Path.home() / ".local/bin/session-search", Path("/r/agents/bin/session-search")),
@@ -3022,7 +3024,15 @@ class BloodSkillReconcileTests(Sandbox):
             target = linux_repo / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text('{"mcpServers": {}}\n' if rel.endswith(".json") else "doc\n", encoding="utf-8")
-        dotfiles_skills = ("cheat-sheets", "diff-review", "full-stop", "headless-browser", "ui-climb", "work-stages")
+        dotfiles_skills = (
+            "cheat-sheets",
+            "diff-review",
+            "full-stop",
+            "headless-browser",
+            "project-bootstrap",
+            "ui-climb",
+            "work-stages",
+        )
         for skill in dotfiles_skills:
             skill_dir = linux_repo / "agents" / "skills" / skill
             skill_dir.mkdir(parents=True, exist_ok=True)
@@ -3078,6 +3088,125 @@ class BloodSkillReconcileTests(Sandbox):
         self.assertEqual(outcome.problems, [])
         self.assertIsNone(outcome.blood_skill_synced)
         self.assertFalse(os.path.lexists(self.skill_link))
+
+
+class ResearchFactorySkillReconcileTests(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.gemini_config = self.home / ".gemini" / "config"
+        self.gemini_config.mkdir(parents=True, exist_ok=True)
+        self.skill_link = self.gemini_config / "skills" / "research-factory"
+
+    def install_share_skill(self, rel=Path(".local/share/research-factory/skill/research-factory"), *, with_skill_md=True):
+        target = self.home / rel
+        target.mkdir(parents=True, exist_ok=True)
+        if with_skill_md:
+            (target / "SKILL.md").write_text("---\nname: research-factory\ndescription: RF\n---\n", encoding="utf-8")
+        return target
+
+    def events(self):
+        path = self.state / "events.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def test_absent_or_incomplete_research_factory_creates_no_link(self):
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertFalse(os.path.lexists(self.skill_link))
+        self.assertEqual(runner.reports(), [])
+        self.install_share_skill(with_skill_md=False)
+        runner2 = Runner()
+        self.assertEqual(self.check(runner2), 0)
+        self.assertFalse(os.path.lexists(self.skill_link))
+
+    def test_reconciles_share_path_preferring_xdg_share_and_falling_back_to_developer_checkout(self):
+        dev_target = self.install_share_skill(Path("Developer/research-factory/skill/research-factory"))
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertTrue(self.skill_link.is_symlink())
+        self.assertEqual(os.readlink(self.skill_link), str(dev_target))
+        self.assertIn("synced ~/.gemini/config/skills/research-factory", self.stdout.getvalue())
+        self.assertEqual(
+            self.events()[-1]["research_factory_skill_synced"],
+            "linked ~/.gemini/config/skills/research-factory -> ~/Developer/research-factory/skill/research-factory",
+        )
+
+        # Second check is a clean no-op.
+        runner2 = Runner()
+        self.assertEqual(self.check(runner2), 0)
+        self.assertEqual(runner2.reports(), [])
+        self.assertEqual(len(self.events()), 1)
+
+        # Removing the skill target causes the next clean check to prune the dangling managed link.
+        (dev_target / "SKILL.md").unlink()
+        dev_target.rmdir()
+        runner3 = Runner()
+        self.assertEqual(self.check(runner3), 0)
+        self.assertEqual(runner3.reports(), [])
+        self.assertFalse(os.path.lexists(self.skill_link))
+        self.assertEqual(
+            self.events()[-1]["research_factory_skill_synced"],
+            "removed stale ~/.gemini/config/skills/research-factory",
+        )
+
+        # Installing under ~/.local/share/research-factory/skill/research-factory links to share path.
+        share_target = self.install_share_skill(Path(".local/share/research-factory/skill/research-factory"))
+        runner4 = Runner()
+        self.assertEqual(self.check(runner4), 0)
+        self.assertEqual(os.readlink(self.skill_link), str(share_target))
+
+    def test_copy_or_wrong_link_reported_and_broken_managed_link_repaired(self):
+        target = self.install_share_skill(Path(".local/share/research-factory/skill"))
+        self.skill_link.mkdir(parents=True)
+        (self.skill_link / "SKILL.md").write_text("stale copy\n", encoding="utf-8")
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(len(runner.reports()), 1)
+        self.assertIn("~/.gemini/config/skills/research-factory is a copy", runner.reports()[0][-1])
+
+        # Broken managed link under Developer/research-factory is repaired when clean.
+        (self.skill_link / "SKILL.md").unlink()
+        self.skill_link.rmdir()
+        self.skill_link.symlink_to(self.home / "Developer" / "research-factory" / "old-skill")
+        runner2 = Runner()
+        self.assertEqual(self.check(runner2), 0)
+        self.assertEqual(runner2.reports(), [])
+        self.assertEqual(os.readlink(self.skill_link), str(target))
+
+
+class LaunchAgentPlistPathReconcileTests(Sandbox):
+    def test_launch_agent_includes_bun_and_blood_in_path_and_reconciles_stale_plist(self):
+        agent = sync.launch_agent("/bin/uv", Path("/repo/config-sync/config_sync.py"), Path("/state"))
+        path_entries = agent["EnvironmentVariables"]["PATH"].split(":")
+        self.assertIn(str(self.home / ".bun" / "bin"), path_entries)
+        self.assertIn(str(self.home / ".blood" / "bin"), path_entries)
+
+        # Write a stale plist missing ~/.bun/bin and ~/.blood/bin.
+        plist = sync.plist_path()
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        stale = dict(agent)
+        stale["EnvironmentVariables"] = {
+            "PATH": f"{self.home / '.cargo' / 'bin'}:{self.home / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        }
+        plist.write_bytes(plistlib.dumps(stale))
+
+        # Dirty checkout reports missing PATH entries without modifying plist.
+        (self.repo / "gemini" / "GEMINI.md").write_text("dirty\n", encoding="utf-8")
+        dirty_runner = Runner()
+        self.assertEqual(self.check(dirty_runner), 0)
+        self.assertIn("plist:", dirty_runner.reports()[0][-1])
+        self.assertIn("~/.bun/bin", dirty_runner.reports()[0][-1])
+        self.assertIn("~/.blood/bin", dirty_runner.reports()[0][-1])
+
+        # Clean checkout updates plist PATH automatically.
+        git(self.repo, "checkout", "--", "gemini/GEMINI.md")
+        clean_runner = Runner()
+        self.assertEqual(self.check(clean_runner), 0)
+        self.assertEqual(clean_runner.reports(), [])
+        updated = plistlib.loads(plist.read_bytes())
+        updated_entries = updated["EnvironmentVariables"]["PATH"].split(":")
+        self.assertIn(str(self.home / ".bun" / "bin"), updated_entries)
+        self.assertIn(str(self.home / ".blood" / "bin"), updated_entries)
 
 
 if __name__ == "__main__":

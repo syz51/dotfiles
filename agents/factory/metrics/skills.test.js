@@ -29,13 +29,14 @@ afterEach(() => {
 });
 
 describe("discovery", () => {
-  test("lists all six dotfiles-owned skills from setups.toml with their setup ids", () => {
+  test("lists all seven dotfiles-owned skills from setups.toml with their setup ids", () => {
     const skills = dotfilesSkills();
     expect(skills).toEqual([
       { name: "cheat-sheets", path: "agents/skills/cheat-sheets", setupId: "cheat-sheets" },
       { name: "diff-review", path: "agents/skills/diff-review", setupId: "instructions" },
       { name: "full-stop", path: "agents/skills/full-stop", setupId: "full-stop" },
       { name: "headless-browser", path: "agents/skills/headless-browser", setupId: "headless-browser" },
+      { name: "project-bootstrap", path: "agents/skills/project-bootstrap", setupId: "project-bootstrap" },
       { name: "ui-climb", path: "agents/skills/ui-climb", setupId: "ui-climb" },
       { name: "work-stages", path: "agents/skills/work-stages", setupId: "work-stages" },
     ]);
@@ -348,6 +349,7 @@ describe("git commits and weekly report synthesis", () => {
       "- diff-review: 5 loads (1 Skill, 3 preloads, 1 read) in 4 sessions (1/3 with correction); 0 feedback reports (setup: instructions); 1 commit (eee5555)",
       "- full-stop: 0 loads; 0 feedback reports; 4 commits (aaa1111, bbb2222, ccc3333, … +1)",
       "- headless-browser: 2 loads (2 Skill) in 2 sessions; 1 feedback report (1 item); 0 commits",
+      "- project-bootstrap: 0 loads; 0 feedback reports; 0 commits",
       "- ui-climb: 0 loads; 4 feedback reports (3 items, 1 fixed, 1 open, 1 untriaged); 0 commits",
       "- work-stages: 0 loads; 0 feedback reports (1 fixed); 0 commits",
     ]);
