@@ -360,6 +360,43 @@ class PruneTest(unittest.TestCase):
         self.assertEqual((len(skipped), result["failed"]), (3, []))
         self.assertTrue(has_branch(other, "t3/other"))
 
+    def test_common_dir_prefers_fatal_line_over_trailing_boundary_or_hint_lines(self):
+        plain = self.fx.root / "plain"
+        plain.mkdir()
+        cases = [
+            (
+                "filesystem_boundary",
+                "fatal: not a git repository (or any parent up to mount point /tmp)\n"
+                "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+                "fatal: not a git repository (or any parent up to mount point /tmp)",
+            ),
+            (
+                "warning_and_hints",
+                "warning: ignoring broken ref\n"
+                "fatal: detected dubious ownership in repository at '/tmp/plain'\n"
+                "To add an exception for this directory, call:\n"
+                "\tgit config --global --add safe.directory /tmp/plain\n",
+                "fatal: detected dubious ownership in repository at '/tmp/plain'",
+            ),
+            (
+                "non_fatal_fallback",
+                "warning: first line\nerror: unexpected failure\n",
+                "error: unexpected failure",
+            ),
+            (
+                "empty_stderr",
+                "   \n\n",
+                "not a git repository",
+            ),
+        ]
+        for label, stderr, expected in cases:
+            with self.subTest(case=label):
+                skipped: list = []
+                fake = subprocess.CompletedProcess(["git"], 128, "", stderr)
+                with mock.patch.object(prune_branches, "git", return_value=fake):
+                    self.assertIsNone(prune_branches.common_dir(plain, skipped))
+                self.assertEqual(skipped, [{"project": str(plain), "reason": expected}])
+
     def test_dry_run_lists_without_deleting(self):
         self.fx.branch("t3/done")
         self.fx.thread("p", "t3/done")

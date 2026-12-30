@@ -192,7 +192,11 @@ def common_dir(folder: Path, skipped: list | None) -> str | None:
         found = git(folder, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
         if found.returncode == 0:
             return found.stdout.strip()
-        reason = (found.stderr.strip().splitlines() or ["not a git repository"])[-1]
+        lines = [line.strip() for line in found.stderr.splitlines() if line.strip()]
+        reason = next(
+            (line for line in reversed(lines) if line.startswith("fatal:")),
+            lines[-1] if lines else "not a git repository",
+        )
     if skipped is not None:
         skipped.append({"project": str(folder), "reason": reason})
     return None
