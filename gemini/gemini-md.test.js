@@ -167,17 +167,33 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     );
   });
 
-  test("lists all 6 dotfiles global skills matching SKILLS_CATALOG.md without retired agent-skills or frontend-avoid", () => {
+  test("lists all 6 dotfiles global skills matching SKILLS_CATALOG.md plus optional toolchain-bundled blood skill without retired agent-skills or frontend-avoid", () => {
     const catalog = read("gemini/SKILLS_CATALOG.md");
-    const catalogSkills = [...catalog.matchAll(/`~\/\.gemini\/config\/skills\/([a-z0-9-]+)`/g)].map(
+    const globalIdx = catalog.indexOf("## Global Skills");
+    const toolchainIdx = catalog.indexOf("## Toolchain-Bundled Skills");
+    const projectIdx = catalog.indexOf("## Project-Scoped Skills");
+    expect(globalIdx).toBeGreaterThan(-1);
+    expect(toolchainIdx).toBeGreaterThan(globalIdx);
+    expect(projectIdx).toBeGreaterThan(toolchainIdx);
+    const globalSection = catalog.slice(globalIdx, toolchainIdx);
+    const toolchainSection = catalog.slice(toolchainIdx, projectIdx);
+    const globalSkills = [...globalSection.matchAll(/`~\/\.gemini\/config\/skills\/([a-z0-9-]+)`/g)].map(
       ([, name]) => name,
     );
-    expect(catalogSkills.length).toBe(6);
+    const toolchainSkills = [...toolchainSection.matchAll(/`~\/\.gemini\/config\/skills\/([a-z0-9-]+)`/g)].map(
+      ([, name]) => name,
+    );
+    const allCatalogSkills = [
+      ...new Set([...catalog.matchAll(/`~\/\.gemini\/config\/skills\/([a-z0-9-]+)`/g)].map(([, name]) => name)),
+    ];
+    expect(globalSkills.length).toBe(6);
+    expect(toolchainSkills).toEqual(["blood"]);
+    expect(allCatalogSkills).toEqual([...globalSkills, ...toolchainSkills]);
     for (const retired of ["content-research-writer", "find-skills", "frontend-ui", "rust", "tauri", "typescript"]) {
-      expect(catalogSkills).not.toContain(retired);
+      expect(allCatalogSkills).not.toContain(retired);
       expect(geminiMd).not.toContain(`\`${retired}\``);
     }
-    for (const skill of catalogSkills) {
+    for (const skill of globalSkills) {
       expect(geminiMd).toContain(`\`${skill}\``);
     }
     expect(geminiMd).not.toContain("frontend-avoid.md");

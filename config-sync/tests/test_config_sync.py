@@ -2642,5 +2642,134 @@ class GitIdentityCheckTests(Sandbox):
         self.assertEqual(runner.reports(), [])
 
 
+class BloodSkillReconcileTests(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.gemini_config = self.home / ".gemini" / "config"
+        self.gemini_config.mkdir(parents=True, exist_ok=True)
+        self.skill_link = self.gemini_config / "skills" / "blood"
+        self.blood_default_skill = self.home / ".blood" / "default" / "share" / "skill"
+
+    def install_blood_toolchain(self, version="v0.0.27", *, with_skill_md=True):
+        tc_skill = self.home / ".blood" / "toolchains" / version / "share" / "skill"
+        tc_skill.mkdir(parents=True, exist_ok=True)
+        if with_skill_md:
+            (tc_skill / "SKILL.md").write_text(f"---\nname: blood\ndescription: Blood {version}\n---\n", encoding="utf-8")
+            (tc_skill / "std.sig").write_text("std\n", encoding="utf-8")
+            (tc_skill / "pkg.sig").write_text("pkg\n", encoding="utf-8")
+        default_link = self.home / ".blood" / "default"
+        if os.path.lexists(default_link):
+            default_link.unlink()
+        default_link.symlink_to(Path("toolchains") / version)
+        return tc_skill
+
+    def events(self):
+        path = self.state / "events.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def test_absent_or_incomplete_blood_toolchain_creates_no_link(self):
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertFalse(os.path.lexists(self.skill_link))
+        self.assertEqual(runner.reports(), [])
+        self.assertEqual(self.events(), [])
+
+        # Directory without SKILL.md is treated as incomplete and not linked.
+        self.install_blood_toolchain(with_skill_md=False)
+        runner2 = Runner()
+        self.assertEqual(self.check(runner2), 0)
+        self.assertFalse(os.path.lexists(self.skill_link))
+        self.assertEqual(runner2.reports(), [])
+
+    def test_installed_blood_skill_is_auto_linked_idempotent_and_follows_default_upgrade(self):
+        self.install_blood_toolchain("v0.0.27")
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertTrue(self.skill_link.is_symlink())
+        self.assertEqual(os.readlink(self.skill_link), str(self.blood_default_skill))
+        self.assertIn("Blood v0.0.27", (self.skill_link / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("synced ~/.gemini/config/skills/blood", self.stdout.getvalue())
+        events = self.events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["blood_skill_synced"], "linked ~/.gemini/config/skills/blood -> ~/.blood/default/share/skill")
+
+        # Second check is a clean no-op.
+        runner2 = Runner()
+        self.assertEqual(self.check(runner2), 0)
+        self.assertEqual(runner2.reports(), [])
+        self.assertEqual(len(self.events()), 1)
+
+        # Upgrading ~/.blood/default to a newer toolchain keeps the symlink valid with zero drift.
+        self.install_blood_toolchain("v0.0.28")
+        runner3 = Runner()
+        self.assertEqual(self.check(runner3), 0)
+        self.assertEqual(runner3.reports(), [])
+        self.assertIn("Blood v0.0.28", (self.skill_link / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertEqual(len(self.events()), 1)
+
+    def test_dirty_repo_does_not_create_missing_blood_skill_link(self):
+        self.install_blood_toolchain("v0.0.27")
+        (self.repo / "gemini" / "GEMINI.md").write_text("dirty\n", encoding="utf-8")
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertFalse(os.path.lexists(self.skill_link))
+        self.assertEqual(len(runner.reports()), 1)
+        self.assertIn("dirty:", runner.reports()[0][-1])
+        self.assertNotIn("skills/blood", runner.reports()[0][-1])
+
+    def test_copy_or_wrong_link_is_reported_without_clobbering(self):
+        self.install_blood_toolchain("v0.0.27")
+        self.skill_link.mkdir(parents=True)
+        (self.skill_link / "SKILL.md").write_text("local copy\n", encoding="utf-8")
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(len(runner.reports()), 1)
+        self.assertIn("~/.gemini/config/skills/blood is a copy, not a link to ~/.blood/default/share/skill", runner.reports()[0][-1])
+        self.assertEqual((self.skill_link / "SKILL.md").read_text(encoding="utf-8"), "local copy\n")
+
+        # Wrong symlink is also reported and never overwritten.
+        (self.skill_link / "SKILL.md").unlink()
+        self.skill_link.rmdir()
+        other = self.home / "other-skill"
+        other.mkdir()
+        self.skill_link.symlink_to(other)
+        runner2 = Runner()
+        self.assertEqual(self.check(runner2), 0)
+        self.assertEqual(len(runner2.reports()), 1)
+        self.assertIn("~/.gemini/config/skills/blood is a wrong link, not a link to ~/.blood/default/share/skill", runner2.reports()[0][-1])
+        self.assertEqual(os.readlink(self.skill_link), str(other))
+
+    def test_uninstall_removes_stale_blood_link_but_keeps_unrelated_dangling_link(self):
+        self.install_blood_toolchain("v0.0.27")
+        self.assertEqual(self.check(Runner()), 0)
+        self.assertTrue(self.skill_link.is_symlink())
+
+        # Remove Blood toolchain; next clean check removes the now-dangling managed link.
+        (self.home / ".blood" / "default").unlink()
+        runner = Runner()
+        self.assertEqual(self.check(runner), 0)
+        self.assertEqual(runner.reports(), [])
+        self.assertFalse(os.path.lexists(self.skill_link))
+        self.assertIn("removed stale ~/.gemini/config/skills/blood", self.stdout.getvalue())
+        self.assertEqual(self.events()[-1]["blood_skill_synced"], "removed stale ~/.gemini/config/skills/blood")
+
+        # Unrelated dangling symlink is left untouched.
+        unrelated = self.home / "nowhere-skill"
+        self.skill_link.symlink_to(unrelated)
+        runner2 = Runner()
+        self.assertEqual(self.check(runner2), 0)
+        self.assertEqual(runner2.reports(), [])
+        self.assertTrue(self.skill_link.is_symlink())
+        self.assertEqual(os.readlink(self.skill_link), str(unrelated))
+
+    def test_sync_extra_does_not_reconcile_blood_skill(self):
+        self.install_blood_toolchain("v0.0.27")
+        outcome = sync.sync_extra(self.repo, Runner())
+        self.assertEqual(outcome.problems, [])
+        self.assertIsNone(outcome.blood_skill_synced)
+        self.assertFalse(os.path.lexists(self.skill_link))
+
+
 if __name__ == "__main__":
     unittest.main()
