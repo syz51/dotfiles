@@ -400,6 +400,18 @@ function classifyDockerCommand(words, dir) {
 }
 
 /**
+ * Whether a `docker rm|stop|kill` (or dynamic subcommand) invocation can receive container
+ * targets dynamically rather than acting only on explicit literal container target(s).
+ * Intentionally omits `flags.piped`: `docker rm|stop|kill` do not read container targets from
+ * stdin, so piping a command or enclosing remote script does not feed an unrelated `docker ps`
+ * into an invocation with explicit literal targets (piped `xargs`, `while read`, command
+ * substitutions, and targetless invocations are caught below).
+ */
+function receivesDynamicTargets(flags, op) {
+  return flags.appended || flags.repeating || op.hasExpandingArg || op.targets.length === 0;
+}
+
+/**
  * Returns why `command` must not run, or `undefined` when it may.
  */
 export function findDockerViolation(command, cwd) {
@@ -489,13 +501,7 @@ export function findDockerViolation(command, cwd) {
             if (protectedTarget) {
               return `${display}: targets protected database container \`${protectedTarget}\`. Inspect and target only non-production/throwaway containers. ${OVERRIDE_HINT}`;
             }
-            const receivesDynamicTargets =
-              flags.appended ||
-              flags.piped ||
-              flags.repeating ||
-              op.hasExpandingArg ||
-              op.targets.length === 0;
-            if (receivesDynamicTargets) {
+            if (receivesDynamicTargets(flags, op)) {
               dynamicDestructiveOps.push({ canonical, display });
             }
           }
@@ -513,13 +519,7 @@ export function findDockerViolation(command, cwd) {
           if (protectedTarget) {
             return `${display}: the shell fills in or globs the docker subcommand \`${subcommand}\` while targeting protected database container \`${protectedTarget}\`. Write the docker subcommand literally. ${OVERRIDE_HINT}`;
           }
-          const receivesDynamicTargets =
-            flags.appended ||
-            flags.piped ||
-            flags.repeating ||
-            op.hasExpandingArg ||
-            op.targets.length === 0;
-          if (receivesDynamicTargets) {
+          if (receivesDynamicTargets(flags, op)) {
             dynamicDestructiveOps.push({ canonical: subcommand, display });
           }
         }
