@@ -1,12 +1,13 @@
 // The report-style benchmark: does a plain-English rule for final reports keep their
 // facts? Each case is a finished task's working notes plus a fact list written before any
-// output was read. A run asks a tool-less session in the user's configuration for the
-// final report, under the control (no rule) or the candidate (the rule in a project
-// CLAUDE.md, where an instruction line is loaded the same way as from the user's). A
-// blind judge then marks each fact kept or lost, and the report's sentences are measured.
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+// output was read. A run asks a tool-less session for the final report, under the control
+// (no rule) or the candidate (the rule injected via the system prompt so `agy-run
+// --no-tools` always receives it without relying on cwd CLAUDE.md). A blind judge then
+// marks each fact kept or lost, and the report's sentences are measured.
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { extractUsage } from "../../lib/budget.js";
 import { ClaudeCallError, judge, runTask } from "../../lib/claude.js";
 
 export const CASES_FILE = join(import.meta.dir, "cases.json");
@@ -14,6 +15,7 @@ export const VARIANTS = ["control", "candidate"];
 // The candidate rule from dotfiles-88; it deliberately does not name ASD-STE100, which
 // lost about half the facts in the small study the task cites.
 export const RULE = "Write reports in Simple Technical English: one fact or instruction per sentence, sentences under 20 words for steps and 25 for descriptions, active voice, one word for one meaning, a vertical list for complex text. Keep every fact, number and caveat.";
+export const candidateSystemPrompt = (rule = RULE) => `# Reports\n\n- ${rule}\n`;
 // A loss of at most 1 fact in 20 more than the control.
 export const MAX_EXTRA_LOSS = 1 / 20;
 
@@ -117,13 +119,25 @@ export function keptFacts(output, count) {
   return kept;
 }
 
+function mergeUsage(a, b) {
+  const ua = extractUsage(a);
+  const ub = extractUsage(b);
+  return {
+    inputTokens: ua.inputTokens + ub.inputTokens,
+    cacheWriteTokens: ua.cacheWriteTokens + ub.cacheWriteTokens,
+    cacheReadTokens: ua.cacheReadTokens + ub.cacheReadTokens,
+    uncachedInputTokens: ua.uncachedInputTokens + ub.uncachedInputTokens,
+    outputTokens: ua.outputTokens + ub.outputTokens,
+  };
+}
+
 // One report run and its judgement. Infrastructure failures (a failed session or judge
 // call) are marked infra and left out of reports.
 export async function runOne(benchCase, { variant, model, effort, judgeModel, trial, batch, budgetUsd, judgeBudgetUsd }) {
   const record = {
     batch, caseId: benchCase.id, variant, model, effort, judgeModel, trial, at: new Date().toISOString(),
     facts: benchCase.facts.length, kept: null, lost: [], stats: null, report: null,
-    reportCostUSD: 0, judgeCostUSD: 0, costUSD: 0, error: null, infra: false,
+    reportCostUSD: 0, judgeCostUSD: 0, costUSD: 0, usage: null, calls: 1, error: null, infra: false,
   };
   // costUSD is the run's total, which the matrix's spending limit counts.
   const done = (fields = {}) => {
@@ -132,29 +146,34 @@ export async function runOne(benchCase, { variant, model, effort, judgeModel, tr
   };
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "claude-factory-style-")));
   try {
-    if (variant === "candidate") writeFileSync(join(cwd, "CLAUDE.md"), `# Reports\n\n- ${RULE}\n`);
+    const system = variant === "candidate" ? candidateSystemPrompt(RULE) : undefined;
     let task;
     try {
-      // No tools: the report is written from the notes alone. No MCP servers, which would
-      // add tools that --tools does not limit.
-      task = await runTask({ prompt: reportPrompt(benchCase), cwd, model, effort, tools: [], strictMcp: true, budgetUsd, timeoutMs: 300_000, env: { TMPDIR: cwd, CLAUDE_CODE_TMPDIR: cwd } });
+      // No tools: the report is written from the notes alone. Candidate rule goes through
+      // system prompt (--system-file on agy-run) instead of cwd CLAUDE.md, which agy-run
+      // --no-tools ignores via empty-work.
+      task = await runTask({ prompt: reportPrompt(benchCase), ...(system ? { system } : {}), cwd, model, effort, tools: [], strictMcp: true, budgetUsd, timeoutMs: 300_000, env: { TMPDIR: cwd, CLAUDE_CODE_TMPDIR: cwd } });
     } catch (error) {
       if (!(error instanceof ClaudeCallError)) throw error;
-      return done({ reportCostUSD: error.costUSD ?? budgetUsd, error: `report session: ${error.message}`, infra: true });
+      return done({ reportCostUSD: error.costUSD ?? budgetUsd, usage: extractUsage(error), error: `report session: ${error.message}`, infra: true });
     }
+    const reportUsage = extractUsage(task);
     record.reportCostUSD = task.costUSD;
+    record.usage = reportUsage;
     if (!task.ok || !task.finalText.trim()) return done({ error: `report session ended without a report${task.timedOut ? " (timed out)" : ""}`, infra: true });
     record.report = task.finalText;
     record.stats = sentenceStats(task.finalText);
+    record.calls = 2;
     try {
       const verdict = await judge({ prompt: judgePrompt(task.finalText, benchCase.facts), system: JUDGE_SYSTEM, schema: judgeSchema(benchCase.facts.length), model: judgeModel, effort: "medium", budgetUsd: judgeBudgetUsd });
       record.judgeCostUSD = verdict.costUSD;
+      record.usage = mergeUsage(reportUsage, verdict);
       const kept = keptFacts(verdict.output, benchCase.facts.length);
       record.kept = kept.filter(Boolean).length;
       record.lost = kept.flatMap((flag, index) => (flag ? [] : [index + 1]));
     } catch (error) {
       if (!(error instanceof ClaudeCallError) && !/^Judge answer/.test(error.message)) throw error;
-      return done({ judgeCostUSD: record.judgeCostUSD || (error.costUSD ?? judgeBudgetUsd), error: `judge: ${error.message}`, infra: true });
+      return done({ judgeCostUSD: record.judgeCostUSD || (error.costUSD ?? judgeBudgetUsd), usage: mergeUsage(reportUsage, error), error: `judge: ${error.message}`, infra: true });
     }
     return done();
   } finally {

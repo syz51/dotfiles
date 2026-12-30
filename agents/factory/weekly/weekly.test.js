@@ -96,7 +96,7 @@ describe("steps", () => {
     const all = steps({ boardSnapshot: "/s/board.json" });
     expect(all.map(([name]) => name)).toEqual(["metrics", "audit", "score", "board", "evolve", "review", "propose"]);
     expect(all[3][1]).toEqual(["board", "--days", "7", "--json", "--out", "/s/board.json"]);
-    expect(all[4][1]).toEqual(["evolve", "--days", "7", "--json"]);
+    expect(all[4][1]).toEqual(["evolve", "--days", "7", "--evaluate", "--json"]);
     // The review of main files its confirmed findings, except in a dry run.
     expect(all[5][1]).toEqual(["review", "--json"]);
     expect(steps({ pr: false })[5][1]).toEqual(["review", "--json", "--dry-run"]);

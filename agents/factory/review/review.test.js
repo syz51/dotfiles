@@ -475,6 +475,18 @@ describe("the review command", () => {
     expect(kept.repos.length).toBe(2);
   }, REVIEW_TIMEOUT);
 
+  test("enforces quota caps (--max-calls) across repositories on $0 runs", async () => {
+    makeRemote("agent-board", [9, 2]);
+    setEnv({ FAKE_CLAUDE_COST: "0" });
+    const { code, out } = await capture(() => main(["review", "--json", "--dry-run", "--max-calls", "2"]));
+    expect(code).toBe(0);
+    const result = JSON.parse(out);
+    // First repo uses 2 calls (review + verify), hitting maxCalls=2 so second repo is skipped.
+    expect(result.repos).toHaveLength(2);
+    expect(result.repos[0].confirmed).toHaveLength(1);
+    expect(result.repos[1].skipped).toContain("maxCalls");
+  }, REVIEW_TIMEOUT);
+
   test("--board limits the run; a board outside the config is refused; a failed repository exits 1", async () => {
     const errors = [];
     const original = console.error;

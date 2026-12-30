@@ -32,7 +32,7 @@ const args = process.argv.slice(2);
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const stdin = await Bun.stdin.text();
 const env = process.env;
-const systemFile = option("--system-prompt-file");
+const systemFile = option("--system-prompt-file") ?? option("--system-file") ?? option("--append-system-prompt-file");
 const system = systemFile === undefined ? undefined : readFileSync(systemFile, "utf8");
 if (env.FAKE_CLAUDE_LOG) appendFileSync(env.FAKE_CLAUDE_LOG, `${JSON.stringify({ args, cwd: process.cwd(), stdin, system, subscription: env.API_FIRST_SUBSCRIPTION })}\n`);
 
@@ -42,6 +42,7 @@ if (mode === "refused") {
   if (calls > Number(env.FAKE_CLAUDE_REFUSALS ?? 1)) mode = env.FAKE_CLAUDE_THEN ?? "structured";
 }
 const cost = Number(env.FAKE_CLAUDE_COST ?? 0.01);
+const usage = env.FAKE_CLAUDE_USAGE ? JSON.parse(env.FAKE_CLAUDE_USAGE) : undefined;
 const model = option("--model") ?? "claude-opus-5-5";
 const sessionId = option("--session-id") || randomUUID();
 const emitted = [];
@@ -64,7 +65,7 @@ const save = () => {
   if (option("--session-id") && !args.includes("--no-session-persistence")) saveTranscript();
 };
 const init = (extra = {}) => emit({ type: "system", subtype: "init", model, tools: ["StructuredOutput"], mcp_servers: [], ...extra });
-const result = (extra = {}) => emit({ type: "result", subtype: "success", is_error: false, total_cost_usd: cost, num_turns: 1, result: "", ...extra });
+const result = (extra = {}) => emit({ type: "result", subtype: "success", is_error: false, total_cost_usd: cost, num_turns: 1, result: "", ...(usage ? { usage } : {}), ...extra });
 
 switch (mode) {
   case "structured":

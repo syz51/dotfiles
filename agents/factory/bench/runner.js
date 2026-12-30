@@ -4,18 +4,31 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { createBudget, extractUsage } from "../lib/budget.js";
 import { ClaudeCallError, agyBin, claudeBin, runTask, useAntigravity } from "../lib/claude.js";
 import { claudeTempDir, removeSessionArtifacts } from "../../tests/lib/cleanup.js";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { resultEvent } from "../../tests/lib/stream.js";
-import { applyOverlay, materialize, writeAgentOverride } from "./cases.js";
+import { applyOverlay, materialize } from "./cases.js";
 
 const CLAUDE_ROOT = join(import.meta.dir, "..", "..");
 export const AGENTS_DIR = join(CLAUDE_ROOT, "agents");
-const resolvedAgentsDir = () => process.env.CLAUDE_FACTORY_AGENTS_DIR || AGENTS_DIR;
 const BLOCK_HOOK = join(CLAUDE_ROOT, "tests", "lib", "hooks", "block-installs.js");
 const TAIL = 2000;
 const tail = (text) => text.length > TAIL ? text.slice(-TAIL) : text;
+
+// Inline role prompts replace the retired Claude Code `--agent` / `agents/agents/*.md`
+// mechanism so benchmark runs work natively under `agy-run` without 4x `--agent` billing.
+export const ROLE_PROMPTS = {
+  main: "",
+  worker: "Role: Worker. Implement the requested change directly in the workspace, run the relevant verification checks, and report concrete results.",
+  explorer: "Role: Explorer (read-only). Inspect the workspace and answer the question with concrete file:line facts. Do not edit files.",
+};
+
+export function inlineRolePrompt(role, prompt) {
+  const prefix = ROLE_PROMPTS[role];
+  return prefix ? `${prefix}\n\n${prompt}` : prompt;
+}
 
 // Keeps fixture tasks offline, as in the live suites.
 const OFFLINE = { UV_OFFLINE: "1", UV_PYTHON_DOWNLOADS: "never", CARGO_NET_OFFLINE: "true", PYTHONDONTWRITEBYTECODE: "1" };
@@ -78,42 +91,51 @@ export function configProblem(task, models, { model, effort }) {
 // Runs one configuration of a case and returns its results record. Infrastructure
 // failures (no stream, API errors, the wrong model or effort) are marked infra, so reports leave
 // them out; fixture errors throw.
-export async function runOne(benchCase, { model, effort, trial, runId, batch, cliVersion: version = null, agentsDir = resolvedAgentsDir() }) {
+export async function runOne(benchCase, { model, effort, trial, runId, batch, cliVersion: version = null }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), `claude-bench-${benchCase.id}-`)));
   const workspace = join(root, "workspace");
   const at = new Date().toISOString();
   const record = {
     runId, batch, caseId: benchCase.id, role: benchCase.role, model, modelObserved: null, effort, effortObserved: null, trial,
-    pass: false, oracleExit: null, oracleOutput: "", costUSD: null, durationMs: null, turns: null,
+    pass: false, oracleExit: null, oracleOutput: "", costUSD: null, usage: null, durationMs: null, turns: null,
     error: null, infra: false, at, cliVersion: version,
   };
   try {
     materialize(benchCase, workspace);
-    const agent = benchCase.role === "main" ? undefined : benchCase.role;
-    if (agent) writeAgentOverride(workspace, agent, { model, effort }, agentsDir);
+    const isSubagentRole = benchCase.role !== "main";
     const settings = join(root, "settings.json");
-    writeFileSync(settings, JSON.stringify(benchSettings({ subagent: !!agent })));
+    writeFileSync(settings, JSON.stringify(benchSettings({ subagent: isSubagentRole })));
     const finalAnswerFile = join(root, "final-answer.txt");
     const started = Date.now();
     let task;
     try {
-      // --model and --effort as well as the override: with --agent, Claude Code takes the
-      // agent's model but not its effort for the main session. The effort each request
-      // ran at is read from the session's transcript, which runTask then deletes.
       task = await runTask({
-        prompt: benchCase.prompt, cwd: workspace, model, effort, agent, settings, readEffort: true,
-        budgetUsd: benchCase.budgetUsd, timeoutMs: benchCase.timeoutMs,
+        prompt: inlineRolePrompt(benchCase.role, benchCase.prompt),
+        cwd: workspace,
+        model,
+        effort,
+        ...(benchCase.role === "explorer" ? { tools: ["Read", "Grep", "Glob", "Bash"] } : {}),
+        settings,
+        readEffort: true,
+        budgetUsd: benchCase.budgetUsd,
+        timeoutMs: benchCase.timeoutMs,
         env: { ...OFFLINE, CLAUDE_CODE_TMPDIR: root, TMPDIR: root },
       });
     } catch (error) {
       if (!(error instanceof ClaudeCallError)) throw error;
-      Object.assign(record, { durationMs: Date.now() - started, error: `${error.message}: ${error.stderr}`.trim(), infra: true });
+      Object.assign(record, { durationMs: Date.now() - started, usage: extractUsage(error), error: `${error.message}: ${error.stderr}`.trim(), infra: true });
       return record;
     }
     const final = resultEvent(task.events);
     const models = observedModels(task.events);
     // A killed session rarely got to write its result event; then the cost is unknown.
-    Object.assign(record, { modelObserved: models.join(",") || null, costUSD: final ? task.costUSD : null, durationMs: task.durationMs, turns: task.turns });
+    Object.assign(record, {
+      modelObserved: models.join(",") || null,
+      costUSD: final ? task.costUSD : null,
+      usage: extractUsage(task),
+      durationMs: task.durationMs,
+      turns: task.turns,
+    });
     if (task.timedOut) record.error = `session timed out after ${benchCase.timeoutMs} ms`;
     else if (!task.ok) {
       // A "success" result flagged is_error is how Claude Code reports failures such as
@@ -139,41 +161,47 @@ export async function runOne(benchCase, { model, effort, trial, runId, batch, cl
 }
 
 // Runs jobs (each with budgetUsd) through execute, at most parallel at a time. A job
-// starts only while spent plus the budgets of running jobs plus its own budget stays
-// within maxTotalUsd; otherwise it waits for running jobs, and stops when none are left.
-// A run of unknown cost counts its whole budget. An execute error stops new starts and
-// is rethrown once running jobs finish.
-export async function runMatrix(jobs, { parallel = 1, maxTotalUsd = Infinity, execute, onRecord = () => {} }) {
+// starts only while USD spend and quota ceilings (maxCalls, maxUncachedInputTokens,
+// maxOutputTokens, maxWallMs) remain within limits; otherwise it waits for running jobs,
+// and stops when none are left. A run of unknown cost counts its whole budget. An execute
+// error stops new starts and is rethrown once running jobs finish.
+export async function runMatrix(jobs, { parallel = 1, maxTotalUsd = Infinity, budget = null, execute, onRecord = () => {} }) {
+  const tracker = budget && typeof budget.check === "function"
+    ? budget
+    : createBudget({ ...(budget ?? {}), maxUsd: budget?.maxUsd ?? maxTotalUsd });
   const running = new Set();
   const records = [];
-  let spent = 0;
-  let reserved = 0;
   let failure = null;
   let skipped = 0;
+  let stopReason = null;
   for (const [index, job] of jobs.entries()) {
-    while (!failure && (running.size >= parallel || spent + reserved + job.budgetUsd > maxTotalUsd + 1e-9) && running.size)
+    const jobCalls = job.calls ?? 1;
+    const jobUsd = job.budgetUsd ?? 0;
+    while (!failure && (running.size >= parallel || !tracker.check({ nextCalls: jobCalls, nextUsd: jobUsd }).ok) && running.size)
       await Promise.race(running);
-    if (failure || spent + reserved + job.budgetUsd > maxTotalUsd + 1e-9) {
+    const check = tracker.check({ nextCalls: jobCalls, nextUsd: jobUsd });
+    if (failure || !check.ok) {
+      if (!failure) stopReason = check.reason;
       skipped = jobs.length - index;
       break;
     }
-    reserved += job.budgetUsd;
+    tracker.reserve({ calls: jobCalls, usd: jobUsd });
     const promise = execute(job)
       .then((record) => {
-        spent += record.costUSD ?? job.budgetUsd;
+        tracker.record({ calls: record?.calls ?? jobCalls, usage: record?.usage ?? null, usd: record?.costUSD ?? jobUsd });
         records.push(record);
         onRecord(record);
       }, (error) => {
-        spent += job.budgetUsd;
+        tracker.record({ calls: jobCalls, usage: extractUsage(error), usd: jobUsd });
         failure ??= error;
       })
       .finally(() => {
-        reserved -= job.budgetUsd;
+        tracker.release({ calls: jobCalls, usd: jobUsd });
         running.delete(promise);
       });
     running.add(promise);
   }
   await Promise.all(running);
   if (failure) throw failure;
-  return { records, spent, skipped };
+  return { records, spent: tracker.totals.usd, skipped, stopReason, quota: tracker.snapshot() };
 }

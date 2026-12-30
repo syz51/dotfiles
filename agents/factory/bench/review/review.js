@@ -1,22 +1,36 @@
-// The /code-review level benchmark: each configuration (model and review level) reviews
-// real commits of this repository. Bug cases introduced a defect a later commit fixed,
-// so a review should name it; clean cases needed no fix, so a finding that would change
-// them for the worse is harmful. A judge maps each review's findings to those verdicts.
+// The diff-review benchmark: each configuration (model and effort level) reviews real
+// commits of this repository using the diff-review skill JSON schema. Bug cases introduced
+// a defect a later commit fixed, so a review should name it; clean cases needed no fix, so
+// a finding that would change them for the worse is harmful. A judge maps each review's
+// findings to those verdicts.
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { extractUsage } from "../../lib/budget.js";
 import { ClaudeCallError, judge, runTask } from "../../lib/claude.js";
 import { claudeTempDir, removeSessionArtifacts } from "../../../tests/lib/cleanup.js";
 import { childEnv, runProcess } from "../../../tests/lib/process.js";
 import { resultEvent } from "../../../tests/lib/stream.js";
-import { FULL_MODEL_ID, benchSettings, configProblem } from "../runner.js";
+import { FULL_MODEL_ID, benchSettings, configProblem, observedModels } from "../runner.js";
 
 export const CASES_FILE = join(import.meta.dir, "cases.json");
+export const DIFF_REVIEW_SKILL = join(import.meta.dir, "..", "..", "..", "skills", "diff-review", "SKILL.md");
 // The repository the cases come from: the checkout this file is in.
 export const REPO_ROOT = join(import.meta.dir, "..", "..", "..", "..");
 export const LEVELS = ["low", "medium", "high", "xhigh", "max"];
 export const DEFAULT_CONFIGS = "gemini-4-neon:medium,gemini-4-neon:high,gemini-4-neon:xhigh";
-// Worst-case spend of one review by level; max starts many reviewer agents.
+export const DIFF_REVIEW_CATEGORIES = [
+  "correctness",
+  "security",
+  "reliability",
+  "efficiency",
+  "simplification",
+  "test-coverage",
+  "conventions",
+  "docs",
+];
+const REVIEW_TOOLS = ["Read", "Grep", "Glob", "Bash"];
+// Worst-case spend of one review by level; max starts many reviewer passes.
 export const REVIEW_BUDGETS = { low: 2, medium: 3, high: 4, xhigh: 6, max: 15 };
 export const JUDGE_BUDGET = 0.5;
 const REVIEW_TIMEOUT_MS = 40 * 60_000;
@@ -58,12 +72,19 @@ export function parseConfigs(text) {
   });
 }
 
-// The session calls the Skill tool. The Review rule's sessions start the `reviewer`
-// agent instead; this bench measures /code-review's levels. The skill
-// runs in a forked context and returns its result as the tool result. A bare /code-review
-// prompt in --print mode forks too, but leaves only a <synthetic> relay at the top level.
-export const reviewPrompt = (benchCase, level) =>
-  `Use the Skill tool to run the code-review skill with args "${level} ${benchCase.base}...${benchCase.head}". Then reply only with the word done.`;
+export function diffReviewInstructions(file = DIFF_REVIEW_SKILL) {
+  return readFileSync(file, "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "").trim();
+}
+
+// Inline the tracked diff-review skill instructions so the review session runs natively
+// under agy-run and returns the diff-review JSON array schema (no Claude Skill/ReportFindings).
+export function reviewPrompt(benchCase, level, { skill = diffReviewInstructions() } = {}) {
+  return [
+    `Follow the diff-review skill instructions below to review the git diff range \`${benchCase.base}...${benchCase.head}\` (effort: ${level}).`,
+    `Target: ${benchCase.base}...${benchCase.head}`,
+    skill,
+  ].join("\n\n");
+}
 
 async function git(args, cwd) {
   const run = await runProcess(["git", ...args], { cwd, env: childEnv(process.env), timeout: 120_000, maxBytes: 64 * 1024 * 1024 });
@@ -79,40 +100,68 @@ export async function checkout(benchCase, dir, repo = REPO_ROOT) {
   await git(["checkout", "-q", "--detach", benchCase.head], dir);
 }
 
-const blocks = (event) => (Array.isArray(event.message?.content) ? event.message.content : []);
-
-// The review's skill call: { id, models, output }, or null when the session made none. models
-// are the main thread's and the fork's, most used first, without Claude Code's <synthetic>
-// messages. output is the skill's result text and any ReportFindings calls in the fork.
-export function reviewSession(events) {
-  const call = events.flatMap((event) => (event.type === "assistant" && !event.parent_tool_use_id ? blocks(event) : []))
-    .find((block) => block?.type === "tool_use" && block.name === "Skill" && /(^|:)code-review$/.test(block.input?.skill ?? ""));
-  if (!call) return null;
-  const counts = new Map();
-  const reported = [];
-  let result = "";
-  for (const event of events) {
-    const parent = event.parent_tool_use_id ?? null;
-    if (parent !== null && parent !== call.id) continue;
-    const model = event.message?.model;
-    if (event.type === "assistant" && model && model !== "<synthetic>") counts.set(model, (counts.get(model) ?? 0) + 1);
-    for (const block of blocks(event)) {
-      if (event.type === "assistant" && parent === call.id && block?.type === "tool_use" && block.name === "ReportFindings") reported.push(block.input);
-      if (event.type === "user" && parent === null && block?.type === "tool_result" && block.tool_use_id === call.id)
-        result = typeof block.content === "string" ? block.content : (block.content ?? []).map((part) => part?.text ?? "").join("\n");
-    }
+// Parses and validates the diff-review JSON findings array returned by the review session.
+// Accepts raw JSON or a fenced ```json ... ``` block. Returns { ok: true, findings, formatted }
+// or { ok: false, error }.
+export function parseDiffReviewOutput(text) {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed) return { ok: false, error: "review session returned no output" };
+  let candidate = trimmed;
+  const fenced = /```(?:json)?\s*\n?([\s\S]*?)\n?```/i.exec(trimmed);
+  if (fenced) candidate = fenced[1].trim();
+  let parsed;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch (error) {
+    return { ok: false, error: `review output is not valid diff-review JSON: ${error.message}` };
   }
-  const text = (/\nResult:\n([\s\S]*)$/.exec(result)?.[1] ?? result).trim();
-  return {
-    id: call.id,
-    models: [...counts].sort((a, b) => b[1] - a[1]).map(([model]) => model),
-    output: [text, ...reported.map((input) => `ReportFindings: ${JSON.stringify(input)}`)].filter(Boolean).join("\n\n"),
-  };
+  if (!Array.isArray(parsed)) {
+    return { ok: false, error: "review output must be a JSON array of findings" };
+  }
+  const findings = [];
+  for (const [index, item] of parsed.entries()) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { ok: false, error: `finding ${index + 1} must be an object` };
+    }
+    if (typeof item.file !== "string" || !item.file.trim()) {
+      return { ok: false, error: `finding ${index + 1} missing non-empty file` };
+    }
+    if (!Number.isInteger(item.line) || item.line < 1) {
+      return { ok: false, error: `finding ${index + 1} line must be a positive integer` };
+    }
+    if (!DIFF_REVIEW_CATEGORIES.includes(item.category)) {
+      return { ok: false, error: `finding ${index + 1} has unknown category ${JSON.stringify(item.category)}` };
+    }
+    if (typeof item.summary !== "string" || !item.summary.trim()) {
+      return { ok: false, error: `finding ${index + 1} missing non-empty summary` };
+    }
+    if (typeof item.failure_scenario !== "string" || !item.failure_scenario.trim()) {
+      return { ok: false, error: `finding ${index + 1} missing non-empty failure_scenario` };
+    }
+    findings.push({
+      file: item.file.trim(),
+      line: item.line,
+      category: item.category,
+      summary: item.summary.trim(),
+      failure_scenario: item.failure_scenario.trim(),
+    });
+  }
+  const formatted = findings.length
+    ? findings.map((f) => `- [${f.category}] ${f.file}:${f.line} — ${f.summary} (Failure: ${f.failure_scenario})`).join("\n")
+    : "[]";
+  return { ok: true, findings, formatted };
 }
 
-// The recipe the review skill named, such as "xhigh effort → 10 inline angles → …".
-export function recipeOf(events) {
-  return /`(\w+ effort → [^`]+)`/.exec(JSON.stringify(events).replace(/\\u2192/g, "→"))?.[1] ?? null;
+export function mergeUsage(a, b) {
+  const ua = extractUsage(a);
+  const ub = extractUsage(b);
+  return {
+    inputTokens: ua.inputTokens + ub.inputTokens,
+    cacheWriteTokens: ua.cacheWriteTokens + ub.cacheWriteTokens,
+    cacheReadTokens: ua.cacheReadTokens + ub.cacheReadTokens,
+    uncachedInputTokens: ua.uncachedInputTokens + ub.uncachedInputTokens,
+    outputTokens: ua.outputTokens + ub.outputTokens,
+  };
 }
 
 export const JUDGE_SYSTEM = [
@@ -168,7 +217,7 @@ export async function runOne(benchCase, { model, level, trial, batch, judgeModel
   const record = {
     batch, caseId: benchCase.id, kind: benchCase.kind, model, level, trial, judgeModel, at: new Date().toISOString(),
     findings: null, matched: null, harmful: null, unfounded: null, valid: null, judged: [], recipe: null,
-    modelObserved: null, effortObserved: null, reviewCostUSD: 0, judgeCostUSD: 0, costUSD: 0, durationMs: null, error: null, infra: false,
+    modelObserved: null, effortObserved: null, reviewCostUSD: 0, judgeCostUSD: 0, costUSD: 0, usage: null, calls: 1, durationMs: null, error: null, infra: false,
   };
   const done = (fields = {}) => {
     const value = { ...record, ...fields };
@@ -183,19 +232,18 @@ export async function runOne(benchCase, { model, level, trial, batch, judgeModel
     let task;
     try {
       task = await runTask({
-        prompt: reviewPrompt(benchCase, level), cwd: dir, model, effort: level, settings, readEffort: true,
+        prompt: reviewPrompt(benchCase, level), cwd: dir, model, effort: level, settings, tools: REVIEW_TOOLS, readEffort: true,
         budgetUsd, timeoutMs: REVIEW_TIMEOUT_MS, env: { CLAUDE_CODE_TMPDIR: root, TMPDIR: root },
       });
     } catch (error) {
       if (!(error instanceof ClaudeCallError)) throw error;
-      return done({ reviewCostUSD: error.costUSD ?? budgetUsd, error: `review session: ${error.message}`, infra: true });
+      return done({ reviewCostUSD: error.costUSD ?? budgetUsd, usage: extractUsage(error), error: `review session: ${error.message}`, infra: true });
     }
-    const session = reviewSession(task.events);
-    const models = session?.models ?? [];
+    const models = observedModels(task.events).filter((name) => name !== "<synthetic>");
     const config = configProblem(task, models, { model, effort: level });
-    const recipe = recipeOf(task.events);
+    const reviewUsage = extractUsage(task);
     Object.assign(record, {
-      reviewCostUSD: task.costUSD, durationMs: task.durationMs, recipe,
+      reviewCostUSD: task.costUSD, usage: reviewUsage, durationMs: task.durationMs, recipe: `diff-review (${level})`,
       modelObserved: models.join(",") || null, effortObserved: config.efforts.join(",") || null,
     });
     if (!task.ok) {
@@ -204,18 +252,28 @@ export async function runOne(benchCase, { model, level, trial, batch, judgeModel
       const why = task.timedOut ? "timed out" : final ? `${final.subtype}${final.is_error ? ", is_error" : ""}${text ? `: ${text}` : ""}` : "no result event";
       return done({ error: `review session ended without a result (${why})`, infra: true });
     }
-    if (!session) return done({ error: "the session did not call the code-review skill", infra: true });
     if (config.problem) return done({ error: config.problem, infra: true });
-    if (!recipe?.startsWith(`${level} effort`)) return done({ error: `requested level ${level} but the skill ran ${recipe ?? "no named recipe"}`, infra: true });
-    const { output } = session;
+    const parsed = parseDiffReviewOutput(task.finalText);
+    if (!parsed.ok) return done({ error: parsed.error, infra: true });
+    if (parsed.findings.length === 0) {
+      Object.assign(
+        record,
+        benchCase.kind === "bug"
+          ? { findings: 0, matched: false, harmful: null, unfounded: null, valid: null, judged: [] }
+          : { findings: 0, matched: null, harmful: 0, unfounded: 0, valid: 0, judged: [] },
+      );
+      return done();
+    }
     const diff = benchCase.kind === "clean" ? await git(["diff", `${benchCase.base}...${benchCase.head}`], dir) : "";
+    record.calls = 2;
     try {
-      const answer = await judge({ prompt: judgePrompt(benchCase, output, diff), system: JUDGE_SYSTEM, schema: judgeSchema(benchCase.kind), model: judgeModel, effort: "medium", budgetUsd: judgeBudgetUsd });
+      const answer = await judge({ prompt: judgePrompt(benchCase, parsed.formatted, diff), system: JUDGE_SYSTEM, schema: judgeSchema(benchCase.kind), model: judgeModel, effort: "medium", budgetUsd: judgeBudgetUsd });
       record.judgeCostUSD = answer.costUSD;
+      record.usage = mergeUsage(reviewUsage, answer);
       Object.assign(record, verdicts(answer.output, benchCase.kind), { judged: answer.output.findings });
     } catch (error) {
       if (!(error instanceof ClaudeCallError) && !/^Judge answer/.test(error.message)) throw error;
-      return done({ judgeCostUSD: record.judgeCostUSD || (error.costUSD ?? judgeBudgetUsd), error: `judge: ${error.message}`, infra: true });
+      return done({ judgeCostUSD: record.judgeCostUSD || (error.costUSD ?? judgeBudgetUsd), usage: mergeUsage(reviewUsage, error), error: `judge: ${error.message}`, infra: true });
     }
     return done();
   } finally {

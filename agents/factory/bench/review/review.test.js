@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { main } from "../../cli.js";
 import { readJsonl } from "../../lib/state.js";
 import { matrix } from "./cli.js";
-import { CASES_FILE, DEFAULT_CONFIGS, aggregate, checkout, judgePrompt, judgeSchema, loadCases, markdown, parseConfigs, recipeOf, reviewPrompt, reviewSession, runOne, verdicts } from "./review.js";
+import { CASES_FILE, DEFAULT_CONFIGS, aggregate, checkout, judgePrompt, judgeSchema, loadCases, markdown, parseConfigs, parseDiffReviewOutput, reviewPrompt, runOne, verdicts } from "./review.js";
 
 const FAKE = join(import.meta.dir, "..", "..", "lib", "testing", "fake-claude.js");
 const SCRIPT = join(import.meta.dir, "testing", "fake-review.js");
@@ -45,9 +45,12 @@ beforeEach(() => {
   git(["remote", "add", "origin", "https://example.invalid/repo.git"]);
   setEnv({
     CLAUDE_FACTORY_BIN: FAKE, CLAUDE_FACTORY_STATE: join(scratch, "state"), FAKE_CLAUDE_MODE: "script", FAKE_CLAUDE_SCRIPT: SCRIPT,
-    FAKE_REVIEW_LOG: join(scratch, "sessions.jsonl"), FAKE_REVIEW_TEXT: "Findings:\n- divides by zero MATCH\n- naming",
+    FAKE_REVIEW_LOG: join(scratch, "sessions.jsonl"),
+    FAKE_REVIEW_TEXT: JSON.stringify([
+      { file: "a.js", line: 2, category: "correctness", summary: "divides by zero MATCH", failure_scenario: "b evaluates to Infinity" },
+      { file: "a.js", line: 1, category: "conventions", summary: "naming", failure_scenario: "unclear variable name" },
+    ]),
     FAKE_REVIEW_RAN: undefined, FAKE_REVIEW_FAIL: undefined, FAKE_REVIEW_JUDGE_BAD: undefined, FAKE_CLAUDE_EFFORT: undefined,
-    FAKE_REVIEW_LEVEL: undefined, FAKE_REVIEW_NO_SKILL: undefined,
   });
 }, HOOK_TIMEOUT);
 afterEach(() => {
@@ -119,26 +122,25 @@ describe("review", () => {
     expect(git(["diff", "--stat", `${base}...${head}`], dir)).toContain("a.js");
   }, HOOK_TIMEOUT);
 
-  test("the prompt, output, recipe and judge prompt", () => {
-    expect(reviewPrompt(bugCase(), "max")).toContain(`the code-review skill with args "max ${base}...${head}"`);
-    const assistant = (model, parent, content) => ({ type: "assistant", parent_tool_use_id: parent, message: { model, content } });
-    const events = [
-      assistant("claude-opus-5-5", null, [{ type: "tool_use", id: "s1", name: "Skill", input: { skill: "code-review", args: "xhigh a...b" } }]),
-      { type: "user", parent_tool_use_id: "s1", message: { content: [{ type: "text", text: "`xhigh effort → 10 inline angles → sweep`" }] } },
-      assistant("claude-opus-5-5", "s1", [{ type: "tool_use", id: "r1", name: "ReportFindings", input: { findings: [] } }]),
-      assistant("claude-opus-5-5", "s1", [{ type: "text", text: "fork turn" }]),
-      // A finder subagent of the fork and a Claude Code relay message count toward no model.
-      assistant("claude-haiku-5-5", "agent-1", [{ type: "tool_use", id: "r2", name: "ReportFindings", input: { findings: ["not this"] } }]),
-      { type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "s1", content: [{ type: "text", text: 'Skill "code-review" completed (forked execution).\n\nResult:\n text ' }] }] } },
-      assistant("<synthetic>", null, [{ type: "text", text: "(none)" }]),
-      assistant("claude-opus-5-5", null, [{ type: "text", text: "done" }]),
-    ];
-    expect(recipeOf(events)).toBe("xhigh effort → 10 inline angles → sweep");
-    expect(recipeOf([])).toBeNull();
-    expect(reviewSession(events)).toEqual({ id: "s1", models: ["claude-opus-5-5"], output: 'text\n\nReportFindings: {"findings":[]}' });
-    expect(reviewSession(events.filter((event) => event.parent_tool_use_id !== null || event.message.model !== "claude-opus-5-5"))).toBeNull();
-    const plugin = [assistant("m", null, [{ type: "tool_use", id: "s2", name: "Skill", input: { skill: "review:code-review" } }]), { type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "s2", content: "plain" }] } }];
-    expect(reviewSession(plugin)).toEqual({ id: "s2", models: ["m"], output: "plain" });
+  test("the prompt, diff-review JSON schema parser, and judge prompt", () => {
+    const prompt = reviewPrompt(bugCase(), "max");
+    expect(prompt).toContain(`Target: ${base}...${head}`);
+    expect(prompt).toContain("diff-review");
+    expect(prompt).not.toContain("Use the Skill tool");
+
+    const fenced = "```json\n" + JSON.stringify([
+      { file: "a.js", line: 2, category: "correctness", summary: "divides by zero", failure_scenario: "b is Infinity" },
+    ]) + "\n```";
+    const parsed = parseDiffReviewOutput(fenced);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.findings).toHaveLength(1);
+    expect(parsed.formatted).toContain("[correctness] a.js:2 — divides by zero");
+    expect(parseDiffReviewOutput("[]")).toMatchObject({ ok: true, findings: [], formatted: "[]" });
+    expect(parseDiffReviewOutput("not json").ok).toBe(false);
+    expect(parseDiffReviewOutput('{"findings":[]}').ok).toBe(false);
+    expect(parseDiffReviewOutput(JSON.stringify([{ file: "a.js", line: 0, category: "correctness", summary: "x", failure_scenario: "y" }])).ok).toBe(false);
+    expect(parseDiffReviewOutput(JSON.stringify([{ file: "a.js", line: 2, category: "bogus", summary: "x", failure_scenario: "y" }])).ok).toBe(false);
+
     expect(judgePrompt(bugCase(), "out", "")).toContain("At: a.js:2");
     expect(judgePrompt(cleanCase(), "out", "x".repeat(70_000))).toContain("[diff cut at 60000 characters]");
     expect(judgeSchema("bug").properties.findings.items.properties.verdict.enum).toEqual(["matches", "other"]);
@@ -152,9 +154,9 @@ describe("review", () => {
     expect(() => verdicts({}, "bug")).toThrow("Judge answer");
   });
 
-  test("runOne reviews the case's head, judges the findings and adds the costs", async () => {
+  test("runOne reviews the case's head, parses diff-review JSON, judges findings and adds costs", async () => {
     const result = await runOne(bugCase(), { ...options, repo });
-    expect(result).toMatchObject({ caseId: "divide", kind: "bug", findings: 2, matched: true, recipe: "xhigh effort → test recipe", infra: false, error: null, effortObserved: "xhigh", modelObserved: "claude-opus-5-5" });
+    expect(result).toMatchObject({ caseId: "divide", kind: "bug", findings: 2, matched: true, recipe: "diff-review (xhigh)", infra: false, error: null, effortObserved: "xhigh", modelObserved: "claude-opus-5-5" });
     expect(result.costUSD).toBeCloseTo(0.72);
     const [session] = readJsonl(process.env.FAKE_REVIEW_LOG);
     expect(session.stdin).toBe(reviewPrompt(bugCase(), "xhigh"));
@@ -163,28 +165,38 @@ describe("review", () => {
     expect(session.args).toContain("--settings");
     expect(existsSync(session.cwd)).toBe(false);
 
-    setEnv({ FAKE_REVIEW_TEXT: "- MATCH breaks it\n- fine" });
+    setEnv({
+      FAKE_REVIEW_TEXT: JSON.stringify([
+        { file: "a.js", line: 2, category: "correctness", summary: "MATCH breaks it", failure_scenario: "breaks callers" },
+        { file: "a.js", line: 1, category: "docs", summary: "fine", failure_scenario: "missing comment" },
+      ]),
+    });
     expect(await runOne(cleanCase(), { ...options, repo })).toMatchObject({ findings: 2, harmful: 1, valid: 1, unfounded: 0, matched: null });
+
+    // Empty diff-review array short-circuits judge cleanly.
+    setEnv({ FAKE_REVIEW_TEXT: "[]" });
+    expect(await runOne(cleanCase(), { ...options, repo })).toMatchObject({ findings: 0, harmful: 0, valid: 0, unfounded: 0, judgeCostUSD: 0, infra: false });
   }, REVIEW_TIMEOUT);
 
-  test("runOne marks failed sessions, wrong configurations and bad judge answers as infra", async () => {
+  test("runOne marks failed sessions, wrong configurations, bad diff-review JSON and bad judge answers as infra", async () => {
     setEnv({ FAKE_REVIEW_FAIL: "1" });
     expect(await runOne(bugCase(), { ...options, repo })).toMatchObject({ infra: true, findings: null, reviewCostUSD: 0.3, error: "review session ended without a result (error_during_execution, is_error)" });
     setEnv({ FAKE_REVIEW_FAIL: undefined, FAKE_REVIEW_RAN: "claude-haiku-5-5" });
     expect((await runOne(bugCase(), { ...options, repo })).error).toContain("requested claude-opus-5-5 but the session ran claude-haiku-5-5");
     setEnv({ FAKE_REVIEW_RAN: undefined, FAKE_CLAUDE_EFFORT: "high" });
     expect((await runOne(bugCase(), { ...options, repo })).error).toContain("requested effort xhigh");
-    setEnv({ FAKE_CLAUDE_EFFORT: undefined, FAKE_REVIEW_NO_SKILL: "1" });
-    expect(await runOne(bugCase(), { ...options, repo })).toMatchObject({ infra: true, error: "the session did not call the code-review skill" });
-    setEnv({ FAKE_REVIEW_NO_SKILL: undefined, FAKE_REVIEW_LEVEL: "high" });
-    expect((await runOne(bugCase(), { ...options, repo })).error).toBe("requested level xhigh but the skill ran high effort → test recipe");
-    setEnv({ FAKE_REVIEW_LEVEL: undefined, FAKE_REVIEW_JUDGE_BAD: "1" });
+    setEnv({ FAKE_CLAUDE_EFFORT: undefined, FAKE_REVIEW_TEXT: "not valid json" });
+    expect(await runOne(bugCase(), { ...options, repo })).toMatchObject({ infra: true, error: expect.stringContaining("not valid diff-review JSON") });
+    setEnv({
+      FAKE_REVIEW_TEXT: JSON.stringify([{ file: "a.js", line: 2, category: "correctness", summary: "MATCH", failure_scenario: "bad" }]),
+      FAKE_REVIEW_JUDGE_BAD: "1",
+    });
     const bad = await runOne(bugCase(), { ...options, repo });
     expect(bad).toMatchObject({ infra: true, findings: null });
     expect(bad.error).toContain("judge:");
   }, 45_000);
 
-  test("under default Antigravity provider, runOne accepts matching observed effort and flags mismatched or missing effort", async () => {
+  test("under default Antigravity provider, runOne scores diff-review JSON without Claude Skill/ReportFindings", async () => {
     const fakeAgy = join(scratch, "fake-agy-review");
     writeFileSync(
       fakeAgy,
@@ -210,21 +222,12 @@ if (args.includes("--no-tools")) {
 const mode = process.env.FAKE_AGY_REVIEW_MODE || "match";
 const efforts = mode === "match" ? { high: 2 } : mode === "mismatch" ? { low: 1 } : undefined;
 const observedModel = mode === "mismatch" ? "gemini-4-neon-low" : mode === "match" ? "gemini-4-neon-high" : "gemini-4-neon";
-console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "rev-1", model: "gemini-4-neon", tools: ["Read"], mcp_servers: [] }));
+const reviewJson = JSON.stringify([{ file: "a.js", line: 2, category: "correctness", summary: "divides by zero", failure_scenario: "b becomes Infinity" }]);
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "rev-1", model: "gemini-4-neon", tools: ["Read", "Grep", "Glob", "Bash"], mcp_servers: [] }));
 console.log(JSON.stringify({
   type: "assistant",
   parent_tool_use_id: null,
-  message: { role: "assistant", model: observedModel, content: [{ type: "tool_use", id: "skill_1", name: "Skill", input: { skill: "code-review", args: "high a...b" } }] },
-}));
-console.log(JSON.stringify({
-  type: "user",
-  parent_tool_use_id: "skill_1",
-  message: { content: [{ type: "text", text: "\`high effort → test recipe\`" }] },
-}));
-console.log(JSON.stringify({
-  type: "user",
-  parent_tool_use_id: null,
-  message: { content: [{ type: "tool_result", tool_use_id: "skill_1", content: "Result:\\n- divides by zero" }] },
+  message: { role: "assistant", model: observedModel, content: [{ type: "text", text: reviewJson }] },
 }));
 console.log(JSON.stringify({
   type: "result",
@@ -232,7 +235,7 @@ console.log(JSON.stringify({
   is_error: false,
   duration_ms: 10,
   num_turns: 2,
-  result: "done",
+  result: reviewJson,
   ...(efforts ? { efforts } : {}),
   total_cost_usd: 0,
   session_id: "rev-1",

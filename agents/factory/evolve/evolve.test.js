@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkTasks, report, run, summaryLines } from "./cli.js";
+import { DEFAULT_LESSONS_DIR, evaluateLessons, exportScoresForLab, labBin, parseLabEvaluations } from "./evaluate.js";
 
 const NOW = Date.parse("2026-11-09T12:00:00Z");
 const ago = (hours) => new Date(NOW - hours * 3_600_000).toISOString();
@@ -227,5 +228,116 @@ if (args[0] === "ls") {
     setEnv({ FAKE_BOARD_IGNORE_AFTER: "1" });
     expect(await run(["--json"])).toBe(1);
     expect(JSON.parse(output[0]).errors).toEqual([expect.stringContaining("pagination stalled at g1000")]);
+  }, EVOLVE_TIMEOUT);
+
+  test("--evaluate bridges scores.jsonl and lessons/*.md to lab evaluate and returns structured statistical verdicts", async () => {
+    const scoresPath = join(scratch, "scores.jsonl");
+    const lessonsDir = join(scratch, "lessons");
+    mkdirSync(lessonsDir, { recursive: true });
+    const adoptedTs = "2026-12-15T00:00:00Z";
+    writeFileSync(
+      join(lessonsDir, "test-rule.md"),
+      `---
+id: test-rule
+title: Stop package-runner drift
+kind: bad
+status: adopted
+scope: instruction
+rule: Always run Python through uv run and JavaScript through bun.
+metric:
+  tool: factory
+  rule: package-runner
+created: "2026-12-15"
+updated: "2026-12-15"
+adopted: "${adoptedTs}"
+---
+
+Fixture lesson.
+`,
+    );
+
+    // 12 sessions before adoption (10 fail package-runner), 12 sessions after adoption (0 fail) -> improved!
+    const records = [];
+    for (let i = 1; i <= 12; i++) {
+      const fail = i <= 10;
+      const day = String(i).padStart(2, "0");
+      records.push({
+        sessionId: `before-${i}`,
+        harness: "antigravity",
+        role: "main",
+        startedAt: `2026-12-${day}T10:00:00Z`,
+        endedAt: `2026-12-${day}T10:15:00Z`,
+        scoredAt: `2026-12-${day}T11:00:00Z`,
+        detectors: {
+          "package-runner": fail
+            ? { verdict: "fail", hits: [{ evidence: "npm test" }] }
+            : { verdict: "pass", hits: [] },
+        },
+        dimensions: null,
+        error: null,
+      });
+    }
+    for (let i = 1; i <= 12; i++) {
+      const day = String(15 + i).padStart(2, "0");
+      records.push({
+        sessionId: `after-${i}`,
+        harness: "antigravity",
+        role: "main",
+        startedAt: `2026-12-${day}T10:00:00Z`,
+        endedAt: `2026-12-${day}T10:15:00Z`,
+        scoredAt: `2026-12-${day}T11:00:00Z`,
+        detectors: { "package-runner": { verdict: "pass", hits: [] } },
+        dimensions: null,
+        error: null,
+      });
+    }
+    writeFileSync(scoresPath, records.map((row) => `${JSON.stringify(row)}\n`).join(""));
+
+    // Verify exportScoresForLab produces valid rf.session/1 + rf.finding/1
+    const exportDir = join(scratch, "exported");
+    const exp = exportScoresForLab(records, exportDir, { lessonsDir, minSessions: 10 });
+    expect(exp.sessions).toBe(24);
+    expect(exp.findings).toBe(10);
+    expect(exp.lessonFiles).toBe(1);
+    const firstSession = JSON.parse(readFileSync(exp.sessionsPath, "utf8").trim().split("\n")[0]);
+    const firstFinding = JSON.parse(readFileSync(exp.findingsPath, "utf8").trim().split("\n")[0]);
+    expect(firstSession).toMatchObject({ schema: "rf.session/1", source: "antigravity", id: "before-1", role: "main" });
+    expect(firstFinding).toMatchObject({ schema: "rf.finding/1", tool: "factory", rule: "package-runner", subject: "antigravity:before-1" });
+
+    // Run through real ~/.cargo/bin/lab when installed, else a fake lab binary.
+    const realLab = labBin();
+    if (!existsSync(realLab)) {
+      const fakeLab = join(scratch, "fake-lab");
+      writeFileSync(
+        fakeLab,
+        `#!/usr/bin/env bun
+console.log(JSON.stringify({ schema: "rf.evaluation/2", lesson: "test-rule", lesson_status: "adopted", metric: "factory:package-runner", verdict: "improved", before: { n: 12, positives: 10, rate: 10 / 12 }, after: { n: 12, positives: 0, rate: 0 }, p_lower: 0.0001 }));
+`,
+      );
+      chmodSync(fakeLab, 0o755);
+      setEnv({ CLAUDE_FACTORY_LAB_BIN: fakeLab });
+    }
+
+    output.length = 0;
+    expect(await run(["--evaluate", "--scores", scoresPath, "--lessons", lessonsDir, "--min-sessions", "10", "--json"])).toBe(0);
+    const parsed = JSON.parse(output[0]);
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.evaluation.error).toBeNull();
+    expect(parsed.evaluation.sessions).toBe(24);
+    expect(parsed.evaluation.findings).toBe(10);
+    expect(parsed.evaluation.summary).toMatchObject({ total: 1, improved: 1, worse: 0 });
+    expect(parsed.evaluation.evaluations[0]).toMatchObject({
+      schema: "rf.evaluation/2",
+      lesson: "test-rule",
+      verdict: "improved",
+      metric: "factory:package-runner",
+    });
+
+    // Also verify tracked dotfiles/lessons/*.md parse cleanly through lab evaluate.
+    const trackedEval = await evaluateLessons({ scoresPath, lessonsDir: DEFAULT_LESSONS_DIR, minSessions: 10 });
+    expect(trackedEval.error).toBeNull();
+    expect(trackedEval.lessonFiles).toBeGreaterThanOrEqual(2);
+    expect(trackedEval.evaluations.length).toBeGreaterThanOrEqual(2);
+    expect(parseLabEvaluations(JSON.stringify([{ lesson: "a", verdict: "collecting" }]))).toEqual([{ lesson: "a", verdict: "collecting" }]);
   }, EVOLVE_TIMEOUT);
 });

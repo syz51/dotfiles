@@ -9,15 +9,21 @@ import { parseArgs } from "node:util";
 import { call, FEEDBACK_BOARD, listTasks } from "../board/cli.js";
 import { clip } from "../lib/proposal.js";
 import { loadSetups } from "../setups/cli.js";
+import { DEFAULT_LESSONS_DIR, evaluateLessons, evaluationSummaryLines } from "./evaluate.js";
 
 const USAGE = `Usage: bun ~/.config/agents/factory/cli.js evolve [options]
 
 Reports the feedback loop per setup: items and reports in the window, untriaged items,
 routed items whose owner task is still open, items fixed, recurrences and declined items
-that kept getting reports.
+that kept getting reports. With --evaluate, also runs \`lab evaluate\` on scores.jsonl and
+tracked dotfiles/lessons/*.md for statistical before/after verdicts.
 
-  --days N      window in days (default 7)
-  --json        print the report as JSON
+  --days N           window in days (default 7)
+  --evaluate         run statistical lesson evaluation via \`lab evaluate\`
+  --scores PATH      scores.jsonl path for --evaluate (default state/scores.jsonl)
+  --lessons DIR      lessons directory for --evaluate (default ${DEFAULT_LESSONS_DIR})
+  --min-sessions N   minimum sessions per side for --evaluate (default 10)
+  --json             print the report as JSON
   --help`;
 
 const CLOSED = new Set(["done", "dropped"]);
@@ -175,6 +181,7 @@ export function summaryLines(result) {
     }
     if (result.legacy) lines.push(`Tasks without a feedback record (filed before the server kept them): ${result.legacy}`);
   }
+  if (result.evaluation) lines.push(...evaluationSummaryLines(result.evaluation));
   for (const error of result.errors ?? []) lines.push(`Failed: ${error}`);
   return lines;
 }
@@ -184,6 +191,10 @@ export async function run(argv) {
   try {
     ({ values } = parseArgs({ args: argv, strict: true, options: {
       days: { type: "string", default: "7" },
+      evaluate: { type: "boolean", default: false },
+      scores: { type: "string" },
+      lessons: { type: "string" },
+      "min-sessions": { type: "string", default: "10" },
       json: { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     } }));
@@ -200,7 +211,20 @@ export async function run(argv) {
     console.error("--days must be a whole number from 1 to 365");
     return 2;
   }
+  const minSessions = Number(values["min-sessions"]);
+  if (!Number.isInteger(minSessions) || minSessions < 1) {
+    console.error("--min-sessions must be a positive whole number");
+    return 2;
+  }
   const result = await collect({ days });
+  if (values.evaluate) {
+    result.evaluation = await evaluateLessons({
+      ...(values.scores ? { scoresPath: values.scores } : {}),
+      ...(values.lessons ? { lessonsDir: values.lessons } : {}),
+      minSessions,
+    });
+    if (result.evaluation.error) result.errors.push(`evaluate: ${result.evaluation.error}`);
+  }
   if (values.json) console.log(JSON.stringify(result));
   else console.log(summaryLines(result).join("\n"));
   for (const error of result.errors) console.error(error);

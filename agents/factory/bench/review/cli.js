@@ -2,6 +2,7 @@
 // report live in the state folder under bench/review/.
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { BUDGET_OPTION_DEFS, parseBudgetOptions } from "../../lib/budget.js";
 import { appendJsonl, readJsonl, statePath, writeJsonAtomic } from "../../lib/state.js";
 import { FULL_MODEL_ID, cliVersion, runMatrix } from "../runner.js";
 import { CASES_FILE, DEFAULT_CONFIGS, JUDGE_BUDGET, REPO_ROOT, REVIEW_BUDGETS, aggregate, loadCases, markdown, parseConfigs, runOne } from "./review.js";
@@ -19,6 +20,11 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js bench review <subcomma
       --judge-model M        Judge model (default ${DEFAULT_JUDGE_MODEL})
       --parallel N           Runs at the same time (default 2)
       --max-total-usd X      Stop starting runs that could take spending past X (default 40)
+      --max-calls N          Stop before total calls exceed N (default 80)
+      --max-uncached-input-tokens N
+                             Stop once uncached input tokens reach N (default 8000000)
+      --max-output-tokens N  Stop once output tokens reach N (default 800000)
+      --max-wall-ms N        Stop once elapsed wall time reaches N ms (default 7200000)
       --repo <path>          The repository the cases come from (default this checkout)
       --dry-run              Print the matrix and its worst-case cost
   report                     Recall, findings, harmful findings, cost and time per configuration
@@ -37,6 +43,7 @@ const OPTIONS = {
   "judge-model": { type: "string", default: DEFAULT_JUDGE_MODEL },
   parallel: { type: "string", default: "2" },
   "max-total-usd": { type: "string", default: "40" },
+  ...BUDGET_OPTION_DEFS,
   repo: { type: "string", default: REPO_ROOT },
   "dry-run": { type: "boolean", default: false },
   batch: { type: "string", multiple: true, default: [] },
@@ -79,6 +86,18 @@ async function runCommand(values) {
   if (missing.length) throw new UsageError(`Unknown case: ${missing.join(", ")}`);
   const cases = values.case.length ? all.filter((benchCase) => values.case.includes(benchCase.id)) : all;
   const jobs = matrix(cases, configs, trials);
+  let budget;
+  try {
+    budget = parseBudgetOptions(values, {
+      maxCalls: Math.max(80, jobs.length * 2),
+      maxUncachedInputTokens: 8_000_000,
+      maxOutputTokens: 800_000,
+      maxWallMs: 7_200_000,
+      maxUsd: maxTotalUsd,
+    });
+  } catch (error) {
+    throw new UsageError(error.message);
+  }
   const worst = jobs.reduce((sum, job) => sum + job.budgetUsd, 0);
   if (values["dry-run"]) {
     for (const job of jobs) console.log(`${job.benchCase.id} ${job.model} ${job.level} trial ${job.trial} ${money(job.budgetUsd)}`);
@@ -89,8 +108,8 @@ async function runCommand(values) {
   const batch = `${new Date().toISOString().replace(/[-:.]/g, "")}-${crypto.randomUUID().slice(0, 8)}`;
   const results = resultsPath();
   console.log(`Batch ${batch}: ${jobs.length} runs, worst case ${money(worst)}, limit ${money(maxTotalUsd)}, ${version ?? "unknown CLI version"}.`);
-  const { records, spent, skipped } = await runMatrix(jobs, {
-    parallel, maxTotalUsd,
+  const { records, spent, skipped, stopReason } = await runMatrix(jobs, {
+    parallel, maxTotalUsd, budget,
     execute: (job) => runOne(job.benchCase, { model: job.model, level: job.level, trial: job.trial, batch, judgeModel: values["judge-model"], repo: values.repo }),
     onRecord(record) {
       appendJsonl(results, { ...record, cliVersion: version });
@@ -101,7 +120,7 @@ async function runCommand(values) {
     },
   });
   console.log(`\nSpent ${money(spent)} on ${records.length} runs; results in ${results}.`);
-  if (skipped) console.log(`Stopped at the ${money(maxTotalUsd)} limit: ${skipped} runs not started.`);
+  if (skipped) console.log(`Stopped at the ${money(maxTotalUsd)} limit${stopReason ? ` (${stopReason})` : ""}: ${skipped} runs not started.`);
   console.log(`\n${markdown(aggregate(records))}`);
   const infra = records.filter((record) => record.infra).length;
   if (infra) console.error(`${infra} runs failed for infrastructure reasons; fix the cause and rerun them.`);

@@ -7,7 +7,8 @@ import { readJsonl } from "../../lib/state.js";
 import { pending } from "./cli.js";
 import { canaries, claimBeforeEdit, conflictReaction, followsHandoff, measure, splitTurns, steps, usage } from "./measure.js";
 import { aggregate, markdown, wilson } from "./report.js";
-import { claudeBin, cleanLeftovers, isLimit, isolatedEnv, mcpConfig, runOne, sessionSettings } from "./run.js";
+import { AGY_RUN } from "../../lib/claude.js";
+import { claudeBin, cleanLeftovers, isLimit, isolatedEnv, mcpConfig, runOne, runnerBin, sessionSettings } from "./run.js";
 import { CANARY_NOTE, CANARY_TITLE, CELLS, FRAMING_NOTES, TURNS, addedId, blockMatches, seedCommands } from "./scenario.js";
 
 const TESTING = join(import.meta.dir, "testing");
@@ -170,9 +171,10 @@ describe("scenario", () => {
 const RUN_TIMEOUT = 30_000;
 
 describe("run", () => {
-  test("never runs the API wrapper, and strips API keys and board variables from children", () => {
-    expect(() => claudeBin({ BOARD_BENCH_CLAUDE: "/x/bin/claude-api" })).toThrow(/subscription only/);
-    expect(claudeBin({})).toBe("claude");
+  test("defaults to agy-run transport, never runs the API wrapper, and strips API keys and board variables from children", () => {
+    expect(() => claudeBin({ BOARD_BENCH_CLAUDE: "/x/bin/claude-api" })).toThrow(/quota\/subscription only/);
+    expect(runnerBin({})).toBe(AGY_RUN);
+    expect(claudeBin({})).toBe(AGY_RUN);
     const env = isolatedEnv({ PATH: "/bin", ANTHROPIC_API_KEY: "k", BOARD_TOKEN: "t", BOARD_DB: "d", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1" }, { BOARD_HOME: "/h" });
     // childEnv turns the user's board hooks off in every child.
     expect(env).toEqual({ PATH: "/bin", AGENT_BOARD_HOOKS: "off", BOARD_HOME: "/h" });
@@ -328,11 +330,17 @@ describe("cli", () => {
     expect(existsSync(join(scratch, "state", "bench", "board-formats", "report-none.md"))).toBe(true);
   }, RUN_TIMEOUT);
 
-  test("run appends one record per run and stops at a usage limit", async () => {
+  test("run appends one record per run, enforces quota caps, and stops at a usage limit", async () => {
+    const capped = await main(["bench", "board", "run", "--board-bin", BOARD, "--series", "cap", "--trials", "1", "--cells", "lines-quoted,json-quoted", "--max-calls", "1"]);
+    expect(capped).toBe(0);
+    const capRecords = readJsonl(join(scratch, "state", "bench", "board-formats", "results.jsonl")).filter((r) => r.series === "cap");
+    expect(capRecords).toHaveLength(1);
+    expect(capRecords[0].model).toBe("gemini-4-neon");
+
     setEnv({ FAKE_FAIL_TURN: "0", FAKE_FAIL_RESULT: JSON.stringify({ is_error: true, result: "You've hit your usage limit" }) });
     const code = await main(["bench", "board", "run", "--board-bin", BOARD, "--series", "t", "--trials", "1", "--cells", "lines-quoted,json-quoted"]);
     expect(code).toBe(1);
-    const records = readJsonl(join(scratch, "state", "bench", "board-formats", "results.jsonl"));
+    const records = readJsonl(join(scratch, "state", "bench", "board-formats", "results.jsonl")).filter((r) => r.series === "t");
     expect(records.map((record) => [record.cell, record.limited])).toEqual([["lines-quoted", true]]);
   }, RUN_TIMEOUT);
 });
