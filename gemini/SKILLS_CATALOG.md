@@ -4,7 +4,7 @@ Single canonical directory for global skills on every Mac (Air and Pro): **`~/.g
 
 Antigravity discovers global skills from `~/.gemini/config/skills/<name>/SKILL.md` and project-scoped skills automatically from `<repo>/.agents/skills/<name>/SKILL.md`.
 
-## Global Skills (6 total — `~/.gemini/config/skills/`)
+## Global Skills (7 total — `~/.gemini/config/skills/`)
 
 | Skill | Canonical Path | Source / Owner | Use When | Helper Script / Command |
 | --- | --- | --- | --- | --- |
@@ -12,6 +12,7 @@ Antigravity discovers global skills from `~/.gemini/config/skills/<name>/SKILL.m
 | `diff-review` | `~/.gemini/config/skills/diff-review` | `syz51/dotfiles` (`~/.config/agents/skills/diff-review`) | Structured read-only git diff review returning typed JSON findings (`origin/main...<SHA>`). | — |
 | `full-stop` | `~/.gemini/config/skills/full-stop` | `syz51/dotfiles` (`~/.config/agents/skills/full-stop`) | Finishing work and holding its PR as a draft for the owner's merge ("full stop"). | `gh pr create --draft` |
 | `headless-browser` | `~/.gemini/config/skills/headless-browser` | `syz51/dotfiles` (`~/.config/agents/skills/headless-browser`) | Headless Chromium screenshots, scripted clicks/typing, and console/network error checks. | `bun ~/.config/agents/skills/headless-browser/scripts/browse.ts` |
+| `project-bootstrap` | `~/.gemini/config/skills/project-bootstrap` | `syz51/dotfiles` (`~/.config/agents/skills/project-bootstrap`) | Bootstrapping a new repo, subsystem, or eval/climb loop (Day-0 `$0` oracle, 7 archetypes / 10 profiles, SHA-pinned CI, worktree sync, two-tier public hygiene). | `bun ~/.config/agents/factory/cli.js init` |
 | `ui-climb` | `~/.gemini/config/skills/ui-climb` | `syz51/dotfiles` (`~/.config/agents/skills/ui-climb`) | UI Hill-Climb v2: Playwright UX physics floor, multi-step journey filmstrips, binary screen-job checks, and 2-pass swapped pairwise A/B (`ui-climb.json`, `ui-brief.md`). | `bun ~/.config/agents/factory/cli.js ui` |
 | `work-stages` | `~/.gemini/config/skills/work-stages` | `syz51/dotfiles` (`~/.config/agents/skills/work-stages`) | Structuring non-trivial work into stages (`explore`, `research`, `design`, `plan`, `build`, `verify`) with clear exit evidence and board records. | — |
 
@@ -20,6 +21,7 @@ Antigravity discovers global skills from `~/.gemini/config/skills/<name>/SKILL.m
 | Skill | Canonical Path | Source / Target | Use When |
 | --- | --- | --- | --- |
 | `blood` | `~/.gemini/config/skills/blood` | Local Blood toolchain (`~/.blood/default/share/skill`) | Working on `.blood` files, `package.blood` / `workspace.blood`, Blood stores, or the Blood compiler using the offline bundled skill and `std.sig` / `pkg.sig` index without fetching docs from GitHub. |
+| `research-factory` | `~/.gemini/config/skills/research-factory` | Local `research-factory` share/checkout (`~/.local/share/research-factory/skill/research-factory`, `~/.local/share/research-factory/skill`, or `~/Developer/research-factory/skill/research-factory`) | Research archive session workflow (`lab brief`, `papers`, `claimcheck`, `lab check --new-only`, `lab evaluate`). |
 
 ## Project-Scoped Skills (auto-discovered inside their workspaces)
 
@@ -51,8 +53,8 @@ Packaged in `gemini/skills/` for upload to the Gemini App `技能` tab (not syml
 
 ## Exposure & Sync Health
 
-- **Dotfiles skills (6)** and `~/.gemini/config/{GEMINI.md,SKILLS_CATALOG.md,hooks.json}` are verified as symlinks every 30 minutes by `config-sync` (`~/.config/config-sync/config_sync.py check`); `~/.gemini/config/mcp_config.json` is reconciled as either a symlink or a `0600` regular JSON file so tracked `mcpServers` additions, updates, and removals propagate while host-local entries such as `t3-code` stay intact. When the local Blood toolchain ships `~/.blood/default/share/skill/SKILL.md`, `config-sync` also reconciles `~/.gemini/config/skills/blood` -> `~/.blood/default/share/skill` (creating it when `~/.config` is clean on `main`, cleaning up a stale link if Blood is uninstalled, and reporting copies or wrong links without overwriting them).
-- To repair or bootstrap all 6 dotfiles global symlinks (plus the optional local Blood skill when installed) on a Mac (preserving an existing regular `mcp_config.json` with host-local entries):
+- **Dotfiles skills (7)** and `~/.gemini/config/{GEMINI.md,SKILLS_CATALOG.md,hooks.json}` are verified as symlinks every 30 minutes by `config-sync` (`~/.config/config-sync/config_sync.py check`); `~/.gemini/config/mcp_config.json` is reconciled as either a symlink or a `0600` regular JSON file so tracked `mcpServers` additions, updates, and removals propagate while host-local entries such as `t3-code` stay intact. When the local Blood toolchain or `research-factory` ships its bundled `SKILL.md`, `config-sync` also reconciles `~/.gemini/config/skills/blood` and `~/.gemini/config/skills/research-factory` (creating or repairing managed links when `~/.config` is clean on `main`, pruning stale links when uninstalled, and reporting copies or wrong links without overwriting them).
+- To repair or bootstrap all 7 dotfiles global symlinks (plus optional local `blood` / `research-factory` skills when installed) on a Mac (preserving an existing regular `mcp_config.json` with host-local entries):
 
 ```sh
 mkdir -p ~/.gemini/config/skills
@@ -61,7 +63,7 @@ for s in GEMINI.md SKILLS_CATALOG.md hooks.json; do
 done
 [ -f ~/.gemini/config/mcp_config.json ] && [ ! -L ~/.gemini/config/mcp_config.json ] || \
   ln -sfn ~/.config/gemini/mcp_config.json ~/.gemini/config/mcp_config.json
-for s in cheat-sheets diff-review full-stop headless-browser ui-climb work-stages; do
+for s in cheat-sheets diff-review full-stop headless-browser project-bootstrap ui-climb work-stages; do
   ln -sfn ~/.config/agents/skills/$s ~/.gemini/config/skills/$s
 done
 [ -f ~/.blood/default/share/skill/SKILL.md ] && \

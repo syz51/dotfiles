@@ -167,7 +167,7 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     );
   });
 
-  test("lists all 6 dotfiles global skills matching SKILLS_CATALOG.md plus optional toolchain-bundled blood skill without retired agent-skills or frontend-avoid", () => {
+  test("lists all 7 dotfiles global skills matching SKILLS_CATALOG.md plus optional toolchain-bundled blood and research-factory skills without retired agent-skills or frontend-avoid", () => {
     const catalog = read("gemini/SKILLS_CATALOG.md");
     const globalIdx = catalog.indexOf("## Global Skills");
     const toolchainIdx = catalog.indexOf("## Toolchain-Bundled Skills");
@@ -186,8 +186,8 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     const allCatalogSkills = [
       ...new Set([...catalog.matchAll(/`~\/\.gemini\/config\/skills\/([a-z0-9-]+)`/g)].map(([, name]) => name)),
     ];
-    expect(globalSkills.length).toBe(6);
-    expect(toolchainSkills).toEqual(["blood"]);
+    expect(globalSkills.length).toBe(7);
+    expect(toolchainSkills).toEqual(["blood", "research-factory"]);
     expect(allCatalogSkills).toEqual([...globalSkills, ...toolchainSkills]);
     for (const retired of ["content-research-writer", "find-skills", "frontend-ui", "rust", "tauri", "typescript"]) {
       expect(allCatalogSkills).not.toContain(retired);
@@ -196,6 +196,8 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     for (const skill of globalSkills) {
       expect(geminiMd).toContain(`\`${skill}\``);
     }
+    expect(geminiMd).toContain("~/.gemini/config/skills/project-bootstrap/SKILL.md");
+    expect(geminiMd).toContain("factory init <archetype>");
     expect(geminiMd).not.toContain("frontend-avoid.md");
     expect(geminiMd).toContain("`ui-brief.md`");
   });

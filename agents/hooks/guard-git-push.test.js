@@ -286,6 +286,7 @@ describe("hook process", () => {
   let root;
   const env = {
     ...process.env,
+    PUBLIC_HYGIENE_DENY_FILE: "",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_AUTHOR_NAME: "test",
@@ -760,5 +761,60 @@ describe("globbed subcommands, options, settings, remotes, and branch refspecs (
     ["git -c user.name='foo[bar]' status"],
   ])("allows %s", (command) => {
     expect(verdict(command)).toBeUndefined();
+  });
+});
+
+describe("Tier-2 local pre-push public-hygiene check", () => {
+  const denyConfig = {
+    publicRemotes: ["github.com/acme/public-repo"],
+    privateRemotes: ["github.com/acme/private-repo"],
+    literals: ["corp-secret-domain.invalid", "internal-vault-box"],
+    patterns: [{ label: "internal-ticket", pattern: "\\bINTSEC-[0-9]{4}\\b" }],
+    detectViaGh: false,
+  };
+
+  function gitWithDiff({ remoteUrl, diff }) {
+    return (_dir, args) => {
+      if (args[0] === "remote" && args[1] === "get-url") return remoteUrl;
+      if (args[0] === "log" && args[1] === "-p") return diff;
+      if (args[0] === "config") return "";
+      return undefined;
+    };
+  }
+
+  const leakyDiff = [
+    "commit 1234567890abcdef1234567890abcdef12345678",
+    "diff --git a/README.md b/README.md",
+    "+++ b/README.md",
+    "@@ -1,0 +2,1 @@",
+    "+Connect via corp-secret-domain.invalid for staging.",
+  ].join("\n");
+
+  const cleanDiff = [
+    "commit 1234567890abcdef1234567890abcdef12345678",
+    "diff --git a/README.md b/README.md",
+    "+++ b/README.md",
+    "@@ -1,0 +2,1 @@",
+    "+Connect via example.com for staging.",
+  ].join("\n");
+
+  test("blocks outgoing private literals to configured public remotes", () => {
+    const git = gitWithDiff({ remoteUrl: "git@github.com:acme/public-repo.git", diff: leakyDiff });
+    const res = findViolation("git push origin feature", "/repo", git, { denyConfig });
+    expect(res).toContain("public-hygiene deny pattern");
+    expect(res).toContain("README.md:2");
+  });
+
+  test("allows identical outgoing private literals when pushing to a private remote", () => {
+    const git = gitWithDiff({ remoteUrl: "git@github.com:acme/private-repo.git", diff: leakyDiff });
+    expect(findViolation("git push origin feature", "/repo", git, { denyConfig })).toBeUndefined();
+  });
+
+  test("allows clean outgoing diffs to public remotes and dry-run pushes", () => {
+    const cleanGit = gitWithDiff({ remoteUrl: "https://github.com/acme/public-repo.git", diff: cleanDiff });
+    expect(findViolation("git push origin feature", "/repo", cleanGit, { denyConfig })).toBeUndefined();
+
+    const leakyGit = gitWithDiff({ remoteUrl: "https://github.com/acme/public-repo.git", diff: leakyDiff });
+    expect(findViolation("git push --dry-run origin feature", "/repo", leakyGit, { denyConfig })).toBeUndefined();
   });
 });

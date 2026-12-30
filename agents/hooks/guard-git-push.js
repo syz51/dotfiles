@@ -14,8 +14,9 @@
 // command is followed, and one the guard cannot read is blocked; aliases in config files and
 // GIT_CONFIG_* variables are not seen.
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { checkOutgoingPush, defaultDenyFile } from "../bin/check-public-hygiene.js";
 import { expands, GIT_VALUE_OPTIONS, gitAlias, gitGlobalOptions, GLOB, globMatches, visitCommands } from "./shell.js";
 
 const isDynamic = (word) => expands(word) || GLOB.test(word);
@@ -168,7 +169,50 @@ function pushConfig(remote, query, branch) {
   return { remote: name, specs: config.filter(([key]) => key === `remote.${name}.push`).map(([, spec]) => spec), mirror: mirror !== undefined && isTrue(mirror) };
 }
 
-function judge(push, dir, git, configChanged) {
+function pushSourceRefs(specs, push) {
+  if (push.mirror || push.all) return ["HEAD"];
+  if (specs.length === 0) return ["HEAD"];
+  const refs = [];
+  for (const spec of specs) {
+    const body = spec.startsWith("+") ? spec.slice(1) : spec;
+    if (body === ":" || body.startsWith(":") || push.remove) continue;
+    const colon = body.indexOf(":");
+    const src = colon === -1 ? body : body.slice(0, colon);
+    if (!src || GLOB.test(src) || src.startsWith("refs/tags/") || src.startsWith("tags/")) continue;
+    refs.push(src);
+  }
+  return refs;
+}
+
+function judgePublicHygiene(push, dir, git, remote, specs, options) {
+  if (dir === undefined || push.dryRun) return undefined;
+  const hasExplicitConfig = options?.denyConfig !== undefined || options?.denyFile !== undefined;
+  if (!hasExplicitConfig) {
+    const denyPath = defaultDenyFile();
+    if (!denyPath || !existsSync(denyPath) || !existsSync(dir)) return undefined;
+  }
+  const refs = pushSourceRefs(specs, push);
+  if (refs.length === 0) return undefined;
+  const remoteName = remote ?? "origin";
+  let result;
+  try {
+    result = checkOutgoingPush({
+      dir,
+      remote: remoteName,
+      refs,
+      git,
+      denyFile: options?.denyFile,
+      denyConfig: options?.denyConfig,
+      queryGh: options?.queryGh,
+      forcePublic: options?.forcePublic,
+    });
+  } catch {
+    return undefined;
+  }
+  return result.blocked ? result.reason : undefined;
+}
+
+function judge(push, dir, git, configChanged, options) {
   if (push.unresolved !== undefined) {
     return `the shell fills in \`${push.unresolved}\`, so the guard cannot see what it pushes. Write the remote, refspecs and options out literally.`;
   }
@@ -190,7 +234,7 @@ function judge(push, dir, git, configChanged) {
     } catch (error) {
       // A plain push may go ahead, as when any other query fails; only a rewrite is blocked.
       if (push.force || push.leases.length > 0 || push.remove) return `git could not read the push configuration (${error.message}).`;
-      return undefined;
+      return judgePublicHygiene(push, dir, git, remote, specs, options);
     }
   }
   const updates = [];
@@ -211,7 +255,7 @@ function judge(push, dir, git, configChanged) {
   const forced = push.force || mirror || updates.some((update) => update.plus);
   const rewriting = forced || push.leases.length > 0;
   const risky = updates.filter((update) => rewriting || update.remove);
-  if (risky.length === 0) return undefined;
+  if (risky.length === 0) return judgePublicHygiene(push, dir, git, remote, specs, options);
 
   let defaults;
   let branches;
@@ -244,11 +288,11 @@ function judge(push, dir, git, configChanged) {
   if (push.leases.some((lease) => !lease?.includes(":"))) {
     return "--force-with-lease needs an explicit expected SHA: use --force-with-lease=<branch>:<expected-sha>.";
   }
-  return undefined;
+  return judgePublicHygiene(push, dir, git, remote, specs, options);
 }
 
 /** `state.configChanged` records a `git config` earlier in the same command that sets push configuration. */
-function gitPush(words, dir, git, state, { appended, remote }) {
+function gitPush(words, dir, git, state, { appended, remote }, options) {
   const globals = gitGlobalOptions(words, dir);
   // A repository on another host is unknown here, whatever path -C names.
   if (!remote) dir = globals.dir;
@@ -286,7 +330,7 @@ function gitPush(words, dir, git, state, { appended, remote }) {
   const push = parsePush(args);
   // A word the shell fills in could turn the dry run off, as --no-dry-run does.
   if (push.dryRun && push.unresolved === undefined) return undefined;
-  const reason = judge(push, dir, git, state.configChanged);
+  const reason = judge(push, dir, git, state.configChanged, options);
   return reason && fail(reason);
 }
 
@@ -298,7 +342,7 @@ function gitPush(words, dir, git, state, { appended, remote }) {
  * matches git in any case, as macOS volumes ignore case, and glob command names such as `[g]it`
  * or `/usr/bin/g?t` that can match `git`.
  */
-export function findViolation(command, cwd, git) {
+export function findViolation(command, cwd, git, options) {
   const state = { configChanged: false };
   return visitCommands(command, cwd, (words, dir, flags) => {
     if (flags.opaque) {
@@ -307,12 +351,17 @@ export function findViolation(command, cwd, git) {
     }
     const name = basename(words[0]).toLowerCase();
     const isGit = name === "git" || (GLOB.test(name) && globMatches(name, "git"));
-    return isGit || (expands(words[0]) && words.includes("push")) ? gitPush(words, dir, git, state, flags) : undefined;
+    return isGit || (expands(words[0]) && words.includes("push")) ? gitPush(words, dir, git, state, flags, options) : undefined;
   }, TOO_DEEP);
 }
 
 function runGit(dir, args) {
-  const result = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 });
+  const result = spawnSync("git", ["-C", dir, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 4000,
+    maxBuffer: 10 * 1024 * 1024,
+  });
   if (result.error) throw result.error;
   if (result.signal) throw new Error(`git was stopped by ${result.signal}`);
   if (result.status !== 0) return undefined; // the ref, upstream, or branch does not exist
