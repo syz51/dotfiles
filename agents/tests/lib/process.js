@@ -1,5 +1,7 @@
 // Child processes with a deadline, a shared output bound and an isolated environment.
 import { spawn, spawnSync } from "node:child_process";
+import { readdirSync, readlinkSync } from "node:fs";
+import { join } from "node:path";
 import { SESSION_VARIABLE } from "../../bin/session-env.js";
 
 // A test's child `claude` must start as a fresh session, so it drops the parent session's
@@ -76,21 +78,63 @@ export function trackDescendants(pid, tracked) {
   for (const child of below(table, [pid])) tracked.set(child, table.get(child).started);
 }
 
+const PROC_UNAVAILABLE_CODES = new Set(["ENOENT", "ENOTDIR", "EACCES", "EPERM", "EINVAL", "ESRCH"]);
+
+// Reads /proc/<pid>/cwd links from procRoot (Linux procfs). Returns a Map of pid -> cwd,
+// or null when procRoot is missing, unmounted, or unreadable so callers can fall back to lsof.
+function procCwds(procRoot) {
+  if (!procRoot) return null;
+  // Require our own /proc/<pid>/cwd link so an unmounted empty /proc directory falls back to lsof.
+  try {
+    readlinkSync(join(procRoot, String(process.pid), "cwd"));
+  } catch (error) {
+    if (PROC_UNAVAILABLE_CODES.has(error.code)) return null;
+    throw error;
+  }
+  let entries;
+  try {
+    entries = readdirSync(procRoot);
+  } catch (error) {
+    if (PROC_UNAVAILABLE_CODES.has(error.code)) return null;
+    throw error;
+  }
+  const cwds = new Map();
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      cwds.set(Number(entry), readlinkSync(join(procRoot, entry, "cwd")));
+    } catch (error) {
+      // Processes owned by other users, kernel threads, or processes that exited since
+      // readdirSync cannot be read and are skipped, just as lsof skips them.
+      if (PROC_UNAVAILABLE_CODES.has(error.code)) continue;
+      throw error;
+    }
+  }
+  return cwds;
+}
+
 // Processes, other than this one, working inside dir or naming it in their command line,
 // plus those in tracked (see trackDescendants) still running and their descendants: what
-// a session left running in a fixture. dir must be a real path, as lsof reports working
-// directories resolved. Returns [{ pid, pgid, command }], without zombies, which have
-// already exited.
-export function processesUnder(dir, { tracked = new Map() } = {}) {
+// a session left running in a fixture. dir must be a real path, as /proc/<pid>/cwd and
+// lsof report working directories resolved. Returns [{ pid, pgid, command }], without
+// zombies, which have already exited.
+export function processesUnder(dir, { tracked = new Map(), procRoot = "/proc" } = {}) {
   const inside = (path) => path === dir || path.startsWith(`${dir}/`);
+  const matchesDir = (path) => inside(path)
+    || (path.endsWith(" (deleted)") && inside(path.slice(0, -" (deleted)".length)));
   const pids = new Set();
-  // lsof exits 1 when it could not inspect some processes; its output still counts.
-  const cwds = spawnSync("lsof", ["-nP", "-d", "cwd", "-Fpn"], { encoding: "utf8", maxBuffer: TABLE_MAX_BUFFER });
-  if (cwds.error) throw cwds.error;
-  let pid;
-  for (const line of cwds.stdout.split("\n")) {
-    if (line.startsWith("p")) pid = Number(line.slice(1));
-    else if (line.startsWith("n") && inside(line.slice(1))) pids.add(pid);
+  const cwds = procCwds(procRoot);
+  if (cwds) {
+    for (const [id, cwd] of cwds) if (matchesDir(cwd)) pids.add(id);
+  } else {
+    // lsof exits 1 when it could not inspect some processes; its output still counts.
+    const lsof = spawnSync("lsof", ["-nP", "-d", "cwd", "-Fpn"], { encoding: "utf8", maxBuffer: TABLE_MAX_BUFFER });
+    if (lsof.error) throw lsof.error;
+    let pid;
+    for (const line of lsof.stdout.split("\n")) {
+      if (line.startsWith("p")) pid = Number(line.slice(1));
+      else if (line.startsWith("n") && matchesDir(line.slice(1))) pids.add(pid);
+    }
   }
   const table = processTable();
   for (const [id, { command }] of table) if (command.includes(dir)) pids.add(id);

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { childEnv, processesUnder, runProcess, stopLeftovers } from "./process.js";
@@ -353,5 +353,128 @@ test("timeout and abort kill tracked detached descendants and their whole proces
       }
       rmSync(root, { recursive: true, force: true });
     }
+  }
+}, SCAN_TIMEOUT);
+
+test("processesUnder reads Linux-style /proc/<pid>/cwd without invoking lsof", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "process-proc-root-")));
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "process-proc-fake-")));
+  const fakeProc = join(scratch, "proc");
+  const binDir = join(scratch, "bin");
+  const lsofCalled = join(scratch, "lsof-called");
+  mkdirSync(fakeProc);
+  mkdirSync(binDir);
+  writeFileSync(join(binDir, "lsof"), `#!/bin/sh\ntouch "${lsofCalled}"\nexit 99\n`);
+  chmodSync(join(binDir, "lsof"), 0o755);
+
+  const children = [];
+  const spawnSleeper = () => {
+    const child = spawn("sleep", ["30"], { cwd: "/", stdio: "ignore" });
+    children.push(child);
+    return child;
+  };
+  let blockedDir;
+  const path = process.env.PATH;
+  process.env.PATH = `${binDir}:${path}`;
+  try {
+    const inRoot = spawnSleeper();
+    const inSub = spawnSleeper();
+    const deletedRoot = spawnSleeper();
+    const sibling = spawnSleeper();
+    const outside = spawnSleeper();
+    const missingCwd = spawnSleeper();
+    const unreadable = spawnSleeper();
+
+    const addProcCwd = (pid, target) => {
+      const dir = join(fakeProc, String(pid));
+      mkdirSync(dir);
+      if (target !== null) symlinkSync(target, join(dir, "cwd"));
+      return dir;
+    };
+    addProcCwd(process.pid, process.cwd());
+    addProcCwd(inRoot.pid, root);
+    addProcCwd(inSub.pid, join(root, "nested"));
+    addProcCwd(deletedRoot.pid, `${root} (deleted)`);
+    addProcCwd(sibling.pid, `${root}-sibling`);
+    addProcCwd(outside.pid, "/");
+    addProcCwd(missingCwd.pid, null);
+    blockedDir = addProcCwd(unreadable.pid, root);
+    chmodSync(blockedDir, 0o000);
+    // Non-numeric procfs entries and non-directory numeric entries must be ignored.
+    writeFileSync(join(fakeProc, "cpuinfo"), "ignored");
+    writeFileSync(join(fakeProc, "999999"), "not a directory");
+
+    await Bun.sleep(50);
+    const expected = [inRoot.pid, inSub.pid, deletedRoot.pid];
+    // Root bypasses chmod 0o000 so unreadable.pid is also visible when running as uid 0.
+    if (process.getuid?.() === 0) expected.push(unreadable.pid);
+    expect(processesUnder(root, { procRoot: fakeProc }).map((found) => found.pid).sort((a, b) => a - b))
+      .toEqual(expected.sort((a, b) => a - b));
+    expect(existsSync(lsofCalled)).toBe(false);
+  } finally {
+    process.env.PATH = path;
+    if (blockedDir) try {
+      chmodSync(blockedDir, 0o755);
+    } catch {
+      // Best-effort cleanup.
+    }
+    for (const child of children) child.kill("SIGKILL");
+    rmSync(root, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}, SCAN_TIMEOUT);
+
+test("processesUnder falls back to lsof when /proc is unavailable and propagates missing-lsof errors", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "process-lsof-fallback-")));
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "process-lsof-scratch-")));
+  const emptyProc = join(scratch, "empty-proc");
+  const missingProc = join(scratch, "missing-proc");
+  const binDir = join(scratch, "bin");
+  const emptyBinDir = join(scratch, "empty-bin");
+  mkdirSync(emptyProc);
+  mkdirSync(binDir);
+  mkdirSync(emptyBinDir);
+
+  const child = spawn("sleep", ["30"], { cwd: "/", stdio: "ignore" });
+  const path = process.env.PATH;
+  try {
+    writeFileSync(join(binDir, "lsof"), `#!/bin/sh\nprintf 'p%s\\nn%s\\n' "${child.pid}" "${root}"\n`);
+    chmodSync(join(binDir, "lsof"), 0o755);
+    await Bun.sleep(50);
+
+    process.env.PATH = `${binDir}:${path}`;
+    expect(processesUnder(root, { procRoot: missingProc }).map((found) => found.pid)).toEqual([child.pid]);
+    expect(processesUnder(root, { procRoot: emptyProc }).map((found) => found.pid)).toEqual([child.pid]);
+    expect(processesUnder(root, { procRoot: null }).map((found) => found.pid)).toEqual([child.pid]);
+
+    process.env.PATH = emptyBinDir;
+    expect(() => processesUnder(root, { procRoot: missingProc })).toThrow(/lsof|ENOENT/);
+  } finally {
+    process.env.PATH = path;
+    child.kill("SIGKILL");
+    rmSync(root, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}, SCAN_TIMEOUT);
+
+test.if(process.platform === "linux")("processesUnder uses live /proc on Linux without invoking lsof", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "process-linux-proc-")));
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "process-linux-bin-")));
+  const lsofCalled = join(scratch, "lsof-called");
+  writeFileSync(join(scratch, "lsof"), `#!/bin/sh\ntouch "${lsofCalled}"\nexit 99\n`);
+  chmodSync(join(scratch, "lsof"), 0o755);
+
+  const child = spawn("sleep", ["30"], { cwd: root, stdio: "ignore" });
+  const path = process.env.PATH;
+  process.env.PATH = `${scratch}:${path}`;
+  try {
+    await Bun.sleep(150);
+    expect(processesUnder(root).map((found) => found.pid)).toEqual([child.pid]);
+    expect(existsSync(lsofCalled)).toBe(false);
+  } finally {
+    process.env.PATH = path;
+    child.kill("SIGKILL");
+    rmSync(root, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
   }
 }, SCAN_TIMEOUT);
