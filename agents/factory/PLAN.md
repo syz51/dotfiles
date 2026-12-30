@@ -868,3 +868,12 @@ coordination). This file keeps the goal, evidence, decisions and log.
   the composited filmstrip is embedded (retaining step labels/telemetry in a compact list and
   falling back to step frames when a filmstrip is missing). Added unit and E2E regression
   tests in `agents/factory/ui/ui.test.js` and `agents/factory/ui/source-reuse.test.js`.
+- 2026-12-31: Never carry forward prior `FAIL` `jobChecks` across changed `ui-climb` rounds
+  (`dotfiles-1228`, from `board-feedback-1869`). `agents/factory/ui/council.js`
+  `planPairwiseDiff()` now carries forward only prior `PASS` checks (`prev?.pass === true &&
+  !prev.unjudged`) on unchanged screens when any capture differs (`!diff.allIdentical`),
+  keeping prior `FAIL` checks in `activeJobChecks` (and un-omitting their tagged screen
+  captures) so cross-screen fixes are always re-evaluated rather than masked by stale
+  carried-forward `[unfixed since round N]` FAILs; 100% identical rounds still short-circuit
+  with 0 judge calls and `councilVersion()` is unchanged. Added unit and swapped-pairwise
+  regression tests in `agents/factory/ui/ui.test.js`.
