@@ -65,7 +65,8 @@ import {
 } from "./hub.js";
 import { run as runClimbPublish } from "./hub-cli.js";
 import { appendDecisionRow, DECISION_COLUMNS, jobLedger, markJobChecks, readDecisions, sanitizeTsv, SETTLED_MAX, settledFixes } from "./ledger.js";
-import { deriveUiStatus, escape, renderReport } from "./report.js";
+import { buildNativeRequest, captureNative, normalizeNativeChecks, resolveNativeCommand, validatePngFile } from "./native-capture.js";
+import { deriveUiStatus, escape, renderReport, stepTelemetryLine } from "./report.js";
 import { identity, lockRun, RunError } from "./run.js";
 
 const CLI = join(import.meta.dir, "..", "cli.js");
@@ -3587,5 +3588,585 @@ describe.skipIf(!browsePath)("Layer 1 focusProbeInit & focusRingCheck in headles
     } finally {
       await browser.close();
     }
+  }, 60_000);
+});
+
+describe("native capture adapter", () => {
+  const nativeBase = (extra = {}) => ({
+    version: 2,
+    name: "native-app",
+    capture: {
+      command: ["bun", "capture.js", "--request", "{request}", "--manifest", "{manifest}"],
+      timeoutMs: 120_000,
+      env: { APP_FIXTURE: "deterministic" },
+    },
+    viewports: { desktop: { width: 1280, height: 800 } },
+    screens: [
+      { id: "welcome", title: "Welcome", scene: "welcome-stage", params: { locale: "en" }, views: ["desktop-dark", "desktop-light"] },
+    ],
+    journeys: [
+      {
+        id: "demo-qa",
+        title: "Demo Q&A",
+        params: { preset: "legal" },
+        views: ["desktop-dark"],
+        steps: [
+          { id: "opened", label: "Demo ready", params: { step: 1 } },
+          { id: "answered", label: "Answer cited", params: { step: 2 }, allowScrollShift: false },
+        ],
+      },
+    ],
+    jobChecks: [
+      { id: "welcome-clarity", screen: "welcome", assertion: "Welcome view presents clear primary CTA." },
+      { id: "citation-jump", screen: "demo-qa", assertion: "Demo answer highlights cited evidence cleanly." },
+    ],
+    ...extra,
+  });
+
+  test("validates native capture configs and rejects invalid combinations", () => {
+    const cfg = validateConfig(nativeBase(), FILE, { briefText: BRIEF });
+    expect(cfg.driver).toBe("native");
+    expect(cfg.serve).toBeNull();
+    expect(cfg.capture.command).toEqual(["bun", "capture.js", "--request", "{request}", "--manifest", "{manifest}"]);
+    expect(cfg.capture.timeoutMs).toBe(120_000);
+    expect(cfg.capture.env).toEqual({ APP_FIXTURE: "deterministic" });
+    expect(cfg.screens[0].scene).toBe("welcome-stage");
+    expect(cfg.screens[0].params).toEqual({ locale: "en" });
+    expect(cfg.journeys[0].scene).toBe("demo-qa");
+    expect(cfg.journeys[0].steps[0].params).toEqual({ step: 1 });
+
+    // Targets carry scene + params cleanly.
+    const targets = captureTargets(cfg);
+    expect(targets.map((t) => t.id)).toEqual(["welcome.desktop-dark", "welcome.desktop-light", "demo-qa.desktop-dark"]);
+    expect(targets[0].scene).toBe("welcome-stage");
+    expect(targets[0].params).toEqual({ locale: "en" });
+
+    // Web config keeps driver="web" and unchanged councilVersion().
+    const webCfg = validateConfig(base(), FILE, { briefText: BRIEF });
+    expect(webCfg.driver).toBe("web");
+    expect(webCfg.capture).toBeNull();
+    expect(systemPrompt(webCfg, [], [])).toContain("evaluating two web interface versions");
+    expect(systemPrompt(cfg, [], [])).toContain("evaluating two native interface versions");
+    expect(councilVersion()).toHaveLength(12);
+
+    // Mutually exclusive serve & capture.
+    expect(() =>
+      validateConfig({ ...nativeBase(), serve: { command: ["bun", "s.ts", "--port", "{port}"], ready: "/" } }, FILE, { briefText: BRIEF }),
+    ).toThrow(/cannot set both serve \(web\) and capture \(native\)/);
+
+    const neither = { ...nativeBase() };
+    delete neither.capture;
+    expect(() => validateConfig(neither, FILE, { briefText: BRIEF })).toThrow(/must set either serve .* or capture/);
+
+    // Unknown capture field & invalid capture.env.
+    expect(() =>
+      validateConfig(nativeBase({ capture: { command: ["bun", "c.js"], badKey: true } }), FILE, { briefText: BRIEF }),
+    ).toThrow(/capture: unknown field "badKey"/);
+    expect(() =>
+      validateConfig(nativeBase({ capture: { command: ["bun", "c.js"], env: { NUM: 123 } } }), FILE, { briefText: BRIEF }),
+    ).toThrow(/capture\.env\.NUM must be a string/);
+
+    // Web-only fields rejected in native configs.
+    expect(() =>
+      validateConfig(
+        nativeBase({ screens: [{ id: "w", title: "W", path: "/", views: ["desktop-dark"] }], journeys: [], jobChecks: [] }),
+        FILE,
+        { briefText: BRIEF },
+      ),
+    ).toThrow(/\.path is for web serve configs/);
+    expect(() =>
+      validateConfig(
+        nativeBase({
+          screens: [],
+          journeys: [
+            {
+              id: "j",
+              title: "J",
+              views: ["desktop-dark"],
+              steps: [
+                { id: "a", label: "A", actions: [{ wait: 10 }] },
+                { id: "b", label: "B" },
+              ],
+            },
+          ],
+          jobChecks: [],
+        }),
+        FILE,
+        { briefText: BRIEF },
+      ),
+    ).toThrow(/\.actions is for web serve configs/);
+
+    // Native-only fields rejected in web configs.
+    expect(() =>
+      validateConfig(
+        base({ screens: [{ id: "home", title: "Home", path: "/", scene: "s", views: ["desktop-light"] }] }),
+        FILE,
+        { briefText: BRIEF },
+      ),
+    ).toThrow(/\.scene is only supported with native capture configs/);
+  });
+
+  test("normalizes native Layer-1 telemetry, rejects malformed telemetry, and gates runtimeErrors", () => {
+    expect(normalizeNativeChecks(null)).toBeNull();
+    const norm = normalizeNativeChecks({
+      overflowX: false,
+      unlabeled: { count: 1, samples: ["button#anon"] },
+      clippedOverlays: { samples: [{ selector: "modal#confirm", reason: "clipped right", rect: "900,10,420,200", viewport: "1280x800" }] },
+    });
+    expect(norm.unlabeled).toEqual({ count: 1, samples: ["button#anon"] });
+    expect(norm.clippedOverlays.count).toBe(1);
+    expect(norm.cls).toBeUndefined();
+    expect(stepTelemetryLine({ overflowX: false })).toBe("0 defects");
+    expect(stepTelemetryLine({ overflowX: false, cls: { value: 0, count: 0 } })).toBe("0 defects · CLS 0");
+
+    expect(() => normalizeNativeChecks({ overflowX: "yes" })).toThrow(/overflowX must be a boolean/);
+    expect(() => normalizeNativeChecks({ contrast: { count: -1 } })).toThrow(/count must be a non-negative integer/);
+    expect(normalizeNativeChecks({ scroll: null }).scroll).toBeUndefined();
+    expect(() => normalizeNativeChecks({ scroll: { anchors: {} } })).toThrow(/scroll\.anchors must be a list/);
+    expect(() => normalizeNativeChecks({ scroll: { anchors: [null] } })).toThrow(/scroll\.anchors\[0\] must be an object/);
+
+    const gated = evaluateGates({
+      candidate: [
+        {
+          id: "welcome.desktop-dark",
+          kind: "screen",
+          file: "/tmp/a.png",
+          error: null,
+          checks: norm,
+          runtimeErrors: ["GPUI panic: layout overflow"],
+          pageErrors: [],
+          consoleErrors: [],
+          failedRequests: [],
+        },
+      ],
+    });
+    expect(gated.ok).toBe(false);
+    expect(gated.runtimeErrors).toBe(1);
+    expect(gated.physicsDefects).toBe(3); // unlabeled(1) + clippedOverlays(1) + runtimeErrors(1)
+    expect(gated.failures.some((f) => f.includes("runtime error") && f.includes("GPUI panic"))).toBe(true);
+  });
+
+  test("captureNative handles manifest, stdout JSON, convention PNGs, filmstrip compositing, scrollAnchor, and errors", async () => {
+    const work = mkdtempSync(join(scratch, "native-unit-"));
+    const scriptPath = join(work, "fake-native-capture.js");
+    const pngHelper = join(import.meta.dir, "filmstrip.js");
+    writeFileSync(
+      scriptPath,
+      `import { readFileSync, writeFileSync } from "node:fs";
+import { encodePng } from ${JSON.stringify(pngHelper)};
+const reqPath = process.env.UI_CLIMB_REQUEST;
+const manifestPath = process.env.UI_CLIMB_MANIFEST;
+const mode = process.env.FAKE_MODE || "manifest";
+const req = JSON.parse(readFileSync(reqPath, "utf8"));
+const makePng = (w, h, rgb) => {
+  const data = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    data[i * 4] = rgb[0]; data[i * 4 + 1] = rgb[1]; data[i * 4 + 2] = rgb[2]; data[i * 4 + 3] = 255;
+  }
+  return encodePng({ width: w, height: h, data });
+};
+if (mode === "exit-fail") {
+  console.error("simulated native renderer crash");
+  process.exit(17);
+}
+const manifestShots = [];
+for (const shot of req.shots) {
+  if (shot.kind === "journey") {
+    const steps = [];
+    shot.steps.forEach((step, idx) => {
+      if (mode === "corrupt-png" && idx === 1) {
+        writeFileSync(step.out, Buffer.from("not-a-png"));
+      } else {
+        writeFileSync(step.out, makePng(160, 100, [40 + idx * 40, 80, 160]));
+      }
+      steps.push({
+        id: step.id,
+        file: step.out,
+        checks: {
+          overflowX: false,
+          scroll: { windowScrollY: mode === "scroll-jump" && idx === 1 ? 120 : 0, anchors: [] },
+        },
+      });
+    });
+    manifestShots.push({ id: shot.id, steps, runtimeErrors: [] });
+  } else {
+    if (mode === "corrupt-png") {
+      writeFileSync(shot.out, Buffer.from([0, 1, 2, 3]));
+    } else {
+      writeFileSync(shot.out, makePng(160, 100, [30, 120, 200]));
+    }
+    manifestShots.push({
+      id: shot.id,
+      file: shot.out,
+      checks: { overflowX: false, contrast: { count: 0, checked: 4, unknown: 0, samples: [] } },
+      runtimeErrors: mode === "runtime-err" ? ["Metal shader warning"] : [],
+    });
+  }
+}
+writeFileSync(join(req.outDir, "seen-env.json"), JSON.stringify({
+  sourceRoot: process.env.UI_CLIMB_SOURCE_ROOT,
+  root: process.env.UI_CLIMB_ROOT,
+  custom: process.env.APP_FIXTURE,
+}));
+if (mode === "manifest" || mode === "scroll-jump" || mode === "corrupt-png" || mode === "runtime-err") {
+  writeFileSync(manifestPath, JSON.stringify({ version: 1, shots: manifestShots }, null, 2));
+} else if (mode === "stdout") {
+  console.log(JSON.stringify({ version: 1, shots: manifestShots }));
+}
+function join(a, b) { return a + "/" + b; }
+`,
+    );
+
+    const makeCfg = (command, env = {}) =>
+      validateConfig(
+        nativeBase({
+          root: work,
+          capture: { command, env: { APP_FIXTURE: "deterministic", ...env } },
+        }),
+        join(work, "ui-climb.json"),
+        { briefText: BRIEF },
+      );
+
+    // 1. Standard manifest mode + filmstrip compositing + UI_CLIMB_* env propagation.
+    const cfg1 = makeCfg(["bun", scriptPath, "--request", "{request}", "--manifest", "{manifest}"]);
+    const out1 = join(work, "out-manifest");
+    const records1 = await captureNative(cfg1, work, captureTargets(cfg1), { dir: out1, ErrorClass: CaptureError });
+    expect(records1).toHaveLength(3);
+    expect(records1.every((r) => r.error === null)).toBe(true);
+    const journeyRec = records1.find((r) => r.id === "demo-qa.desktop-dark");
+    expect(journeyRec.kind).toBe("journey");
+    expect(existsSync(journeyRec.file)).toBe(true);
+    const filmstrip = decodePng(readFileSync(journeyRec.file));
+    expect(filmstrip.width).toBeGreaterThan(320); // 2 x 160px panels + padding/gap
+    expect(journeyRec.checks.scrollAnchor.count).toBe(0);
+    expect(journeyRec.checks.cls).toBeUndefined();
+    const seenEnv = JSON.parse(readFileSync(join(out1, "seen-env.json"), "utf8"));
+    expect(seenEnv).toEqual({ sourceRoot: work, root: work, custom: "deterministic" });
+
+    // 2. Scroll-anchor jump caught across native journey steps.
+    const cfgScroll = makeCfg(["bun", scriptPath, "--manifest", "{manifest}"], { FAKE_MODE: "scroll-jump" });
+    const recordsScroll = await captureNative(cfgScroll, work, captureTargets(cfgScroll), {
+      dir: join(work, "out-scroll"),
+      ErrorClass: CaptureError,
+    });
+    const scrollRec = recordsScroll.find((r) => r.id === "demo-qa.desktop-dark");
+    expect(scrollRec.checks.scrollAnchor.count).toBe(1);
+    expect(scrollRec.checks.scrollAnchor.samples[0].delta).toBe(120);
+
+    // 3. Stdout JSON fallback when {manifest} placeholder is not used.
+    const cfgStdout = makeCfg(["bun", scriptPath], { FAKE_MODE: "stdout" });
+    const recordsStdout = await captureNative(cfgStdout, work, captureTargets(cfgStdout), {
+      dir: join(work, "out-stdout"),
+      ErrorClass: CaptureError,
+    });
+    expect(recordsStdout.every((r) => r.error === null)).toBe(true);
+
+    // 4. Convention PNG fallback (no manifest file and no stdout JSON).
+    const cfgConv = makeCfg(["bun", scriptPath], { FAKE_MODE: "convention" });
+    const recordsConv = await captureNative(cfgConv, work, captureTargets(cfgConv), {
+      dir: join(work, "out-conv"),
+      ErrorClass: CaptureError,
+    });
+    expect(recordsConv.every((r) => r.error === null)).toBe(true);
+
+    // 5. Missing required {manifest} file fails loudly.
+    const cfgMissingManifest = makeCfg(["bun", scriptPath, "--manifest", "{manifest}"], { FAKE_MODE: "convention" });
+    await expect(
+      captureNative(cfgMissingManifest, work, captureTargets(cfgMissingManifest), {
+        dir: join(work, "out-missing-manifest"),
+        ErrorClass: CaptureError,
+      }),
+    ).rejects.toThrow(/references \{manifest\}/);
+
+    // 6. Corrupt PNG caught at $0 before judging.
+    const cfgCorrupt = makeCfg(["bun", scriptPath, "--manifest", "{manifest}"], { FAKE_MODE: "corrupt-png" });
+    const recordsCorrupt = await captureNative(cfgCorrupt, work, captureTargets(cfgCorrupt), {
+      dir: join(work, "out-corrupt"),
+      ErrorClass: CaptureError,
+    });
+    expect(recordsCorrupt[0].error).toContain("invalid PNG");
+    expect(recordsCorrupt[2].error).toContain("invalid PNG");
+
+    // 7. Non-zero exit throws CaptureError referencing capture.log.
+    const cfgFail = makeCfg(["bun", scriptPath, "--manifest", "{manifest}"], { FAKE_MODE: "exit-fail" });
+    await expect(
+      captureNative(cfgFail, work, captureTargets(cfgFail), {
+        dir: join(work, "out-fail"),
+        ErrorClass: CaptureError,
+      }),
+    ).rejects.toThrow(/exited 17.*capture\.log/s);
+    expect(readFileSync(join(work, "out-fail", "capture.log"), "utf8")).toContain("simulated native renderer crash");
+
+    // 8. Shot-level focusRing/escRestore on screen shots, per-step focusRing/escRestore/scrollAnchor on journeys,
+    //    strict explicit manifest shot/step ID validation, and timeout stderr/stdout preservation in capture.log.
+    const edgeScript = join(work, "edge-native-capture.js");
+    writeFileSync(
+      edgeScript,
+      `import { readFileSync, writeFileSync } from "node:fs";
+import { encodePng } from ${JSON.stringify(pngHelper)};
+const req = JSON.parse(readFileSync(process.env.UI_CLIMB_REQUEST, "utf8"));
+const mode = process.env.EDGE_MODE;
+const png = (() => {
+  const data = new Uint8Array(64 * 64 * 4).fill(180);
+  return encodePng({ width: 64, height: 64, data });
+})();
+if (mode === "timeout") {
+  console.error("partial renderer progress before hang");
+  await new Promise((r) => setTimeout(r, 5000));
+}
+for (const shot of req.shots) {
+  if (shot.kind === "journey") shot.steps.forEach((s) => writeFileSync(s.out, png));
+  else writeFileSync(shot.out, png);
+}
+if (mode === "focus-and-step-checks") {
+  const shots = req.shots.map((shot) =>
+    shot.kind === "journey"
+      ? {
+          id: shot.id,
+          steps: shot.steps.map((s, idx) => ({
+            id: s.id,
+            file: s.out,
+            checks: idx === 1
+              ? {
+                  focusRing: { tested: true, count: 1, samples: ["step button missing focus ring"] },
+                  escRestore: { tested: true, count: 1, samples: ["drawer stayed open"] },
+                  scrollAnchor: { count: 1, samples: [{ target: "chat-list", before: 0, after: 44, delta: 44 }] },
+                }
+              : { overflowX: false },
+          })),
+        }
+      : {
+          id: shot.id,
+          file: shot.out,
+          focusRing: { tested: true, count: 1, samples: ["welcome primary CTA missing focus ring"] },
+          escRestore: { tested: true, count: 1, samples: ["modal did not restore focus"] },
+        },
+  );
+  writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots }));
+} else if (mode === "bad-shot-id") {
+  writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots: [{ id: "welcome", file: req.shots[0].out }] }));
+} else if (mode === "bad-step-id") {
+  const shots = req.shots.map((shot) =>
+    shot.kind === "journey"
+      ? { id: shot.id, steps: [{ id: "wrong-step", file: shot.steps[0].out }] }
+      : { id: shot.id, file: shot.out },
+  );
+  writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots }));
+} else if (mode === "non-array-steps") {
+  const shots = req.shots.map((shot) =>
+    shot.kind === "journey" ? { id: shot.id, steps: { opened: shot.steps[0].out } } : { id: shot.id, file: shot.out },
+  );
+  writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots }));
+}
+`,
+    );
+
+    const cfgFocus = makeCfg(["bun", edgeScript, "--manifest", "{manifest}"], { EDGE_MODE: "focus-and-step-checks" });
+    const recFocus = await captureNative(cfgFocus, work, captureTargets(cfgFocus), {
+      dir: join(work, "out-focus"),
+      ErrorClass: CaptureError,
+    });
+    expect(recFocus[0].checks.focusRing.count).toBe(1);
+    expect(recFocus[0].checks.escRestore.count).toBe(1);
+    const jFocus = recFocus.find((r) => r.id === "demo-qa.desktop-dark");
+    expect(jFocus.checks.focusRing.count).toBe(1);
+    expect(jFocus.checks.escRestore.count).toBe(1);
+    expect(jFocus.checks.scrollAnchor.count).toBe(1);
+    expect(evaluateGates({ candidate: recFocus }).ok).toBe(false);
+
+    const cfgBadShot = makeCfg(["bun", edgeScript, "--manifest", "{manifest}"], { EDGE_MODE: "bad-shot-id" });
+    await expect(
+      captureNative(cfgBadShot, work, captureTargets(cfgBadShot), { dir: join(work, "out-bad-shot"), ErrorClass: CaptureError }),
+    ).rejects.toThrow(/unknown shot id "welcome"/);
+
+    const cfgBadStep = makeCfg(["bun", edgeScript, "--manifest", "{manifest}"], { EDGE_MODE: "bad-step-id" });
+    await expect(
+      captureNative(cfgBadStep, work, captureTargets(cfgBadStep), { dir: join(work, "out-bad-step"), ErrorClass: CaptureError }),
+    ).rejects.toThrow(/unknown step id "wrong-step"/);
+
+    const cfgNonArraySteps = makeCfg(["bun", edgeScript, "--manifest", "{manifest}"], { EDGE_MODE: "non-array-steps" });
+    await expect(
+      captureNative(cfgNonArraySteps, work, captureTargets(cfgNonArraySteps), { dir: join(work, "out-bad-steps"), ErrorClass: CaptureError }),
+    ).rejects.toThrow(/\.steps must be a list/);
+
+    const cfgTimeout = validateConfig(
+      nativeBase({
+        root: work,
+        capture: { command: ["bun", edgeScript, "--manifest", "{manifest}"], timeoutMs: 1000, env: { EDGE_MODE: "timeout" } },
+      }),
+      join(work, "ui-climb.json"),
+      { briefText: BRIEF },
+    );
+    const outTimeout = join(work, "out-timeout");
+    await expect(
+      captureNative(cfgTimeout, work, captureTargets(cfgTimeout), { dir: outTimeout, ErrorClass: CaptureError }),
+    ).rejects.toThrow(/partial renderer progress before hang/);
+    expect(readFileSync(join(outTimeout, "capture.log"), "utf8")).toContain("partial renderer progress before hang");
+
+    expect(validatePngFile(join(work, "does-not-exist.png"), "x")).toContain("was not written");
+    expect(resolveNativeCommand(["cmd", "{request}", "{outDir}", "{manifest}"], { requestPath: "/r", dir: "/d", manifestPath: "/m" })).toEqual({
+      argv: ["cmd", "/r", "/d", "/m"],
+      expectsManifestFile: true,
+    });
+    const built = buildNativeRequest(cfg1, captureTargets(cfg1), { root: work, dir: join(work, "out-req") });
+    expect(built.request.version).toBe(1);
+    expect(built.request.shots[2].steps).toHaveLength(2);
+  });
+
+  test("end-to-end native ui capture, --only, ui round (physics fail -> pass -> auto-revert), and ui report", async () => {
+    const repo = mkdtempSync(join(scratch, "native-e2e-repo-"));
+    const xdg = mkdtempSync(join(scratch, "native-e2e-xdg-"));
+    const pngHelper = join(import.meta.dir, "filmstrip.js");
+    const git = async (args) => {
+      const res = await runProcess(["git", "-C", repo, ...args], { cwd: repo, env: process.env });
+      expect(res.code).toBe(0);
+      return res;
+    };
+
+    await git(["init", "-b", "main"]);
+    await git(["config", "user.email", "test@example.com"]);
+    await git(["config", "user.name", "Test"]);
+    await git(["config", "commit.gpgsign", "false"]);
+
+    writeFileSync(join(repo, "ui-brief.md"), "# Native Desktop UI Brief\nNorth Star: crisp, calm local-first native studio.\n");
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [40, 40, 46], defect: false }, null, 2));
+    writeFileSync(
+      join(repo, "capture-native.js"),
+      `import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { encodePng } from ${JSON.stringify(pngHelper)};
+const req = JSON.parse(readFileSync(process.env.UI_CLIMB_REQUEST, "utf8"));
+const theme = JSON.parse(readFileSync(join(req.root, "theme.json"), "utf8"));
+const makePng = (w, h, rgb) => {
+  const data = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    data[i * 4] = rgb[0]; data[i * 4 + 1] = rgb[1]; data[i * 4 + 2] = rgb[2]; data[i * 4 + 3] = 255;
+  }
+  return encodePng({ width: w, height: h, data });
+};
+const shots = req.shots.map((shot) => {
+  if (shot.kind === "journey") {
+    const steps = shot.steps.map((s, idx) => {
+      const rgb = theme.bg.map((c) => Math.min(255, c + idx * 25));
+      writeFileSync(s.out, makePng(140, 90, rgb));
+      return { id: s.id, file: s.out, checks: { overflowX: false } };
+    });
+    return { id: shot.id, steps, runtimeErrors: [] };
+  }
+  writeFileSync(shot.out, makePng(140, 90, theme.bg));
+  return {
+    id: shot.id,
+    file: shot.out,
+    checks: theme.defect ? { overflowX: true, overflowDeltaPx: 18 } : { overflowX: false },
+    runtimeErrors: [],
+  };
+});
+writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots }, null, 2));
+`,
+    );
+    writeFileSync(
+      join(repo, "ui-climb.json"),
+      JSON.stringify(
+        {
+          version: 2,
+          name: "native-e2e-app",
+          brief: "ui-brief.md",
+          root: ".",
+          checks: [["bun", "-e", "process.exit(0)"]],
+          capture: {
+            command: ["bun", "capture-native.js", "--request", "{request}", "--manifest", "{manifest}"],
+          },
+          viewports: { desktop: { width: 1280, height: 800 } },
+          screens: [{ id: "welcome", title: "Welcome", scene: "welcome", views: ["desktop-dark"] }],
+          journeys: [
+            {
+              id: "flow",
+              title: "Ask Flow",
+              scene: "demo",
+              views: ["desktop-dark"],
+              steps: [
+                { id: "idle", label: "Idle" },
+                { id: "cited", label: "Cited" },
+              ],
+            },
+          ],
+          jobChecks: [{ id: "calm-chrome", screen: "all", assertion: "Calm native layout hierarchy." }],
+          judge: { model: "gemini-4-neon", effort: "high" },
+          budgetUsd: { call: 1, round: 5, run: 20 },
+          baseline: "main",
+        },
+        null,
+        2,
+      ),
+    );
+    await git(["add", "."]);
+    await git(["commit", "-m", "Baseline native fixture"]);
+
+    const leaksFile = join(xdg, "leaks.txt");
+    const env = {
+      ...process.env,
+      XDG_DATA_HOME: xdg,
+      CLAUDE_FACTORY_STATE: "",
+      CLIMB_HUB_CONFIG: join(xdg, "no-climb-hub.json"),
+      CLIMB_HUB_TARGET: "",
+      CLIMB_HUB_URL: "",
+      CLIMB_HUB_SYNC: "",
+      CLAUDE_FACTORY_BIN: FAKE,
+      FAKE_CLAUDE_MODE: "script",
+      FAKE_CLAUDE_SCRIPT: FAKE_JUDGE,
+      FAKE_UI_RUNS: join(xdg, "claude-factory", "ui", "native-e2e-app", "runs"),
+      FAKE_UI_LEAKS: leaksFile,
+      FAKE_CLAUDE_COST: "0.02",
+    };
+    const runUi = (args, extraEnv = {}) =>
+      runProcess(["bun", CLI, "ui", ...args, "--config", join(repo, "ui-climb.json"), "--no-sync"], {
+        cwd: repo,
+        env: { ...env, ...extraEnv },
+      });
+
+    // 1. $0 capture (baseline + working tree) + --only targeted capture.
+    const cap = await runUi(["capture", "--checks"]);
+    expect(cap.code).toBe(0);
+    expect(cap.stdout).toContain("UX physics floor: 0 defects");
+
+    const only = await runUi(["capture", "--only", "welcome"]);
+    expect(only.code).toBe(0);
+    expect(only.stdout).toContain("Targeted capture (--only welcome)");
+
+    // 2. Round 1 with Layer-1 physics defect -> refuses LLM judge call ($0).
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [55, 55, 65], defect: true }, null, 2));
+    await git(["add", "theme.json"]);
+    await git(["commit", "-m", "Introduce native overflow"]);
+    const r1 = await runUi(["round", "-m", "overflow regression"]);
+    expect(r1.code).toBe(1);
+    expect(r1.stdout).toContain("Layer 1 UX physics floor failed");
+    expect(r1.stdout).toContain("$0.00");
+
+    // 3. Round 2 fixes physics and wins pairwise A/B -> promoted to Champion.
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [24, 30, 42], defect: false }, null, 2));
+    await git(["add", "theme.json"]);
+    await git(["commit", "-m", "Refine native studio surface"]);
+    const r2 = await runUi(["round", "-m", "refine surface"], { FAKE_UI_PLAN: JSON.stringify({ winner: "candidate" }) });
+    expect(r2.code).toBe(0);
+    expect(r2.stdout).toContain("Champion updated: round-2");
+
+    // 4. Round 3 regresses -> auto-reverts to round-2 Champion while preserving ui-climb.json.
+    writeFileSync(join(repo, "theme.json"), JSON.stringify({ bg: [200, 10, 10], defect: false }, null, 2));
+    await git(["add", "theme.json"]);
+    await git(["commit", "-m", "Garish red background"]);
+    const r3 = await runUi(["round", "-m", "garish red"], { FAKE_UI_PLAN: JSON.stringify({ winner: "champion" }) });
+    expect(r3.code).toBe(1);
+    expect(r3.stdout).toContain("REVERTED");
+    expect(JSON.parse(readFileSync(join(repo, "theme.json"), "utf8")).bg).toEqual([24, 30, 42]);
+    expect(existsSync(leaksFile)).toBe(false);
+
+    // 5. Self-contained HTML report renders cleanly.
+    const reportOut = join(repo, "native-report.html");
+    const rep = await runUi(["report", "--out", reportOut]);
+    expect(rep.code).toBe(0);
+    const html = readFileSync(reportOut, "utf8");
+    expect(html).toContain("native-e2e-app");
+    expect(html).toContain("welcome.desktop-dark");
+    expect(html).toContain("flow.desktop-dark");
   }, 60_000);
 });

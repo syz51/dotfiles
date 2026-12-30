@@ -87,6 +87,7 @@ export function evaluateGates({ checks = null, candidate = [], baseline = [] }) 
       ["pageErrors", "page error"],
       ["consoleErrors", "console error"],
       ["failedRequests", "failed request"],
+      ["runtimeErrors", "runtime error"],
     ]) {
       const items = shot[key] ?? [];
       if (items.length > 0) {

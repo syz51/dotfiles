@@ -20,6 +20,7 @@ import {
 } from "./checks.js";
 import { NARROW_WIDTH, STEP_FLAGS } from "./config.js";
 import { compositeFilmstrip } from "./filmstrip.js";
+import { captureNative } from "./native-capture.js";
 
 const FETCH_TIMEOUT_MS = 10_000;
 
@@ -346,3 +347,8 @@ export async function withServer(config, root, dir, fn) {
 
 export const captureServed = (config, root, shots, { dir }) =>
   withServer(config, root, dir, (origin) => captureShots(shots, { dir, origin, settleMs: config.settleMs }));
+
+export const captureVersion = (config, root, shots, { dir }) =>
+  config.driver === "native"
+    ? captureNative(config, root, shots, { dir, ErrorClass: CaptureError })
+    : captureServed(config, root, shots, { dir });

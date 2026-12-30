@@ -879,6 +879,9 @@ describe("full stop and ui-climb", () => {
     expect(climb).toContain("--champions-only");
     expect(climb).toContain("WebP q=85");
     expect(climb).toContain("WebP q=82");
+    expect(climb).toContain("capture-request.json");
+    expect(climb).toContain("UI_CLIMB_SOURCE_ROOT");
+    expect(climb).toContain("capture-manifest.json");
     expect(read("agents/factory/ui/ledger.js")).toContain('"physics_defects"');
     expect(read("agents/factory/ui/ledger.js")).toContain('"pairwise_verdict"');
   });

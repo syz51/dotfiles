@@ -78,6 +78,7 @@ Write two files in the project (commit them before Round 1):
 ```
 
 - Run on deterministic fixtures (never live/flaky data). Mark reading panes with `data-ui-role="prose"` so Layer 1 enforces `45–80ch` prose measure, and scrollable panes with `data-ui-scroll-anchor` so Layer 1 tracks cross-step scroll stability.
+- **Native Desktop / Mobile Apps (`capture` driver):** Replace `"serve"` with `"capture": { "command": [...], "timeoutMs": 300000, "env": {} }` (mutually exclusive with `"serve"`). Native `screens[]` and `journeys[]` use optional `"scene"` (defaults to `id`) and `"params"` instead of `"path"`/`"steps"`/`"actions"`. Before running `capture.command`, `ui-climb` writes `capture-request.json` into the version output directory, substitutes `{request}`, `{outDir}`, and `{manifest}` in `capture.command`, and exports `UI_CLIMB_REQUEST`, `UI_CLIMB_OUT_DIR`, `UI_CLIMB_MANIFEST`, `UI_CLIMB_ROOT`, and `UI_CLIMB_SOURCE_ROOT` (original checkout root so compiled apps can share build caches like `CARGO_TARGET_DIR` across extracted baseline/candidate revisions). The command writes PNGs to the requested `out` paths and emits optional `capture-manifest.json` (`{ shots: [{ id, file?, error?, runtimeErrors?, checks?, steps?, focusRing?, escRestore? }] }`); `ui-climb` validates every PNG, composites multi-step journey filmstrips, evaluates cross-step `scrollAnchor` stability, and enforces Layer 1 physics/runtime-error gates at `$0` before Layer 3 judging.
 - Keep `"baseline": "origin/main"` in tracked `ui-climb.json` (never pin a raw 40-char commit SHA, which becomes dangling after squash-merge). When a PR adds a new fixture route (e.g. `/landing`) that does not exist on `origin/main`, commit the pure fixture harness first and pass `--baseline <fixture-sha>` on the CLI to `ui capture` or `ui round` (stored in `run.json` only); during fixture-refresh PRs where no baseline comparison is needed, pass `--skip-baseline` on `ui capture`.
 - Run `$UI capture` and inspect the captured PNGs and journey filmstrips before Round 1 to verify every screen and step renders the intended state and theme.
 - Run `$UI verify-judge` only if you want an optional quick sanity check on the judge's JSON output and swap symmetry; rounds do not require prior calibration.
@@ -143,7 +144,7 @@ Hand over the **Champion**, never a regressed round:
 - Exit codes: `0` pass, `1` fail (physics fail, failing jobChecks, tie, or revert), `2` usage/setup/judge error, `3` budget spent.
 - State lives in `${XDG_DATA_HOME:-~/.local/share}/claude-factory/ui/<name>/runs/<id>/`:
   - `run.json`, `decision.tsv`, `rounds.jsonl`, `ledger.jsonl`, `report.html`
-  - `versions/baseline/` and `versions/round-N/` (screens, `<journey>.<view>.steps/*.png`, composited filmstrip PNGs, `capture.json`, `server.log`)
+  - `versions/baseline/` and `versions/round-N/` (screens, `<journey>.<view>.steps/*.png`, composited filmstrip PNGs, `capture.json`, `server.log` or `capture.log`)
   - `rounds/round-N.json` (full physics telemetry, binary jobCheck citations, Pass 1/Pass 2 pairwise rationale)
 - Live Observatory Hub lives in `${XDG_DATA_HOME:-~/.local/share}/claude-factory/hub/`:
   - `index.html` (unified run index across UI, `eval`, and `bench` climbs with live `RUNNING` / `CHAMPION READY` / `PLATEAUED` status)

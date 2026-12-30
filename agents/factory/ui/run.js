@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { appendJsonl, readJson, readJsonl, statePath, writeJsonAtomic } from "../lib/state.js";
-import { captureServed, CaptureError, captureShots, prepareRevision, resolveRev, runSetup, withServer } from "./capture.js";
+import { CaptureError, captureVersion, prepareRevision, resolveRev, runSetup } from "./capture.js";
 import { captureTargets } from "./config.js";
 import { councilVersion } from "./council.js";
 
@@ -149,11 +149,9 @@ export async function baselineVersions(config, run, { log = () => {} } = {}) {
     const source = await prepareRevision(config, run.baseline.sha);
     try {
       rmSync(dir, { recursive: true, force: true });
-      await withServer(config, source.root, dir, async (origin) => {
-        const records = await captureShots(targets, { dir, origin, settleMs: config.settleMs });
-        fatal(records, `baseline (${run.baseline.sha.slice(0, 12)})`);
-        writeJsonAtomic(join(dir, "capture.json"), { sha: run.baseline.sha, at: new Date().toISOString(), shots: records });
-      });
+      const records = await captureVersion(config, source.root, targets, { dir });
+      fatal(records, `baseline (${run.baseline.sha.slice(0, 12)})`);
+      writeJsonAtomic(join(dir, "capture.json"), { sha: run.baseline.sha, at: new Date().toISOString(), shots: records });
     } finally {
       source.dispose();
     }
@@ -178,7 +176,7 @@ export async function withSource(config, { sha, root }, fn) {
 export async function candidateShots(config, run, name, root, { targets = captureTargets(config) } = {}) {
   const dir = versionDir(run, name);
   rmSync(dir, { recursive: true, force: true });
-  const records = await captureServed(config, root, targets, { dir });
+  const records = await captureVersion(config, root, targets, { dir });
   writeJsonAtomic(join(dir, "capture.json"), { at: new Date().toISOString(), shots: records });
   return withMeta(records, targets);
 }
