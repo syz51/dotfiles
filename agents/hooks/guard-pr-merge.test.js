@@ -2978,6 +2978,11 @@ describe("the hook", () => {
 
   test.each([
     ["a line continuation inside the subcommand", "gh pr m\\\nerge 12 --admin", "--admin bypasses"],
+    ["a line continuation splitting every token", "g\\\nh p\\\nr m\\\nerge --admin 999999", "--admin bypasses"],
+    ["a line continuation splitting gh with a brace-expanded subcommand", "g\\\nh pr {m,v}erge 12", "the shell fills in the gh pr subcommand"],
+    ["a brace-expanded command name", "{g,x}h pr merge 12", "the shell fills in the command name"],
+    ["a brace-expanded subcommand", "gh pr {m,v}erge 12", "the shell fills in the gh pr subcommand"],
+    ["an opaque xargs brace-placeholder command", "printf 'foo\\n' | xargs -I{} {}", "xargs runs the words it reads"],
     ["a subcommand the shell fills in mid-word", "gh pr mer${E}ge 12 --admin", "the shell fills in"],
     ["a subcommand from a command substitution", "gh pr \"$(printf m)erge\" 12", "the shell fills in"],
     ["an ANSI-C quoted subcommand", "gh pr $'\\x6derge' 12", "the shell fills in"],
@@ -2985,6 +2990,10 @@ describe("the hook", () => {
     const result = bash(command);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain(reason);
+  });
+
+  test("allows benign brace-expanded commands through the prefilter", () => {
+    expect(bash("echo {a,b}")).toEqual({ code: 0, stdout: "", stderr: "" });
   });
 
   test("enforces active main-merge sentinel leases end-to-end via BOARD_BIN (dotfiles-1070)", () => {
