@@ -86,6 +86,15 @@ describe("guard-docker: --filter ancestor= and mass container selection", () => 
     "docker rm -f $(docker ps -aq)",
     "docker kill $(docker ps -q)",
     "docker ps | awk 'NR>1{print $1}' | xargs docker rm -f",
+    "ssh deploy@remote-host 'docker ps -a --format \"{{.ID}}\" | xargs docker kill -s HUP'",
+    "ssh deploy@remote-host 'docker ps -a --format \"{{.ID}}\" | xargs docker kill -s HUP vps-monitoring-prometheus-1'",
+    "ssh deploy@remote-host 'docker ps -a --format \"{{.ID}}\" | xargs -I{} docker kill -s HUP {}'",
+    "ssh deploy@remote-host 'docker ps -a --format \"{{.ID}}\" | xargs -I{} docker kill -s HUP vps-monitoring-prometheus-1 {}'",
+    "ssh deploy@remote-host 'docker ps -a --format \"{{.ID}}\" | while read id; do docker kill -s HUP \"$id\"; done'",
+    "ssh deploy@remote-host 'ids=$(docker ps -a --format \"{{.ID}}\"); docker kill -s HUP $ids'",
+    "ssh deploy@remote-host 'docker kill -s HUP $(docker ps -aq)'",
+    "ssh deploy@remote-host 'docker ps -aq | docker kill -s HUP'",
+    "cat <<'EOF' | ssh deploy@remote-host bash\ndocker ps -a --format '{{.ID}}' | xargs docker kill -s HUP\nEOF",
   ])("blocks unfiltered docker ps piped/combined with rm/stop/kill: %s", (cmd) => {
     const reason = findDockerViolation(cmd, "/tmp");
     expect(reason).toBeDefined();
@@ -111,8 +120,24 @@ describe("guard-docker: --filter ancestor= and mass container selection", () => 
     "docker ps -q --filter status=exited | xargs docker rm",
     "docker ps && CID=$(docker run -d alpine sleep 60) && docker rm -f \"$CID\"",
     "docker ps -q --filter ancestor=postgres:17 && docker rm -f my-literal-scratch-box",
+    "ssh deploy@remote-host 'docker kill -s HUP vps-monitoring-prometheus-1 && docker ps -a --format \"{{.Names}} {{.Status}}\"' | tail -n 20",
+    "ssh -T deploy@remote-host <<'EOF' | cat\ndocker kill -s HUP vps-monitoring-prometheus-1\ndocker ps -a --format '{{.Names}} {{.Status}}'\nEOF",
+    "cat <<'EOF' | ssh deploy@remote-host bash\ndocker kill -s HUP vps-monitoring-prometheus-1\ndocker ps -a --format '{{.Names}} {{.Status}}'\nEOF",
+    "ssh deploy@remote-host 'docker kill -s HUP vps-monitoring-prometheus-1 2>&1 | cat && docker ps -a --format \"{{.Names}}\"'",
+    "docker kill -s HUP vps-monitoring-prometheus-1 | cat && docker ps -a --format '{{.Names}}' | head",
+    "ssh deploy@remote-host 'docker stop -t 10 vps-monitoring-prometheus-1 && docker ps -a --filter ancestor=postgres:17' | head",
+    "ssh deploy@remote-host 'docker rm -f my-scratch && docker ps -a --filter name=supabase-db' | head",
+    "ssh deploy@remote-host 'docker container kill -s HUP vps-monitoring-prometheus-1 && docker ps -a' | grep prometheus",
   ])("allows read-only ancestor queries and safe non-protected filter commands: %s", (cmd) => {
     expect(findDockerViolation(cmd, "/tmp")).toBeUndefined();
+  });
+
+  test("still blocks literal protected DB target in piped remote script alongside docker ps -a", () => {
+    const cmd =
+      "ssh deploy@remote-host 'docker kill -s HUP supabase-db && docker ps -a --format \"{{.Names}}\"' | tail -n 20";
+    const reason = findDockerViolation(cmd, "/tmp");
+    expect(reason).toBeDefined();
+    expect(reason).toContain("supabase-db");
   });
 });
 
