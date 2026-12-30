@@ -11,7 +11,7 @@
 // Every string from judges, commits, or config is HTML-escaped.
 import { existsSync } from "node:fs";
 import { PHYSICS_KEYS, sumPhysicsDefects } from "./checks.js";
-import { formatDuration, formatTokens, judgeKey, money } from "./council.js";
+import { formatDuration, formatTokens, judgeKey, money, sumTokenUsage } from "./council.js";
 import { PHYSICS_LABELS } from "./gates.js";
 import { DECISION_COLUMNS } from "./ledger.js";
 import { detectWebpEncoder, encodeImageBytes } from "./webp.js";
@@ -228,7 +228,8 @@ function pairwiseBlock(round) {
   const pass2 = p.passes?.[1];
   const telemetry = [];
   if (typeof p.durationMs === "number" && !p.shortCircuited) telemetry.push(formatDuration(p.durationMs));
-  if (p.usage) telemetry.push(formatTokens(p.usage));
+  const usage = sumTokenUsage((p.passes ?? []).map((pass) => pass?.usage)) ?? p.usage;
+  if (usage) telemetry.push(formatTokens(usage));
   return `<div class="cards">
 <div class="card"><h3>Overall Pairwise Verdict</h3><p>${pill(p.pairwiseVerdict, p.pairwiseVerdict === "candidate" ? "pass" : p.pairwiseVerdict === "champion" ? "fail" : "warn")}${p.orderFlip ? ` ${pill("order flip -> tie", "warn")}` : ""}${p.shortCircuited ? ` ${pill("pixel-identical (0 calls)", "info")}` : ""}</p>
 <p class="muted">Pass 1 [A=Champion, B=Candidate]: <strong>${escape(p.pass1Winner)}</strong> · Pass 2 [A=Candidate, B=Champion]: <strong>${escape(p.pass2Winner)}</strong></p>
@@ -268,10 +269,12 @@ function viewOfShot(shot) {
   return idx >= 0 ? shot.id.slice(idx + 1) : "default";
 }
 
-function serializeShots(shots, catalog) {
+function serializeShots(shots, catalog, { omitStepImages = false } = {}) {
   if (!Array.isArray(shots)) return [];
   return shots.map((shot) => {
     const resolved = catalog.resolve(shot.file);
+    const steps = Array.isArray(shot.steps) ? shot.steps : [];
+    const stepsOmitted = Boolean(omitStepImages && (shot.kind ?? "screen") === "journey" && resolved?.key && steps.length);
     return {
       id: shot.id,
       kind: shot.kind ?? "screen",
@@ -279,17 +282,16 @@ function serializeShots(shots, catalog) {
       title: shot.title ?? shot.id,
       assetKey: resolved?.key ?? null,
       error: shot.error ?? null,
-      steps: Array.isArray(shot.steps)
-        ? shot.steps.map((step) => {
-            const stepResolved = catalog.resolve(step.file);
-            return {
-              id: step.id ?? "",
-              label: step.label ?? step.id ?? "",
-              assetKey: stepResolved?.key ?? null,
-              telemetry: stepTelemetryLine(step.checks),
-            };
-          })
-        : [],
+      ...(stepsOmitted ? { stepsOmitted: true } : {}),
+      steps: steps.map((step) => {
+        const stepResolved = stepsOmitted ? null : catalog.resolve(step.file);
+        return {
+          id: step.id ?? "",
+          label: step.label ?? step.id ?? "",
+          assetKey: stepResolved?.key ?? null,
+          telemetry: stepTelemetryLine(step.checks),
+        };
+      }),
     };
   });
 }
@@ -312,6 +314,12 @@ function renderZoomTrigger({ src, alt, kind, shotId, side, label, title, meta = 
 
 function renderJourneyStepsHtml(label, shot, srcFor, side, telemetryLabel = "DOM telemetry") {
   if (!shot?.steps?.length) return "";
+  if (shot.stepsOmitted) {
+    return `<details class="steps" data-steps-side="${escape(side)}" data-steps-omitted="true"><summary>${escape(label)} steps (${shot.steps.length}) &amp; ${escape(telemetryLabel)} (frames in filmstrip above)</summary>
+<ol class="compact-list">${shot.steps
+      .map((step) => `<li><strong>${escape(step.label)}</strong> — <span class="muted">${escape(step.telemetry)}</span></li>`)
+      .join("\n")}</ol></details>`;
+  }
   return `<details class="steps" data-steps-side="${escape(side)}"><summary>${escape(label)} step frames (${shot.steps.length}) &amp; ${escape(telemetryLabel)}</summary>
 <div class="step-grid">${shot.steps
     .map((step, idx) => {
@@ -438,6 +446,7 @@ export function renderReport({
     ? rounds.filter((r) => Boolean(r.champion?.promoted) || (champion?.round !== null && champion?.round === r.round))
     : rounds;
   const omittedRoundsCount = rounds.length - includedRounds.length;
+  const omitStepImages = Boolean(championsOnly);
 
   // Build ordered timeline entries: Baseline, R1..RN (or champion-promoting rounds only), plus optional Preview capture.
   const entries = [
@@ -449,7 +458,7 @@ export function renderReport({
       rev: run.baseline?.rev ?? "main",
       sha: run.baseline?.sha ?? "",
       hypothesis: `Baseline (${run.baseline?.rev ?? "main"})`,
-      shots: serializeShots(versions.baseline, catalog),
+      shots: serializeShots(versions.baseline, catalog, { omitStepImages }),
     },
   ];
   for (const r of includedRounds) {
@@ -463,7 +472,7 @@ export function renderReport({
       sha: r.sha ?? "",
       hypothesis: r.hypothesis ?? `Round ${r.round}`,
       roundObj: r,
-      shots: serializeShots(versions[key] ?? versions[r.id], catalog),
+      shots: serializeShots(versions[key] ?? versions[r.id], catalog, { omitStepImages }),
     });
   }
   if (!championsOnly && preview?.shots?.length) {
@@ -644,6 +653,7 @@ figure img { width: 100%; height: auto; display: block; border: 1px solid var(--
 figcaption { color: var(--muted); font-size: 13px; margin-top: 6px; }
 details.steps { margin-top: 10px; background: var(--raised); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; }
 details.steps summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+details.steps .compact-list { margin-top: 8px; }
 .step-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-top: 10px; }
 [hidden] { display: none !important; }
 @media (max-width: 720px) { .pair { grid-template-columns: 1fr; } }
@@ -787,6 +797,10 @@ ${decisionTable(decisions, champion?.round ?? null)}
 
   function renderSteps(label, shot, side) {
     if (!shot || !shot.steps || !shot.steps.length) return "";
+    if (shot.stepsOmitted) {
+      const items = shot.steps.map((step) => "<li><strong>" + esc(step.label) + '</strong> — <span class="muted">' + esc(step.telemetry) + "</span></li>").join("");
+      return '<details class="steps" data-steps-side="' + esc(side) + '" data-steps-omitted="true"><summary>' + esc(label) + " steps (" + shot.steps.length + ") &amp; " + esc(telemetryLabel) + ' (frames in filmstrip above)</summary><ol class="compact-list">' + items + "</ol></details>";
+    }
     const figs = shot.steps.map((step, i) => {
       const src = srcOf(step.assetKey);
       const alt = label + " step " + (i + 1) + ": " + step.label;

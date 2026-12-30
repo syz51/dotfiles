@@ -42,15 +42,26 @@ export function sumTokenUsage(usages) {
   if (!valid.length) return null;
   let input = 0;
   let output = 0;
+  let thinking = 0;
   let cacheRead = 0;
   let cacheCreation = 0;
   let total = 0;
   let hasAny = false;
+  let hasThinking = false;
   let hasCacheRead = false;
   let hasCacheCreation = false;
   for (const u of valid) {
     const inp = Number.isFinite(u.input_tokens) ? u.input_tokens : null;
     const out = Number.isFinite(u.output_tokens) ? u.output_tokens : null;
+    const thk = Number.isFinite(u.thinking_tokens)
+      ? u.thinking_tokens
+      : Number.isFinite(u.reasoning_tokens)
+        ? u.reasoning_tokens
+        : Number.isFinite(u.reasoning_output_tokens)
+          ? u.reasoning_output_tokens
+          : Number.isFinite(u.thoughts_tokens)
+            ? u.thoughts_tokens
+            : null;
     const cr = Number.isFinite(u.cache_read_tokens)
       ? u.cache_read_tokens
       : Number.isFinite(u.cache_read_input_tokens)
@@ -66,10 +77,14 @@ export function sumTokenUsage(usages) {
           ? u.cache_write_input_tokens
           : null;
     const tot = Number.isFinite(u.total_tokens) ? u.total_tokens : null;
-    if (inp === null && out === null && cr === null && cw === null && tot === null) continue;
+    if (inp === null && out === null && thk === null && cr === null && cw === null && tot === null) continue;
     hasAny = true;
     input += inp ?? 0;
     output += out ?? 0;
+    if (thk !== null) {
+      thinking += thk;
+      hasThinking = true;
+    }
     if (cr !== null) {
       cacheRead += cr;
       hasCacheRead = true;
@@ -78,12 +93,13 @@ export function sumTokenUsage(usages) {
       cacheCreation += cw;
       hasCacheCreation = true;
     }
-    total += tot ?? (inp ?? 0) + (out ?? 0) + (cr ?? 0) + (cw ?? 0);
+    total += tot ?? (inp ?? 0) + Math.max(out ?? 0, thk ?? 0) + (cr ?? 0) + (cw ?? 0);
   }
   if (!hasAny) return null;
   return {
     input_tokens: input,
     output_tokens: output,
+    ...(hasThinking ? { thinking_tokens: thinking } : {}),
     ...(hasCacheRead ? { cache_read_tokens: cacheRead } : {}),
     ...(hasCacheCreation ? { cache_creation_tokens: cacheCreation } : {}),
     total_tokens: total,
@@ -94,6 +110,7 @@ export function formatTokens(usage) {
   const agg = sumTokenUsage([usage]);
   if (!agg) return "";
   const detail = [`${shortTokenCount(agg.input_tokens)} in`, `${shortTokenCount(agg.output_tokens)} out`];
+  if (agg.thinking_tokens > 0) detail.push(`${shortTokenCount(agg.thinking_tokens)} thinking`);
   if (agg.cache_read_tokens > 0) detail.push(`${shortTokenCount(agg.cache_read_tokens)} cached`);
   return `${shortTokenCount(agg.total_tokens)} tok (${detail.join(" / ")})`;
 }

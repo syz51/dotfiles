@@ -73,7 +73,7 @@ Options
   --allow-dirty       round: judge uncommitted changes (never replaces Champion / no auto-revert)
   --no-auto-revert    round: print revert command on regression instead of applying it
   --out PATH          report: output HTML path (default <runDir>/report.html)
-  --champions-only    report: embed only Baseline + Champion-promoting rounds (skips physics_fail/revert clutter)
+  --champions-only    report: embed only Baseline + Champion-promoting rounds (skips physics_fail/revert clutter and redundant step frames)
   --project NAME      publish-tsv: project name
   --kind eval|bench   publish-tsv: climb kind ("eval" or "bench")
   --tsv PATH          publish-tsv: path to decision.tsv
@@ -855,7 +855,7 @@ async function statusCommand(config, values) {
     (r) => typeof r.pairwise?.durationMs === "number" && !r.pairwise?.shortCircuited,
   );
   const judgeUsage = sumTokenUsage(
-    fullList.map((r) => r.pairwise?.usage ?? sumTokenUsage((r.pairwise?.passes ?? []).map((p) => p?.usage))),
+    fullList.map((r) => sumTokenUsage((r.pairwise?.passes ?? []).map((p) => p?.usage)) ?? r.pairwise?.usage),
   );
   const status = {
     run: run.id,
