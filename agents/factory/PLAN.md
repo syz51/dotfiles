@@ -832,3 +832,14 @@ coordination). This file keeps the goal, evidence, decisions and log.
   `ui-climb.json` (never pinning a raw 40-char SHA), and pass `--baseline <fixture-sha>`
   on the CLI to `ui capture` or `ui round`. Added Chromium E2E tests in
   `agents/factory/ui/ui.test.js` and skill pins in `agents/tests/config.test.js`.
+- 2026-12-30: Add framework-agnostic native capture adapter (`capture` driver) to UI Hill-Climb v2
+  (`dotfiles-1207`). `agents/factory/ui/config.js` supports mutually exclusive `serve` (web) and
+  `capture` (native: `{ command, timeoutMs?, env? }`) configs with native `scene`/`params` on
+  screens, journeys, and journey steps while keeping web configs and `councilVersion()` unchanged.
+  `agents/factory/ui/native-capture.js` writes `capture-request.json`, substitutes
+  `{request}`/`{outDir}`/`{manifest}`, exports `UI_CLIMB_{REQUEST,OUT_DIR,MANIFEST,ROOT,SOURCE_ROOT}`,
+  logs to `capture.log`, validates PNG integrity via `decodePng`, composites multi-step journey
+  filmstrips, normalizes optional Layer-1 UX physics telemetry + cross-step `scrollAnchor`
+  stability, and routes `runtimeErrors` through `gates.js`. Updated `capture.js`, `run.js`,
+  `council.js`, `cli.js`, `report.js`, `agents/skills/ui-climb/SKILL.md`, `ui.test.js`, and
+  `agents/tests/config.test.js`.

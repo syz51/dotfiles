@@ -291,7 +291,7 @@ export function structuralTried(list, lastPromotedAt) {
   };
 }
 
-function printPhysics(gates, dir) {
+function printPhysics(gates, dir, config = null) {
   const { candidate, baseline } = gates.totals;
   const nonzero = Object.entries(candidate).filter(([, n]) => n > 0);
   console.log(
@@ -300,7 +300,10 @@ function printPhysics(gates, dir) {
       ` · baseline=${Object.values(baseline).reduce((a, b) => a + b, 0)}`,
   );
   for (const failure of gates.failures) console.log(`  PHYSICS ${failure}`);
-  if (gates.failures.some((f) => / did not capture: /.test(f))) console.log(`  App server log: ${join(dir, "server.log")}`);
+  if (gates.failures.some((f) => / did not capture: /.test(f))) {
+    const isNative = config?.driver === "native";
+    console.log(isNative ? `  Capture log: ${join(dir, "capture.log")}` : `  App server log: ${join(dir, "server.log")}`);
+  }
 }
 
 function existingRun(config, values) {
@@ -393,7 +396,7 @@ async function captureCommand(config, values) {
       console.log(`Baseline (${versionDir(run, "baseline")}):`);
       for (const shot of baseline) console.log(`  [${shot.kind}] ${shot.file}`);
     }
-    printPhysics(gates, versionDir(run, name));
+    printPhysics(gates, versionDir(run, name), config);
     if (pub) console.log(`Observatory: ${pub.publicUrl ?? pub.reportFile}`);
     return gates.ok ? 0 : 1;
   } finally {
@@ -728,7 +731,7 @@ function printRound(result, config, run, json, pub = null) {
   console.log(
     `Round ${result.round} (${result.id}) of run ${run.id} · ${short(result.sha)}${result.dirty ? " +dirty" : ""} · hypothesis: ${result.hypothesis}`,
   );
-  printPhysics(result.gates, versionDir(run, result.id));
+  printPhysics(result.gates, versionDir(run, result.id), config);
   if (result.stage === "gates") {
     console.log("\nLayer 1 UX physics floor failed — 0 LLM judge calls spent. Fix the defects above and run again.");
   }

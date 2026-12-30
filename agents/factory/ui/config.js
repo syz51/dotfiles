@@ -101,6 +101,23 @@ function actions(file, value, where) {
   });
 }
 
+function plainObject(file, value, where) {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) fail(file, `${where} must be a JSON object`);
+  return value;
+}
+
+function stringMap(file, value, where) {
+  const obj = plainObject(file, value, where);
+  const out = {};
+  for (const [key, val] of Object.entries(obj)) {
+    if (!key.trim()) fail(file, `${where} cannot contain an empty key`);
+    if (typeof val !== "string") fail(file, `${where}.${key} must be a string`);
+    out[key] = val;
+  }
+  return out;
+}
+
 function uniqueIds(file, items, where, seen = new Set()) {
   for (const item of items) {
     if (typeof item?.id !== "string" || !ID.test(item.id))
@@ -127,7 +144,7 @@ export function validateConfig(raw, file, { briefText: providedBrief, only } = {
   if (raw.version !== 2)
     fail(file, `version must be 2 (got ${JSON.stringify(raw.version)}); UI Hill-Climb v2 uses version: 2 with brief, screens/journeys, and jobChecks`);
   const known = new Set([
-    "version", "name", "brief", "product", "root", "setup", "checks", "serve",
+    "version", "name", "brief", "product", "root", "setup", "checks", "serve", "capture",
     "viewports", "screens", "journeys", "jobChecks", "judge", "budgetUsd", "baseline", "settleMs",
   ]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(file, `unknown field "${key}"`);
@@ -168,11 +185,44 @@ export function validateConfig(raw, file, { briefText: providedBrief, only } = {
     number(file, size?.height ?? null, `viewports.${id}.height`, { min: 240, max: 2160, integer: true });
   }
 
-  const serve = raw.serve;
-  if (!serve || typeof serve !== "object") fail(file, "serve must say how to start the app: { command, ready }");
-  const [command] = argvList(file, [serve.command], "serve.command");
-  if (!command.some((part) => part.includes("{port}")))
-    fail(file, "serve.command must contain {port}, replaced by a free port");
+  const hasServe = raw.serve !== undefined;
+  const hasCapture = raw.capture !== undefined;
+  if (hasServe && hasCapture)
+    fail(file, "cannot set both serve (web) and capture (native) in the same config");
+  if (!hasServe && !hasCapture)
+    fail(file, "must set either serve (web: { command, ready }) or capture (native: { command })");
+
+  const driver = hasCapture ? "native" : "web";
+  let serveConfig = null;
+  let captureConfig = null;
+
+  if (driver === "web") {
+    const serve = raw.serve;
+    if (!serve || typeof serve !== "object" || Array.isArray(serve))
+      fail(file, "serve must say how to start the app: { command, ready }");
+    const [command] = argvList(file, [serve.command], "serve.command");
+    if (!command.some((part) => part.includes("{port}")))
+      fail(file, "serve.command must contain {port}, replaced by a free port");
+    serveConfig = {
+      command,
+      ready: serve.ready === undefined ? "/" : typeof serve.ready === "string" && serve.ready.startsWith("/") ? serve.ready : fail(file, "serve.ready must be a path starting with /"),
+      timeoutMs: number(file, serve.timeoutMs, "serve.timeoutMs", { min: 1000, max: 600_000, integer: true, fallback: 60_000 }),
+    };
+  } else {
+    const capture = raw.capture;
+    if (!capture || typeof capture !== "object" || Array.isArray(capture))
+      fail(file, "capture must be an object: { command, timeoutMs?, env? }");
+    const knownCapture = new Set(["command", "timeoutMs", "env"]);
+    for (const key of Object.keys(capture)) {
+      if (!knownCapture.has(key)) fail(file, `capture: unknown field "${key}"`);
+    }
+    const [command] = argvList(file, [capture.command], "capture.command");
+    captureConfig = {
+      command,
+      timeoutMs: number(file, capture.timeoutMs, "capture.timeoutMs", { min: 1000, max: 1_800_000, integer: true, fallback: 300_000 }),
+      env: stringMap(file, capture.env, "capture.env"),
+    };
+  }
 
   const rawScreens = raw.screens ?? [];
   const rawJourneys = raw.journeys ?? [];
@@ -186,7 +236,29 @@ export function validateConfig(raw, file, { briefText: providedBrief, only } = {
 
   const screens = rawScreens.map((screen, index) => {
     const where = `screens[${index}] (${screen.id})`;
-    if (typeof screen.path !== "string" || !screen.path.startsWith("/")) fail(file, `${where}.path must start with /`);
+    if (driver === "native") {
+      if (screen.path !== undefined)
+        fail(file, `${where}.path is for web serve configs; use optional "scene" (defaults to id) in native capture configs`);
+      if (screen.steps !== undefined)
+        fail(file, `${where}.steps is for web serve configs; use optional "params" in native capture configs`);
+      if (screen.before !== undefined) fail(file, `${where}.before is only supported with web serve configs`);
+      if (screen.after !== undefined) fail(file, `${where}.after is only supported with web serve configs`);
+      return {
+        id: screen.id,
+        title: text(file, screen.title, `${where}.title`, { max: 120 }),
+        scene: screen.scene === undefined ? screen.id : text(file, screen.scene, `${where}.scene`, { max: 200 }),
+        params: plainObject(file, screen.params, `${where}.params`),
+        views: views(file, screen.views, `${where}.views`, viewports),
+        steps: [],
+        before: [],
+        after: [],
+      };
+    }
+      if (screen.scene !== undefined)
+        fail(file, `${where}.scene is only supported with native capture configs; use "path" for web serve configs`);
+      if (screen.params !== undefined)
+        fail(file, `${where}.params is only supported with native capture configs`);
+      if (typeof screen.path !== "string" || !screen.path.startsWith("/")) fail(file, `${where}.path must start with /`);
     return {
       id: screen.id,
       title: text(file, screen.title, `${where}.title`, { max: 120 }),
@@ -200,7 +272,20 @@ export function validateConfig(raw, file, { briefText: providedBrief, only } = {
 
   const journeys = rawJourneys.map((journey, index) => {
     const where = `journeys[${index}] (${journey.id})`;
-    if (typeof journey.path !== "string" || !journey.path.startsWith("/")) fail(file, `${where}.path must start with /`);
+    if (driver === "native") {
+      if (journey.path !== undefined)
+        fail(file, `${where}.path is for web serve configs; use optional "scene" (defaults to id) in native capture configs`);
+      if (journey.before !== undefined) fail(file, `${where}.before is only supported with web serve configs`);
+      if (journey.after !== undefined) fail(file, `${where}.after is only supported with web serve configs`);
+    } else {
+      if (journey.scene !== undefined)
+        fail(file, `${where}.scene is only supported with native capture configs; use "path" for web serve configs`);
+      if (journey.params !== undefined)
+        fail(file, `${where}.params is only supported with native capture configs`);
+      if (typeof journey.path !== "string" || !journey.path.startsWith("/")) {
+        fail(file, `${where}.path must start with /`);
+      }
+    }
     if (!Array.isArray(journey.steps) || journey.steps.length < 2)
       fail(file, `${where}.steps must list at least 2 steps (use screens[] for single-shot captures)`);
     uniqueIds(file, journey.steps, `${where}.steps`);
@@ -208,6 +293,19 @@ export function validateConfig(raw, file, { briefText: providedBrief, only } = {
       const sWhere = `${where}.steps[${stepIdx}] (${step.id})`;
       if (step.allowScrollShift !== undefined && typeof step.allowScrollShift !== "boolean")
         fail(file, `${sWhere}.allowScrollShift must be true or false`);
+      if (driver === "native") {
+        if (step.actions !== undefined)
+          fail(file, `${sWhere}.actions is for web serve configs; use optional "params" in native capture configs`);
+        return {
+          id: step.id,
+          label: text(file, step.label, `${sWhere}.label`, { max: 120 }),
+          params: plainObject(file, step.params, `${sWhere}.params`),
+          actions: [],
+          allowScrollShift: step.allowScrollShift ?? false,
+        };
+      }
+      if (step.params !== undefined)
+        fail(file, `${sWhere}.params is only supported with native capture configs; use "actions" for web serve configs`);
       return {
         id: step.id,
         label: text(file, step.label, `${sWhere}.label`, { max: 120 }),
@@ -215,6 +313,18 @@ export function validateConfig(raw, file, { briefText: providedBrief, only } = {
         allowScrollShift: step.allowScrollShift ?? false,
       };
     });
+    if (driver === "native") {
+      return {
+        id: journey.id,
+        title: text(file, journey.title, `${where}.title`, { max: 120 }),
+        scene: journey.scene === undefined ? journey.id : text(file, journey.scene, `${where}.scene`, { max: 200 }),
+        params: plainObject(file, journey.params, `${where}.params`),
+        views: views(file, journey.views, `${where}.views`, viewports),
+        before: [],
+        after: [],
+        steps: parsedSteps,
+      };
+    }
     return {
       id: journey.id,
       title: text(file, journey.title, `${where}.title`, { max: 120 }),
@@ -268,14 +378,12 @@ export function validateConfig(raw, file, { briefText: providedBrief, only } = {
     briefFile,
     briefText,
     briefHash: createHash("sha256").update(briefText).digest("hex").slice(0, 16),
+    driver,
     rootDir: resolve(dir, typeof raw.root === "string" ? raw.root : raw.root === undefined ? "." : fail(file, "root must be a path")),
     setup: argvList(file, raw.setup, "setup"),
     checks: argvList(file, raw.checks, "checks"),
-    serve: {
-      command,
-      ready: serve.ready === undefined ? "/" : typeof serve.ready === "string" && serve.ready.startsWith("/") ? serve.ready : fail(file, "serve.ready must be a path starting with /"),
-      timeoutMs: number(file, serve.timeoutMs, "serve.timeoutMs", { min: 1000, max: 600_000, integer: true, fallback: 60_000 }),
-    },
+    serve: serveConfig,
+    capture: captureConfig,
     viewports,
     screens,
     journeys,
@@ -335,7 +443,9 @@ export function captureTargets(config) {
       targetId: screen.id,
       screen: screen.id,
       title: screen.title,
-      path: screen.path,
+      ...(screen.path !== undefined ? { path: screen.path } : {}),
+      ...(screen.scene !== undefined ? { scene: screen.scene } : {}),
+      ...(screen.params !== undefined ? { params: screen.params } : {}),
       steps: screen.steps,
       before: screen.before,
       after: screen.after,
@@ -349,7 +459,9 @@ export function captureTargets(config) {
       targetId: journey.id,
       journey: journey.id,
       title: journey.title,
-      path: journey.path,
+      ...(journey.path !== undefined ? { path: journey.path } : {}),
+      ...(journey.scene !== undefined ? { scene: journey.scene } : {}),
+      ...(journey.params !== undefined ? { params: journey.params } : {}),
       journeySteps: journey.steps,
       before: journey.before,
       after: journey.after,

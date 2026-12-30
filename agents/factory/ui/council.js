@@ -34,8 +34,9 @@ export function optionalAvoidList(file = AVOID_FILE()) {
 // System prompt anchored strictly to ui-brief.md, explicitly authorizing unrestricted
 // visual/layout evolution while requiring internal coherence and concrete FAIL citations.
 export function systemPrompt(config, optionalAvoid = optionalAvoidList(), settled = []) {
+  const surface = config?.driver === "native" ? "native interface" : "web interface";
   const lines = [
-    "You are a senior product designer evaluating two web interface versions (Design A and Design B) strictly against the project brief below.",
+    `You are a senior product designer evaluating two ${surface} versions (Design A and Design B) strictly against the project brief below.`,
     "",
     "How to evaluate:",
     "- Judge solely from the provided screenshots, multi-step journey filmstrips, and the project brief.",

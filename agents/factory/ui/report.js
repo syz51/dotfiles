@@ -254,7 +254,7 @@ export function stepTelemetryLine(checks) {
   if (checks.proseMeasure?.count) parts.push(`prose ${checks.proseMeasure.count}`);
   if (checks.targets?.count) parts.push(`tap<40px ${checks.targets.count}`);
   if (checks.cls?.value > 0) parts.push(`CLS ${checks.cls.value}`);
-  return parts.length ? parts.join(" · ") : "0 defects · CLS 0";
+  return parts.length ? parts.join(" · ") : checks.cls !== undefined ? "0 defects · CLS 0" : "0 defects";
 }
 
 function viewOfShot(shot) {
