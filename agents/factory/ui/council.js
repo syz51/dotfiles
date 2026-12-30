@@ -302,6 +302,8 @@ function lookupChampionCheck(championJobChecks, id) {
 
 // Plans which shots can be omitted from pairwise judging and which screen-scoped jobChecks
 // can be carried forward deterministically from Champion's known outcomes.
+// When any capture changed, only prior PASS checks on unchanged screens are carried forward;
+// prior FAIL checks are always re-evaluated so cross-screen fixes are never masked by stale FAILs.
 export function planPairwiseDiff(championVersion, candidateVersion, config, championJobChecks = null) {
   const diff = diffVersions(championVersion, candidateVersion);
   const allChecks = config.jobChecks ?? [];
@@ -334,9 +336,9 @@ export function planPairwiseDiff(championVersion, candidateVersion, config, cham
     const isUnchangedScreen =
       screen !== "all" && (diff.identicalShotIds.has(screen) || diff.unchangedTargetIds.has(screen));
     const prev = isUnchangedScreen ? lookupChampionCheck(championJobChecks, def.id) : null;
-    if (isUnchangedScreen && prev && typeof prev.pass === "boolean") {
+    if (isUnchangedScreen && prev?.pass === true && !prev.unjudged) {
       carriedChecks.set(def.id, {
-        pass: prev.pass,
+        pass: true,
         region: prev.region ?? "",
         reason: prev.reason ?? "",
         fix: prev.fix ?? "",
@@ -597,7 +599,7 @@ function isZeroCostJudgeFailure(error) {
 
 // Runs the 2-pass order-swapped pairwise A/B evaluation in parallel with 1 retry per pass.
 // SHA-256 compares Champion vs Candidate shots to short-circuit 100% identical rounds ($0 / 0 calls)
-// and omit byte-identical shots from partial diffs while carrying forward unchanged screen-scoped jobChecks.
+// and omit byte-identical shots from partial diffs while carrying forward passing unchanged screen-scoped jobChecks.
 export async function runSwappedPairwise({
   judge,
   championVersion,
