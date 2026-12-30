@@ -318,6 +318,13 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     );
   });
 
+  test("clarifies that task parent is same-board only and names cross-board alternatives (dotfiles-1225)", () => {
+    const boardDoc = docs["gemini/docs/work-board-reference.md"];
+    expect(boardDoc).toContain("`parent`: your task — same-board only");
+    expect(boardDoc).toContain("omit `parent`");
+    expect(boardDoc).toContain("mention the source task in the body or link via blockers");
+  });
+
   test("requires parking doing tasks as blocked before pausing for a chat reply", () => {
     const boardDoc = docs["gemini/docs/work-board-reference.md"];
     expect(geminiMd).toContain("keep normal chat questions natural (park `doing` first)");
