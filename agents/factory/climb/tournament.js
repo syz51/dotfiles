@@ -27,6 +27,8 @@ import { writeJsonAtomic } from "../lib/state.js";
 
 export class TournamentError extends Error {}
 
+const fmtNum = (value) => (typeof value === "number" && Number.isFinite(value) ? String(Number(value.toFixed(6))) : "-");
+
 async function mapWithConcurrency(items, limit, fn) {
   const results = new Array(items.length);
   let next = 0;
@@ -201,8 +203,58 @@ export async function runTournament({
             gates,
             adapterRound,
             resultPath,
+            primaryMetric: adapterRound.metric?.primary ?? null,
             note: gates.failures[0] ?? "gate failed",
           };
+        }
+
+        if (config.mode === "text-pairwise" || config.mode === "metric+text-pairwise") {
+          const failedGuards = (adapterRound.blindBundle?.textCases ?? []).filter(
+            (tc) => tc.kind === "guard" && tc.hardPass === false,
+          );
+          if (failedGuards.length > 0) {
+            const guardNote = `guard hard-fail (${failedGuards.map((g) => g.caseId).join(", ")})`;
+            return {
+              ...cand,
+              branchId,
+              ok: false,
+              verdict: "gate_fail",
+              gates: { ...gates, ok: false, failures: [...gates.failures, guardNote] },
+              adapterRound,
+              resultPath,
+              primaryMetric: adapterRound.metric?.primary ?? null,
+              failedGuards: failedGuards.map((g) => ({
+                caseId: g.caseId,
+                deterministicNotes: g.deterministicNotes ?? [],
+              })),
+              note: guardNote,
+            };
+          }
+        }
+
+        let metricEval = null;
+        if (config.mode === "metric+text-pairwise") {
+          const champPrimary = championData?.primaryMetric ?? baselineRound?.metric?.primary;
+          metricEval = evaluateMetricRound({
+            candidate: adapterRound.metric?.primary,
+            champion: champPrimary,
+            metricConfig: config.metric,
+            eligible: true,
+          });
+          if (metricEval.verdict === "revert") {
+            return {
+              ...cand,
+              branchId,
+              ok: false,
+              verdict: "revert",
+              gates,
+              adapterRound,
+              resultPath,
+              primaryMetric: adapterRound.metric?.primary ?? null,
+              metricEval,
+              note: `primaryMetric regression (${fmtNum(metricEval.before)} -> ${fmtNum(metricEval.after)}, gain ${metricEval.gain >= 0 ? "+" : ""}${fmtNum(metricEval.gain)}, band ±${fmtNum(metricEval.noiseBand)})`,
+            };
+          }
         }
 
         let scrubbedBundle = adapterRound.blindBundle;
@@ -223,6 +275,7 @@ export async function runTournament({
           telemetry: scrubbedBundle?.telemetry ?? {},
           textCases: scrubbedBundle?.textCases ?? [],
           primaryMetric: adapterRound.metric?.primary ?? null,
+          ...(metricEval ? { metricEval } : {}),
         };
       }
 
