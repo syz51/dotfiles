@@ -1,6 +1,7 @@
 """Shell init cache, completion, PATH and installer boundary checks, using synthetic inputs."""
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -8,6 +9,21 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent
+
+
+def make_isolated_bin(path: Path, tools: tuple[str, ...]) -> Path:
+    """Create a minimal bin directory symlinking only the requested system tools."""
+    path.mkdir(parents=True, exist_ok=True)
+    for name in tools:
+        target = shutil.which(name, path='/usr/bin:/bin')
+        if target is None:
+            raise AssertionError(f'required system tool {name!r} not found in /usr/bin:/bin')
+        link = path / name
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(target)
+    return path
+
+
 # The layout the first installer targeted: compinit twice and live uv completions.
 ZSHRC = '''export KEEP_ME=unchanged
 source $ZSH/oh-my-zsh.sh
@@ -104,6 +120,10 @@ class FixtureTest(ScratchTest):
         super().setUp()
         self.bin = self.root / 'bin'
         self.bin.mkdir()
+        self.sys_bin = make_isolated_bin(
+            self.root / 'sys-bin',
+            ('cat', 'mkdir', 'mktemp', 'mv', 'rm', 'sh', 'stat'),
+        )
         self.cache = self.root / 'cache' / 'shell-cache'
         self.mode = self.root / 'mode'
         self.mode.write_text('good')
@@ -114,7 +134,7 @@ class FixtureTest(ScratchTest):
         for name in list(self.env):
             if name.startswith('ATUIN_') or name in agent_vars:
                 del self.env[name]
-        self.env.update(PATH=f'{self.bin}:/usr/bin:/bin',
+        self.env.update(PATH=f'{self.bin}:{self.sys_bin}',
                         XDG_CACHE_HOME=str(self.cache.parent),
                         XDG_CONFIG_HOME=str(self.root / 'config'),
                         SHELL_TEST_ROOT=str(self.root))
@@ -629,6 +649,7 @@ class ZshenvNodeFallbackTests(ScratchTest):
 
     def setUp(self):
         super().setUp()
+        self.no_node_bin = make_isolated_bin(self.root / 'no-node-bin', ('sh', 'env'))
         self.home = self.root / 'home'
         self.home.mkdir()
         (self.home / '.zshrc').write_text(ZSHRC_INSTALLED)
@@ -653,7 +674,7 @@ class ZshenvNodeFallbackTests(ScratchTest):
 
     def run_noninteractive_zsh(self, script: str, **extra_env: str) -> subprocess.CompletedProcess:
         env = {
-            'PATH': '/usr/bin:/bin',
+            'PATH': str(self.no_node_bin),
             'HOME': str(self.home),
             'ZDOTDIR': str(self.home),
             'TMPDIR': str(self.root),
@@ -710,7 +731,7 @@ class ZshenvNodeFallbackTests(ScratchTest):
         self.make_fake_node(fnm_bin, 'fnm-default')
         present = self.run_noninteractive_zsh(
             'print -r -- "which:$(command -v node)"; print -r -- "path:$PATH"',
-            PATH=f'{existing_bin}:/usr/bin:/bin',
+            PATH=f'{existing_bin}:{self.no_node_bin}',
         )
         self.assertEqual(present.returncode, 0, present.stderr)
         self.assertIn(f'which:{existing_node}\n', present.stdout)
