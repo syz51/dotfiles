@@ -1,7 +1,8 @@
-// Captures versions of a UI: prepares a source (the working tree, or a git revision
-// extracted with git archive), serves it on a free port, and captures both single-shot
-// screens and multi-step journeys (composited into clean filmstrips) with Layer 1 UX
-// physics checks and keyboard focus/Esc probes evaluated in headless Chromium.
+// Captures versions of a UI: prepares a source (the working tree, the clean checkout when
+// targeting a clean HEAD, or a git revision extracted with git archive), serves it on a free
+// port, and captures both single-shot screens and multi-step journeys (composited into clean
+// filmstrips) with Layer 1 UX physics checks and keyboard focus/Esc probes evaluated in
+// headless Chromium.
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
@@ -61,7 +62,10 @@ export async function commitSubject(dir, rev = "HEAD") {
 }
 
 export async function treeState(dir) {
-  const [commit, status] = await Promise.all([git(dir, ["rev-parse", "HEAD"]), git(dir, ["status", "--porcelain"])]);
+  const [commit, status] = await Promise.all([
+    git(dir, ["rev-parse", "HEAD"]),
+    git(dir, ["status", "--porcelain", "--untracked-files=normal"]),
+  ]);
   return { commit, dirty: status.length > 0 };
 }
 
@@ -85,22 +89,36 @@ export const runSetup = (config, root) => runSteps(config.setup, root, "setup");
 export const runChecks = (config, root = config.rootDir) => runSteps(config.checks, root, "check");
 
 export async function prepareRevision(config, sha) {
-  const [top, prefix] = await Promise.all([
+  const [top, prefix, resolvedSha, tree, sparse] = await Promise.all([
     repoRoot(config.rootDir),
     git(config.rootDir, ["rev-parse", "--show-prefix"]).then((path) => path.replace(/\/$/, "")),
+    resolveRev(config.rootDir, sha),
+    treeState(config.rootDir).catch(() => null),
+    git(config.rootDir, ["config", "--bool", "core.sparseCheckout"]).catch(() => "false"),
   ]);
+  // Reuse the clean checkout directly when targeting clean HEAD (non-sparse), avoiding a full
+  // git archive into a fresh temp dir that invalidates path-keyed build caches such as Cargo.
+  if (tree && !tree.dirty && tree.commit === resolvedSha && sparse !== "true") {
+    if (prefix) {
+      const kind = await git(top, ["cat-file", "-t", `${resolvedSha}:${prefix}`]).catch(() => "");
+      if (kind !== "tree") throw new CaptureError(`${prefix} does not exist at ${resolvedSha.slice(0, 12)}`);
+    }
+    const setup = await runSetup(config, config.rootDir);
+    if (!setup.ok) throw new CaptureError(`${setup.failed} at ${resolvedSha.slice(0, 12)}:\n${setup.results.at(-1).output}`);
+    return { root: config.rootDir, reused: true, dispose: () => {} };
+  }
   const dir = mkdtempSync(join(tmpdir(), "claude-factory-ui-"));
   try {
     try {
-      extractCommit(top, sha, dir);
+      extractCommit(top, resolvedSha, dir);
     } catch (error) {
-      throw new CaptureError(`could not extract ${sha.slice(0, 12)}: ${tail(error.message)}`);
+      throw new CaptureError(`could not extract ${resolvedSha.slice(0, 12)}: ${tail(error.message)}`);
     }
     const root = join(dir, prefix);
-    if (!existsSync(root)) throw new CaptureError(`${prefix || "."} does not exist at ${sha.slice(0, 12)}`);
+    if (!existsSync(root)) throw new CaptureError(`${prefix || "."} does not exist at ${resolvedSha.slice(0, 12)}`);
     const setup = await runSetup(config, root);
-    if (!setup.ok) throw new CaptureError(`${setup.failed} at ${sha.slice(0, 12)}:\n${setup.results.at(-1).output}`);
-    return { root, dispose: () => rmSync(dir, { recursive: true, force: true }) };
+    if (!setup.ok) throw new CaptureError(`${setup.failed} at ${resolvedSha.slice(0, 12)}:\n${setup.results.at(-1).output}`);
+    return { root, reused: false, dispose: () => rmSync(dir, { recursive: true, force: true }) };
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
     throw error;
