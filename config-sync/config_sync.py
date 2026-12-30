@@ -13,9 +13,11 @@ naming the file.
 
 After every check of ~/.config it also verifies the links that install the instructions,
 skills, and CLI launchers from this checkout (`~/.gemini/config` when present, Codex's
-AGENTS.md on a Mac with Codex, and `~/.local/bin/tailscale` on a Mac with Tailscale.app);
-a copy or wrong target instead of a link stops pulls from reaching the agents. One
-exception under `~/.gemini/config`: `~/.gemini/config/mcp_config.json` may be either a
+AGENTS.md on a Mac with Codex, and `~/.local/bin/tailscale` on a Mac with Tailscale.app).
+When `~/.config` is clean on main, missing expected links whose target exists in the checkout
+are auto-created (creating parent directories as needed); copies, wrong links, and broken
+links are never overwritten and are reported because they stop pulls from reaching the agents.
+One exception under `~/.gemini/config`: `~/.gemini/config/mcp_config.json` may be either a
 symlink to `~/.config/gemini/mcp_config.json` or a `0600` regular JSON file (such as when
 T3 Code / Antigravity replaces the symlink to add a host-local `t3-code` relay entry).
 When it is a regular file and `~/.config` is clean on main, `config-sync` reconciles tracked
@@ -544,9 +546,16 @@ class Outcome:
     gemini_mcp_servers: Optional[list] = None  # tracked mcpServers keys synced (None keeps prior state)
     blood_skill_synced: Optional[str] = None  # summary when ~/.gemini/config/skills/blood was linked or pruned
     research_factory_skill_synced: Optional[str] = None  # summary when ~/.gemini/config/skills/research-factory was linked or pruned
+    links_synced: list = field(default_factory=list)  # summaries when missing expected links were created
     launch_agent_plist_synced: Optional[str] = None  # summary when LaunchAgent plist PATH was updated
     git_credential_synced: Optional[str] = None  # summary when GitHub HTTPS git credential helper was configured
     dirty_paths: list = field(default_factory=list)  # all tracked changed paths when dirty
+
+
+@dataclass
+class LinksResult:
+    problems: list = field(default_factory=list)
+    synced: list = field(default_factory=list)
 
 
 @dataclass
@@ -969,6 +978,63 @@ def _is_file_safe(path: Path) -> bool:
         return path.is_file()
     except OSError:
         return False
+
+
+def _is_within_path(path: Path, root: Path) -> bool:
+    try:
+        resolved_path = path.resolve()
+        resolved_root = root.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return resolved_path == resolved_root or resolved_root in resolved_path.parents
+
+
+def reconcile_links(repo: Path, *, allow_write: bool) -> LinksResult:
+    """Verify dotfiles-managed symlinks and auto-create missing ones when allow_write is True.
+
+    For each `(link, target_path)` in `links(repo)` whose `target_path` exists:
+      - accepts an existing link (or symlinked parent directory) resolving to `target_path`
+      - when `link` is missing (`not os.path.lexists(link)`), `allow_write` is True, and
+        `link.parent` does not resolve inside `repo`, creates `link.parent` if needed and
+        symlinks `link -> target_path`
+      - never overwrites copies, wrong links, or broken links; reports them (and any missing
+        link when `allow_write` is False or link creation fails) as `("link", ...)` problems
+    """
+    problems: list[tuple[str, str]] = []
+    synced: list[str] = []
+    for link, target_path in links(repo):
+        if not target_path.exists():
+            continue
+        # The link may be the path itself or a folder above it (~/.codex linked whole).
+        try:
+            resolved = link.resolve()
+        except (OSError, RuntimeError):
+            resolved = None
+        try:
+            target_resolved = target_path.resolve()
+        except (OSError, RuntimeError):
+            target_resolved = None
+        if resolved is not None and target_resolved is not None and resolved == target_resolved:
+            continue
+        if not os.path.lexists(link):
+            if allow_write and not _is_within_path(link.parent, repo):
+                try:
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    link.symlink_to(target_path)
+                except OSError as error:
+                    detail = error.strerror or str(error)
+                    problems.append(("link", f"could not link {short(link)} to {short(target_path)}: {detail}"))
+                else:
+                    synced.append(f"linked {short(link)} -> {short(target_path)}")
+                continue
+            problems.append(("link", f"{short(link)} is missing, not a link to {short(target_path)}"))
+            continue
+        if link.is_symlink():
+            kind = "a wrong link" if resolved is not None and link.exists() else "a broken link"
+        else:
+            kind = "a copy" if link.exists() else "missing"
+        problems.append(("link", f"{short(link)} is {kind}, not a link to {short(target_path)}"))
+    return LinksResult(problems=problems, synced=synced)
 
 
 def _is_broken_blood_managed_link(link: Path) -> bool:
@@ -1463,24 +1529,13 @@ def sync(
     if sync_gemini_mcp:
         mcp_result = reconcile_gemini_mcp(repo, repo_run, gemini_mcp_servers, allow_write=repo_clean)
         problems.extend(mcp_result.problems)
+    links_result = LinksResult()
     blood_skill_result = BloodSkillResult()
     research_factory_skill_result = ResearchFactorySkillResult()
     plist_result = LaunchAgentPlistResult()
     if check_links:
-        for link, target_path in links(repo):
-            if not target_path.exists():
-                continue
-            # The link may be the path itself or a folder above it (~/.codex linked whole).
-            try:
-                resolved = link.resolve()
-            except (OSError, RuntimeError):
-                resolved = None
-            if resolved != target_path.resolve():
-                if link.is_symlink():
-                    kind = "a wrong link" if resolved is not None and link.exists() else "a broken link"
-                else:
-                    kind = "a copy" if link.exists() else "missing"
-                problems.append(("link", f"{short(link)} is {kind}, not a link to {short(target_path)}"))
+        links_result = reconcile_links(repo, allow_write=repo_clean)
+        problems.extend(links_result.problems)
         blood_skill_result = reconcile_blood_skill(allow_write=repo_clean)
         problems.extend(blood_skill_result.problems)
         research_factory_skill_result = reconcile_research_factory_skill(allow_write=repo_clean)
@@ -1504,6 +1559,7 @@ def sync(
         gemini_mcp_servers=mcp_result.managed_servers,
         blood_skill_synced=blood_skill_result.synced,
         research_factory_skill_synced=research_factory_skill_result.synced,
+        links_synced=links_result.synced,
         launch_agent_plist_synced=plist_result.synced,
         git_credential_synced=git_credential_result.synced,
         dirty_paths=changed,
@@ -1707,6 +1763,7 @@ def report_text(
     git_credential_synced: Optional[str] = None,
     research_factory_skill_synced: Optional[str] = None,
     launch_agent_plist_synced: Optional[str] = None,
+    links_synced: Optional[list] = None,
     *,
     dirty_paths: Optional[list] = None,
 ) -> str:
@@ -1717,6 +1774,9 @@ def report_text(
         done_parts.append("headless-browser was synced")
     if gemini_mcp_synced:
         done_parts.append(f"{short(HOME / '.gemini' / 'config' / 'mcp_config.json')} was synced")
+    if links_synced:
+        count = len(links_synced)
+        done_parts.append(f"{count} missing {'link was' if count == 1 else 'links were'} created")
     if blood_skill_synced:
         done_parts.append(f"{short(HOME / '.gemini' / 'config' / 'skills' / 'blood')} was synced")
     if research_factory_skill_synced:
@@ -1820,6 +1880,8 @@ def record_outcome(
         event["blood_skill_synced"] = outcome.blood_skill_synced
     if outcome.research_factory_skill_synced:
         event["research_factory_skill_synced"] = outcome.research_factory_skill_synced
+    if outcome.links_synced:
+        event["links_synced"] = list(outcome.links_synced)
     if outcome.launch_agent_plist_synced:
         event["launch_agent_plist_synced"] = outcome.launch_agent_plist_synced
     if outcome.git_credential_synced:
@@ -1849,6 +1911,7 @@ def record_outcome(
                 outcome.git_credential_synced,
                 outcome.research_factory_skill_synced,
                 outcome.launch_agent_plist_synced,
+                outcome.links_synced,
                 dirty_paths=outcome.dirty_paths,
             ),
             feedback_sig,
@@ -1867,6 +1930,7 @@ def record_outcome(
         or outcome.gemini_mcp_synced
         or outcome.blood_skill_synced
         or outcome.research_factory_skill_synced
+        or outcome.links_synced
         or outcome.launch_agent_plist_synced
         or outcome.git_credential_synced
         or "reported" in event
@@ -1881,6 +1945,8 @@ def record_outcome(
         print(f"{prefix}synced headless-browser ({outcome.headless_browser_synced})")
     if outcome.gemini_mcp_synced:
         print(f"{prefix}synced {short(HOME / '.gemini' / 'config' / 'mcp_config.json')} ({outcome.gemini_mcp_synced})")
+    for summary in outcome.links_synced:
+        print(f"{prefix}synced link ({summary})")
     if outcome.blood_skill_synced:
         print(f"{prefix}synced {short(HOME / '.gemini' / 'config' / 'skills' / 'blood')} ({outcome.blood_skill_synced})")
     if outcome.research_factory_skill_synced:
