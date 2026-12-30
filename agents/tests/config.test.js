@@ -758,7 +758,7 @@ describe("work stages", () => {
 });
 
 describe("in-repo skills", () => {
-  const SKILLS = ["cheat-sheets", "full-stop", "headless-browser", "ui-climb"];
+  const SKILLS = ["cheat-sheets", "full-stop", "headless-browser", "project-bootstrap", "ui-climb"];
 
   test.each(SKILLS)("%s ends with a feedback section naming its registered setup id", (id) => {
     expect(Bun.TOML.parse(read("setups.toml")).setup.map((setup) => setup.id)).toContain(id);

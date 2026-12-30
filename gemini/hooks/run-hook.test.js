@@ -4936,4 +4936,156 @@ esac
       ).toEqual({ decision: "allow" });
     }
   });
+
+  test("guard-file-reads fails closed on thrown errors in evaluatePreToolUseHooks and malformed/empty stdin in run-hook.js CLI (dotfiles-1218)", () => {
+    // 1. In-process evaluatePreToolUseHooks: thrown error inside guard-file-reads fails closed
+    const thrownInEval = runAdaptedHook(
+      "pre-tool-use",
+      "guard-file-reads",
+      { cwd: "/tmp", toolCall: { id: "r-err-1", name: "read_file", args: { Path: "/tmp/safe.txt" } } },
+      {
+        runners: {
+          findFileReadViolation: () => {
+            throw new Error("simulated read guard failure");
+          },
+        },
+      },
+    );
+    expect(thrownInEval.decision).toBe("deny");
+    expect(thrownInEval.reason).toContain("Blocked by the guard-file-reads hook:");
+    expect(thrownInEval.reason).toContain("simulated read guard failure");
+
+    // 2. Natural throw via real findFileReadViolation (non-iterable/throwing deniedDirs) fails closed
+    const throwingIterable = {
+      [Symbol.iterator]() {
+        throw new Error("broken deniedDirs iterator");
+      },
+    };
+    const naturalThrow = runAdaptedHook(
+      "pre-tool-use",
+      "guard-file-reads",
+      { cwd: "/tmp", toolCall: { id: "r-err-2", name: "read_file", args: { Path: "/tmp/safe.txt" } } },
+      { runners: { deniedDirs: throwingIterable } },
+    );
+    expect(naturalThrow.decision).toBe("deny");
+    expect(naturalThrow.reason).toContain("Blocked by the guard-file-reads hook:");
+    expect(naturalThrow.reason).toContain("broken deniedDirs iterator");
+
+    // 3. Throwing getter on args.Path inside evaluatePreToolUseHooks (extractFilePathArg) fails closed
+    const badArgs = {};
+    Object.defineProperty(badArgs, "Path", {
+      get() {
+        throw new Error("corrupt Path getter");
+      },
+    });
+    const getterThrow = runAdaptedHook("pre-tool-use", "guard-file-reads", {
+      cwd: "/tmp",
+      toolCall: { id: "r-err-3", name: "read_file", args: badArgs },
+    });
+    expect(getterThrow.decision).toBe("deny");
+    expect(getterThrow.reason).toContain("Blocked by the guard-file-reads hook:");
+    expect(getterThrow.reason).toContain("corrupt Path getter");
+
+    // 4. Guard isolation: earlier fail-open guard throwing does not prevent guard-file-reads from failing closed
+    let earlierThrew = false;
+    const isolatedFailClosed = runAdaptedHook(
+      "pre-tool-use",
+      "guard-main-checkout,guard-file-reads",
+      {
+        cwd: "/tmp",
+        toolCall: {
+          id: "r-iso",
+          name: "read_file",
+          args: { Path: "/tmp/safe.txt", CommandLine: "git commit -m x" },
+        },
+      },
+      {
+        runners: {
+          gitLenient: () => {
+            earlierThrew = true;
+            throw new Error("earlier fail-open error");
+          },
+          findFileReadViolation: () => {
+            throw new Error("isolated read guard crash");
+          },
+        },
+      },
+    );
+    expect(earlierThrew).toBe(true);
+    expect(isolatedFailClosed.decision).toBe("deny");
+    expect(isolatedFailClosed.reason).toContain("Blocked by the guard-file-reads hook:");
+    expect(isolatedFailClosed.reason).toContain("isolated read guard crash");
+
+    // 5. Subprocess fallback: crashing or missing guard-file-reads.js in custom hooksDir fails closed
+    const fakeHooksDir = mkdtempSync(join(tmpdir(), "run-hook-read-failclosed-"));
+    try {
+      const missingRes = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-reads",
+        { cwd: "/tmp", toolCall: { id: "r-sub-missing", name: "read_file", args: { Path: "/tmp/safe.txt" } } },
+        { hooksDir: fakeHooksDir },
+      );
+      expect(missingRes.decision).toBe("deny");
+      expect(missingRes.reason).toContain("Blocked by the guard-file-reads hook:");
+
+      writeFileSync(join(fakeHooksDir, "guard-file-reads.js"), 'process.stderr.write("boom\\n"); process.exit(1);\n');
+      const crashRes = runAdaptedHook(
+        "pre-tool-use",
+        "guard-file-reads",
+        { cwd: "/tmp", toolCall: { id: "r-sub-crash", name: "read_file", args: { Path: "/tmp/safe.txt" } } },
+        { hooksDir: fakeHooksDir },
+      );
+      expect(crashRes.decision).toBe("deny");
+      expect(crashRes.reason).toContain("Blocked by the guard-file-reads hook:");
+      expect(crashRes.reason).toContain("exited with code 1");
+    } finally {
+      rmSync(fakeHooksDir, { recursive: true, force: true });
+    }
+
+    // 6. CLI import.meta.main fails closed on empty, invalid, or non-object stdin JSON
+    const script = join(import.meta.dir, "run-hook.js");
+    for (const hookSpec of ["guard-file-reads", "guard-file-writes,guard-file-reads"]) {
+      for (const badStdin of ["", "   \n", "{ not valid json", "null", "[]", '"str"', "42", "true"]) {
+        const res = spawnSync(process.execPath, [script, "pre-tool-use", hookSpec], {
+          input: badStdin,
+          encoding: "utf8",
+        });
+        expect(res.status, `${hookSpec} ${JSON.stringify(badStdin)}`).toBe(0);
+        const parsed = JSON.parse(res.stdout);
+        expect(parsed.decision, `${hookSpec} ${JSON.stringify(badStdin)}`).toBe("deny");
+        expect(parsed.reason, `${hookSpec} ${JSON.stringify(badStdin)}`).toContain("Blocked by the guard-file-reads hook:");
+      }
+    }
+
+    // 7. CLI import.meta.main still allows valid non-secret reads and denies secret reads
+    const tmpHome = mkdtempSync(join(tmpdir(), "run-hook-read-cli-"));
+    try {
+      const secretDir = join(tmpHome, ".local", "state", "agent-board", "secrets");
+      mkdirSync(secretDir, { recursive: true });
+      const secretFile = join(secretDir, "api.secret");
+      const okFile = join(tmpHome, "readme.txt");
+      writeFileSync(secretFile, "secret\n", { mode: 0o600 });
+      writeFileSync(okFile, "ok\n");
+
+      const allowCli = spawnSync(process.execPath, [script, "pre-tool-use", "guard-file-reads"], {
+        input: JSON.stringify({ cwd: tmpHome, toolCall: { id: "c1", name: "read_file", args: { Path: okFile } } }),
+        encoding: "utf8",
+        env: { ...process.env, HOME: tmpHome },
+      });
+      expect(allowCli.status).toBe(0);
+      expect(JSON.parse(allowCli.stdout)).toEqual({ decision: "allow" });
+
+      const denyCli = spawnSync(process.execPath, [script, "pre-tool-use", "guard-file-reads"], {
+        input: JSON.stringify({ cwd: tmpHome, toolCall: { id: "c2", name: "read_file", args: { Path: secretFile } } }),
+        encoding: "utf8",
+        env: { ...process.env, HOME: tmpHome },
+      });
+      expect(denyCli.status).toBe(0);
+      const denyParsed = JSON.parse(denyCli.stdout);
+      expect(denyParsed.decision).toBe("deny");
+      expect(denyParsed.reason).toContain("Blocked by the guard-file-reads hook:");
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

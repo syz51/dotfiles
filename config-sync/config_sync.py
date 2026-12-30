@@ -110,6 +110,15 @@ REMOTE = "origin"
 BRANCH = "main"
 GEMINI_MCP_CONFIG = "gemini/mcp_config.json"
 BLOOD_SKILL_REL = Path(".blood") / "default" / "share" / "skill"
+RESEARCH_FACTORY_SKILL_CANDIDATES = (
+    Path(".local") / "share" / "research-factory" / "skill" / "research-factory",
+    Path(".local") / "share" / "research-factory" / "skill",
+    Path("Developer") / "research-factory" / "skill" / "research-factory",
+)
+RESEARCH_FACTORY_MANAGED_ROOTS = (
+    Path(".local") / "share" / "research-factory",
+    Path("Developer") / "research-factory",
+)
 HEADLESS_BROWSER_DIR = "agents/skills/headless-browser"
 HEADLESS_BROWSER_SETUP = f"{HEADLESS_BROWSER_DIR}/scripts/setup.sh"
 EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
@@ -133,7 +142,17 @@ MAX_HOLD = timedelta(hours=3)
 # launchd's environment names no session, `script:*` registers without creating interactive
 # LLM runs on the board server, and each Mac keeps its own identity across device tokens.
 AGENT_PREFIX = "config-sync"
-SEARCH_PATH = f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:{HOME / '.bun' / 'bin'}:{HOME / '.blood' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+
+def search_path() -> str:
+    return (
+        f"{HOME / '.cargo' / 'bin'}:{HOME / '.local' / 'bin'}:"
+        f"{HOME / '.bun' / 'bin'}:{HOME / '.blood' / 'bin'}:"
+        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    )
+
+
+SEARCH_PATH = search_path()
 GITHUB_HTTPS_CREDENTIAL_KEYS = frozenset(
     {
         "credential.helper",
@@ -406,7 +425,15 @@ def links(repo: Path) -> list:
     reconciled separately so host-local entries like t3-code are preserved). When Tailscale.app
     is installed, ~/.local/bin/tailscale is checked against shell/bin/tailscale."""
     gemini_config = HOME / ".gemini" / "config"
-    dotfiles_skills = ("cheat-sheets", "diff-review", "full-stop", "headless-browser", "ui-climb", "work-stages")
+    dotfiles_skills = (
+        "cheat-sheets",
+        "diff-review",
+        "full-stop",
+        "headless-browser",
+        "project-bootstrap",
+        "ui-climb",
+        "work-stages",
+    )
     gemini = (
         [(gemini_config / name, repo / "gemini" / name) for name in ("GEMINI.md", "SKILLS_CATALOG.md", "hooks.json")]
         + [(gemini_config / "skills" / name, repo / "agents" / "skills" / name) for name in dotfiles_skills]
@@ -416,7 +443,7 @@ def links(repo: Path) -> list:
         ]
         + [
             (HOME / ".local" / "bin" / name, repo / "agents" / "bin" / name)
-            for name in ("deck-view", "no-session-env", "session-search")
+            for name in ("check-public-hygiene", "deck-view", "no-session-env", "session-search")
         ]
         + [
             (HOME / ".local" / "bin" / name, repo / "shell" / "bin" / name)
@@ -516,6 +543,8 @@ class Outcome:
     gemini_mcp_synced: Optional[str] = None  # summary when ~/.gemini/config/mcp_config.json was updated
     gemini_mcp_servers: Optional[list] = None  # tracked mcpServers keys synced (None keeps prior state)
     blood_skill_synced: Optional[str] = None  # summary when ~/.gemini/config/skills/blood was linked or pruned
+    research_factory_skill_synced: Optional[str] = None  # summary when ~/.gemini/config/skills/research-factory was linked or pruned
+    launch_agent_plist_synced: Optional[str] = None  # summary when LaunchAgent plist PATH was updated
     git_credential_synced: Optional[str] = None  # summary when GitHub HTTPS git credential helper was configured
     dirty_paths: list = field(default_factory=list)  # all tracked changed paths when dirty
 
@@ -529,6 +558,18 @@ class GeminiMcpResult:
 
 @dataclass
 class BloodSkillResult:
+    problems: list = field(default_factory=list)
+    synced: Optional[str] = None
+
+
+@dataclass
+class ResearchFactorySkillResult:
+    problems: list = field(default_factory=list)
+    synced: Optional[str] = None
+
+
+@dataclass
+class LaunchAgentPlistResult:
     problems: list = field(default_factory=list)
     synced: Optional[str] = None
 
@@ -1041,6 +1082,166 @@ def reconcile_blood_skill(*, allow_write: bool) -> BloodSkillResult:
     return BloodSkillResult()
 
 
+def _resolve_research_factory_skill_target() -> Optional[Path]:
+    for rel in RESEARCH_FACTORY_SKILL_CANDIDATES:
+        candidate = HOME / rel
+        if _is_file_safe(candidate / "SKILL.md"):
+            return candidate
+    return None
+
+
+def _is_broken_research_factory_managed_link(link: Path) -> bool:
+    if not (link.is_symlink() and not link.exists()):
+        return False
+    try:
+        raw_target = os.readlink(link)
+    except OSError:
+        return False
+    raw_path = Path(raw_target)
+    normalized_target = (
+        os.path.normpath(str(raw_path))
+        if raw_path.is_absolute()
+        else os.path.normpath(os.path.join(str(link.parent), raw_target))
+    )
+    managed_roots = set()
+    real_home = os.path.realpath(str(HOME))
+    for rel in RESEARCH_FACTORY_MANAGED_ROOTS:
+        managed_roots.add(os.path.normpath(str(HOME / rel)))
+        managed_roots.add(os.path.normpath(os.path.join(real_home, str(rel))))
+    return any(normalized_target == root or normalized_target.startswith(root + os.sep) for root in managed_roots)
+
+
+def reconcile_research_factory_skill(*, allow_write: bool) -> ResearchFactorySkillResult:
+    """Keep ~/.gemini/config/skills/research-factory linked to the installed research-factory skill.
+
+    Checks RESEARCH_FACTORY_SKILL_CANDIDATES in priority order (installed share path first,
+    then ~/Developer/research-factory/skill/research-factory). Mirrors reconcile_blood_skill:
+      - creates ~/.gemini/config/skills/research-factory -> <target> if missing (when allow_write)
+      - repairs a broken symlink pointing inside a managed research-factory root (when allow_write)
+      - accepts an existing link resolving to the chosen target
+      - reports a copy, wrong link, or unrelated broken link without overwriting it
+      - removes a dangling managed link if research-factory is absent (when allow_write)
+    """
+    gemini_config = HOME / ".gemini" / "config"
+    if not os.path.lexists(gemini_config):
+        return ResearchFactorySkillResult()
+    target = _resolve_research_factory_skill_target()
+    link = gemini_config / "skills" / "research-factory"
+    if target is not None:
+        if os.path.lexists(link):
+            try:
+                resolved = link.resolve()
+            except (OSError, RuntimeError):
+                resolved = None
+            try:
+                target_resolved = target.resolve()
+            except (OSError, RuntimeError):
+                target_resolved = None
+            if resolved is not None and target_resolved is not None and resolved == target_resolved:
+                return ResearchFactorySkillResult()
+            if _is_broken_research_factory_managed_link(link) and allow_write and gemini_config.is_dir():
+                staged = link.parent / f".{link.name}.config-sync.{os.getpid()}"
+                try:
+                    if os.path.lexists(staged):
+                        staged.unlink()
+                    os.symlink(str(target), staged)
+                    os.replace(staged, link)
+                except OSError as error:
+                    detail = error.strerror or str(error)
+                    return ResearchFactorySkillResult(
+                        problems=[("link", f"could not repair {short(link)} to {short(target)}: {detail}")]
+                    )
+                finally:
+                    if os.path.lexists(staged):
+                        staged.unlink(missing_ok=True)
+                return ResearchFactorySkillResult(synced=f"repaired {short(link)} -> {short(target)}")
+            if link.is_symlink():
+                kind = "a wrong link" if resolved is not None and link.exists() else "a broken link"
+            else:
+                kind = "a copy" if link.exists() else "missing"
+            return ResearchFactorySkillResult(
+                problems=[("link", f"{short(link)} is {kind}, not a link to {short(target)}")]
+            )
+        if not allow_write or not gemini_config.is_dir():
+            return ResearchFactorySkillResult()
+        try:
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target)
+        except OSError as error:
+            detail = error.strerror or str(error)
+            return ResearchFactorySkillResult(
+                problems=[("link", f"could not link {short(link)} to {short(target)}: {detail}")]
+            )
+        return ResearchFactorySkillResult(synced=f"linked {short(link)} -> {short(target)}")
+
+    if link.is_symlink() and not link.exists():
+        try:
+            raw_target = os.readlink(link)
+        except OSError:
+            return ResearchFactorySkillResult()
+        raw_path = Path(raw_target)
+        normalized_target = (
+            os.path.normpath(str(raw_path))
+            if raw_path.is_absolute()
+            else os.path.normpath(os.path.join(str(link.parent), raw_target))
+        )
+        expected_targets = set()
+        real_home = os.path.realpath(str(HOME))
+        for rel in RESEARCH_FACTORY_SKILL_CANDIDATES:
+            expected_targets.add(os.path.normpath(str(HOME / rel)))
+            expected_targets.add(os.path.normpath(os.path.join(real_home, str(rel))))
+        if normalized_target in expected_targets and allow_write:
+            try:
+                link.unlink(missing_ok=True)
+            except OSError as error:
+                detail = error.strerror or str(error)
+                return ResearchFactorySkillResult(
+                    problems=[("link", f"could not remove stale {short(link)}: {detail}")]
+                )
+            return ResearchFactorySkillResult(synced=f"removed stale {short(link)}")
+    return ResearchFactorySkillResult()
+
+
+def reconcile_launch_agent_plist(*, allow_write: bool) -> LaunchAgentPlistResult:
+    """Keep an installed com.syz51.config-sync LaunchAgent plist PATH aligned with search_path()."""
+    plist = plist_path()
+    if not _is_file_safe(plist):
+        return LaunchAgentPlistResult()
+    try:
+        data = plistlib.loads(plist.read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException) as error:
+        return LaunchAgentPlistResult(problems=[("plist", f"could not parse {short(plist)}: {error}")])
+    if not isinstance(data, dict):
+        return LaunchAgentPlistResult()
+    expected = search_path()
+    env = data.get("EnvironmentVariables")
+    current_path = env.get("PATH") if isinstance(env, dict) and isinstance(env.get("PATH"), str) else ""
+    current_entries = set(p for p in current_path.split(":") if p)
+    required_entries = [p for p in expected.split(":") if p]
+    missing = [p for p in required_entries if p not in current_entries]
+    if not missing:
+        return LaunchAgentPlistResult()
+    if not allow_write:
+        return LaunchAgentPlistResult(
+            problems=[("plist", f"{short(plist)} PATH is missing {', '.join(short(Path(p)) for p in missing)}")]
+        )
+    if not isinstance(env, dict):
+        env = {}
+        data["EnvironmentVariables"] = env
+    env["PATH"] = expected
+    staged = plist.parent / f".{plist.name}.config-sync.{os.getpid()}"
+    try:
+        staged.write_bytes(plistlib.dumps(data))
+        os.replace(staged, plist)
+    except OSError as error:
+        detail = error.strerror or str(error)
+        return LaunchAgentPlistResult(problems=[("plist", f"could not update {short(plist)} PATH: {detail}")])
+    finally:
+        if os.path.lexists(staged):
+            staged.unlink(missing_ok=True)
+    return LaunchAgentPlistResult(synced=f"updated {short(plist)} PATH")
+
+
 def _check_git_identity(run: Runner) -> list[tuple[str, str]]:
     """Verify global/system git user.name and user.email without reading repo-local config."""
     res = run(["git", "config", "--list", "--show-scope", "--includes"])
@@ -1263,6 +1464,8 @@ def sync(
         mcp_result = reconcile_gemini_mcp(repo, repo_run, gemini_mcp_servers, allow_write=repo_clean)
         problems.extend(mcp_result.problems)
     blood_skill_result = BloodSkillResult()
+    research_factory_skill_result = ResearchFactorySkillResult()
+    plist_result = LaunchAgentPlistResult()
     if check_links:
         for link, target_path in links(repo):
             if not target_path.exists():
@@ -1280,6 +1483,10 @@ def sync(
                 problems.append(("link", f"{short(link)} is {kind}, not a link to {short(target_path)}"))
         blood_skill_result = reconcile_blood_skill(allow_write=repo_clean)
         problems.extend(blood_skill_result.problems)
+        research_factory_skill_result = reconcile_research_factory_skill(allow_write=repo_clean)
+        problems.extend(research_factory_skill_result.problems)
+        plist_result = reconcile_launch_agent_plist(allow_write=repo_clean)
+        problems.extend(plist_result.problems)
     if check_git_identity:
         problems.extend(_check_git_identity(run))
     git_credential_result = GitCredentialResult()
@@ -1296,6 +1503,8 @@ def sync(
         gemini_mcp_synced=mcp_result.synced,
         gemini_mcp_servers=mcp_result.managed_servers,
         blood_skill_synced=blood_skill_result.synced,
+        research_factory_skill_synced=research_factory_skill_result.synced,
+        launch_agent_plist_synced=plist_result.synced,
         git_credential_synced=git_credential_result.synced,
         dirty_paths=changed,
     )
@@ -1496,6 +1705,8 @@ def report_text(
     gemini_mcp_synced: Optional[str] = None,
     blood_skill_synced: Optional[str] = None,
     git_credential_synced: Optional[str] = None,
+    research_factory_skill_synced: Optional[str] = None,
+    launch_agent_plist_synced: Optional[str] = None,
     *,
     dirty_paths: Optional[list] = None,
 ) -> str:
@@ -1508,6 +1719,10 @@ def report_text(
         done_parts.append(f"{short(HOME / '.gemini' / 'config' / 'mcp_config.json')} was synced")
     if blood_skill_synced:
         done_parts.append(f"{short(HOME / '.gemini' / 'config' / 'skills' / 'blood')} was synced")
+    if research_factory_skill_synced:
+        done_parts.append(f"{short(HOME / '.gemini' / 'config' / 'skills' / 'research-factory')} was synced")
+    if launch_agent_plist_synced:
+        done_parts.append(f"{short(plist_path())} PATH was synced")
     if git_credential_synced:
         done_parts.append("GitHub HTTPS git credential helper was synced")
     if not done_parts:
@@ -1603,6 +1818,10 @@ def record_outcome(
         event["gemini_mcp_synced"] = outcome.gemini_mcp_synced
     if outcome.blood_skill_synced:
         event["blood_skill_synced"] = outcome.blood_skill_synced
+    if outcome.research_factory_skill_synced:
+        event["research_factory_skill_synced"] = outcome.research_factory_skill_synced
+    if outcome.launch_agent_plist_synced:
+        event["launch_agent_plist_synced"] = outcome.launch_agent_plist_synced
     if outcome.git_credential_synced:
         event["git_credential_synced"] = outcome.git_credential_synced
     signature = sorted({f"{kind}: {detail}" for kind, detail in problems})
@@ -1628,6 +1847,8 @@ def record_outcome(
                 outcome.gemini_mcp_synced,
                 outcome.blood_skill_synced,
                 outcome.git_credential_synced,
+                outcome.research_factory_skill_synced,
+                outcome.launch_agent_plist_synced,
                 dirty_paths=outcome.dirty_paths,
             ),
             feedback_sig,
@@ -1645,6 +1866,8 @@ def record_outcome(
         or outcome.headless_browser_synced
         or outcome.gemini_mcp_synced
         or outcome.blood_skill_synced
+        or outcome.research_factory_skill_synced
+        or outcome.launch_agent_plist_synced
         or outcome.git_credential_synced
         or "reported" in event
     ):
@@ -1660,6 +1883,10 @@ def record_outcome(
         print(f"{prefix}synced {short(HOME / '.gemini' / 'config' / 'mcp_config.json')} ({outcome.gemini_mcp_synced})")
     if outcome.blood_skill_synced:
         print(f"{prefix}synced {short(HOME / '.gemini' / 'config' / 'skills' / 'blood')} ({outcome.blood_skill_synced})")
+    if outcome.research_factory_skill_synced:
+        print(f"{prefix}synced {short(HOME / '.gemini' / 'config' / 'skills' / 'research-factory')} ({outcome.research_factory_skill_synced})")
+    if outcome.launch_agent_plist_synced:
+        print(f"{prefix}synced {short(plist_path())} ({outcome.launch_agent_plist_synced})")
     if outcome.git_credential_synced:
         print(f"{prefix}synced git credential helper ({outcome.git_credential_synced})")
     if outcome.pulled:
@@ -1763,7 +1990,8 @@ def check(
 
 
 def plist_path() -> Path:
-    return LAUNCH_AGENTS / f"{LABEL}.plist"
+    base = LAUNCH_AGENTS if HOME == _PROCESS_HOME else HOME / "Library" / "LaunchAgents"
+    return base / f"{LABEL}.plist"
 
 
 def launch_agent(uv: str, script: Path, state_dir: Path) -> dict:
@@ -1773,7 +2001,7 @@ def launch_agent(uv: str, script: Path, state_dir: Path) -> dict:
         "StartInterval": INTERVAL_SECONDS,
         "RunAtLoad": True,
         "ProcessType": "Background",
-        "EnvironmentVariables": {"PATH": SEARCH_PATH},
+        "EnvironmentVariables": {"PATH": search_path()},
         "StandardOutPath": str(state_dir / "launchd.log"),
         "StandardErrorPath": str(state_dir / "launchd.log"),
     }

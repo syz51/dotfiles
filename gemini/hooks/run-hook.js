@@ -6,10 +6,10 @@
  *   event:     pre-tool-use | post-tool-use | session-start | stop
  *   hook-name: guard-git-push | guard-runtimes | guard-main-checkout | guard-docker |
  *              guard-launchctl | guard-check-runs | guard-pr-merge | guard-asks | guard-file-writes |
- *              board-launch | auto-merge | stale-base | open-items | deck-view | guard-wakeup
+ *              guard-file-reads | board-launch | auto-merge | stale-base | open-items | deck-view | guard-wakeup
  *
  * Hot-path guards (guard-git-push, guard-runtimes, guard-main-checkout, guard-docker,
- * guard-launchctl, guard-check-runs, guard-pr-merge, guard-asks, guard-file-writes, auto-merge) and Stop hooks (guard-wakeup,
+ * guard-launchctl, guard-check-runs, guard-pr-merge, guard-asks, guard-file-writes, guard-file-reads, auto-merge) and Stop hooks (guard-wakeup,
  * open-items, deck-view) execute in-process via lazily loaded exported functions so a single Bun
  * invocation handles combined PreToolUse or Stop guards instead of spawning nested Bun VMs.
  * Low-frequency hooks (stale-base) still delegate via spawnSync to share the exact same
@@ -1209,7 +1209,8 @@ function runInProcessGuardFileReads(agyInput, cwd, runners = {}) {
   if (runners.home !== undefined) options.home = runners.home;
   if (runners.env !== undefined) options.env = runners.env;
   if (runners.deniedDirs !== undefined) options.deniedDirs = runners.deniedDirs;
-  const violation = findFileReadViolation({ toolName, filePath, cwd }, options);
+  const check = runners.findFileReadViolation ?? findFileReadViolation;
+  const violation = check({ toolName, filePath, cwd }, options);
   if (violation) return { decision: "deny", reason: `Blocked by the guard-file-reads hook: ${violation}` };
   return { decision: "allow" };
 }
@@ -1258,7 +1259,17 @@ const IN_PROCESS_PRE = new Set([
   "guard-file-writes",
   "guard-file-reads",
 ]);
+const FAIL_CLOSED_PRE_HOOKS = new Set(["guard-pr-merge", "guard-file-reads"]);
 const IN_PROCESS_STOP = new Set(["guard-wakeup", "open-items", "deck-view"]);
+
+function failClosedDeny(hookName, err) {
+  const message = err instanceof Error ? err.message : String(err);
+  const target = hookName === "guard-file-reads" ? "this file read" : "this command";
+  return {
+    decision: "deny",
+    reason: `Blocked by the ${hookName} hook: the guard failed (${message}), so it cannot check ${target}.`,
+  };
+}
 
 function runInProcessStopHook(hookName, claudeInput) {
   if (hookName === "guard-wakeup") {
@@ -1287,7 +1298,11 @@ function runInProcessStopHook(hookName, claudeInput) {
 
 function runSubprocessHook(event, hookName, agyInput, hooksDir, bunBin, runners = {}) {
   const scriptPath = join(hooksDir, `${hookName}.js`);
+  const failClosed = event === "pre-tool-use" && FAIL_CLOSED_PRE_HOOKS.has(hookName);
   if (!existsSync(scriptPath)) {
+    if (failClosed) {
+      throw new Error(`hook script not found: ${scriptPath}`);
+    }
     return event === "pre-tool-use" || event === "stop" ? { decision: "allow" } : {};
   }
   const claudeInput = translateInput(event, hookName, agyInput, { runners });
@@ -1315,13 +1330,21 @@ function runSubprocessHook(event, hookName, agyInput, hooksDir, bunBin, runners 
     timeout: 45_000,
     env: process.env,
   });
+  if (failClosed) {
+    if (run.error) throw run.error;
+    if (run.signal) throw new Error(`${hookName} was stopped by ${run.signal}`);
+    if (run.status !== 0 && run.status !== 2) {
+      const detail = (run.stderr || run.stdout || "").trim();
+      throw new Error(`${hookName} exited with code ${run.status}${detail ? `: ${detail}` : ""}`);
+    }
+  }
   return translateOutput(event, run.status ?? 0, run.stdout ?? "", run.stderr ?? "");
 }
 
 function evaluatePreToolUseHooks(hookNames, effectiveInput, command, cwd, { useInProcess, hooksDir, bunBin, runners }) {
   for (const hookName of hookNames) {
     // Isolate each guard so a crash in an earlier fail-open guard never skips later guards
-    // (especially fail-closed guard-pr-merge).
+    // (especially fail-closed guard-pr-merge and guard-file-reads).
     try {
       if (hookName === "board-launch") {
         const res = runBoardLaunchHook(effectiveInput, hooksDir, runners);
@@ -1362,11 +1385,8 @@ function evaluatePreToolUseHooks(hookNames, effectiveInput, command, cwd, { useI
       const res = runSubprocessHook("pre-tool-use", hookName, effectiveInput, hooksDir, bunBin);
       if (res.decision === "deny") return res;
     } catch (err) {
-      if (hookName === "guard-pr-merge") {
-        return {
-          decision: "deny",
-          reason: `Blocked by the guard-pr-merge hook: the guard failed (${err.message}), so it cannot check this command.`,
-        };
+      if (FAIL_CLOSED_PRE_HOOKS.has(hookName)) {
+        return failClosedDeny(hookName, err);
       }
       process.stderr.write(`run-hook guard error (${hookName}): ${err.message}\n`);
     }
@@ -1531,20 +1551,22 @@ export function runAdaptedHook(
 
 if (import.meta.main) {
   const [event, hookSpec] = process.argv.slice(2);
-  const failClosed =
-    event === "pre-tool-use" &&
-    String(hookSpec ?? "")
-      .split(",")
-      .map((name) => name.trim())
-      .includes("guard-pr-merge");
+  const failClosedHooks =
+    event === "pre-tool-use"
+      ? String(hookSpec ?? "")
+          .split(",")
+          .map((name) => name.trim())
+          .filter((name) => FAIL_CLOSED_PRE_HOOKS.has(name))
+      : [];
+  const failClosedHook = failClosedHooks[0] ?? null;
   let agyInput = {};
   try {
     const raw = readFileSync(0, "utf8").trim();
     if (!raw) {
-      if (failClosed) throw new Error("stdin hook payload is empty");
+      if (failClosedHook) throw new Error("stdin hook payload is empty");
     } else {
       const parsed = JSON.parse(raw);
-      if (failClosed && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))) {
+      if (failClosedHook && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))) {
         throw new Error("stdin hook payload is not a JSON object");
       }
       agyInput = parsed;
@@ -1552,12 +1574,8 @@ if (import.meta.main) {
     const out = runAdaptedHook(event, hookSpec, agyInput);
     process.stdout.write(`${JSON.stringify(out)}\n`);
   } catch (err) {
-    if (failClosed) {
-      const deny = {
-        decision: "deny",
-        reason: `Blocked by the guard-pr-merge hook: the guard failed (${err.message}), so it cannot check this command.`,
-      };
-      process.stdout.write(`${JSON.stringify(deny)}\n`);
+    if (failClosedHook) {
+      process.stdout.write(`${JSON.stringify(failClosedDeny(failClosedHook, err))}\n`);
     } else {
       // Fail open on adapter crash, matching Claude Code guard semantics
       const fallback = event === "pre-tool-use" || event === "stop" ? { decision: "allow" } : {};

@@ -133,6 +133,7 @@ jobs:
           export PYTHONDONTWRITEBYTECODE=1
           "$GITLEAKS" git --redact=100 --max-decode-depth=2 --log-opts="$GITLEAKS_LOG_OPTS"
           uv python install 3.13
+          bun agents/lib/context-budget.js --check
           bun test gemini agents/hooks agents/tests agents/factory
           uv run --offline --no-project --python 3.13 python -B -m unittest discover -s rex/tests -v
           uv run --offline --no-project --python 3.13 python -B shell/test-startup-fixes.py -v

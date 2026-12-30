@@ -106,6 +106,15 @@ change = "A PR on dotfiles; keep the auto-merge and guard-pr-merge hooks' draft 
 verify = ["bun test agents/tests/config.test.js"]
 
 [[setup]]
+id = "project-bootstrap"
+title = "Project bootstrap skill and factory init scaffolder"
+covers = ["agents/skills/project-bootstrap", "agents/factory/init"]
+owner = { repo = "github.com/syz51/dotfiles", board = "dotfiles" }
+channel = "board"
+change = "A PR on dotfiles with tests covering all 7 archetypes (10 profiles)"
+verify = ["bun test agents/factory/init", "bun test agents/tests/config.test.js"]
+
+[[setup]]
 id = "work-stages"
 title = "Shared work stages"
 covers = ["agents/skills/work-stages", "the work-stages skill: explore, research, design, plan, build, verify"]
