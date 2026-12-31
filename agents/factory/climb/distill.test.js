@@ -13,6 +13,7 @@ import {
   createIsolatedDistillWorkspace,
   evaluateDistillGates,
   matchesForbiddenSeed,
+  matchForbiddenPath,
   spearmanRankCorrelation,
 } from "./distill.js";
 import { CLIMB_DISTILL_DECISION_COLUMNS, readDecisions } from "./ledger.js";
@@ -235,21 +236,66 @@ describe("Pillar 2 & 3: distill config validation, kernel Layer-1 gates, zero-le
     expect(binCmp.whitespaceOnlyChange).toBe(false);
   });
 
-  test("matchesForbiddenSeed and createIsolatedDistillWorkspace enforce zero-leak externally", () => {
+  test("matchesForbiddenSeed, matchForbiddenPath, and createIsolatedDistillWorkspace enforce wildcard globs without throwing", () => {
     expect(matchesForbiddenSeed("holdout", ["holdout", "999"])).toBe("holdout");
     expect(matchesForbiddenSeed("holdout-v2", ["holdout"])).toBe("holdout");
     expect(matchesForbiddenSeed("999", ["999"])).toBe("999");
     expect(matchesForbiddenSeed("9990", ["999"])).toBeNull();
     expect(matchesForbiddenSeed("42", ["holdout", "999"])).toBeNull();
 
+    // Wildcard seed globs: single-star, leading-star, double-star, ?, and regex specials
+    expect(matchesForbiddenSeed("holdout_1", ["holdout_*"])).toBe("holdout_*");
+    expect(matchesForbiddenSeed("HOLDOUT_v2", ["holdout_*"])).toBe("holdout_*");
+    expect(matchesForbiddenSeed("train_holdout_1", ["holdout_*"])).toBeNull();
+    expect(matchesForbiddenSeed("my_holdout_seed", ["*holdout*"])).toBe("*holdout*");
+    expect(matchesForbiddenSeed("pre_holdout_post", ["**holdout**"])).toBe("**holdout**");
+    expect(matchesForbiddenSeed("eval-01", ["eval-??"])).toBe("eval-??");
+    expect(matchesForbiddenSeed("eval-1", ["eval-??"])).toBeNull();
+    expect(matchesForbiddenSeed("eval-123", ["eval-??"])).toBeNull();
+    expect(matchesForbiddenSeed("seed+1(foo)", ["seed+1(*)"])).toBe("seed+1(*)");
+
+    // Wildcard path globs: single-star, double-star, leading-star, and ?
+    expect(matchForbiddenPath("eval/holdout/foo.json", "eval/holdout/*.json")).toBe(true);
+    expect(matchForbiddenPath("eval/holdout/sub/foo.json", "eval/holdout/*.json")).toBe(false);
+    expect(matchForbiddenPath("eval/holdout/foo.txt", "eval/holdout/*.json")).toBe(false);
+    expect(matchForbiddenPath("eval/holdout.json", "eval/**/holdout.json")).toBe(true);
+    expect(matchForbiddenPath("eval/sub/holdout.json", "eval/**/holdout.json")).toBe(true);
+    expect(matchForbiddenPath("eval/a/b/holdout.json", "eval/**/holdout.json")).toBe(true);
+    expect(matchForbiddenPath("eval/a/other.json", "eval/**/holdout.json")).toBe(false);
+    expect(matchForbiddenPath("my_holdout.json", "*holdout*")).toBe(true);
+    expect(matchForbiddenPath("eval/my_holdout.json", "**/*holdout*")).toBe(true);
+    expect(matchForbiddenPath("eval/holdout/case_1.json", "eval/holdout/case_?.json")).toBe(true);
+    expect(matchForbiddenPath("eval/holdout/case_10.json", "eval/holdout/case_?.json")).toBe(false);
+    expect(matchForbiddenPath("eval/holdout/case_/.json", "eval/holdout/case_?.json")).toBe(false);
+    expect(matchForbiddenPath("data/v1/holdout/secret.jsonl", "data/*/holdout/**")).toBe(true);
+
     const repo = initRepo("iso-repo");
     mkdirSync(join(repo, "data", "train"), { recursive: true });
+    mkdirSync(join(repo, "eval", "holdout"), { recursive: true });
+    mkdirSync(join(repo, "eval", "nested", "deep"), { recursive: true });
+    mkdirSync(join(repo, "data", "v1"), { recursive: true });
     writeFileSync(join(repo, "data", "train", "ok.jsonl"), '{"q":"train"}\n');
-    const iso = createIsolatedDistillWorkspace(repo, ["data/holdout/**"]);
+    writeFileSync(join(repo, "eval", "holdout", "foo.json"), '{"secret":1}\n');
+    writeFileSync(join(repo, "eval", "holdout", "keep.txt"), "safe\n");
+    writeFileSync(join(repo, "eval", "nested", "deep", "holdout.json"), '{"secret":2}\n');
+    writeFileSync(join(repo, "root_holdout.txt"), "secret\n");
+    writeFileSync(join(repo, "data", "v1", "case_9.json"), '{"secret":3}\n');
+    const iso = createIsolatedDistillWorkspace(repo, [
+      "data/holdout/**",
+      "eval/holdout/*.json",
+      "eval/**/holdout.json",
+      "*holdout*",
+      "data/v?/case_?.json",
+    ]);
     try {
       expect(existsSync(join(iso.isoWork, ".git"))).toBe(false);
       expect(existsSync(join(iso.isoWork, "data", "holdout"))).toBe(false);
       expect(existsSync(join(iso.isoWork, "data", "holdout", "secret.jsonl"))).toBe(false);
+      expect(existsSync(join(iso.isoWork, "eval", "holdout", "foo.json"))).toBe(false);
+      expect(existsSync(join(iso.isoWork, "eval", "holdout", "keep.txt"))).toBe(true);
+      expect(existsSync(join(iso.isoWork, "eval", "nested", "deep", "holdout.json"))).toBe(false);
+      expect(existsSync(join(iso.isoWork, "root_holdout.txt"))).toBe(false);
+      expect(existsSync(join(iso.isoWork, "data", "v1", "case_9.json"))).toBe(false);
       expect(existsSync(join(iso.isoWork, "data", "train", "ok.jsonl"))).toBe(true);
     } finally {
       iso.dispose();
@@ -385,6 +431,42 @@ describe("Pillar 2 & 3: distill config validation, kernel Layer-1 gates, zero-le
 
     // Spearman helper sanity check
     expect(spearmanRankCorrelation([{ simScore: 1, holdoutScore: 1 }, { simScore: 2, holdoutScore: 2 }])).toBeCloseTo(1, 5);
+
+    // 3. Wildcard forbiddenSeeds & forbiddenPaths catch leaks without throwing
+    const wildcardLeakRound = validateClimbRound({
+      schema: "climb.round/1",
+      metric: { primary: { name: "holdout_score", value: 0.92 } },
+      artifact: {
+        sha256: cleanSha,
+        sizeBytes: cleanBytes.length,
+        seed: "prod_holdout_9",
+        p99InferenceUs: 8.5,
+        runtimeLlmTokens: 0,
+        endToEndLatencyMs: 10.2,
+        toolCalls: 1,
+        costMetrics: { db_reads: 2 },
+        inputs: [
+          "eval/holdout/foo.json",
+          "eval/deep/nested/holdout.json",
+          "my_holdout_cases.jsonl",
+          "eval/case_3.json",
+        ],
+        simFidelity: goodRound.artifact.simFidelity,
+      },
+    });
+    const wildcardFail = await evaluateDistillGates(
+      makeCfg({
+        forbiddenSeeds: ["*holdout*", "eval-?"],
+        forbiddenPaths: ["eval/holdout/*.json", "eval/**/holdout.json", "*holdout*", "eval/case_?.json"],
+      }),
+      { workDir: dir, adapterRound: wildcardLeakRound },
+    );
+    expect(wildcardFail.ok).toBe(false);
+    expect(wildcardFail.failures.some((f) => f.includes('artifact seed "prod_holdout_9" matches forbiddenSeeds "*holdout*"'))).toBe(true);
+    expect(wildcardFail.failures.some((f) => f.includes('artifact input "eval/holdout/foo.json" matches forbiddenPaths "eval/holdout/*.json"'))).toBe(true);
+    expect(wildcardFail.failures.some((f) => f.includes('artifact input "eval/deep/nested/holdout.json" matches forbiddenPaths "eval/**/holdout.json"'))).toBe(true);
+    expect(wildcardFail.failures.some((f) => f.includes('artifact input "my_holdout_cases.jsonl" matches forbiddenPaths "*holdout*"'))).toBe(true);
+    expect(wildcardFail.failures.some((f) => f.includes('artifact input "eval/case_3.json" matches forbiddenPaths "eval/case_?.json"'))).toBe(true);
   });
 });
 
