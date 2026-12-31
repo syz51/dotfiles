@@ -15,6 +15,16 @@ const FISH_VALUE_OPTIONS = new Set([
 ]);
 const SHELL_KEYWORDS = new Set(["!", "{", "}", "if", "then", "else", "elif", "do", "while", "until"]);
 const DECLARATION_BUILTINS = new Set(["declare", "export", "local", "readonly", "typeset"]);
+const SIMPLE_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// Shell-managed or dynamically changing variables that must never be cached as static literal paths.
+const SPECIAL_SHELL_VARS = new Set([
+  "PWD", "OLDPWD", "HOME", "IFS", "CDPATH", "PATH",
+  "OPTIND", "OPTARG", "RANDOM", "SECONDS", "LINENO",
+  "EPOCHSECONDS", "EPOCHREALTIME", "SRANDOM", "SHLVL",
+  "PIPESTATUS", "STATUS", "REPLY", "_",
+]);
+const VAR_MUTATING_BUILTINS = new Set(["read", "mapfile", "readarray", "vared", "getopts"]);
+const LOOP_KEYWORDS = new Set(["while", "until", "for", "select", "repeat"]);
 const ASSIGNMENT_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*\+?=$/;
 const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\n]*\])?\+?=/;
 const COMPOUND_OPEN = { while: "done", until: "done", for: "done", select: "done", repeat: "done", if: "fi", case: "esac" };
@@ -995,6 +1005,7 @@ export function parseScript(source) {
       const arithEnd = arithmetic(source, i + 1, current.substitutions, current.substitutionSpans);
       wordStart ??= i;
       if (arithEnd !== undefined) {
+        (current.arithmetics ??= []).push(source.slice(i + 3, arithEnd - 2));
         word = (word ?? "") + source.slice(i, arithEnd);
         i = arithEnd;
         wordEnd = arithEnd;
@@ -1044,6 +1055,7 @@ export function parseScript(source) {
       const arithEnd = arithmetic(source, i, current.substitutions, current.substitutionSpans);
       if (arithEnd !== undefined) {
         endWord();
+        (current.arithmetics ??= []).push(source.slice(i + 2, arithEnd - 2));
         i = arithEnd;
       } else {
         endCommand(c);
@@ -1193,14 +1205,18 @@ export function changeDirectory(dir, path) {
  * settings in order, each { option, setting, key, value }, where `key` is lower case and a
  * --config-env value names a variable; whether --git-dir or --work-tree names another
  * repository (`otherRepo`); and the subcommand's index (`index`, at or past the end when none).
+ * Optional `resolvePath(wordIndex, word)` resolves literal shell variable paths for `-C`.
  */
-export function gitGlobalOptions(words, dir) {
+export function gitGlobalOptions(words, dir, resolvePath) {
   const settings = [];
   let otherRepo = false;
   let i = 1;
   while (i < words.length && words[i].startsWith("-")) {
     const word = words[i];
-    if (word === "-C" && i + 1 < words.length) dir = changeDirectory(dir, words[i + 1]);
+    if (word === "-C" && i + 1 < words.length) {
+      const target = resolvePath ? resolvePath(i + 1, words[i + 1]) : words[i + 1];
+      dir = changeDirectory(dir, target);
+    }
     if (/^--(?:git-dir|work-tree)(?:=|$)/.test(word)) otherRepo = true;
     const setting = word === "-c" || word === "--config-env" ? words[i + 1] : /^--config-env=(.*)$/s.exec(word)?.[1];
     if (setting !== undefined) {
@@ -1418,6 +1434,370 @@ function moveDir(dir, dirs, path, remote) {
 }
 
 /**
+ * Parses a raw shell word `NAME=VALUE` into `{ name, value }` when it is a simple scalar literal
+ * assignment with no command substitution, variable/brace/glob expansion, empty value, or special
+ * shell-managed variable name. Expands an unquoted leading `~` or `~/` against `homedir()`, while
+ * rejecting quoted leading `~` and `~user`/`~-`/`~+` forms.
+ */
+function parseLiteralAssignment(raw) {
+  if (typeof raw !== "string") return undefined;
+  const eq = raw.indexOf("=");
+  if (eq <= 0) return undefined;
+  const name = raw.slice(0, eq);
+  if (!SIMPLE_VAR_NAME.test(name) || SPECIAL_SHELL_VARS.has(name)) return undefined;
+  const rhs = raw.slice(eq + 1);
+  if (rhs.length === 0 || rhs[0] === "(") return undefined;
+  let out = "";
+  let quotedStart = false;
+  let atStart = true;
+  let i = 0;
+  while (i < rhs.length) {
+    const c = rhs[i];
+    if (c === "'") {
+      const close = rhs.indexOf("'", i + 1);
+      if (close === -1) return undefined;
+      if (atStart) quotedStart = true;
+      out += rhs.slice(i + 1, close);
+      i = close + 1;
+      atStart = false;
+    } else if (c === '"') {
+      if (atStart) quotedStart = true;
+      let j = i + 1;
+      while (j < rhs.length && rhs[j] !== '"') {
+        if (rhs[j] === "\\" && j + 1 < rhs.length && '"\\$`\n'.includes(rhs[j + 1])) {
+          if (rhs[j + 1] !== "\n") out += rhs[j + 1];
+          j += 2;
+        } else if (rhs[j] === "$" || rhs[j] === "`") {
+          return undefined;
+        } else {
+          out += rhs[j];
+          j += 1;
+        }
+      }
+      if (j >= rhs.length) return undefined;
+      i = j + 1;
+      atStart = false;
+    } else if (c === "\\") {
+      if (i + 1 >= rhs.length) return undefined;
+      if (rhs[i + 1] === "\n") {
+        i += 2;
+        continue;
+      }
+      if (atStart) quotedStart = true;
+      out += rhs[i + 1];
+      i += 2;
+      atStart = false;
+    } else if (c === "$" || c === "`" || c === "{" || c === "}" || GLOB.test(c)) {
+      return undefined;
+    } else {
+      out += c;
+      i += 1;
+      atStart = false;
+    }
+  }
+  if (out === "" || expands(out) || GLOB.test(out)) return undefined;
+  if (out === "~") {
+    if (quotedStart) return undefined;
+    out = homedir();
+  } else if (out.startsWith("~/")) {
+    if (quotedStart) return undefined;
+    out = resolve(homedir(), out.slice(2));
+  } else if (out.startsWith("~")) {
+    return undefined;
+  }
+  return { name, value: out };
+}
+
+/**
+ * Resolves simple `$NAME` and `${NAME}` references inside a raw shell word `raw` using `vars`
+ * (a `Map` of guaranteed literal variable values). Single-quoted and escaped `$` remain literal
+ * (unexpanded). Unquoted expansions are rejected when `ifsModified` is true or the value contains
+ * whitespace. Returns the resolved path string when at least one variable expanded cleanly and the
+ * result contains no remaining expansions or globs, or `undefined` otherwise.
+ */
+function resolveLiteralPathRaw(raw, vars, ifsModified = false) {
+  if (typeof raw !== "string" || !vars || vars.size === 0) return undefined;
+  let out = "";
+  let expandedAny = false;
+  let i = 0;
+  while (i < raw.length) {
+    const c = raw[i];
+    if (c === "'") {
+      const close = raw.indexOf("'", i + 1);
+      if (close === -1) return undefined;
+      out += raw.slice(i + 1, close);
+      i = close + 1;
+    } else if (c === '"') {
+      let j = i + 1;
+      while (j < raw.length && raw[j] !== '"') {
+        if (raw[j] === "\\" && j + 1 < raw.length) {
+          if ('"\\$`\n'.includes(raw[j + 1])) {
+            if (raw[j + 1] !== "\n") out += raw[j + 1];
+          } else {
+            out += `\\${raw[j + 1]}`;
+          }
+          j += 2;
+        } else if (raw[j] === "$" && raw[j + 1] === "{") {
+          const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}/.exec(raw.slice(j));
+          if (!m || !vars.has(m[1])) return undefined;
+          out += vars.get(m[1]);
+          expandedAny = true;
+          j += m[0].length;
+        } else if (raw[j] === "$") {
+          const m = /^\$([A-Za-z_][A-Za-z0-9_]*)/.exec(raw.slice(j));
+          if (!m) {
+            if (j + 1 < raw.length && (raw[j + 1] === "(" || /[0-9@*?#!\-$]/.test(raw[j + 1]))) return undefined;
+            out += "$";
+            j += 1;
+          } else {
+            if (!vars.has(m[1])) return undefined;
+            out += vars.get(m[1]);
+            expandedAny = true;
+            j += m[0].length;
+          }
+        } else if (raw[j] === "`") {
+          return undefined;
+        } else {
+          out += raw[j];
+          j += 1;
+        }
+      }
+      if (j >= raw.length) return undefined;
+      i = j + 1;
+    } else if (c === "\\") {
+      if (i + 1 >= raw.length) return undefined;
+      if (raw[i + 1] !== "\n") out += raw[i + 1];
+      i += 2;
+    } else if (c === "$" && raw[i + 1] === "{") {
+      const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}/.exec(raw.slice(i));
+      if (!m || !vars.has(m[1])) return undefined;
+      const val = vars.get(m[1]);
+      if (ifsModified || /\s/.test(val)) return undefined;
+      out += val;
+      expandedAny = true;
+      i += m[0].length;
+    } else if (c === "$") {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)/.exec(raw.slice(i));
+      if (!m || !vars.has(m[1])) return undefined;
+      const val = vars.get(m[1]);
+      if (ifsModified || /\s/.test(val)) return undefined;
+      out += val;
+      expandedAny = true;
+      i += m[0].length;
+    } else if (c === "`" || c === "{" || c === "}" || GLOB.test(c)) {
+      return undefined;
+    } else {
+      out += c;
+      i += 1;
+    }
+  }
+  if (!expandedAny || out === "" || expands(out) || GLOB.test(out)) return undefined;
+  if (out.startsWith("~") && raw[0] !== "~") return undefined;
+  return out;
+}
+
+/**
+ * Scans a parsed script for every variable write or mutation so `inspect()` only resolves
+ * variables that are assigned once as a simple literal and never reassigned, unset, shadowed,
+ * or dynamically mutated anywhere in the script (including loops, branches, and function bodies).
+ */
+function analyzeVariableWrites(source, commands) {
+  const writeCounts = new Map();
+  const taintedVars = new Set();
+  let taintAll = false;
+  let ifsModified = false;
+  let cdpathModified = false;
+
+  const noteWrite = (name, isSimpleLiteral) => {
+    if (!name || !SIMPLE_VAR_NAME.test(name)) return;
+    if (name === "IFS") ifsModified = true;
+    if (name === "CDPATH") cdpathModified = true;
+    const count = (writeCounts.get(name) ?? 0) + 1;
+    writeCounts.set(name, count);
+    if (!isSimpleLiteral || count > 1) taintedVars.add(name);
+  };
+
+  const ARITH_MUT_RE = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:(?:\+\+|--)|(?:[+\-*/%&|^]|<<|>>)?=(?!=))|(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)/g;
+  const PARAM_ASSIGN_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:::?=|:=|=)/g;
+  const scanArithExpr = (expr) => {
+    ARITH_MUT_RE.lastIndex = 0;
+    let m;
+    while ((m = ARITH_MUT_RE.exec(expr)) !== null) noteWrite(m[1] || m[2], false);
+  };
+  const scanWordExpansions = (word) => {
+    if (typeof word !== "string" || !word.includes("$")) return;
+    PARAM_ASSIGN_RE.lastIndex = 0;
+    let m;
+    while ((m = PARAM_ASSIGN_RE.exec(word)) !== null) noteWrite(m[1], false);
+    let idx = 0;
+    while ((idx = word.indexOf("$((", idx)) !== -1) {
+      const arithEnd = arithmetic(word, idx + 1);
+      if (arithEnd !== undefined) {
+        scanArithExpr(word.slice(idx + 3, arithEnd - 2));
+        idx = arithEnd;
+      } else {
+        idx += 3;
+      }
+    }
+  };
+
+  let braceDepth = 0;
+  const compoundStack = [];
+  for (const command of commands) {
+    if (command.arithmetics) {
+      for (const expr of command.arithmetics) scanArithExpr(expr);
+    }
+    for (const word of command.argv) scanWordExpansions(word);
+    for (const word of command.redirects) scanWordExpansions(word);
+    let j = 0;
+    while (j < command.argv.length && !command.quoted?.[j]) {
+      const word = command.argv[j];
+      if (word === "{") {
+        braceDepth += 1;
+      } else if (Object.hasOwn(COMPOUND_OPEN, word)) {
+        compoundStack.push({ close: COMPOUND_OPEN[word], isLoop: LOOP_KEYWORDS.has(word) });
+        if (word === "for" || word === "select") {
+          for (let k = j + 1; k < command.argv.length; k += 1) {
+            const target = command.argv[k];
+            if (!command.quoted?.[k] && (target === "in" || target === "do")) break;
+            if (SIMPLE_VAR_NAME.test(target)) noteWrite(target, false);
+          }
+        }
+      }
+      if (word !== "time" && !SHELL_KEYWORDS.has(word)) break;
+      j += 1;
+    }
+    const inLoopOrBrace = Boolean(command.funcBody) || braceDepth > 0 || compoundStack.some((c) => c.isLoop);
+
+    const run = program(command.argv, undefined, false, undefined, command.quoted, command.spans, source);
+    const hasCommand = run.words.length > 0 || run.wrappers.length > 0 || run.nested.length > 0 || run.local !== undefined;
+    if (run.assignments.length > 0) {
+      let aIdx = 0;
+      for (let k = 0; k < command.argv.length && aIdx < run.assignments.length; k += 1) {
+        const arg = command.argv[k];
+        if (!command.quoted?.[k] && SHELL_KEYWORDS.has(arg)) continue;
+        if (!ASSIGNMENT_WORD.test(arg)) break;
+        const varName = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(arg)?.[1];
+        const span = command.spans?.[k];
+        const parsed = !hasCommand && span ? parseLiteralAssignment(source.slice(span.start, span.end)) : undefined;
+        noteWrite(varName, parsed !== undefined);
+        aIdx += 1;
+      }
+      // Any remaining assignments (e.g. after `env -S` or `env VAR=val`) are command-scoped/non-literal.
+      while (aIdx < run.assignments.length) {
+        const varName = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(run.assignments[aIdx])?.[1];
+        noteWrite(varName, false);
+        aIdx += 1;
+      }
+    }
+
+    if (run.words.length > 0) {
+      const cmdName = basename(run.words[0]);
+      if (DECLARATION_BUILTINS.has(cmdName)) {
+        let allFlagsSafe = run.wrappers.length === 0 && run.assignments.length === 0 && !run.appended;
+        let k = 1;
+        while (k < run.words.length && run.words[k].startsWith("-")) {
+          const flag = run.words[k];
+          k += 1;
+          if (flag === "--") break;
+          if (expands(flag) || GLOB.test(flag) || (flag.startsWith("-") && !flag.startsWith("--") && flag.includes("n"))) {
+            taintAll = true;
+            allFlagsSafe = false;
+          } else if (!/^-[xr]+$/.test(flag)) {
+            allFlagsSafe = false;
+          }
+        }
+        for (; k < run.words.length; k += 1) {
+          const op = run.words[k];
+          const eq = op.indexOf("=");
+          if (eq === -1) {
+            if (expands(op) || GLOB.test(op)) {
+              taintAll = true;
+            } else if (cmdName !== "export" && cmdName !== "readonly") {
+              noteWrite(op, false);
+            } else if (!allFlagsSafe) {
+              noteWrite(op, false);
+            }
+          } else {
+            const lhs = op.slice(0, eq);
+            if (expands(lhs) || GLOB.test(lhs)) {
+              taintAll = true;
+            } else {
+              const varName = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(lhs)?.[1];
+              const raw = run.rawWords?.[k];
+              const parsed = allFlagsSafe && raw !== undefined ? parseLiteralAssignment(raw) : undefined;
+              noteWrite(varName, parsed !== undefined);
+            }
+          }
+        }
+      } else if (cmdName === "nameref" || cmdName === "let") {
+        taintAll = true;
+      } else if (cmdName === "unset") {
+        let afterDash = false;
+        for (let k = 1; k < run.words.length; k += 1) {
+          const arg = run.words[k];
+          if (!afterDash && arg === "--") {
+            afterDash = true;
+            continue;
+          }
+          if (!afterDash && /^-[fv]+$/.test(arg)) continue;
+          if (expands(arg) || GLOB.test(arg)) {
+            taintAll = true;
+          } else {
+            const varName = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(arg)?.[1];
+            noteWrite(varName, false);
+          }
+        }
+      } else if (cmdName === "printf") {
+        for (let k = 1; k < run.words.length; k += 1) {
+          const arg = run.words[k];
+          if (arg === "--") break;
+          if (arg === "-v") {
+            const target = run.words[k + 1];
+            if (target === undefined || expands(target) || GLOB.test(target)) taintAll = true;
+            else noteWrite(/^([A-Za-z_][A-Za-z0-9_]*)/.exec(target)?.[1], false);
+            k += 1;
+          } else if (arg.startsWith("-v") && arg.length > 2) {
+            const target = arg.slice(2);
+            if (expands(target) || GLOB.test(target)) taintAll = true;
+            else noteWrite(/^([A-Za-z_][A-Za-z0-9_]*)/.exec(target)?.[1], false);
+          } else if (!arg.startsWith("-")) {
+            break;
+          }
+        }
+      } else if (VAR_MUTATING_BUILTINS.has(cmdName)) {
+        for (let k = 1; k < run.words.length; k += 1) {
+          const arg = run.words[k];
+          if (arg === "--") continue;
+          if (expands(arg) || GLOB.test(arg)) {
+            taintAll = true;
+            continue;
+          }
+          if (arg.startsWith("-")) {
+            const attached = /^-[aA]([A-Za-z_][A-Za-z0-9_]*)/.exec(arg);
+            if (attached) noteWrite(attached[1], false);
+            continue;
+          }
+          const varName = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(arg)?.[1];
+          if (varName) noteWrite(varName, false);
+        }
+      } else if ((cmdName === "eval" || cmdName === "source" || cmdName === ".") && inLoopOrBrace) {
+        taintAll = true;
+      }
+    }
+
+    if (!command.quoted?.[0] && command.argv[0] === "}" && braceDepth > 0) {
+      braceDepth -= 1;
+    } else if (!command.quoted?.[0] && command.argv.length === 1 && COMPOUND_CLOSE.has(command.argv[0])
+      && compoundStack.at(-1)?.close === command.argv[0]) {
+      compoundStack.pop();
+    }
+  }
+
+  return { writeCounts, taintedVars, taintAll, ifsModified, cdpathModified };
+}
+
+/**
  * Parses known no-argument flags and positional operands for `cd`, `pushd`, or `popd`.
  * Returns `{ unknown: true, args: [] }` when an unsupported option (such as `-n`) appears.
  */
@@ -1435,7 +1815,7 @@ function parseDirCommand(name, words) {
       if (knownFlags.test(word)) continue;
       return { unknown: true, args: [] };
     }
-    args.push({ word, afterDash });
+    args.push({ word, afterDash, index: i });
   }
   return { unknown: false, args };
 }
@@ -1642,8 +2022,22 @@ function isXargsReplaceOnly(rawArgs) {
  * Skips assignments, shell keywords, and wrappers, collecting command strings that wrappers run.
  * On another host (`remote`), a wrapper's directory change leaves the directory unknown.
  */
-function program(argv, dir, remote = false, dirs = undefined, quoted = undefined, spans = undefined) {
+function program(argv, dir, remote = false, dirs = undefined, quoted = undefined, spans = undefined, source = undefined, vars = undefined, ifsModified = false) {
   const chdir = (path) => { ({ dir, dirs } = moveDir(dir, dirs, path, remote)); };
+  const resolveWrapperPath = (option, value, end) => {
+    if (remote || rewroteArgv || replace !== undefined || !spans || source === undefined || !vars || vars.size === 0 || end === undefined) {
+      return value;
+    }
+    const span = spans[end - 1];
+    if (!span) return value;
+    const rawWord = source.slice(span.start, span.end);
+    let rawVal;
+    if (argv[end - 1] === value) rawVal = rawWord;
+    else if (rawWord.startsWith(`${option}=`)) rawVal = rawWord.slice(option.length + 1);
+    else if (option.length === 2 && option.startsWith("-") && rawWord.startsWith(option)) rawVal = rawWord.slice(2);
+    if (rawVal === undefined) return value;
+    return resolveLiteralPathRaw(rawVal, vars, ifsModified) ?? value;
+  };
   let appended = false; // xargs adds words read from standard input
   let xargsCount = 0; // number of xargs wrappers seen in this command
   let xargsReplaceOnly = false; // single replace-only xargs (-I, standalone -i, --replace) with no unsafe options
@@ -1729,8 +2123,10 @@ function program(argv, dir, remote = false, dirs = undefined, quoted = undefined
       // env changes directory once, to its last -C, from the directory it started in.
       const base = envDir ?? { dir, dirs };
       const split = options.find(([option]) => option === "-S" || option === "--split-string");
-      for (const [option, value] of options) {
-        if (option === "-C" || option === "--chdir") ({ dir, dirs } = moveDir(base.dir, base.dirs, value, remote));
+      for (const [option, value, end] of options) {
+        if (option === "-C" || option === "--chdir") {
+          ({ dir, dirs } = moveDir(base.dir, base.dirs, resolveWrapperPath(option, value, end), remote));
+        }
         if (option === split?.[0]) break;
       }
       if (split !== undefined) {
@@ -1745,7 +2141,9 @@ function program(argv, dir, remote = false, dirs = undefined, quoted = undefined
       envDir = undefined;
     }
     if (name === "sudo") {
-      for (const [option, value] of options) if (option === "-D" || option === "--chdir") chdir(value);
+      for (const [option, value, end] of options) {
+        if (option === "-D" || option === "--chdir") chdir(resolveWrapperPath(option, value, end));
+      }
     }
     if (name === "timeout") i += 1; // the duration
     if (name === "xargs") {
@@ -1767,7 +2165,14 @@ function program(argv, dir, remote = false, dirs = undefined, quoted = undefined
   const fills = filled || (words[0] ?? "").includes(FILLED);
   const commandSpan = !rewroteArgv && i < argv.length ? spans?.[i] : undefined;
   const commandQuoted = !rewroteArgv && i < argv.length ? Boolean(quoted?.[i]) : true;
-  return { words, nested: [], dir, dirs, appended, xargsReplaceOnly, bare, fills, repeating, assignments: assignments.map(fill), wrappers, commandSpan, commandQuoted };
+  const rawWords = !rewroteArgv && spans && source !== undefined
+    ? argv.slice(i).map((arg, k) => {
+      if (replace !== undefined && arg.includes(replace)) return undefined;
+      const span = spans[i + k];
+      return span ? source.slice(span.start, span.end) : undefined;
+    })
+    : undefined;
+  return { words, nested: [], dir, dirs, appended, xargsReplaceOnly, bare, fills, repeating, assignments: assignments.map(fill), wrappers, commandSpan, commandQuoted, rawWords, rewroteArgv };
 }
 
 /** The scripts of `sh -c <script>` and fish's `-c`/`-C`/`--command`/`--init-command`, skipping options that take a value. */
@@ -2291,6 +2696,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   state.cdTargets ??= [];
   state.stackChanged ??= 0;
   state.dirStack ??= [];
+  state.vars ??= new Map();
   // Whether this script runs on another host, over ssh.
   const here = state.remote === true;
   // Whether xargs adds words to the command that runs this script, such as `xargs ssh host
@@ -2303,6 +2709,16 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   const inRepeating = state.repeating === true;
   const { commands } = parseScript(source);
   const cmdMeta = analyzeCommands(commands, state.piped, state.background);
+  const varAnalysis = analyzeVariableWrites(source, commands);
+  const taintedVars = new Set([...(state.taintedVars ?? []), ...varAnalysis.taintedVars]);
+  for (const written of varAnalysis.writeCounts.keys()) {
+    if (state.vars.has(written)) taintedVars.add(written);
+  }
+  const taintAllVars = Boolean(state.taintAllVars) || varAnalysis.taintAll;
+  const ifsModified = Boolean(state.ifsModified) || varAnalysis.ifsModified;
+  const cdpathModified = Boolean(state.cdpathModified) || varAnalysis.cdpathModified;
+  if (taintAllVars) state.vars.clear();
+  else for (const name of taintedVars) state.vars.delete(name);
   const cloneEntry = (entry) => ({ dir: entry.dir, dirs: entry.dirs ? [...entry.dirs] : undefined });
   const snapshotDir = () => ({
     dir: state.dir,
@@ -2310,6 +2726,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     prevDir: state.prevDir,
     prevDirs: state.prevDirs ? [...state.prevDirs] : undefined,
     dirStack: state.dirStack.map(cloneEntry),
+    vars: new Map(state.vars),
   });
   const snapshot = () => ({
     ...snapshotDir(),
@@ -2324,6 +2741,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     state.prevDir = snap.prevDir;
     state.prevDirs = snap.prevDirs ? [...snap.prevDirs] : undefined;
     state.dirStack = snap.dirStack.map(cloneEntry);
+    state.vars = snap.vars ? new Map(snap.vars) : new Map();
   };
   const restore = (snap) => {
     restoreDir(snap);
@@ -2352,6 +2770,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         prevDir: s.prevDir,
         prevDirs: s.prevDirs ? [...s.prevDirs] : undefined,
         dirStack: s.dirStack.map(cloneEntry),
+        vars: s.vars ? new Map(s.vars) : new Map(),
       };
     }
     const { dir, dirs } = simplifyCandidates(valid.flatMap((s) => candidatesOf(s.dir, s.dirs)));
@@ -2367,7 +2786,13 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     } else {
       dirStack = [];
     }
-    return { dir, dirs, prevDir, prevDirs, dirStack };
+    const vars = new Map();
+    if (valid[0].vars && valid[0].vars.size > 0) {
+      for (const [k, v] of valid[0].vars) {
+        if (valid.every((s) => s.vars?.get(k) === v)) vars.set(k, v);
+      }
+    }
+    return { dir, dirs, prevDir, prevDirs, dirStack, vars };
   };
   const markUncertain = (beforeSnap, targets) => {
     ({ dir: state.dir, dirs: state.dirs } = simplifyCandidates([
@@ -2694,7 +3119,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       lastListFail = null;
     }
     if (pipeline.length === 0) pipelineStartSnap = cmdClosedBefore ?? snapshotDir();
-    const run = program(command.argv, state.dir, here, state.dirs, command.quoted, command.spans);
+    const run = program(command.argv, state.dir, here, state.dirs, command.quoted, command.spans, source, state.vars, ifsModified);
     for (let k = 0; k < command.opens + (!command.quoted?.[0] && command.argv[0] === "{" ? 1 : 0); k += 1) groups.push([]);
     const text = run.words.length > 0 ? printed(run.words) : undefined;
     run.printed = text === undefined ? [] : [text];
@@ -2722,11 +3147,20 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     let simpleDirCmd = false;
     let simpleDirBefore = null;
     let simpleDirHasUnknown = false;
-    for (const [index, { command: { argv, inputs, substitutions, substitutionSpans, processSubs, processSubSpans }, meta: { grouped, piped, background: inBackground }, run: { words, nested, local, dir, dirs, remote, printed: text, appended, xargsReplaceOnly, reparses, bare, fills, repeating, assignments = [], wrappers = [], commandSpan, commandQuoted }, before, beforeDirs }] of pipeline.entries()) {
+    let simpleAssignCmd = false;
+    let simpleAssignBefore = null;
+    for (const [index, { command: { argv, quoted, spans, inputs, substitutions, substitutionSpans, processSubs, processSubSpans }, meta: { grouped, piped, background: inBackground }, run: { words, nested, local, dir, dirs, remote, printed: text, appended, xargsReplaceOnly, reparses, bare, fills, repeating, assignments = [], wrappers = [], commandSpan, commandQuoted, rawWords }, before, beforeDirs }] of pipeline.entries()) {
       const name = words.length > 0 ? basename(words[0]) : "";
       const lastInShell = !background && index === pipeline.length - 1 && !here;
       const topLevel = depth === 0 && !grouped && !piped && !inBackground;
       const isRepeating = inRepeating || repeating === true;
+      const activeVars = !here && !taintAllVars && state.vars.size > 0 ? new Map(state.vars) : undefined;
+      const resolvePath = activeVars && rawWords
+        ? (wordIdx, fallback) => {
+          const raw = rawWords[wordIdx];
+          return (raw !== undefined ? resolveLiteralPathRaw(raw, activeVars, ifsModified) : undefined) ?? fallback;
+        }
+        : undefined;
       // Its substitutions, which the shell running it expands first, process substitutions
       // (`<(…)` and `>(…)`), which run concurrently over pipes, scripts this command runs
       // itself, and scripts the reading shell runs in its directory. An ssh command's scripts
@@ -2791,6 +3225,11 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           prevDir: inheritShellState && !onRemote ? state.prevDir : undefined,
           prevDirs: inheritShellState && !onRemote && state.prevDirs ? [...state.prevDirs] : undefined,
           dirStack: inheritShellState && !onRemote ? state.dirStack.map(cloneEntry) : [],
+          vars: inheritShellState && !onRemote ? new Map(state.vars) : new Map(),
+          taintedVars: inheritShellState && !onRemote ? new Set(taintedVars) : new Set(),
+          taintAllVars: inheritShellState && !onRemote ? taintAllVars : false,
+          ifsModified: inheritShellState && !onRemote ? ifsModified : false,
+          cdpathModified: inheritShellState && !onRemote ? cdpathModified : false,
           remote: onRemote,
           appended: added || adds === true,
           inXargs: inXargs || scriptInXargs === true,
@@ -2816,6 +3255,9 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
             state.stackChanged += 1;
           }
         }
+      }
+      if ((lastInShell && (name === "eval" || sourced !== undefined)) || (readerInShell && index === reader)) {
+        state.vars = new Map();
       }
       // Words xargs adds that make a command the guard cannot see: ssh and watch parse them
       // again as a script, wrappers with no command run them as one, a shell's `-c` without its
@@ -2853,8 +3295,19 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
             prevDir: prevEntry.dir,
             prevDirs: prevEntry.dirs ? [...prevEntry.dirs] : undefined,
             dirStack: state.dirStack.map(cloneEntry),
+            vars: new Map(state.vars),
           };
           const parsed = parseDirCommand(name, words);
+          const resolveDirArg = ({ word, afterDash, index: argIndex }) => {
+            const raw = rawWords?.[argIndex];
+            const expanded = raw !== undefined && activeVars ? resolveLiteralPathRaw(raw, activeVars, ifsModified) : undefined;
+            if (expanded === undefined) return { word, fromVar: false, invalid: false };
+            const invalid = (!afterDash && expanded.startsWith("-"))
+              || /^[+-]\d+$/.test(expanded)
+              || (cdpathModified && !expanded.startsWith("/") && !expanded.startsWith("./") && !expanded.startsWith("../")
+                && expanded !== "." && expanded !== "..");
+            return { word: expanded, fromVar: true, invalid };
+          };
           state.cdCount += 1;
           if (name === "cd") {
             // Under zsh AUTO_PUSHD, `cd` pushes onto the stack while bash/default zsh replaces top;
@@ -2869,8 +3322,12 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
             } else if (parsed.args.length === 0) {
               ({ dir: state.dir, dirs: state.dirs } = moveDir(before, beforeDirs, undefined, false));
             } else {
-              const { word, afterDash } = parsed.args[0];
-              if (!afterDash && (word === "-" || word === "~-")) {
+              const { afterDash } = parsed.args[0];
+              const { word, fromVar, invalid } = resolveDirArg(parsed.args[0]);
+              if (invalid) {
+                state.dir = undefined;
+                state.dirs = undefined;
+              } else if (!fromVar && !afterDash && (word === "-" || word === "~-")) {
                 state.dir = prevEntry.dir;
                 state.dirs = prevEntry.dirs;
               } else if (/^[+-]\d+$/.test(word)) {
@@ -2898,14 +3355,15 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
                 state.dirs = undefined;
               }
             } else {
-              const { word, afterDash } = parsed.args[0];
-              if (/^[+-]\d+$/.test(word)) {
+              const { afterDash } = parsed.args[0];
+              const { word, fromVar, invalid } = resolveDirArg(parsed.args[0]);
+              if (invalid || /^[+-]\d+$/.test(word)) {
                 // zsh treats +N/-N as directory-stack indices even after `--`.
                 state.dirStack = [];
                 state.dir = undefined;
                 state.dirs = undefined;
               } else {
-                if (!afterDash && (word === "-" || word === "~-")) {
+                if (!fromVar && !afterDash && (word === "-" || word === "~-")) {
                   state.dir = prevEntry.dir;
                   state.dirs = prevEntry.dirs;
                 } else {
@@ -2957,6 +3415,37 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           state.cdTargets.push(...candidatesOf(state.dir, state.dirs));
         }
       } else if (words.length > 0) {
+        if (DECLARATION_BUILTINS.has(name) && pipeline.length === 1 && !background && !here
+          && !taintAllVars && wrappers.length === 0 && assignments.length === 0 && !appended && rawWords) {
+          let allFlagsSafe = true;
+          let k = 1;
+          while (k < words.length && words[k].startsWith("-")) {
+            const flag = words[k];
+            k += 1;
+            if (flag === "--") break;
+            if (!/^-[xr]+$/.test(flag)) {
+              allFlagsSafe = false;
+              break;
+            }
+          }
+          if (allFlagsSafe) {
+            const beforeAssign = snapshotDir();
+            let assigned = false;
+            for (; k < words.length; k += 1) {
+              const raw = rawWords[k];
+              if (!raw || !raw.includes("=")) continue;
+              const parsed = parseLiteralAssignment(raw);
+              if (parsed && !taintedVars.has(parsed.name)) {
+                state.vars.set(parsed.name, parsed.value);
+                assigned = true;
+              }
+            }
+            if (assigned) {
+              simpleAssignCmd = true;
+              simpleAssignBefore = beforeAssign;
+            }
+          }
+        }
         const span = state.sourceOffset !== undefined && commandSpan !== undefined
           ? { start: state.sourceOffset + commandSpan.start, end: state.sourceOffset + commandSpan.end }
           : undefined;
@@ -2971,13 +3460,35 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           repeating: isRepeating,
           assignments,
           wrappers,
+          ...(resolvePath !== undefined && { resolvePath }),
           ...(dirs !== undefined && { dirs }),
           ...(span !== undefined && { commandSpan: span, commandQuoted }),
         });
         if (violation) return violation;
-      } else if (assignments.length > 0 && onAssignments) {
-        const violation = onAssignments(assignments, dir, { remote: here, words });
-        if (violation) return violation;
+      } else if (assignments.length > 0) {
+        if (pipeline.length === 1 && !background && !here && !taintAllVars && wrappers.length === 0) {
+          const beforeAssign = snapshotDir();
+          let assigned = false;
+          for (let k = 0; k < argv.length; k += 1) {
+            const arg = argv[k];
+            if (!quoted?.[k] && SHELL_KEYWORDS.has(arg)) continue;
+            if (!ASSIGNMENT_WORD.test(arg)) break;
+            const span = spans?.[k];
+            const parsed = span ? parseLiteralAssignment(source.slice(span.start, span.end)) : undefined;
+            if (parsed && !taintedVars.has(parsed.name)) {
+              state.vars.set(parsed.name, parsed.value);
+              assigned = true;
+            }
+          }
+          if (assigned) {
+            simpleAssignCmd = true;
+            simpleAssignBefore = beforeAssign;
+          }
+        }
+        if (onAssignments) {
+          const violation = onAssignments(assignments, dir, { remote: here, words });
+          if (violation) return violation;
+        }
       }
     }
     const lastCmd = pipeline.at(-1).command;
@@ -3007,6 +3518,15 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           pipelineNegated,
           pipelineStartSnap,
         );
+      } else if (simpleAssignCmd) {
+        applyPipelineOutcome(
+          afterSnap,
+          afterSnap,
+          simpleAssignBefore,
+          nextOp,
+          pipelineNegated,
+          pipelineStartSnap,
+        );
       } else {
         applyPipelineOutcome(afterSnap, afterSnap, afterSnap, nextOp, pipelineNegated, pipelineStartSnap);
       }
@@ -3018,13 +3538,15 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
 }
 
 /**
- * Calls `visit(words, dir, { appended, xargsReplaceOnly, opaque, remote, topLevel, piped, background, repeating, assignments, dirs })` for every command `source` would run,
+ * Calls `visit(words, dir, { appended, xargsReplaceOnly, opaque, remote, topLevel, piped, background, repeating, assignments, resolvePath, dirs })` for every command `source` would run,
  * after wrappers, through shells, substitutions, `eval`, `source`, `find -exec` and `ssh`; `dir` is its
- * directory when known (tracking `cd`, `cd -`, `pushd`, and `popd`), and always undefined for a command
+ * directory when known (tracking `cd`, `cd -`, `pushd`, `popd`, and single-assignment literal variable paths), and always undefined for a command
  * on another host or when a `cd` inside `eval`, `source`, a non-last piped compound command, or a
  * backgrounded `&&`/`||` list leaves the
  * directory uncertain (in which case `dirs` lists the candidate directories, including `undefined` if an
- * unknown target was reachable), `appended` says that xargs adds arguments the guard cannot see,
+ * unknown target was reachable), `resolvePath(wordIndex, fallback)` (when active literal shell variables
+ * exist) resolves simple `$VAR`/`${VAR}` references in a command word for path options such as `git -C`,
+ * `appended` says that xargs adds arguments the guard cannot see,
  * `xargsReplaceOnly` says that the only xargs wrapping this command uses replace-only single-word
  * substitution (`-I`, standalone `-i`, or `--replace[=<str>]` with a literal non-empty non-expanding
  * replace string, no `-J`/`-n`/`-L`/`--max-args`/`--max-lines` or unknown/expanding options, and not

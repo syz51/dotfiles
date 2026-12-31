@@ -2141,3 +2141,203 @@ describe("glob command names matching git or gh (dotfiles-305)", () => {
     }
   });
 });
+
+describe("literal single-command shell variable paths (dotfiles-1262)", () => {
+  test.each([
+    // git -C "$VAR" and cd "$VAR" resolving to a linked worktree or temp/scratch repo
+    ['WT=/linked; git -C "$WT" switch feature', "/main"],
+    ['WT="/linked" && git -C "$WT" commit -m "fix"', "/main"],
+    ["WT='/linked'\ngit -C \"$WT\" reset --hard HEAD~1", "/main"],
+    ['WT=/linked; git -C "${WT}" rebase origin/main', "/main"],
+    ['WT=/linked; git -C $WT stash', "/main"],
+    ['WT=/scratch/repo; git -C "$WT" checkout -b repro', "/main"],
+    ['WT=/linked && cd "$WT" && git switch feature', "/main"],
+    ['WT="/linked"; cd "$WT" && git commit -m "fix"', "/main"],
+    ["WT='/scratch/repo'\ncd \"$WT\" && git reset --hard HEAD~1", "/main"],
+    ['WT=/linked; cd "${WT}" && gh pr checkout 12', "/main"],
+    ['WT=/linked; cd "$WT" && gh pr merge 12 --squash', "/main"],
+    ['WT=/linked; pushd "$WT" && git switch feature', "/main"],
+    ['WT=/linked; cd "$WT"; cd /tmp; cd -; git switch feature', "/main"],
+    ['WT=/linked; env -C "$WT" git switch feature', "/main"],
+    ['WT=/linked; sudo -D "$WT" git switch feature', "/main"],
+    ['export WT=/linked && git -C "$WT" commit -m "fix"', "/main"],
+    ['WT=/linked; export WT; git -C "$WT" commit -m "fix"', "/main"],
+    ['readonly WT=/linked; cd "$WT" && git switch feature', "/main"],
+    ['declare -r WT=/linked; git -C "$WT" switch feature', "/main"],
+    ['set -euo pipefail\nWT="/linked"\ngit -C "$WT" commit -m "fix"', "/main"],
+    ['mkdir -p /scratch/repo && WT=/scratch/repo && cd "$WT" && git commit -m "init"', "/main"],
+    ['WT=/linked; (cd "$WT" && git switch feature)', "/main"],
+    ['(WT=/linked && git -C "$WT" switch feature)', "/main"],
+    ['A=/linked B=/scratch/repo; git -C "$A" switch feature && git -C "$B" reset --hard HEAD~1', "/main"],
+    ['WT=/linked; echo "$(git -C "$WT" switch feature)"', "/main"],
+    ['WT=/linked; eval \'git -C "$WT" switch feature\'', "/main"],
+    ["sh -c 'WT=/linked; git -C \"$WT\" switch feature'", "/main"],
+    ['WT=../linked; git -C "$WT" switch feature', "/main"],
+    ['WT=/linked; OTHER=/main; OTHER=/tmp; git -C "$WT" switch feature', "/main"],
+    ["# don't trip on apostrophe in comment\nWT=/linked\ngit -C \"$WT\" commit -m \"fix\"", "/main"],
+  ])("allows safe worktree/tmp target via literal variable: %s (from %s)", (command, cwd) => {
+    expect(verdict(command, cwd)).toBeUndefined();
+  });
+
+  test.each([
+    // Literal variable resolving to a shared main checkout stays blocked with the main checkout message
+    ['WT=/main; git -C "$WT" switch feature', "/linked"],
+    ['WT="/main" && git -C "$WT" commit -m "fix"', "/linked"],
+    ["WT='/main'\ncd \"$WT\" && git reset --hard HEAD~1", "/linked"],
+    ['WT=/main; cd "${WT}" && gh pr checkout 12', "/linked"],
+    ['WT=/main; cd "$WT" && gh pr merge 12 --squash', "/linked"],
+    ['WT=/main; pushd "$WT" && git switch feature', "/linked"],
+    ['WT=/main; cd "$WT"; cd /tmp; cd -; git switch feature', "/linked"],
+    ['WT=/main; env -C "$WT" git switch feature', "/linked"],
+    ['WT=/main; sudo -D "$WT" git switch feature', "/linked"],
+    ['export WT=/main; git -C "$WT" switch feature', "/linked"],
+    ['WT=/main/sub; git -C "$WT" switch feature', "/linked"],
+    ['WT=/main; git -C "$WT/sub" switch feature', "/linked"],
+    ['WT=/main/sub; git -C "$WT/.." switch feature', "/linked"],
+    ['WT=/linked; git -C "$WT/../main" switch feature', "/main"],
+    ['WT=sub; git -C "$WT" switch feature', "/main"],
+    ['WT=../main; cd "$WT" && git switch feature', "/linked"],
+    ['WT=/main; echo "$(git -C "$WT" switch feature)"', "/linked"],
+    ['WT=/main; eval \'git -C "$WT" switch feature\'', "/linked"],
+    ["sh -c 'WT=/main; git -C \"$WT\" switch feature'", "/linked"],
+  ])("blocks main checkout target via literal variable: %s (from %s)", (command, cwd) => {
+    const reason = verdict(command, cwd);
+    expect(reason).toContain("/main");
+    expect(reason).toContain("a main checkout other threads share");
+  });
+
+  test.each([
+    // Dynamic, unknown, reassigned, shadowed, single-quoted, escaped, or control-flow-uncertain variables stay blocked
+    ['git -C "$WT" switch feature', "/linked"],
+    ['cd "$WT" && git switch feature', "/linked"],
+    ['WT=$(pwd); git -C "$WT" switch feature', "/linked"],
+    ['WT=`pwd`; cd "$WT" && git switch feature', "/linked"],
+    ['WT="$OTHER"; git -C "$WT" switch feature', "/linked"],
+    ['WT="$OTHER/sub"; cd "$WT" && git switch feature', "/linked"],
+    ['WT="/linked/$SUB"; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked*; git -C "$WT" switch feature', "/linked"],
+    ['WT={/linked,/main}; git -C "$WT" switch feature', "/linked"],
+    ['WT=""; git -C "$WT" switch feature', "/linked"],
+    ['WT=""; cd "$WT" && git switch feature', "/linked"],
+    ['WT=/linked; git -C "${WT:-/main}" switch feature', "/linked"],
+    ["WT=/linked; cd '$WT' && git switch feature", "/main"],
+    ["WT=/linked; git -C '$WT' switch feature", "/main"],
+    ['WT=/linked; git -C "\\$WT" switch feature', "/main"],
+    ['WT=/linked; WT=/main; git -C "$WT" switch feature', "/linked"],
+    ['WT=/main; WT=/linked; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; WT=/scratch/repo; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; WT="$OTHER"; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; WT+=/sub; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; unset WT; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; read WT; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; read -aWT; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; printf -v WT /main; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; : "${WT:=/main}"; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; ((WT=1)); git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; declare -n REF=WT; REF=/main; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; local WT; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; for x in 1 2; do git -C "$WT" switch feature; WT=/main; done', "/linked"],
+    ['WT=/linked; f() { git -C "$WT" switch feature; }; WT=/main; f', "/linked"],
+    ['WT=/linked; f() { WT=/main; }; f; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; f() { eval "$X"; }; f; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; for i in 1 2; do git -C "$WT" switch feature; eval "$X"; done', "/linked"],
+    ['WT=/linked; eval "$X"; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; source /tmp/env.sh; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked; echo "$(WT=/main; git -C "$WT" switch feature)"', "/linked"],
+    ['WT=/linked; sh -c \'git -C "$WT" switch feature\'', "/linked"],
+    ['WT=/linked git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked cd "$WT" && git switch feature', "/linked"],
+    ['(WT=/linked); git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked | cat; git -C "$WT" switch feature', "/linked"],
+    ['true | WT=/linked; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked & git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked && true & git -C "$WT" switch feature', "/linked"],
+    ['{ WT=/linked; } | cat; git -C "$WT" switch feature', "/linked"],
+    ['false && WT=/linked; git -C "$WT" switch feature', "/linked"],
+    ['true || WT=/linked; git -C "$WT" switch feature', "/linked"],
+    ['WT=/linked || git -C "$WT" switch feature', "/linked"],
+    ['if cond; then WT=/linked; fi; git -C "$WT" switch feature', "/linked"],
+    ['while cond; do WT=/linked; done; git -C "$WT" switch feature', "/linked"],
+    ['case x in a) WT=/linked;; esac; git -C "$WT" switch feature', "/linked"],
+    ['git -C "$WT" switch feature; WT=/linked', "/linked"],
+    ['WT="/linked /main"; git -C $WT switch feature', "/linked"],
+    ['IFS=/; WT=/linked; git -C $WT switch feature', "/linked"],
+    ['WT=-L; cd "$WT" && git switch feature', "/linked"],
+    ['WT=-; cd "$WT" && git switch feature', "/linked"],
+    ['WT=+1; cd -- "$WT" && git switch feature', "/linked"],
+    ['WT="~/linked"; cd "$WT" && git switch feature', "/main"],
+    ['WT=/linked; git -C "$WT" config claude.mainCheckout allow', "/main"],
+    ['SUB=switch; git "$SUB" feature', "/main"],
+  ])("blocks dynamic, unknown, reassigned, or unsafe variable form: %s (from %s)", (command, cwd) => {
+    const reason = verdict(command, cwd);
+    expect(reason).toBeDefined();
+  });
+
+  test("resolves literal variable target in git worktree remove while keeping dynamic targets fail-open", () => {
+    const opts = {
+      callerPid: 300,
+      callerPpid: 200,
+      callerThreadId: "thread-self",
+      listProcessCwds: () => [{ pid: 901, ppid: 100, command: "zsh", cwd: "/wt/busy" }],
+      listT3ActiveWorktrees: () => [],
+    };
+    const busy = findMainCheckoutViolation('WT=/wt/busy; git worktree remove -f "$WT"', "/main", fakeGit, [], opts);
+    expect(busy).toContain("PID 901 (zsh)");
+
+    const warnings = [];
+    expect(
+      findMainCheckoutViolation('WT=/wt/unused; git worktree remove -f "$WT"', "/main", fakeGit, [], {
+        ...opts,
+        onWarning: (msg) => warnings.push(msg),
+      }),
+    ).toBeUndefined();
+    expect(warnings).toHaveLength(0);
+  });
+
+  test("end-to-end hook process resolves literal variable paths for real main and linked checkouts", () => {
+    const ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@example.com" };
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "guard-main-checkout-var-")));
+    try {
+      const otherTmp = join(root, "tmp");
+      mkdirSync(otherTmp);
+      const git = (cwd, ...args) => {
+        const result = spawnSync("git", ["-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false", ...args], { cwd, env: ENV, encoding: "utf8" });
+        if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`);
+      };
+      const main = join(root, "main");
+      const linked = join(root, "linked");
+      git(root, "init", "-q", main);
+      writeFileSync(join(main, "a.txt"), "a");
+      git(main, "add", ".");
+      git(main, "commit", "-q", "-m", "a");
+      git(main, "worktree", "add", "-q", linked, "-b", "feature");
+
+      const run = (command, cwd) => {
+        const input = JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, cwd });
+        const result = spawnSync(process.execPath, [HOOK], { input, encoding: "utf8", env: { ...ENV, TMPDIR: otherTmp } });
+        return { code: result.status, stderr: result.stderr };
+      };
+
+      expect(run(`WT="${linked}"; git -C "$WT" commit --allow-empty -m ok`, main)).toEqual({ code: 0, stderr: "" });
+      expect(run(`WT='${linked}' && cd "$WT" && git switch -c other`, main)).toEqual({ code: 0, stderr: "" });
+
+      const mainVarGit = run(`WT="${main}"; git -C "$WT" switch -c other`, linked);
+      expect(mainVarGit.code).toBe(2);
+      expect(mainVarGit.stderr).toContain(main);
+
+      const mainVarCd = run(`WT="${main}" && cd "$WT" && git reset --hard HEAD`, linked);
+      expect(mainVarCd.code).toBe(2);
+      expect(mainVarCd.stderr).toContain(main);
+
+      const dynVar = run('WT="$(pwd)"; git -C "$WT" switch -c other', linked);
+      expect(dynVar.code).toBe(2);
+      expect(dynVar.stderr).toContain("target directory is unknown");
+
+      const reassigned = run(`WT="${linked}"; WT="${main}"; git -C "$WT" switch -c other`, linked);
+      expect(reassigned.code).toBe(2);
+      expect(reassigned.stderr).toContain("target directory is unknown");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
