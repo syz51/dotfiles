@@ -103,6 +103,7 @@ export async function runTournament({
   baselineResultPath,
   roundJudge,
   concurrency,
+  history = [],
   call,
   log = () => {},
   tournamentId = "tournament-1",
@@ -231,9 +232,11 @@ export async function runTournament({
           ? await evaluateDistillGates(config, {
               workDir: root,
               adapterRound,
+              history,
               verifyReproducibility: true,
             })
           : null;
+        const distillField = distillGate?.summary ? { distill: distillGate.summary } : {};
 
         const gates = evaluateGates({
           checks,
@@ -255,6 +258,7 @@ export async function runTournament({
             adapterRound,
             resultPath,
             primaryMetric: adapterRound.metric?.primary ?? null,
+            ...distillField,
             note: gates.failures[0] ?? "gate failed",
           };
         }
@@ -274,6 +278,7 @@ export async function runTournament({
               adapterRound,
               resultPath,
               primaryMetric: adapterRound.metric?.primary ?? null,
+              ...distillField,
               failedGuards: failedGuards.map((g) => ({
                 caseId: g.caseId,
                 deterministicNotes: g.deterministicNotes ?? [],
@@ -302,6 +307,7 @@ export async function runTournament({
               adapterRound,
               resultPath,
               primaryMetric: adapterRound.metric?.primary ?? null,
+              ...distillField,
               metricEval,
               note: `primaryMetric regression (${fmtNum(metricEval.before)} -> ${fmtNum(metricEval.after)}, gain ${metricEval.gain >= 0 ? "+" : ""}${fmtNum(metricEval.gain)}, band ±${fmtNum(metricEval.noiseBand)})`,
             };
@@ -324,6 +330,7 @@ export async function runTournament({
               adapterRound,
               resultPath,
               primaryMetric: adapterRound.metric?.primary ?? null,
+              ...distillField,
               ...(metricEval ? { metricEval } : {}),
               note: err.message,
             };
@@ -342,6 +349,7 @@ export async function runTournament({
           telemetry: scrubbedBundle?.telemetry ?? {},
           textCases: scrubbedBundle?.textCases ?? [],
           primaryMetric: adapterRound.metric?.primary ?? null,
+          ...distillField,
           ...(metricEval ? { metricEval } : {}),
         };
       }
