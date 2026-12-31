@@ -4624,9 +4624,68 @@ if (mode === "focus-and-step-checks") {
       argv: ["cmd", "/r", "/d", "/m"],
       expectsManifestFile: true,
     });
+    expect(
+      resolveNativeCommand(
+        ["bun", "{sourceRoot}/scripts/capture.js", "--src", "{sourceRoot}", "--req", "{request}", "--out", "{outDir}", "--manifest", "{manifest}"],
+        { requestPath: "/r", dir: "/d", manifestPath: "/m", sourceRoot: "/repo/worktree" },
+      ),
+    ).toEqual({
+      argv: ["bun", "/repo/worktree/scripts/capture.js", "--src", "/repo/worktree", "--req", "/r", "--out", "/d", "--manifest", "/m"],
+      expectsManifestFile: true,
+    });
     const built = buildNativeRequest(cfg1, captureTargets(cfg1), { root: work, dir: join(work, "out-req") });
     expect(built.request.version).toBe(1);
     expect(built.request.shots[2].steps).toHaveLength(2);
+
+    // Pre-merge captureNative: script exists only in sourceRoot (config.rootDir), not in extracted root
+    const sourceRootDir = join(work, "source-root-only");
+    const extractedRootDir = join(work, "extracted-baseline-root");
+    mkdirSync(join(sourceRootDir, "scripts"), { recursive: true });
+    mkdirSync(extractedRootDir, { recursive: true });
+    writeFileSync(join(extractedRootDir, "baseline-marker.txt"), "from-extracted-baseline\n");
+    const sourceScript = join(sourceRootDir, "scripts", "capture-from-source.js");
+    const sourceTrace = join(work, "native-source-root-trace.json");
+    writeFileSync(
+      sourceScript,
+      `import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { encodePng } from ${JSON.stringify(join(import.meta.dir, "filmstrip.js"))};
+const req = JSON.parse(readFileSync(process.env.UI_CLIMB_REQUEST, "utf8"));
+const marker = readFileSync(join(process.cwd(), "baseline-marker.txt"), "utf8").trim();
+writeFileSync(${JSON.stringify(sourceTrace)}, JSON.stringify({ cwd: process.cwd(), root: req.root, sourceRoot: req.sourceRoot, marker }));
+const png = encodePng({ width: 10, height: 10, data: new Uint8Array(10 * 10 * 4).fill(200) });
+const shots = req.shots.map((shot) => {
+  if (shot.kind === "journey") {
+    for (const s of shot.steps) writeFileSync(s.out, png);
+    return { id: shot.id, steps: shot.steps.map((s) => ({ id: s.id, file: s.out })) };
+  }
+  writeFileSync(shot.out, png);
+  return { id: shot.id, file: shot.out };
+});
+writeFileSync(process.env.UI_CLIMB_MANIFEST, JSON.stringify({ version: 1, shots }));
+`,
+    );
+    const cfgSourceRoot = validateConfig(
+      nativeBase({
+        root: sourceRootDir,
+        capture: {
+          command: ["bun", "{sourceRoot}/scripts/capture-from-source.js", "--request", "{request}", "--manifest", "{manifest}"],
+        },
+      }),
+      join(sourceRootDir, "ui-climb.json"),
+      { briefText: BRIEF },
+    );
+    expect(existsSync(join(extractedRootDir, "scripts", "capture-from-source.js"))).toBe(false);
+    const recSourceRoot = await captureNative(cfgSourceRoot, extractedRootDir, captureTargets(cfgSourceRoot), {
+      dir: join(work, "out-source-root"),
+      ErrorClass: CaptureError,
+    });
+    expect(recSourceRoot.every((r) => r.error === null)).toBe(true);
+    const trace = JSON.parse(readFileSync(sourceTrace, "utf8"));
+    expect(realpathSync(trace.cwd)).toBe(realpathSync(extractedRootDir));
+    expect(realpathSync(trace.root)).toBe(realpathSync(extractedRootDir));
+    expect(realpathSync(trace.sourceRoot)).toBe(realpathSync(sourceRootDir));
+    expect(trace.marker).toBe("from-extracted-baseline");
   });
 
   test("end-to-end native ui capture, --only, ui round (physics fail -> pass -> auto-revert), and ui report", async () => {

@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main as factoryMain } from "../cli.js";
 import { resetLegacyStateWarning } from "../lib/state.js";
 import { buildClimbRequest, compareEnvFingerprints, runCustomAdapter, validateClimbRound } from "./adapter.js";
 import { blake3Hex, blake3Tag } from "./blake3.js";
-import { diffComplexityStats, matchImmutablePath, runBoundaryGuard } from "./capture.js";
+import { diffComplexityStats, matchImmutablePath, prepareRevision, runBoundaryGuard, runSetup } from "./capture.js";
 import { checkTotals, pageChecksExpression, PHYSICS_KEYS, sumPhysicsDefects } from "./checks.js";
 import { applyAutoRevert, run as climbCliRun } from "./cli.js";
 import { canonicalJson, ConfigError, discoverConfigs, loadConfig, resolveDefaultConfigPath, validateConfig } from "./config.js";
@@ -5887,5 +5887,69 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
     expect(mr2.payload.verdict).toBe("keep");
     expect(mr2.payload.pass).toBe(false);
     expect(mr2.payload.champion.promoted).toBe(false);
+  });
+});
+
+describe("runSetup {sourceRoot} expansion", () => {
+  test("runSetup expands {sourceRoot} to config.rootDir directly and during pre-merge prepareRevision extraction", async () => {
+    const repo = join(scratch, "setup-source-root-repo");
+    const baseSha = initGitRepo(repo);
+
+    // Add a setup script only in a post-baseline commit (absent from baseSha)
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    writeFileSync(
+      join(repo, "scripts", "bootstrap-setup.js"),
+      `import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+writeFileSync(
+  join(process.cwd(), "setup-trace.json"),
+  JSON.stringify({
+    cwd: process.cwd(),
+    argSourceRoot: process.argv[2],
+    envSourceRoot: process.env.CLIMB_SOURCE_ROOT,
+    envRoot: process.env.CLIMB_ROOT,
+  }),
+);
+`,
+    );
+    git(repo, "add", "scripts/bootstrap-setup.js");
+    git(repo, "commit", "-m", "add bootstrap setup script");
+
+    const originalSetup = [["bun", "{sourceRoot}/scripts/bootstrap-setup.js", "{sourceRoot}"]];
+    const config = {
+      version: 3,
+      rootDir: repo,
+      setup: originalSetup.map((argv) => [...argv]),
+      adapter: { worktreeMode: "clean-head-reuse", env: {} },
+    };
+
+    // 1. Direct runSetup against an isolated target directory lacking scripts/bootstrap-setup.js
+    const directTarget = join(scratch, "direct-setup-target");
+    mkdirSync(directTarget, { recursive: true });
+    const direct = await runSetup(config, directTarget);
+    expect(direct.ok, direct.failed).toBe(true);
+    expect(direct.results[0].argv).toEqual(["bun", `${repo}/scripts/bootstrap-setup.js`, repo]);
+    // Ensure config.setup is not mutated in place
+    expect(config.setup).toEqual(originalSetup);
+    const directTrace = JSON.parse(readFileSync(join(directTarget, "setup-trace.json"), "utf8"));
+    expect(realpathSync(directTrace.cwd)).toBe(realpathSync(directTarget));
+    expect(directTrace.argSourceRoot).toBe(repo);
+    expect(directTrace.envSourceRoot).toBe(repo);
+    expect(directTrace.envRoot).toBe(directTarget);
+
+    // 2. prepareRevision extracting pre-merge baseSha (where scripts/bootstrap-setup.js does not exist)
+    const extracted = await prepareRevision(config, baseSha);
+    try {
+      expect(extracted.reused).toBe(false);
+      expect(existsSync(join(extracted.root, "scripts", "bootstrap-setup.js"))).toBe(false);
+      const extractedTrace = JSON.parse(readFileSync(join(extracted.root, "setup-trace.json"), "utf8"));
+      expect(realpathSync(extractedTrace.cwd)).toBe(realpathSync(extracted.root));
+      expect(extractedTrace.argSourceRoot).toBe(repo);
+      expect(extractedTrace.envSourceRoot).toBe(repo);
+      expect(extractedTrace.envRoot).toBe(extracted.root);
+      expect(existsSync(join(repo, "setup-trace.json"))).toBe(false);
+    } finally {
+      extracted.dispose();
+    }
   });
 });
