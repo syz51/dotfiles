@@ -18,6 +18,9 @@ function scheduleKeys(schedule) {
 
 export const STORAGE_ENV_KEYS = ["STORAGE_CATALOG", "STORAGE_MACHINE", "STORAGE_CREDENTIAL_DIR"];
 
+export const schedulerPlatform = (env = process.env) =>
+  (env.CLAUDE_FACTORY_PLATFORM || env.AGENT_FACTORY_PLATFORM || process.platform).trim().toLowerCase();
+
 export function storageLaunchdEnv(source = process.env) {
   const result = {};
   for (const key of STORAGE_ENV_KEYS) {
@@ -66,20 +69,24 @@ export const plistPath = (label) => join(agentsDir(), `${label}.plist`);
 const launchctl = (args) => runProcess([process.env.CLAUDE_FACTORY_LAUNCHCTL || "launchctl", ...args], { timeout: 30_000 });
 const domain = () => `gui/${userInfo().uid}`;
 
-// A PATH for the job holding the folders of tools found on this PATH, so launchd's minimal
-// PATH can reach them, then bun's and the system's. A missing required tool fails, naming
-// what it is needed for; a missing optional one is left out.
-export async function toolPath({ required = [], optional = [], purpose }) {
+// A PATH for the job holding the folders of tools found on this PATH, so launchd/systemd's
+// minimal PATH can reach them, then any extraDirs, bun's and the system's. A missing
+// required tool fails, naming what it is needed for; a missing optional one is left out.
+export async function toolPath({ required = [], optional = [], purpose, env = process.env, extraDirs = [] }) {
   const dirs = new Set();
+  const searchPath = env.PATH ?? process.env.PATH ?? "";
   for (const tool of [...required, ...optional]) {
-    const found = await runProcess(["/usr/bin/which", tool], { timeout: 10_000 });
-    if (found.code !== 0) {
+    const found = Bun.which(tool, { PATH: searchPath });
+    if (!found) {
       if (optional.includes(tool)) continue;
       throw new Error(`${tool} is not on PATH; install it before scheduling ${purpose}`);
     }
-    dirs.add(dirname(found.stdout.trim()));
+    dirs.add(dirname(found));
   }
-  return [...dirs, dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");
+  for (const dir of [...extraDirs, dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]) {
+    if (dir) dirs.add(dir);
+  }
+  return [...dirs].join(":");
 }
 
 // Writes the plist and loads it, replacing a loaded copy. Returns an exit code.

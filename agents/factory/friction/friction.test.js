@@ -8,7 +8,7 @@ import { readJson, readJsonl } from "../lib/state.js";
 import { Rollout, writeRollouts } from "../lib/testing/codex.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
 import { locate } from "../scoring/review-scope.js";
-import { batchJudgeSchema, batchJudgeSystem, checkBatchFindings, checkFindings, completedTurns, DEFAULT_BATCH_SIZE, DEFAULT_CLI, feedbackText, filedItems, frictionAgent, judgeSchema, judgeSystem, LABEL, liveItems, matchItems, MAX_BATCH_CHARS, parseBatchFindings, planBatches, plist, run, skippedCwd, subprocessErrorLine, unresolvedItems } from "./cli.js";
+import { batchJudgeSchema, batchJudgeSystem, checkBatchFindings, checkFindings, completedTurns, DEFAULT_BATCH_SIZE, DEFAULT_CLI, feedbackText, filedItems, frictionAgent, judgeSchema, judgeSystem, LABEL, liveItems, matchItems, MAX_BATCH_CHARS, parseBatchFindings, planBatches, plist, run, skippedCwd, subprocessErrorLine, SYSTEMD_UNIT, systemdUnits, unresolvedItems } from "./cli.js";
 import { expectedFindingReason, expectedRefusalReason } from "./filters.js";
 import { claudeTurns, codexTurns, digest, filedFeedback, resolvedFeedback, signals } from "./turns.js";
 
@@ -2328,4 +2328,141 @@ describe("legacy claude-factory state preservation", () => {
     expect(await run(["run"], context(roots, NOW + 60_000))).toBe(0);
     expect([log("claude.jsonl").length, feedbackCalls().length]).toEqual([1, 0]);
   }, FRICTION_TIMEOUT);
+});
+
+describe("Linux systemd --user timer and transcript discovery", () => {
+  test("systemdUnits formats hourly factory-friction service and timer with agent-factory logs and STORAGE_CATALOG", () => {
+    const xdg = join(scratch, "xdg-friction-systemd");
+    const units = systemdUnits({
+      bun: "/home/linuxuser/.local/bin/bun",
+      cli: "/home/linuxuser/Developer/dotfiles/agents/factory/cli.js",
+      path: "/home/linuxuser/.local/bin:/home/linuxuser/.cargo/bin:/home/linuxuser/.bun/bin:/usr/bin:/bin",
+      home: "/home/linuxuser",
+      env: { STORAGE_CATALOG: "/home/linuxuser/.local/share/sai-storage/storage.yml" },
+      logs: join(xdg, "agent-factory"),
+    });
+    expect(units.service).toContain("Type=oneshot");
+    expect(units.service).toContain('Environment="HOME=/home/linuxuser"');
+    expect(units.service).toContain('Environment="PATH=/home/linuxuser/.local/bin:/home/linuxuser/.cargo/bin:/home/linuxuser/.bun/bin:/usr/bin:/bin"');
+    expect(units.service).toContain('Environment="STORAGE_CATALOG=/home/linuxuser/.local/share/sai-storage/storage.yml"');
+    expect(units.service).toContain("ExecStart=/home/linuxuser/.local/bin/bun /home/linuxuser/Developer/dotfiles/agents/factory/cli.js friction run");
+    expect(units.service).toContain(`StandardOutput=append:${join(xdg, "agent-factory", "friction-systemd.log")}`);
+    expect(units.service).toContain(`StandardError=append:${join(xdg, "agent-factory", "friction-systemd-error.log")}`);
+    expect(units.timer).toContain("OnCalendar=hourly");
+    expect(units.timer).toContain("Persistent=true");
+    expect(units.timer).toContain(`Unit=${SYSTEMD_UNIT}.service`);
+    expect(units.timer).toContain("WantedBy=timers.target");
+  });
+
+  test("friction install, status, and uninstall manage Linux systemd --user timer with auto-resolved STORAGE_CATALOG", async () => {
+    const linuxHome = join(scratch, "linux-friction-home");
+    const xdgData = join(linuxHome, ".local", "share");
+    const systemdDir = join(linuxHome, ".config", "systemd", "user");
+    const catalog = join(xdgData, "sai-storage", "storage.yml");
+    mkdirSync(join(xdgData, "sai-storage"), { recursive: true });
+    writeFileSync(catalog, "remotes: {}\n");
+
+    const tools = join(scratch, "linux-friction-tools");
+    mkdirSync(tools, { recursive: true });
+    for (const tool of ["agy-run", "storagectl", "rclone", "board"]) {
+      script(join(tools, tool), "#!/bin/sh\n");
+    }
+    const sysLog = join(scratch, "friction-systemctl.log");
+    const fakeSystemctl = script(join(scratch, "friction-systemctl"), `#!/bin/sh
+echo "$@" >> "${sysLog}"
+if [ "$2" = "is-active" ]; then
+  echo "active"
+  exit 0
+fi
+if [ "$2" = "is-enabled" ]; then
+  echo "enabled"
+  exit 0
+fi
+exit 0
+`);
+
+    setEnv({
+      HOME: linuxHome,
+      AGENT_FACTORY_STATE: undefined,
+      CLAUDE_FACTORY_STATE: undefined,
+      XDG_DATA_HOME: xdgData,
+      CLAUDE_FACTORY_HOST: "intel-mbp",
+      CLAUDE_FACTORY_PLATFORM: "linux",
+      CLAUDE_FACTORY_SYSTEMD_DIR: systemdDir,
+      CLAUDE_FACTORY_SYSTEMCTL: fakeSystemctl,
+      STORAGE_CATALOG: undefined,
+      STORAGE_MACHINE: undefined,
+      STORAGE_CREDENTIAL_DIR: undefined,
+      PATH: `${tools}:/usr/bin:/bin`,
+    });
+
+    // --print outputs unit files without writing to disk.
+    expect(await run(["install", "--print"])).toBe(0);
+    const printed = console.log.mock.calls.flat().join("\n");
+    expect(printed).toContain(`# ${SYSTEMD_UNIT}.service`);
+    expect(printed).toContain(`# ${SYSTEMD_UNIT}.timer`);
+    expect(existsSync(join(systemdDir, `${SYSTEMD_UNIT}.timer`))).toBe(false);
+
+    // install writes service + timer under systemdDir and agent-factory logs under XDG_DATA_HOME.
+    expect(await run(["install"])).toBe(0);
+    const serviceFile = join(systemdDir, `${SYSTEMD_UNIT}.service`);
+    const timerFile = join(systemdDir, `${SYSTEMD_UNIT}.timer`);
+    const serviceText = readFileSync(serviceFile, "utf8");
+    expect(serviceText).toContain(`Environment="HOME=${linuxHome}"`);
+    expect(serviceText).toContain(`Environment="STORAGE_CATALOG=${catalog}"`);
+    expect(serviceText).toContain(join(linuxHome, ".local", "bin"));
+    expect(serviceText).toContain(join(linuxHome, ".cargo", "bin"));
+    expect(serviceText).toContain(join(linuxHome, ".bun", "bin"));
+    expect(serviceText).toContain(`StandardOutput=append:${join(xdgData, "agent-factory", "friction-systemd.log")}`);
+    expect(serviceText).toContain(`StandardError=append:${join(xdgData, "agent-factory", "friction-systemd-error.log")}`);
+    expect(serviceText).not.toContain(join(xdgData, "claude-factory"));
+    expect(readFileSync(sysLog, "utf8")).toContain(`--user daemon-reload\n--user enable --now ${SYSTEMD_UNIT}.timer`);
+
+    // status reports systemd timer state and intel-mbp host identity.
+    console.log.mockClear();
+    expect(await run(["status"])).toBe(0);
+    const statusText = console.log.mock.calls.flat().join("\n");
+    expect(statusText).toContain(`Systemd timer: ${timerFile}; active (enabled)`);
+    expect(statusText).toContain("Host: intel-mbp; Agent: script:factory-friction-intel-mbp");
+
+    // uninstall disables, removes both unit files, and reloads daemon.
+    expect(await run(["uninstall"])).toBe(0);
+    expect(existsSync(serviceFile)).toBe(false);
+    expect(existsSync(timerFile)).toBe(false);
+    expect(readFileSync(sysLog, "utf8")).toContain(`--user disable --now ${SYSTEMD_UNIT}.timer`);
+
+    // Missing agy-run fails install on Linux too.
+    rmSync(join(tools, "agy-run"));
+    await expect(run(["install"])).rejects.toThrow("agy-run is not on PATH");
+  }, 20_000);
+
+  test("discovers Linux Antigravity/ACP and Codex transcripts cleanly under a /home-style layout", () => {
+    const linuxHome = join(scratch, "home-linuxuser");
+    const acpBrain = join(linuxHome, ".gemini", "antigravity-cli", "brain");
+    const codexHome = join(linuxHome, ".codex");
+    const worktreeCwd = "/home/linuxuser/.local/share/agent-board/worktrees/github.com-syz51-dotfiles/run-abc";
+    const repoCwd = "/home/linuxuser/Developer/dotfiles";
+    writeAntigravity(acpBrain, "linux-acp-1", [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-01T10:00:00Z", content: `Command Working Directory:\n${worktreeCwd}\n<user_request>Linux worker task</user_request>` },
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:00:05Z", content: "Completed on Linux." },
+    ]);
+    const codexRollout = new Rollout({ id: "019a0000-0000-7000-8000-000000000001", cwd: repoCwd, start: Date.parse("2026-11-01T10:10:00Z") });
+    codexRollout.prompt("Check Linux codex discovery").complete();
+    writeRollouts([codexRollout], join(codexHome, "sessions"));
+
+    const roots = antigravityBrainRoots({ HOME: linuxHome });
+    expect(roots).toEqual([acpBrain]);
+    const found = completedTurns({
+      from: Date.parse("2026-11-01T09:00:00Z"),
+      to: NOW,
+      claudeRoot: join(linuxHome, ".claude", "projects"),
+      codexRoot: join(codexHome, "sessions"),
+      antigravityRoots: roots,
+    });
+    const byHarness = new Map(found.turns.map((entry) => [entry.harness, entry]));
+    expect(byHarness.get("antigravity")?.sessionId).toBe("linux-acp-1");
+    expect(byHarness.get("antigravity")?.cwd).toBe(worktreeCwd);
+    expect(byHarness.get("codex")?.sessionId).toBe("019a0000-0000-7000-8000-000000000001");
+    expect(byHarness.get("codex")?.cwd).toBe(repoCwd);
+  });
 });
