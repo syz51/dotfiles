@@ -6,7 +6,7 @@ import { main as factoryMain } from "../cli.js";
 import { resetLegacyStateWarning } from "../lib/state.js";
 import { buildClimbRequest, compareEnvFingerprints, runCustomAdapter, validateClimbRound } from "./adapter.js";
 import { blake3Hex, blake3Tag } from "./blake3.js";
-import { diffComplexityStats, matchImmutablePath, prepareRevision, runBoundaryGuard, runSetup } from "./capture.js";
+import { diffComplexityStats, matchImmutablePath, prepareRevision, runBoundaryGuard, runChecks, runSetup, serve } from "./capture.js";
 import { checkTotals, pageChecksExpression, PHYSICS_KEYS, sumPhysicsDefects } from "./checks.js";
 import { applyAutoRevert, run as climbCliRun } from "./cli.js";
 import { canonicalJson, ConfigError, discoverConfigs, loadConfig, resolveDefaultConfigPath, validateConfig } from "./config.js";
@@ -5890,7 +5890,7 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
   }, 30_000);
 });
 
-describe("runSetup {sourceRoot} expansion", () => {
+describe("runSetup, runChecks, and serve {sourceRoot} expansion", () => {
   test("runSetup expands {sourceRoot} to config.rootDir directly and during pre-merge prepareRevision extraction", async () => {
     const repo = join(scratch, "setup-source-root-repo");
     const baseSha = initGitRepo(repo);
@@ -5950,6 +5950,216 @@ writeFileSync(
       expect(existsSync(join(repo, "setup-trace.json"))).toBe(false);
     } finally {
       extracted.dispose();
+    }
+  });
+
+  test("runChecks expands {sourceRoot} to config.rootDir directly and during pre-merge prepareRevision extraction", async () => {
+    const repo = join(scratch, "checks-source-root-repo");
+    const baseSha = initGitRepo(repo);
+
+    // Add a check script only in a post-baseline commit (absent from baseSha)
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    writeFileSync(
+      join(repo, "scripts", "run-check.js"),
+      `import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+writeFileSync(
+  join(process.cwd(), "check-trace.json"),
+  JSON.stringify({
+    cwd: process.cwd(),
+    argSourceRoot: process.argv[2],
+    appText: readFileSync(join(process.cwd(), "app.txt"), "utf8").trim(),
+    uiSourceRoot: process.env.UI_CLIMB_SOURCE_ROOT,
+    climbSourceRoot: process.env.CLIMB_SOURCE_ROOT,
+    uiRoot: process.env.UI_CLIMB_ROOT,
+    climbRoot: process.env.CLIMB_ROOT,
+    adapterFlag: process.env.ADAPTER_FLAG,
+    captureFlag: process.env.CAPTURE_FLAG,
+  }),
+);
+`,
+    );
+    writeFileSync(join(repo, "app.txt"), "candidate-content\n");
+    git(repo, "add", "scripts/run-check.js", "app.txt");
+    git(repo, "commit", "-m", "add post-baseline check script");
+
+    const originalChecks = [["bun", "{sourceRoot}/scripts/run-check.js", "{sourceRoot}"]];
+    const config = {
+      version: 3,
+      rootDir: repo,
+      setup: [],
+      checks: originalChecks.map((argv) => [...argv]),
+      adapter: { worktreeMode: "clean-head-reuse", env: { ADAPTER_FLAG: "from-adapter" } },
+      capture: { env: { CAPTURE_FLAG: "from-capture" } },
+    };
+
+    // 1. Direct runChecks against an isolated target directory lacking scripts/run-check.js
+    const directTarget = join(scratch, "direct-check-target");
+    mkdirSync(directTarget, { recursive: true });
+    writeFileSync(join(directTarget, "app.txt"), "direct-content\n");
+    const direct = await runChecks(config, directTarget);
+    expect(direct.ok, direct.failed).toBe(true);
+    expect(direct.results[0].argv).toEqual(["bun", `${repo}/scripts/run-check.js`, repo]);
+    // Ensure config.checks is not mutated in place
+    expect(config.checks).toEqual(originalChecks);
+    const directTrace = JSON.parse(readFileSync(join(directTarget, "check-trace.json"), "utf8"));
+    expect(realpathSync(directTrace.cwd)).toBe(realpathSync(directTarget));
+    expect(directTrace.argSourceRoot).toBe(repo);
+    expect(directTrace.appText).toBe("direct-content");
+    expect(directTrace.uiSourceRoot).toBe(repo);
+    expect(directTrace.climbSourceRoot).toBe(repo);
+    expect(directTrace.uiRoot).toBe(directTarget);
+    expect(directTrace.climbRoot).toBe(directTarget);
+    expect(directTrace.adapterFlag).toBe("from-adapter");
+    expect(directTrace.captureFlag).toBe("from-capture");
+
+    // 2. prepareRevision extracting pre-merge baseSha (where scripts/run-check.js does not exist)
+    const extracted = await prepareRevision(config, baseSha);
+    try {
+      expect(extracted.reused).toBe(false);
+      expect(existsSync(join(extracted.root, "scripts", "run-check.js"))).toBe(false);
+      const checkRes = await runChecks(config, extracted.root);
+      expect(checkRes.ok, checkRes.failed).toBe(true);
+      expect(checkRes.results[0].argv).toEqual(["bun", `${repo}/scripts/run-check.js`, repo]);
+      const extractedTrace = JSON.parse(readFileSync(join(extracted.root, "check-trace.json"), "utf8"));
+      expect(realpathSync(extractedTrace.cwd)).toBe(realpathSync(extracted.root));
+      expect(extractedTrace.argSourceRoot).toBe(repo);
+      expect(extractedTrace.appText).toBe("line1\nline2\nline3\nline4\nline5");
+      expect(extractedTrace.uiSourceRoot).toBe(repo);
+      expect(extractedTrace.climbSourceRoot).toBe(repo);
+      expect(extractedTrace.uiRoot).toBe(extracted.root);
+      expect(extractedTrace.climbRoot).toBe(extracted.root);
+      expect(extractedTrace.adapterFlag).toBe("from-adapter");
+      expect(extractedTrace.captureFlag).toBe("from-capture");
+      expect(existsSync(join(repo, "check-trace.json"))).toBe(false);
+    } finally {
+      extracted.dispose();
+    }
+  });
+
+  test("serve expands {sourceRoot} alongside {port} and passes stepEnv(config, root)", async () => {
+    const repo = join(scratch, "serve-source-root-repo");
+    const baseSha = initGitRepo(repo);
+
+    // Add a server script only in a post-baseline commit (absent from baseSha)
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    writeFileSync(
+      join(repo, "scripts", "serve-app.js"),
+      `import { readFileSync } from "node:fs";
+import { join } from "node:path";
+const port = Number(process.argv[2]);
+const argSourceRoot = process.argv[3] ?? "";
+const appText = readFileSync(join(process.cwd(), "app.txt"), "utf8").trim();
+Bun.serve({
+  hostname: "127.0.0.1",
+  port,
+  fetch() {
+    return Response.json({
+      cwd: process.cwd(),
+      port,
+      argSourceRoot,
+      appText,
+      uiSourceRoot: process.env.UI_CLIMB_SOURCE_ROOT ?? null,
+      climbSourceRoot: process.env.CLIMB_SOURCE_ROOT ?? null,
+      uiRoot: process.env.UI_CLIMB_ROOT ?? null,
+      climbRoot: process.env.CLIMB_ROOT ?? null,
+      adapterFlag: process.env.ADAPTER_FLAG ?? null,
+      captureFlag: process.env.CAPTURE_FLAG ?? null,
+      precedenceFlag: process.env.PRECEDENCE_FLAG ?? null,
+    });
+  },
+});
+`,
+    );
+    writeFileSync(join(repo, "app.txt"), "candidate-served\n");
+    git(repo, "add", "scripts/serve-app.js", "app.txt");
+    git(repo, "commit", "-m", "add post-baseline serve script");
+
+    const originalCommand = ["bun", "{sourceRoot}/scripts/serve-app.js", "{port}", "{sourceRoot}"];
+    const config = {
+      version: 3,
+      rootDir: repo,
+      setup: [],
+      serve: {
+        command: [...originalCommand],
+        ready: "/ready",
+        timeoutMs: 10_000,
+      },
+      adapter: {
+        worktreeMode: "clean-head-reuse",
+        env: {
+          ADAPTER_FLAG: "from-adapter",
+          PRECEDENCE_FLAG: "adapter-loses",
+          CLIMB_SOURCE_ROOT: "/stale/override",
+        },
+      },
+      capture: {
+        env: {
+          CAPTURE_FLAG: "from-capture",
+          PRECEDENCE_FLAG: "capture-wins",
+          UI_CLIMB_ROOT: "/stale/root",
+        },
+      },
+    };
+
+    const extracted = await prepareRevision(config, baseSha);
+    try {
+      expect(extracted.reused).toBe(false);
+      expect(existsSync(join(extracted.root, "scripts", "serve-app.js"))).toBe(false);
+
+      const logFile = join(scratch, "serve-source-root.log");
+      const server = await serve(config, extracted.root, logFile);
+      try {
+        expect(config.serve.command).toEqual(originalCommand);
+        const res = await fetch(`${server.origin}/ready`);
+        expect(res.ok).toBe(true);
+        const payload = await res.json();
+        expect(realpathSync(payload.cwd)).toBe(realpathSync(extracted.root));
+        expect(payload.argSourceRoot).toBe(repo);
+        expect(payload.appText).toBe("line1\nline2\nline3\nline4\nline5");
+        expect(payload.uiSourceRoot).toBe(repo);
+        expect(payload.climbSourceRoot).toBe(repo);
+        expect(payload.uiRoot).toBe(extracted.root);
+        expect(payload.climbRoot).toBe(extracted.root);
+        expect(payload.adapterFlag).toBe("from-adapter");
+        expect(payload.captureFlag).toBe("from-capture");
+        expect(payload.precedenceFlag).toBe("capture-wins");
+      } finally {
+        await server.stop();
+      }
+    } finally {
+      extracted.dispose();
+    }
+
+    // Also works when config.rootDir is omitted (leaves literal {sourceRoot} unexpanded, still passes stepEnv roots)
+    const noRootTarget = join(scratch, "serve-no-rootdir");
+    mkdirSync(noRootTarget, { recursive: true });
+    writeFileSync(join(noRootTarget, "app.txt"), "no-rootdir\n");
+    const noRootServer = await serve(
+      {
+        serve: {
+          command: ["bun", join(repo, "scripts", "serve-app.js"), "{port}", "{sourceRoot}"],
+          ready: "/ready",
+          timeoutMs: 10_000,
+        },
+        adapter: { env: { ADAPTER_FLAG: "solo-adapter" } },
+      },
+      noRootTarget,
+      join(scratch, "serve-no-rootdir.log"),
+    );
+    try {
+      const res = await fetch(`${noRootServer.origin}/ready`);
+      expect(res.ok).toBe(true);
+      const payload = await res.json();
+      expect(realpathSync(payload.cwd)).toBe(realpathSync(noRootTarget));
+      expect(payload.argSourceRoot).toBe("{sourceRoot}");
+      expect(payload.uiSourceRoot).toBeNull();
+      expect(payload.climbSourceRoot).toBeNull();
+      expect(payload.uiRoot).toBe(noRootTarget);
+      expect(payload.climbRoot).toBe(noRootTarget);
+      expect(payload.adapterFlag).toBe("solo-adapter");
+    } finally {
+      await noRootServer.stop();
     }
   });
 });
