@@ -207,7 +207,20 @@ if (args[0] === "ls") {
     list = index >= 0 ? list.slice(index + 1) : [];
   }
   const limit = Number(opt("--limit") ?? "1000");
-  console.log(JSON.stringify(list.slice(0, limit)));
+  let page = list.slice(0, limit);
+  const fieldsOpt = opt("--fields");
+  if (fieldsOpt) {
+    const allowed = new Set(fieldsOpt.split(",").map((field) => field.trim()).filter(Boolean));
+    page = page.map((task) => {
+      if (!task || typeof task !== "object") return task;
+      const filtered = {};
+      for (const field of allowed) {
+        if (field in task) filtered[field] = task[field];
+      }
+      return filtered;
+    });
+  }
+  console.log(JSON.stringify(page));
 } else if (args[0] === "show") {
   const entry = JSON.parse(process.env.FAKE_BOARD_OWNERS)[args[1]];
   if (!entry) { console.error("error: no such task " + args[1]); process.exit(1); }
@@ -1396,6 +1409,66 @@ adopted: "2026-12-10T00:00:00Z"
     expect(failedLs.hygiene.clarity.filed).toEqual([]);
     expect(failedLs.hygiene.clarity.skipped.every((s) => s.reason === "dedup check failed for board dotfiles")).toBe(true);
     expect(failedLs.errors.some((err) => err.includes("hygiene: dotfiles:"))).toBe(true);
+
+    // 5. Custom --stale-days and --recurring-decline without --escalate/--evaluate preserve effective thresholds in Markdown and JSON output.
+    setEnv({ FAKE_BOARD_LS_FAIL_BOARD: undefined });
+    output.length = 0;
+    expect(await run(["--days", "7", "--stale-days", "45", "--recurring-decline", "5"])).toBe(0);
+    const customText = output.join("\n");
+    expect(customText).toContain("Stale routed feedback (>= 45d open & untouched): 3 task(s) across 3 board(s)");
+    expect(customText).toContain("Refusal-message clarity candidates (declined, >= 5x post-decline): 3 item(s)");
+    expect(customText).not.toContain(">= 30d");
+    expect(customText).not.toContain(">= 3x");
+
+    // 6. Cross-week 7-day closed-proposal cooldown works end-to-end with --fields filtering:
+    //    - vps has a closed prior-week stale proposal updated 2d ago -> deduplicated within 7d cooldown!
+    //    - agent-board has a closed prior-week stale proposal updated 10d ago -> outside 7d cooldown -> filed!
+    const priorWeek = isoWeek(now - 14 * 24 * 3_600_000);
+    setEnv({
+      FAKE_BOARD_LS_BY_BOARD: JSON.stringify({
+        vps: [
+          {
+            id: "vps-901",
+            title: "Proposal: triage 2 stale routed feedback tasks on vps",
+            status: "done",
+            body: `Hygiene-Key: stale-routed:vps\nHygiene-Week: ${priorWeek}`,
+            created_at: daysAgo(5),
+            updated_at: daysAgo(2),
+          },
+        ],
+        "agent-board": [
+          {
+            id: "agent-board-901",
+            title: "Proposal: triage 2 stale routed feedback tasks on agent-board",
+            status: "done",
+            body: `Hygiene-Key: stale-routed:agent-board\nHygiene-Week: ${priorWeek}`,
+            created_at: daysAgo(12),
+            updated_at: daysAgo(10),
+          },
+        ],
+        dotfiles: [
+          { id: "dotfiles-880", title: "Proposal: triage stale routed tasks", status: "open", body: "Hygiene-Key: stale-routed:dotfiles\nHygiene-Week: 2026-W50" },
+        ],
+      }),
+    });
+    output.length = 0;
+    expect(await run(["--days", "7", "--escalate", "--stale-threshold", "2", "--max-stale", "2", "--max-clarity", "0", "--json"])).toBe(0);
+    const cooldownResult = JSON.parse(output[0]);
+    expect(cooldownResult.errors).toEqual([]);
+    expect(cooldownResult.hygiene.stale.duplicates).toContainEqual({
+      board: "vps",
+      count: 2,
+      existingTask: "vps-901",
+      existingStatus: "done",
+    });
+    expect(cooldownResult.hygiene.stale.filed.map((f) => f.board)).toEqual(["agent-board"]);
+    const boardLsCalls = calls().filter((args) => args[0] === "ls" && args.includes("--fields"));
+    expect(boardLsCalls.length).toBeGreaterThan(0);
+    for (const args of boardLsCalls) {
+      const fields = args[args.indexOf("--fields") + 1].split(",");
+      expect(fields).toContain("created_at");
+      expect(fields).toContain("updated_at");
+    }
   }, EVOLVE_TIMEOUT);
 });
 
@@ -1647,6 +1720,21 @@ describe("feedback hygiene (staleRouted and recurringDeclined)", () => {
       "agent-board-11",
     ]);
     expect(res.setups.find((s) => s.id === "hooks").staleRouted).toEqual([]);
+
+    // Custom thresholds on report() flow into summaryLines() even without result.hygiene.
+    const custom = report(
+      [
+        item("c1", { about: "board", created: 50 * 24, resolution: resolved("routed", 50 * 24, "agent-board-10") }),
+        item("c2", { about: "hooks", reports: 7, created: 100, reported: 12, resolution: resolved("declined", 72) }),
+      ],
+      ownerStates,
+      { days: 7, now: NOW, setups: SETUPS, boardStatuses, staleDays: 45, recurringDeclineThreshold: 5 },
+    );
+    expect(custom.staleDays).toBe(45);
+    expect(custom.recurringDeclineThreshold).toBe(5);
+    const customLines = summaryLines(custom).join("\n");
+    expect(customLines).toContain("Stale routed feedback (>= 45d open & untouched): 1 task(s) across 1 board(s)");
+    expect(customLines).toContain("Refusal-message clarity candidates (declined, >= 5x post-decline): 1 item(s)");
   });
 
   test("extractLastActivityAt ignores ttl_cooled server housekeeping but respects later real edits", () => {
@@ -1717,6 +1805,9 @@ describe("feedback hygiene (staleRouted and recurringDeclined)", () => {
     // Closed stale proposal from same week deduplicates.
     const sameWeekDone = { id: "dotfiles-2", status: "done", body: `Hygiene-Key: stale-routed:dotfiles\nHygiene-Week: ${week}`, created_at: daysBefore(2) };
     expect(findExistingStaleProposal([sameWeekDone], "dotfiles", { now: NOW })).toBe(sameWeekDone);
+    // Closed stale proposal from prior week within 7d cooldown still deduplicates.
+    const priorWeekCooldownDone = { id: "dotfiles-2b", status: "done", body: "Hygiene-Key: stale-routed:dotfiles\nHygiene-Week: 2026-W45", created_at: daysBefore(4), updated_at: daysBefore(2) };
+    expect(findExistingStaleProposal([priorWeekCooldownDone], "dotfiles", { now: NOW })).toBe(priorWeekCooldownDone);
     // Closed stale proposal from an earlier week outside cooldown allows a fresh weekly proposal.
     const oldDone = { id: "dotfiles-3", status: "done", body: "Hygiene-Key: stale-routed:dotfiles\nHygiene-Week: 2026-W40", created_at: daysBefore(40), updated_at: daysBefore(39) };
     expect(findExistingStaleProposal([oldDone], "dotfiles", { now: NOW })).toBeNull();

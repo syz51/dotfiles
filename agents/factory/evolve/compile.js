@@ -639,10 +639,10 @@ export function buildCompilationTask(candidate) {
 }
 
 export async function listBoardTasksAllStatuses(board) {
-  const activeAndClosed = await listTasks(["--board", board, "--detailed", "--fields", "id,title,status,body"]);
+  const activeAndClosed = await listTasks(["--board", board, "--detailed", "--fields", "id,title,status,body,created_at,updated_at"]);
   let icebox = [];
   try {
-    icebox = await listTasks(["--board", board, "--icebox", "--detailed", "--fields", "id,title,status,body"]);
+    icebox = await listTasks(["--board", board, "--icebox", "--detailed", "--fields", "id,title,status,body,created_at,updated_at"]);
   } catch (error) {
     if (!UNKNOWN_ICEBOX_FLAG.test(String(error?.message ?? ""))) throw error;
   }

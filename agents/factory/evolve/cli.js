@@ -347,7 +347,16 @@ export function report(
     declinedWithReports: sum((e) => e.declinedWithReports.length),
     recurringDeclined: recurringDeclinedAll.length,
   };
-  return { days, totals, setups: list, staleRouted, recurringDeclined: recurringDeclinedAll, legacy };
+  return {
+    days,
+    staleDays,
+    recurringDeclineThreshold,
+    totals,
+    setups: list,
+    staleRouted,
+    recurringDeclined: recurringDeclinedAll,
+    legacy,
+  };
 }
 
 async function collectWithMeta({
@@ -359,6 +368,8 @@ async function collectWithMeta({
   const result = {
     collectedAt: new Date(now).toISOString(),
     days,
+    staleDays,
+    recurringDeclineThreshold,
     totals: null,
     setups: null,
     staleRouted: [],
@@ -455,7 +466,7 @@ export function summaryLines(result) {
     }
     if (result.staleRouted?.length) {
       const boardCount = new Set(result.staleRouted.map((item) => item.board).filter(Boolean)).size;
-      const staleDays = result.hygiene?.staleDays ?? DEFAULT_STALE_DAYS;
+      const staleDays = result.staleDays ?? result.hygiene?.staleDays ?? DEFAULT_STALE_DAYS;
       lines.push(`Stale routed feedback (>= ${staleDays}d open & untouched): ${result.staleRouted.length} task(s) across ${boardCount} board(s)`);
       for (const item of result.staleRouted.slice(0, MAX_HIGHLIGHT_ITEMS)) {
         const titlePart = item.title ? `: ${JSON.stringify(clip(item.title, 70))}` : "";
@@ -466,7 +477,7 @@ export function summaryLines(result) {
       }
     }
     if (result.recurringDeclined?.length) {
-      const threshold = result.hygiene?.recurringDeclineThreshold ?? DEFAULT_RECURRING_DECLINE_THRESHOLD;
+      const threshold = result.recurringDeclineThreshold ?? result.hygiene?.recurringDeclineThreshold ?? DEFAULT_RECURRING_DECLINE_THRESHOLD;
       lines.push(`Refusal-message clarity candidates (declined, >= ${threshold}x post-decline): ${result.recurringDeclined.length} item(s)`);
       for (const item of result.recurringDeclined.slice(0, MAX_HIGHLIGHT_ITEMS)) {
         const reasonPart = item.reason ? ` — declined: ${clip(item.reason, 80)}` : "";
