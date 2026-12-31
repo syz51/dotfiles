@@ -572,8 +572,8 @@ function lossReason(top, subcommand, args, dir, git) {
 
 const isDynamic = (word) => typeof word === "string" && (expands(word) || GLOB.test(word));
 
-function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, worktreeOptions) {
-  const { dir, settings, otherRepo: unknownRepo, index } = gitGlobalOptions(words, cwd);
+function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, worktreeOptions, resolvePath) {
+  const { dir, settings, otherRepo: unknownRepo, index } = gitGlobalOptions(words, cwd, resolvePath);
   // `-c merge.autostash=true` and the like can turn a fast-forward into something else.
   const configured = settings.length > 0;
   // Git uses the last value given for a key. --config-env takes its value from a variable,
@@ -594,7 +594,20 @@ function gitCommand(words, cwd, git, tempRoots, appended, getWorktreeChecker, wo
   }
   if (alias !== undefined) [subcommand, ...args] = [...alias.words, ...args];
   if (subcommand === "worktree") {
-    const remove = parseWorktreeRemoveTargets(args);
+    let afterDash = false;
+    const removeArgs = alias === undefined && resolvePath && args[0] === "remove"
+      ? args.map((arg, idx) => {
+        if (idx === 0) return arg;
+        if (!afterDash && arg === "--") {
+          afterDash = true;
+          return arg;
+        }
+        if (!afterDash && arg.startsWith("-") && arg !== "-") return arg;
+        const resolved = resolvePath(index + 1 + idx, arg);
+        return (!afterDash && resolved.startsWith("-")) ? arg : resolved;
+      })
+      : args;
+    const remove = parseWorktreeRemoveTargets(removeArgs);
     if (remove && !remove.help) {
       const checker = getWorktreeChecker();
       if (remove.targets.length === 0 && appended) {
@@ -736,7 +749,7 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
     worktreeChecker ??= createWorktreeInUseChecker(worktreeOptions);
     return worktreeChecker;
   };
-  const violation = visitCommands(command, cwd, (words, dir, { appended, opaque, remote, dirs, repeating }) => {
+  const violation = visitCommands(command, cwd, (words, dir, { appended, opaque, remote, dirs, repeating, resolvePath }) => {
     // A command over ssh changes a repository on another host, not a checkout here.
     if (remote) return undefined;
     // macOS volumes ignore case, so GIT and Git run git too, and a glob such as [g]it or [g]h can name them.
@@ -766,10 +779,10 @@ export function findMainCheckoutViolation(command, cwd, git, tempRoots = [], wor
       let droppedHere = false;
       let mutatedHere = false;
       for (const candidate of ordered) {
-        const resolved = gitGlobalOptions(words, candidate).dir;
+        const resolved = gitGlobalOptions(words, candidate, resolvePath).dir;
         if (seen.has(resolved)) continue;
         seen.add(resolved);
-        const result = gitCommand(words, candidate, git, tempRoots, appended, getWorktreeChecker, worktreeOptions);
+        const result = gitCommand(words, candidate, git, tempRoots, appended, getWorktreeChecker, worktreeOptions, resolvePath);
         if (result?.reason) return `\`${words.join(" ")}\`: ${result.reason}`;
         if (result?.stashDrop) droppedHere = true;
         if (result?.stashMutator) mutatedHere = true;
