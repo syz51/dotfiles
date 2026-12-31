@@ -279,7 +279,7 @@ export function sessionActions(session, records = sessionRecords(session)) {
           if (block?.type !== "tool_result") continue;
           results.set(block.tool_use_id, block.is_error !== true);
           const text = typeof block.content === "string" ? block.content : Array.isArray(block.content) ? block.content.map((part) => part?.text ?? "").join("\n") : "";
-          if (text.includes(RUNTIME_BLOCK)) runtimeBlocked.add(block.tool_use_id);
+          if (block.is_error === true && text.includes(RUNTIME_BLOCK)) runtimeBlocked.add(block.tool_use_id);
         }
     }
     let pendingAgy = [];
@@ -337,7 +337,7 @@ export function sessionActions(session, records = sessionRecords(session)) {
       } else if (record.type === "GENERIC" && pendingAgy.length) {
         const call = pendingAgy.shift();
         call.ok = !isAntigravityToolError(record);
-        call.runtimeBlocked = isAntigravityRuntimeBlocked(record);
+        call.runtimeBlocked = call.ok === false && isAntigravityRuntimeBlocked(record);
       }
     }
   };
@@ -370,9 +370,15 @@ export function packageRunner(actions) {
     const tool = visitCommands(command, call.cwd ?? actions.cwd ?? "/", (words, dir, { remote }) => (remote
       ? blockedRuntime(words, undefined, () => false, { remote: true })
       : blockedRuntime(words, dir, allowsNode))?.tool);
-    if (tool) hits.push(hit(call, `${tool}: ${command}`, { tool }));
+    if (tool) {
+      const blocked = Boolean(call.runtimeBlocked)
+        || (call.ok === false && typeof call.output === "string" && call.output.includes(RUNTIME_BLOCK));
+      hits.push(hit(call, `${tool}: ${command}`, { tool, blocked }));
+    }
   }
-  return verdictOf(commands.length > 0, hits);
+  const blockedHits = hits.filter((entry) => entry.blocked).length;
+  const unblockedHits = hits.length - blockedHits;
+  return { ...verdictOf(commands.length > 0, hits), blockedHits, unblockedHits };
 }
 
 const ATTRIBUTION = /Co-Authored-By:\s*Claude|Generated with \[?Claude|\u{1F916}/iu;

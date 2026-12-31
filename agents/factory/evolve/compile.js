@@ -10,10 +10,11 @@ import { clip } from "../lib/proposal.js";
 import { readJsonl } from "../lib/state.js";
 import { detectorDimensions } from "../scoring/rubric.js";
 import { scoresFile } from "../scoring/score.js";
-import { DEFAULT_LESSONS_DIR, latestBySession } from "./evaluate.js";
+import { DEFAULT_LESSONS_DIR, latestBySession, summarizeDetectorHits } from "./evaluate.js";
 
 export const AGENT = "script:factory-evolve";
 export const DEFAULT_MAX_COMPILE_TASKS = 3;
+export const DEFAULT_MAX_REGRESSION_TASKS = 3;
 export const DEFAULT_RECURRENCE_THRESHOLD = 3;
 export const DEFAULT_BOARD = "dotfiles";
 
@@ -30,6 +31,7 @@ const FLEET_HUB_TOOLS = new Set(["fleet-hub", "blood"]);
 const LOCAL_CHECKER_TOOLS = new Set(["oxlint", "eslint", "clippy", "ruff", "ast-grep", "hook", "shell", "file", "checker"]);
 const DETERMINISTIC_TOOLS = new Set([...RESEARCH_FACTORY_TOOLS, ...FLEET_HUB_TOOLS, ...LOCAL_CHECKER_TOOLS]);
 export const COMPILE_INTENT = /(?:\b(?:compile|stage\s*3|deterministic\s+(?:hook|check|checker|code|rule)|retire\s+prose)\b|(?:^|[^\w$])\$0\b(?!\.\d))/i;
+export const REGRESSION_INTENT = /\b(?:regress(?:ion|ed)|verdict:\s*worse|guard[- ]hardening|investigat(?:e|ion))\b/i;
 
 function unquote(raw) {
   const value = raw.trim();
@@ -333,6 +335,7 @@ export function selectCompilationCandidates({
 }
 
 export const compileKey = (lessonId) => `stage3-compile:${lessonId}`;
+export const regressionKey = (lessonId) => `regression-investigate:${lessonId}`;
 
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -350,6 +353,7 @@ function containsToken(text, token) {
 export function findExistingCompilationTask(tasks, candidate) {
   const key = compileKey(candidate.lessonId);
   const keyPattern = new RegExp(`Compile-Key:\\s*\`?${escapeRegex(key)}\`?(?=$|[^A-Za-z0-9_-])`, "i");
+  const regressionKeyPattern = /Regression-Key:\s*`?regression-investigate:/i;
   const lessonIdPattern = new RegExp(`Lesson-ID:\\s*\`?${escapeRegex(candidate.lessonId)}\`?(?=$|[^A-Za-z0-9_-])`, "i");
   const metricPattern = candidate.metric
     ? new RegExp(`Metric:\\s*\`?${escapeRegex(candidate.metric)}\`?(?=$|[^A-Za-z0-9_:-])`, "i")
@@ -358,7 +362,9 @@ export function findExistingCompilationTask(tasks, candidate) {
   for (const task of tasks ?? []) {
     const title = typeof task?.title === "string" ? task.title : "";
     const body = typeof task?.body === "string" ? task.body : "";
-    if (keyPattern.test(body) || lessonIdPattern.test(body)) return task;
+    if (keyPattern.test(body)) return task;
+    if (regressionKeyPattern.test(body)) continue;
+    if (lessonIdPattern.test(body)) return task;
 
     const combined = `${title}\n${body}`;
     if (!COMPILE_INTENT.test(combined)) continue;
@@ -367,6 +373,209 @@ export function findExistingCompilationTask(tasks, candidate) {
     if (candidate.metric && combined.includes(`\`${candidate.metric}\``)) return task;
   }
   return null;
+}
+
+/**
+ * Selects `kind: bad` lessons that regressed statistically (`verdict: worse`) with
+ * `>= recurrenceThreshold` post-adoption failures for bounded regression-investigation
+ * proposals (kept strictly separate from Stage 3 `$0` compilation).
+ */
+export function selectRegressionCandidates({
+  lessons = [],
+  evaluations = [],
+  records = [],
+  recurrenceThreshold = DEFAULT_RECURRENCE_THRESHOLD,
+  defaultBoard = DEFAULT_BOARD,
+  boards = null,
+} = {}) {
+  const evalByLesson = new Map();
+  for (const row of evaluations ?? []) {
+    if (typeof row?.lesson === "string" && row.lesson) evalByLesson.set(row.lesson, row);
+  }
+
+  const candidates = [];
+  const skipped = [];
+
+  for (const lesson of lessons) {
+    const evalRow = evalByLesson.get(lesson.id) ?? null;
+    if (evalRow?.verdict !== "worse") continue;
+
+    const status = typeof lesson.status === "string" ? lesson.status.trim().toLowerCase() : "";
+    if (!ACTIVE_STATUSES.has(status)) {
+      skipped.push({ lesson: lesson.id, reason: `status is ${status || "missing"}` });
+      continue;
+    }
+
+    const kind = typeof lesson.kind === "string" ? lesson.kind.trim().toLowerCase() : "";
+    if (kind !== "bad") {
+      skipped.push({ lesson: lesson.id, reason: `kind is ${kind || "missing"} (not bad)` });
+      continue;
+    }
+
+    const evalAfterPositives = typeof evalRow?.after?.positives === "number" ? evalRow.after.positives : 0;
+    const scoresAfterPositives = countPostAdoptionFailures(records, lesson);
+    const postAdoptionFailures = Math.max(evalAfterPositives, scoresAfterPositives);
+    if (postAdoptionFailures < recurrenceThreshold) {
+      skipped.push({
+        lesson: lesson.id,
+        reason: `post-adoption failures ${postAdoptionFailures} < ${recurrenceThreshold}`,
+      });
+      continue;
+    }
+
+    const { board, targetHint } = resolveOwningBoard(lesson, { defaultBoard, boards });
+    const tool = typeof lesson.metric?.tool === "string" ? lesson.metric.tool.trim().toLowerCase() : null;
+    const rule = typeof lesson.metric?.rule === "string" ? lesson.metric.rule.trim() : null;
+    const metric = tool && rule
+      ? `${tool}:${rule}`
+      : (typeof evalRow?.metric === "string" ? evalRow.metric : null);
+    const hitBreakdown = tool === "factory" && rule
+      ? summarizeDetectorHits(records, rule, { since: lesson.adopted ?? null, maxSamples: 5 })
+      : null;
+
+    candidates.push({
+      lesson,
+      lessonId: lesson.id,
+      metric,
+      board,
+      targetHint,
+      postAdoptionFailures,
+      evaluation: evalRow,
+      hitBreakdown,
+      priority: "p2",
+    });
+  }
+
+  candidates.sort((a, b) => {
+    const aUnblocked = a.hitBreakdown?.unblockedHits ?? 0;
+    const bUnblocked = b.hitBreakdown?.unblockedHits ?? 0;
+    if (aUnblocked !== bUnblocked) return bUnblocked - aUnblocked;
+    if (a.postAdoptionFailures !== b.postAdoptionFailures) return b.postAdoptionFailures - a.postAdoptionFailures;
+    const aDelta = (a.evaluation?.after?.rate ?? 0) - (a.evaluation?.before?.rate ?? 0);
+    const bDelta = (b.evaluation?.after?.rate ?? 0) - (b.evaluation?.before?.rate ?? 0);
+    if (aDelta !== bDelta) return bDelta - aDelta;
+    return a.lessonId.localeCompare(b.lessonId);
+  });
+
+  return { candidates, skipped };
+}
+
+/**
+ * Finds an existing open, closed, or icebox regression-investigation proposal for the
+ * same rule/lesson ID without colliding with Stage 3 compilation tasks.
+ */
+export function findExistingRegressionTask(tasks, candidate) {
+  const key = regressionKey(candidate.lessonId);
+  const keyPattern = new RegExp(`Regression-Key:\\s*\`?${escapeRegex(key)}\`?(?=$|[^A-Za-z0-9_-])`, "i");
+  const compileKeyPattern = /Compile-Key:\s*`?stage3-compile:/i;
+  const lessonIdPattern = new RegExp(`Lesson-ID:\\s*\`?${escapeRegex(candidate.lessonId)}\`?(?=$|[^A-Za-z0-9_-])`, "i");
+  const metricPattern = candidate.metric
+    ? new RegExp(`Metric:\\s*\`?${escapeRegex(candidate.metric)}\`?(?=$|[^A-Za-z0-9_:-])`, "i")
+    : null;
+
+  for (const task of tasks ?? []) {
+    const title = typeof task?.title === "string" ? task.title : "";
+    const body = typeof task?.body === "string" ? task.body : "";
+    if (keyPattern.test(body)) return task;
+    if (compileKeyPattern.test(body)) continue;
+
+    const combined = `${title}\n${body}`;
+    if (!REGRESSION_INTENT.test(combined)) continue;
+    if (lessonIdPattern.test(body)) return task;
+    if (metricPattern && metricPattern.test(body)) return task;
+    if (REGRESSION_INTENT.test(title)) {
+      if (containsToken(title, candidate.lessonId)) return task;
+      if (candidate.metric && (title.includes(candidate.metric) || combined.includes(`\`${candidate.metric}\``))) return task;
+    }
+  }
+  return null;
+}
+
+/**
+ * Builds the title, body, acceptance checks, priority, and size for a `Proposal:`
+ * regression-investigation / guard-hardening task.
+ */
+export function buildRegressionTask(candidate) {
+  const { lesson, lessonId, metric, board, targetHint, postAdoptionFailures, evaluation, hitBreakdown, priority } = candidate;
+  const label = lesson.title || lesson.metric?.rule || lessonId;
+  const title = clip(`Proposal: investigate ${label} regression`, 72);
+
+  const before = evaluation?.before ? `${evaluation.before.positives ?? "?"}/${evaluation.before.n} (${pct(evaluation.before.rate)})` : "n/a";
+  const after = evaluation?.after ? `${evaluation.after.positives ?? "?"}/${evaluation.after.n} (${pct(evaluation.after.rate)})` : "n/a";
+  const pParts = [];
+  if (typeof evaluation?.p_lower === "number") pParts.push(`p_lower=${evaluation.p_lower.toFixed(4)}`);
+  if (typeof evaluation?.p_upper === "number") pParts.push(`p_upper=${evaluation.p_upper.toFixed(4)}`);
+  const pStr = pParts.length ? `, ${pParts.join(", ")}` : "";
+
+  const evidenceLines = [
+    `- \`lab evaluate\` verdict: \`worse\` (before ${before} -> after ${after}${pStr})`,
+    `- Post-adoption failing sessions: ${postAdoptionFailures} (adopted ${lesson.adopted ?? "unknown date"})`,
+  ];
+
+  if (hitBreakdown && hitBreakdown.totalHits > 0) {
+    const { totalHits, blockedHits, unblockedHits, unknownHits, byTool } = hitBreakdown;
+    if (blockedHits > 0 || unblockedHits > 0) {
+      const legacyPart = unknownHits > 0 ? `, ${unknownHits} legacyHits` : "";
+      evidenceLines.push(`- Post-adoption detector hits: ${totalHits} total (${blockedHits} blockedHits at \`$0\`, ${unblockedHits} unblockedHits${legacyPart})`);
+      if (unblockedHits > 0) {
+        evidenceLines.push(`- Triage signal: ${unblockedHits} unblocked hit(s) executed without hook denial — investigate guard bypass or detector/hook gap.`);
+      } else {
+        evidenceLines.push(`- Triage signal: all ${blockedHits} recorded hit(s) were blocked by the hook at \`$0\` — indicates prompt/muscle-memory friction rather than an unblocked bypass.`);
+      }
+    } else {
+      evidenceLines.push(`- Post-adoption detector hits: ${totalHits} total (${unknownHits} legacy hits without blocked/unblocked split)`);
+    }
+    const toolSummary = Object.entries(byTool ?? {})
+      .sort(([, a], [, b]) => b.total - a.total)
+      .slice(0, 5)
+      .map(([tool, counts]) => {
+        const split = counts.blocked > 0 || counts.unblocked > 0 ? ` (${counts.blocked} blocked, ${counts.unblocked} unblocked)` : "";
+        return `\`${tool}\`: ${counts.total}${split}`;
+      });
+    if (toolSummary.length) evidenceLines.push(`- Top tools: ${toolSummary.join(", ")}`);
+  }
+
+  const sampleLines = (hitBreakdown?.samples ?? []).map((sample) => {
+    const tagParts = [sample.sessionId, sample.harness];
+    if (sample.tool) tagParts.push(sample.tool);
+    if (sample.blocked === true) tagParts.push("blocked");
+    else if (sample.blocked === false) tagParts.push("unblocked");
+    return `- [${tagParts.join(" | ")}] ${sample.evidence}`;
+  });
+
+  const bodyLines = [
+    `Proposal to investigate a statistically significant post-adoption regression (\`verdict: worse\`) for \`kind: bad\` lesson \`${lessonId}\` instead of auto-compiling it in Stage 3.`,
+    "",
+    "## Rule & Lesson",
+    `- Lesson: \`${lessonId}\`${lesson.file ? ` (\`lessons/${lesson.file}\`)` : ""}`,
+    ...(lesson.rule ? [`- Prose rule: ${lesson.rule}`] : []),
+    ...(metric ? [`- Metric: \`${metric}\``] : []),
+    `- Owning board / target: \`${board}\` (\`${targetHint}\`)`,
+    "",
+    "## Regression Evidence (`lab evaluate` + `scores.jsonl`)",
+    ...evidenceLines,
+    ...(sampleLines.length ? ["", "## Sample Post-Adoption Hits", ...sampleLines] : []),
+    "",
+    "## Proposed Investigation & Hardening",
+    `1. Root-cause why \`${metric ?? lessonId}\` regressed after adoption (separate \`$0\` hook-blocked attempts from genuine unblocked bypasses or detector/rule drift).`,
+    `2. Harden \`${targetHint}\`, tighten the detector, or refine the instruction rule with regression tests, and update \`lessons/${lesson.file ?? `${lessonId}.md`}\`.`,
+    "",
+    "## Metadata",
+    `Regression-Key: ${regressionKey(lessonId)}`,
+    `Lesson-ID: ${lessonId}`,
+    ...(metric ? [`Metric: ${metric}`] : []),
+    "Filed-By: factory evolve --evaluate",
+  ];
+  const rawBody = bodyLines.join("\n");
+  const body = rawBody.length > 4000 ? `${rawBody.slice(0, 3999)}…` : rawBody;
+
+  const accept = [
+    `Root-caused verdict:worse post-adoption regression for ${lessonId}${metric ? ` (${metric})` : ""} (separating hook-blocked attempts from unblocked bypasses)`,
+    `Hardened guard/detector (${targetHint}) or updated rule and lesson ${lessonId} with unit tests`,
+    "Owning repo verification suite exits 0",
+  ].join("\n");
+
+  return { title, body, accept, priority, size: "s" };
 }
 
 const pct = (value) => (typeof value === "number" ? `${(value * 100).toFixed(1)}%` : "n/a");
@@ -627,6 +836,191 @@ export function compilationSummaryLines(compilation) {
   }
   for (const item of compilation.capped) {
     lines.push(`- Capped [${item.board}] ${item.lesson} (${item.triggers.join("+")}): deferred by per-run limit (${compilation.maxTasks})`);
+  }
+  return lines;
+}
+
+/**
+ * Evaluates `kind: bad` `verdict: worse` regression candidates and files deduplicated,
+ * bounded `Proposal:` investigation/guard-hardening tasks (`--auto false`) on each
+ * candidate's owning board (or reports them without mutating in `dryRun` mode).
+ */
+export async function fileRegressionTasks({
+  evaluation = null,
+  scoresPath = scoresFile(),
+  lessonsDir = DEFAULT_LESSONS_DIR,
+  maxTasks = DEFAULT_MAX_REGRESSION_TASKS,
+  recurrenceThreshold = DEFAULT_RECURRENCE_THRESHOLD,
+  dryRun = false,
+  defaultBoard = DEFAULT_BOARD,
+} = {}) {
+  const lessons = loadLessons(lessonsDir);
+  const records = scoresPath && existsSync(scoresPath) ? readJsonl(scoresPath) : [];
+  const needsBoardLookup = lessons.some((lesson) => !explicitBoard(lesson) && explicitRepo(lesson));
+  const errors = [];
+  let boards = null;
+  if (needsBoardLookup) {
+    try {
+      boards = await call(["boards", "--json"]);
+    } catch (error) {
+      errors.push(`board boards: ${error.message}`);
+    }
+  }
+
+  const { candidates, skipped } = selectRegressionCandidates({
+    lessons,
+    evaluations: evaluation?.evaluations ?? [],
+    records,
+    recurrenceThreshold,
+    defaultBoard,
+    boards,
+  });
+
+  const result = {
+    dryRun,
+    maxTasks,
+    recurrenceThreshold,
+    eligible: candidates.length,
+    filed: [],
+    duplicates: [],
+    capped: [],
+    skipped,
+    errors,
+  };
+
+  if (candidates.length === 0) return result;
+
+  const boardTasks = new Map();
+  const boardErrors = new Map();
+  for (const board of new Set(candidates.map((candidate) => candidate.board))) {
+    try {
+      boardTasks.set(board, await listBoardTasksAllStatuses(board));
+    } catch (error) {
+      const msg = `${board}: ${error.message}`;
+      boardErrors.set(board, msg);
+      result.errors.push(msg);
+    }
+  }
+
+  const seenInRun = new Set();
+  let passRegister = true;
+
+  const hitSummary = (hb) => (hb && hb.totalHits > 0
+    ? { totalHits: hb.totalHits, blockedHits: hb.blockedHits, unblockedHits: hb.unblockedHits, unknownHits: hb.unknownHits }
+    : null);
+
+  for (const candidate of candidates) {
+    if (seenInRun.has(candidate.lessonId)) {
+      result.duplicates.push({
+        lesson: candidate.lessonId,
+        board: candidate.board,
+        metric: candidate.metric,
+        existingTask: null,
+        existingStatus: "same-run",
+      });
+      continue;
+    }
+    seenInRun.add(candidate.lessonId);
+
+    if (boardErrors.has(candidate.board)) {
+      result.skipped.push({
+        lesson: candidate.lessonId,
+        reason: `dedup check failed for board ${candidate.board}`,
+      });
+      continue;
+    }
+
+    const existing = findExistingRegressionTask(boardTasks.get(candidate.board), candidate);
+    if (existing) {
+      result.duplicates.push({
+        lesson: candidate.lessonId,
+        board: candidate.board,
+        metric: candidate.metric,
+        existingTask: existing.id ?? null,
+        existingStatus: existing.status ?? "unknown",
+      });
+      continue;
+    }
+
+    if (result.filed.length >= maxTasks) {
+      result.capped.push({
+        lesson: candidate.lessonId,
+        board: candidate.board,
+        metric: candidate.metric,
+        postAdoptionFailures: candidate.postAdoptionFailures,
+        hitBreakdown: hitSummary(candidate.hitBreakdown),
+      });
+      continue;
+    }
+
+    const spec = buildRegressionTask(candidate);
+    const meta = {
+      lesson: candidate.lessonId,
+      board: candidate.board,
+      metric: candidate.metric,
+      priority: spec.priority,
+      title: spec.title,
+      postAdoptionFailures: candidate.postAdoptionFailures,
+      beforeRate: candidate.evaluation?.before?.rate ?? null,
+      afterRate: candidate.evaluation?.after?.rate ?? null,
+      hitBreakdown: hitSummary(candidate.hitBreakdown),
+    };
+
+    if (dryRun) {
+      result.filed.push({ ...meta, task: null, dryRun: true });
+      continue;
+    }
+
+    const baseArgs = [
+      "add", spec.title,
+      "--board", candidate.board,
+      "--priority", spec.priority,
+      "--size", spec.size,
+      "--auto", "false",
+      "--body", spec.body,
+      "--accept", spec.accept,
+      "--agent", AGENT,
+    ];
+    try {
+      let added;
+      try {
+        added = await call([...baseArgs, ...(passRegister ? ["--register"] : []), "--json"], {
+          what: `board add on ${candidate.board}`,
+        });
+      } catch (error) {
+        if (!passRegister || !UNKNOWN_REGISTER_FLAG.test(String(error?.message ?? ""))) throw error;
+        passRegister = false;
+        added = await call([...baseArgs, "--json"], { what: `board add on ${candidate.board}` });
+      }
+      result.filed.push({ ...meta, task: added?.id ?? null, dryRun: false });
+      boardTasks.get(candidate.board).push({ id: added?.id, title: spec.title, status: "open", body: spec.body });
+    } catch (error) {
+      result.errors.push(`${candidate.lessonId} (${candidate.board}): ${error.message}`);
+    }
+  }
+
+  return result;
+}
+
+export function regressionSummaryLines(regressions) {
+  if (!regressions) return [];
+  const verb = regressions.dryRun ? "would file" : "filed";
+  const lines = [
+    `Regression investigation proposals (verdict: worse): ${regressions.eligible} eligible (${regressions.filed.length} ${verb}, ${regressions.duplicates.length} duplicate, ${regressions.capped.length} capped; limit ${regressions.maxTasks})`,
+  ];
+  const formatSplit = (hb) => (hb && (hb.blockedHits > 0 || hb.unblockedHits > 0)
+    ? `, blockedHits: ${hb.blockedHits}, unblockedHits: ${hb.unblockedHits}`
+    : "");
+  for (const item of regressions.filed) {
+    const tag = item.dryRun ? "Would file" : `Filed ${item.task ?? "(unknown id)"}`;
+    const rates = `${pct(item.beforeRate)} -> ${pct(item.afterRate)}`;
+    lines.push(`- ${tag} [${item.board}] ${item.lesson} (${rates}, ${item.postAdoptionFailures} fails${formatSplit(item.hitBreakdown)}): ${item.title}`);
+  }
+  for (const item of regressions.duplicates) {
+    lines.push(`- Duplicate [${item.board}] ${item.lesson}: already tracked by ${item.existingTask ?? "earlier proposal"} (${item.existingStatus})`);
+  }
+  for (const item of regressions.capped) {
+    lines.push(`- Capped [${item.board}] ${item.lesson} (${item.postAdoptionFailures} fails${formatSplit(item.hitBreakdown)}): deferred by per-run limit (${regressions.maxTasks})`);
   }
   return lines;
 }
