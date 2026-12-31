@@ -9,7 +9,15 @@ import { parseArgs } from "node:util";
 import { call, FEEDBACK_BOARD, listTasks } from "../board/cli.js";
 import { clip } from "../lib/proposal.js";
 import { loadSetups } from "../setups/cli.js";
-import { compilationSummaryLines, DEFAULT_MAX_COMPILE_TASKS, DEFAULT_RECURRENCE_THRESHOLD, fileCompilationTasks } from "./compile.js";
+import {
+  compilationSummaryLines,
+  DEFAULT_MAX_COMPILE_TASKS,
+  DEFAULT_MAX_REGRESSION_TASKS,
+  DEFAULT_RECURRENCE_THRESHOLD,
+  fileCompilationTasks,
+  fileRegressionTasks,
+  regressionSummaryLines,
+} from "./compile.js";
 import { DEFAULT_LESSONS_DIR, evaluateLessons, evaluationSummaryLines } from "./evaluate.js";
 
 const USAGE = `Usage: bun ~/.config/agents/factory/cli.js evolve [options]
@@ -25,9 +33,10 @@ files deduplicated, bounded Stage 3 $0 code compilation tasks on owning boards.
   --scores PATH      scores.jsonl path for --evaluate (default state/scores.jsonl)
   --lessons DIR      lessons directory for --evaluate (default ${DEFAULT_LESSONS_DIR})
   --min-sessions N   minimum sessions per side for --evaluate (default 10)
-  --max-compile N    max Stage 3 compilation tasks to file per run (default ${DEFAULT_MAX_COMPILE_TASKS}; 0 disables)
-  --recurrence N     post-adoption failing sessions to trigger Stage 3 escalation (default ${DEFAULT_RECURRENCE_THRESHOLD})
-  --dry-run          report Stage 3 compilation candidates without filing tasks
+  --max-compile N     max Stage 3 compilation tasks to file per run (default ${DEFAULT_MAX_COMPILE_TASKS}; 0 disables)
+  --max-regressions N max verdict:worse regression investigation proposals per run (default ${DEFAULT_MAX_REGRESSION_TASKS}; 0 disables)
+  --recurrence N      post-adoption failing sessions to trigger Stage 3 or regression escalation (default ${DEFAULT_RECURRENCE_THRESHOLD})
+  --dry-run           report Stage 3 compilation and regression proposal candidates without filing tasks
   --json             print the report as JSON
   --help`;
 
@@ -188,6 +197,7 @@ export function summaryLines(result) {
   }
   if (result.evaluation) lines.push(...evaluationSummaryLines(result.evaluation));
   if (result.compilation) lines.push(...compilationSummaryLines(result.compilation));
+  if (result.regressions) lines.push(...regressionSummaryLines(result.regressions));
   for (const error of result.errors ?? []) lines.push(`Failed: ${error}`);
   return lines;
 }
@@ -202,6 +212,7 @@ export async function run(argv) {
       lessons: { type: "string" },
       "min-sessions": { type: "string", default: "10" },
       "max-compile": { type: "string", default: String(DEFAULT_MAX_COMPILE_TASKS) },
+      "max-regressions": { type: "string", default: String(DEFAULT_MAX_REGRESSION_TASKS) },
       recurrence: { type: "string", default: String(DEFAULT_RECURRENCE_THRESHOLD) },
       "dry-run": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
@@ -230,6 +241,11 @@ export async function run(argv) {
     console.error("--max-compile must be a non-negative whole number");
     return 2;
   }
+  const maxRegressions = Number(values["max-regressions"]);
+  if (!Number.isInteger(maxRegressions) || maxRegressions < 0) {
+    console.error("--max-regressions must be a non-negative whole number");
+    return 2;
+  }
   const recurrence = Number(values.recurrence);
   if (!Number.isInteger(recurrence) || recurrence < 1) {
     console.error("--recurrence must be a positive whole number");
@@ -254,6 +270,15 @@ export async function run(argv) {
         dryRun: values["dry-run"],
       });
       for (const error of result.compilation.errors) result.errors.push(`compile: ${error}`);
+      result.regressions = await fileRegressionTasks({
+        evaluation: result.evaluation,
+        ...(values.scores ? { scoresPath: values.scores } : {}),
+        ...(values.lessons ? { lessonsDir: values.lessons } : {}),
+        maxTasks: maxRegressions,
+        recurrenceThreshold: recurrence,
+        dryRun: values["dry-run"],
+      });
+      for (const error of result.regressions.errors) result.errors.push(`regression: ${error}`);
     }
   }
   if (values.json) console.log(JSON.stringify(result));

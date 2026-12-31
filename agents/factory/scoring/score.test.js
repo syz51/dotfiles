@@ -507,6 +507,24 @@ describe("score command", () => {
     expect(output.join("\n")).toMatch(/digest \d+ chars; corrections 0, interrupts 0, tool errors 0; package-runner\*/);
   }, SCORE_TIMEOUT);
 
+  test("surfaces blockedHits vs unblockedHits in score verdict summaries", async () => {
+    expect(score.detectorHitBreakdown({ blockedHits: 2, unblockedHits: 1 })).toEqual({ blockedHits: 2, unblockedHits: 1 });
+    expect(score.detectorHitBreakdown({ hits: [{ blocked: true }, { blocked: false }, { blocked: true }] })).toEqual({ blockedHits: 2, unblockedHits: 1 });
+    expect(score.detectorHitBreakdown({ hits: [{ evidence: "legacy" }] })).toBeNull();
+
+    const blockedAndBypassed = new Transcript()
+      .prompt("Run checks")
+      .tool("Bash", { command: "python3 a.py" }, "PreToolUse:Bash hook error: Blocked by the guard-runtimes hook: `python3 a.py` runs python3 directly.", { isError: true })
+      .tool("Bash", { command: "npm test" }, "ok")
+      .text("Done");
+    write([blockedAndBypassed]);
+    expect(await run(["--sample", "0", "--days", "3650"])).toBe(0);
+    const [record] = scores();
+    expect(record.detectors["package-runner"]).toMatchObject({ verdict: "fail", blockedHits: 1, unblockedHits: 1 });
+    expect(output.join("\n")).toContain("package-runner*");
+    expect(output.join("\n")).toContain("(blockedHits: 1, unblockedHits: 1)");
+  }, SCORE_TIMEOUT);
+
   test("--session scores the named session again, by unique id prefix, even from a temporary folder", async () => {
     const cwd = join(scratch, "work");
     mkdirSync(cwd);

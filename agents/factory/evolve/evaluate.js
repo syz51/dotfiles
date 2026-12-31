@@ -5,9 +5,9 @@
 // `lab evaluate --config <toml> --format jsonl` so global instruction edits inherit
 // exact stratified hypergeometric / van Elteren / cluster-permutation statistics
 // without reimplementing them in JS.
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { clip } from "../lib/proposal.js";
 import { readJsonl } from "../lib/state.js";
@@ -53,6 +53,130 @@ export function latestBySession(records) {
     }
   }
   return bySession;
+}
+
+/**
+ * Summarizes post-adoption (or all-time) failing sessions and blocked vs. unblocked
+ * detector hits for a `factory:<rule>` metric from `scores.jsonl` records.
+ */
+export function summarizeDetectorHits(records, rule, { since = null, maxSamples = 5 } = {}) {
+  const empty = {
+    failingSessions: 0,
+    totalHits: 0,
+    blockedHits: 0,
+    unblockedHits: 0,
+    unknownHits: 0,
+    byTool: {},
+    samples: [],
+  };
+  if (!rule || !Array.isArray(records) || records.length === 0) return empty;
+  const cutoff = typeof since === "number" ? since : (typeof since === "string" ? Date.parse(since) : NaN);
+  const hasCutoff = Number.isFinite(cutoff);
+
+  const byTool = {};
+  const samples = [];
+  let failingSessions = 0;
+  let totalHits = 0;
+  let blockedHits = 0;
+  let unblockedHits = 0;
+  let unknownHits = 0;
+
+  for (const { latest, latestJudged } of latestBySession(records).values()) {
+    const stampStr = latest.startedAt ?? latest.endedAt ?? latest.scoredAt ?? null;
+    if (hasCutoff) {
+      const stamp = Date.parse(stampStr ?? "");
+      if (Number.isNaN(stamp) || stamp < cutoff) continue;
+    }
+    const det = latest.detectors?.[rule];
+    const judge = latestJudged?.dimensions?.[rule];
+    const detFail = det?.verdict === "fail";
+    const judgeFail = judge?.verdict === "fail";
+    if (!detFail && !judgeFail) continue;
+
+    failingSessions += 1;
+    const harness = normalizeSource(latest);
+    const sessionPrefix = String(latest.sessionId ?? "").slice(0, 8);
+
+    if (detFail) {
+      const hits = Array.isArray(det.hits) ? det.hits : [];
+      if (hits.length > 0) {
+        for (const entry of hits) {
+          totalHits += 1;
+          const tool = typeof entry?.tool === "string" && entry.tool.trim() ? entry.tool.trim() : "unknown";
+          byTool[tool] ??= { total: 0, blocked: 0, unblocked: 0, unknown: 0 };
+          byTool[tool].total += 1;
+          let blocked = null;
+          if (entry?.blocked === true) {
+            blockedHits += 1;
+            byTool[tool].blocked += 1;
+            blocked = true;
+          } else if (entry?.blocked === false) {
+            unblockedHits += 1;
+            byTool[tool].unblocked += 1;
+            blocked = false;
+          } else {
+            unknownHits += 1;
+            byTool[tool].unknown += 1;
+          }
+          if (maxSamples > 0) {
+            samples.push({
+              sessionId: sessionPrefix,
+              harness,
+              at: entry?.at ?? stampStr,
+              tool: entry?.tool ?? null,
+              blocked,
+              evidence: clip(entry?.evidence ?? `detector ${rule} failed`, 140),
+            });
+          }
+        }
+      } else if (typeof det.blockedHits === "number" || typeof det.unblockedHits === "number") {
+        const b = det.blockedHits ?? 0;
+        const u = det.unblockedHits ?? 0;
+        blockedHits += b;
+        unblockedHits += u;
+        totalHits += b + u;
+      }
+    } else if (judgeFail && maxSamples > 0) {
+      samples.push({
+        sessionId: sessionPrefix,
+        harness,
+        at: stampStr,
+        tool: null,
+        blocked: null,
+        evidence: clip(judge?.evidence ?? `dimension ${rule} failed`, 140),
+      });
+    }
+  }
+
+  // Surface unblocked hits first (genuine bypasses), then legacy/unknown, then hook-blocked.
+  const rank = (entry) => (entry.blocked === false ? 0 : entry.blocked === null ? 1 : 2);
+  samples.sort((a, b) => rank(a) - rank(b) || String(b.at ?? "").localeCompare(String(a.at ?? "")));
+
+  return {
+    failingSessions,
+    totalHits,
+    blockedHits,
+    unblockedHits,
+    unknownHits,
+    byTool,
+    samples: maxSamples > 0 ? samples.slice(0, maxSamples) : [],
+  };
+}
+
+function lessonAdoptedById(lessonsDir) {
+  const map = new Map();
+  if (!lessonsDir || !existsSync(lessonsDir)) return map;
+  for (const entry of readdirSync(lessonsDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+    const text = readFileSync(join(lessonsDir, entry.name), "utf8");
+    const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+    if (!fm) continue;
+    const block = fm[1];
+    const id = /^id:\s*["']?([^"'\r\n]+)["']?/m.exec(block)?.[1]?.trim() || basename(entry.name, ".md");
+    const adopted = /^adopted:\s*["']?([^"'\r\n]+)["']?/m.exec(block)?.[1]?.trim() || null;
+    if (id && adopted) map.set(id, adopted);
+  }
+  return map;
 }
 
 /**
@@ -236,6 +360,21 @@ export async function evaluateLessons({
     } catch (error) {
       return { ...base, error: error.message };
     }
+    const adoptedById = lessonAdoptedById(lessonsDir);
+    for (const row of evaluations) {
+      if (typeof row?.metric !== "string" || !row.metric.startsWith("factory:")) continue;
+      const rule = row.metric.slice("factory:".length);
+      const since = adoptedById.get(row.lesson) ?? null;
+      const breakdown = summarizeDetectorHits(records, rule, { since, maxSamples: 0 });
+      if (breakdown.totalHits > 0 && (breakdown.blockedHits > 0 || breakdown.unblockedHits > 0)) {
+        row.hitBreakdown = {
+          totalHits: breakdown.totalHits,
+          blockedHits: breakdown.blockedHits,
+          unblockedHits: breakdown.unblockedHits,
+          unknownHits: breakdown.unknownHits,
+        };
+      }
+    }
     return { ...base, evaluations, summary: summarizeVerdicts(evaluations) };
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -261,7 +400,11 @@ export function evaluationSummaryLines(evaluation) {
     const after = row.after ? `${row.after.n} (${pct(row.after.rate)})` : "n/a";
     const p = typeof row.p_lower === "number" ? `, p_lower=${row.p_lower.toFixed(4)}` : "";
     const reason = row.reason ? ` (${row.reason})` : "";
-    lines.push(`- ${row.lesson} [${row.verdict}] ${row.metric ?? "no metric"}: before ${before} -> after ${after}${p}${reason}`);
+    const hb = row.hitBreakdown;
+    const hitsPart = hb && (hb.blockedHits > 0 || hb.unblockedHits > 0)
+      ? ` [blockedHits: ${hb.blockedHits}, unblockedHits: ${hb.unblockedHits}${hb.unknownHits > 0 ? `, legacyHits: ${hb.unknownHits}` : ""}]`
+      : "";
+    lines.push(`- ${row.lesson} [${row.verdict}] ${row.metric ?? "no metric"}: before ${before} -> after ${after}${p}${reason}${hitsPart}`);
   }
   return lines;
 }
