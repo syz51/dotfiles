@@ -557,6 +557,13 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(delegationDoc).toContain("## Cockpit Appendix: Orca, Herdr & Future Layer-3 UIs");
     expect(delegationDoc).toContain("orca agent hooks off");
     expect(delegationDoc).toContain("browser-sidecar-profile");
+    expect(delegationDoc).toContain("Plugin service is not available on this runtime");
+    expect(delegationDoc).toContain("check-plugin-runtime --json");
+    expect(delegationDoc).toContain("headless-browser");
+    const orcaReadme = readFileSync(join(REPO, "orca/README.md"), "utf8");
+    expect(orcaReadme).toContain("Headless `orcad` Plugin Service Limitation & Verification Fallback");
+    expect(orcaReadme).toContain("check-plugin-runtime --json");
+    expect(orcaReadme).toContain("Plugin service is not available on this runtime");
   });
 
   test("documents unified session history, cockpit-paths.toml sources, diagnostic toolset, and session-search CLI (dotfiles-1114)", () => {

@@ -47,6 +47,25 @@ uv run --no-project --python 3.11 python -B orca/orca_host.py restart-serve
 - `AbandonProcessGroup = false` lets `launchd` clean up any remaining processes in the supervisor's process group (`orcad-server.js` and `browser-sidecar-profile`) on exit while leaving the persistent terminal PTY daemon (`daemon-entry.js`, which runs in its own session) untouched so active terminals survive restarts.
 - Prefer `orca_host.py restart-serve` over raw `launchctl kickstart -k`: it runs `launchctl bootout`, escalates `SIGTERM` -> `SIGKILL` on any lingering supervisor/`orcad-server.js`/sidecar PIDs (never touching `daemon-entry.js`), clears stale `serve-supervisor-brake.json`, runs `launchctl bootstrap`, and verifies `orca status --environment local --json` reports `ready` with a single live `orcad` PID.
 
+### Headless `orcad` Plugin Service Limitation & Verification Fallback
+
+Air's `com.syz51.orca.serve` intentionally runs `ORCA_SERVE_RUNTIME=orcad` for unattended headless serving with a persistent PTY daemon. Upstream `orcad-server.js` does **not** initialize `PluginService` (never calls `setPluginServiceForRpc`) and reports `desktopWindowStatus = "blocked"` with `remoteUpdateSupport.installMode = "unsupported-headless-serve"`. Consequently:
+
+- Host-RPC plugin commands against local `orcad` (`orca plugin list`, `orca plugin shot`, `orca plugin open`, `orca plugin dev load`, `orca plugin system on/off`) fail with `runtime_error: "Plugin service is not available on this runtime"`. Even in Electron, `plugins.open` and `plugins.shot` require an interactive desktop Orca window (`Showing plugin panels is only available in the Orca desktop app`).
+- **Do not** restart `com.syz51.orca.serve` or switch Air off `ORCA_SERVE_RUNTIME=orcad` to work around this error.
+- **Check capability before calling host-RPC plugin commands:**
+
+```sh
+uv run --no-project --python 3.11 python -B orca/orca_host.py check-plugin-runtime --json
+# Gate scripts that require live PluginService or panel shots:
+uv run --no-project --python 3.11 python -B orca/orca_host.py check-plugin-runtime --require-panel-shot
+```
+
+- **Fallback workflow on headless Air (`plugin_service_available: false`):**
+  1. Run offline plugin CLI checks locally (these do not require `PluginService`): `orca plugin types .`, `orca plugin validate . --json`, `orca plugin check . --json`, `orca plugin inspect . --json`, `orca plugin test . --json` (or `bun run verify` in plugin repos).
+  2. Use `headless-browser` (Playwright / headless Chromium) for local dark/light visual UI verification.
+  3. When live desktop `PluginService` or `orca plugin shot` is specifically needed, target a reachable interactive desktop Orca host (for example Pro via `--environment <desktop-host>` when paired and online).
+
 ## Sidecar-Safe Settings & Hook Guardrails
 
 Orca on macOS stores settings in SQLite `profile-state.db` (plus optional `/Library/Managed Preferences/com.stablyai.orca.plist`), not `~/.orca/settings.json`. On headless `orcad` hosts, Orca also spawns a hidden Electron sidecar under `~/Library/Application Support/orca/browser-sidecar-profile` with its own `profile-state.db` that defaults `agentStatusHooksEnabled = true`.
