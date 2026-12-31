@@ -1893,4 +1893,29 @@ test("tracks simple single-assignment literal shell variables for cd, pushd, env
   expect(gitDir('coproc { true; WT=/tmp/wt; }; git -C "$WT" status')).toBeUndefined();
   expect(gitDir('WT=/tmp/wt; sh -c \'git -C "$WT" status\'')).toBeUndefined();
   expect(gitDir("sh -c 'WT=/tmp/wt; git -C \"$WT\" status'")).toBe("/tmp/wt");
+
+  // FD-allocation redirections {VAR}>..., delayed function execution after eval/source,
+  // zsh `-` precommand modifier, leading compound redirections, quoted-colon tilde, set -k/-o, and chpwd
+  expect(makeDirs('WT=/tmp/wt; exec {WT}>/dev/null; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; : {WT}>/dev/null; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; : {WT}>&1; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; : {WT}>>/dev/null; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; : {WT}<>/dev/null; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; (true) {WT}>/dev/null; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; f() { cd "$WT" && make; }; eval "$X"; f')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; f() { cd "$WT" && make; }; source /tmp/env.sh; f')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; f() { cd "$WT" && make; }; . /tmp/env.sh; f')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; - unset WT; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; "-" unset WT; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; - eval "WT=/main"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; - read WT <<< /main; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; - typeset WT=/main; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('< /nonexistent_xyz { true; WT=/tmp/wt; }; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('< /nonexistent_xyz case a in *) true; WT=/tmp/wt;; esac; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs("WT='/tmp/wt:'~; cd \"$WT\" && make")).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; set -k; : WT=/main; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/wt; set -o keyword; : WT=/main; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('set -o cdablevars; WT=/tmp/wt; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs("set -o rcquotes; WT='/tmp/wt''/sub'; cd \"$WT\" && make")).toEqual([undefined]);
+  expect(makeDirs('chpwd() { builtin cd -q /main; }; WT=/tmp/wt; cd "$WT" && make')).toEqual([undefined]);
 });

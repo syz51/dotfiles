@@ -35,6 +35,7 @@ const SPECIAL_SHELL_VARS = new Set([
   "ERRNO", "HISTCMD", "FUNCNAME", "BASH_ARGV", "BASH_ARGC", "GROUPS",
 ]);
 const VAR_MUTATING_BUILTINS = new Set(["read", "mapfile", "readarray", "vared", "getopts"]);
+const SET_SAFE_O_OPTIONS = new Set(["pipefail", "errexit", "nounset", "xtrace", "verbose", "noglob", "noclobber"]);
 const LOOP_KEYWORDS = new Set(["while", "until", "for", "select", "repeat", "foreach"]);
 const ASSIGNMENT_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*\+?=$/;
 const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\n]*\])?\+?=/;
@@ -991,6 +992,10 @@ export function parseScript(source) {
       // Words after `)`, such as a redirection target, belong to the subshell it closed.
       commands.at(-1).redirects.push(...current.redirects);
       if (current.hasRedirects) commands.at(-1).hasRedirects = true;
+      if (current.fdVarWrites?.length > 0) {
+        (commands.at(-1).fdVarWrites ??= []).push(...current.fdVarWrites);
+        current.fdVarWrites = [];
+      }
       commands.at(-1).substitutions.push(...current.substitutions);
       commands.at(-1).substitutionSpans.push(...current.substitutionSpans);
       commands.at(-1).processSubs.push(...current.processSubs);
@@ -1248,6 +1253,12 @@ export function parseScript(source) {
     } else if (c === "<" || c === ">") {
       if (word !== undefined && /^\d+$/.test(word)) {
         word = undefined; // descriptor number, as in 2>
+        wordQuoted = false;
+        wordStart = undefined;
+        wordEnd = undefined;
+      } else if (word !== undefined && !wordQuoted && /^\{[^}]+\}$/.test(word)) {
+        (current.fdVarWrites ??= []).push(word.slice(1, -1));
+        word = undefined; // bash 4.1+/zsh automatic FD allocation `{VAR}>...`
         wordQuoted = false;
         wordStart = undefined;
         wordEnd = undefined;
@@ -1602,8 +1613,8 @@ function parseLiteralAssignment(raw, homeModified = false) {
       i += 2;
     } else if (c === "$" || c === "`" || c === "{" || c === "}" || GLOB.test(c)) {
       return undefined;
-    } else if (c === "~" && i > 0 && rhs[i - 1] === ":") {
-      // Unquoted `~` after `:` undergoes tilde expansion in variable assignments.
+    } else if (c === "~" && out.endsWith(":")) {
+      // Unquoted `~` after `:` (even a quoted `:`) undergoes tilde expansion in variable assignments.
       return undefined;
     } else {
       out += c;
@@ -1726,7 +1737,7 @@ function analyzeVariableWrites(source, commands, casePatterns = [], definedFuncs
 
   if (definedFuncs) {
     for (const fn of definedFuncs) {
-      if (DECLARATION_BUILTINS.has(fn) || fn === "cd" || fn === "pushd" || fn === "popd") {
+      if (DECLARATION_BUILTINS.has(fn) || fn === "cd" || fn === "pushd" || fn === "popd" || fn === "chpwd") {
         taintAll = true;
         break;
       }
@@ -1738,6 +1749,7 @@ function analyzeVariableWrites(source, commands, casePatterns = [], definedFuncs
     if (name === "IFS") ifsModified = true;
     if (name === "CDPATH" || name === "cdpath") cdpathModified = true;
     if (name === "HOME") homeModified = true;
+    if (name === "chpwd_functions") taintAll = true;
     const count = (writeCounts.get(name) ?? 0) + 1;
     writeCounts.set(name, count);
     if (!isSimpleLiteral || count > 1) taintedVars.add(name);
@@ -1878,6 +1890,19 @@ function analyzeVariableWrites(source, commands, casePatterns = [], definedFuncs
   for (const command of commands) {
     if (command.arithmetics) {
       for (const expr of command.arithmetics) scanArithExpr(expr);
+    }
+    if (command.fdVarWrites) {
+      for (const target of command.fdVarWrites) {
+        scanWordExpansions(target);
+        scanSubscriptArith(target);
+        if (expands(target) || GLOB.test(target)) {
+          taintAll = true;
+        } else {
+          const varName = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(target)?.[1];
+          if (varName) noteWrite(varName, false);
+          else taintAll = true;
+        }
+      }
     }
     for (const word of command.argv) scanWordExpansions(word);
     for (const word of command.redirects) scanWordExpansions(word);
@@ -2046,8 +2071,14 @@ function analyzeVariableWrites(source, commands, casePatterns = [], definedFuncs
               consumedArray = true;
               break;
             }
+            if (ch === "k") {
+              taintAll = true;
+              break;
+            }
             if (ch === "o") {
-              if (m + 1 === arg.length) k += 1;
+              const optName = m + 1 < arg.length ? arg.slice(m + 1) : run.words[++k];
+              const normalized = optName?.toLowerCase().replaceAll("_", "");
+              if (!normalized || !SET_SAFE_O_OPTIONS.has(normalized)) taintAll = true;
               break;
             }
           }
@@ -2263,7 +2294,7 @@ function analyzeVariableWrites(source, commands, casePatterns = [], definedFuncs
           const varName = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(arg)?.[1];
           if (varName) noteWrite(varName, false);
         }
-      } else if ((cmdName === "eval" || cmdName === "source" || cmdName === ".") && inLoopOrBrace) {
+      } else if ((cmdName === "eval" || cmdName === "source" || cmdName === ".") && (inLoopOrBrace || (definedFuncs && definedFuncs.size > 0))) {
         taintAll = true;
       }
     }
@@ -2560,6 +2591,14 @@ function program(argv, dir, remote = false, dirs = undefined, quoted = undefined
       }
       wrappers.push({ name: "coproc", options: [], rawArgs: argv.slice(i + 1, i + step) });
       i += step;
+      continue;
+    }
+    if (argv[i] === "-") {
+      // zsh `-` precommand modifier: prepends `-` to argv[0] and executes builtins or external commands.
+      if (replace !== undefined) xargsReplaceOnly = false;
+      wrappers.push({ name: "-", options: [], rawArgs: [] });
+      runner = true;
+      i += 1;
       continue;
     }
     if (name === "ssh") {
@@ -3460,6 +3499,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     let coprocHere = false;
     let openedCoprocGroup = false;
     let openedFuncBody = false;
+    const openHasRedirect = Boolean(command.hasRedirects) || command.redirects.length > 0 || command.inputs.length > 0;
     for (let j = 0; j < command.argv.length; j += 1) {
       const word = command.argv[j];
       if (command.quoted?.[j]) break;
@@ -3482,6 +3522,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           outerNegated: pendingNegated,
           coproc: coprocHere,
           isFuncBody,
+          openHasRedirect,
         });
         coprocHere = false;
         andOr = null;
@@ -3563,6 +3604,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           outerNegated: pendingNegated,
           coproc: coprocHere,
           isFuncBody,
+          openHasRedirect,
           ...(kind === "case" && {
             exits: [],
             failExits: [],
@@ -3611,7 +3653,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       const before = braces.pop();
       const failSnap = before.coproc || command.next === "&" ? before : mergeDirSnaps([before, lastListFail]);
       if (before.coproc || ["|", "|&", "&"].includes(command.next)) restore(before);
-      else if (before.isFuncBody || closeHasRedirect) state.vars = intersectVars(before.vars, state.vars);
+      else if (before.isFuncBody || before.openHasRedirect || closeHasRedirect) state.vars = intersectVars(before.vars, state.vars);
       andOr = before.outerAndOr;
       cmdClosedBefore = before;
       if (pipeline.length === 0) pipelineNegated = before.outerNegated;
@@ -3658,7 +3700,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       } else {
         failSnap = mergeDirSnaps([entry.before, lastListFail]);
       }
-      if (!entry.coproc && (entry.isFuncBody || closeHasRedirect)) {
+      if (!entry.coproc && (entry.isFuncBody || entry.openHasRedirect || closeHasRedirect)) {
         state.vars = intersectVars(entry.before.vars, state.vars);
       }
       if (!entry.coproc && !here && ["|", "|&", "&"].includes(command.next) && state.cdCount > entry.before.cdCount) {
@@ -4092,7 +4134,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       const before = braces.pop();
       const trailingCloseHasRedirect = Boolean(lastCmd.hasRedirects) || lastCmd.redirects.length > 0 || lastCmd.inputs.length > 0;
       if (before.coproc || ["|", "|&", "&"].includes(lastCmd.next)) restore(before);
-      else if (before.isFuncBody || trailingCloseHasRedirect) state.vars = intersectVars(before.vars, state.vars);
+      else if (before.isFuncBody || before.openHasRedirect || trailingCloseHasRedirect) state.vars = intersectVars(before.vars, state.vars);
       andOr = before.outerAndOr;
       cmdClosedBefore = before;
       if (pipeline.length === 1) pipelineNegated = before.outerNegated;
