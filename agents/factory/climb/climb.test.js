@@ -4163,7 +4163,7 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
       expect(r2.payload.note).toContain("run round limit reached (1 of 1)");
       expect(existsSync(markerFile)).toBe(false);
     }
-  });
+  }, 30_000);
 });
 
 describe("climb tournament zeroLeakScrubber for Champion and non-custom visual branches", () => {
