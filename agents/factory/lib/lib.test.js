@@ -24,7 +24,7 @@ import {
   stateReadPath,
   writeJsonAtomic,
 } from "./state.js";
-import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns, conversationWorkspaces, extractAntigravityBranch, extractAntigravityCwd, extractAntigravityEntrypoint, extractAntigravityPrLinks, isAntigravityToolError, loadAntigravitySessions } from "./antigravity.js";
+import { antigravityBrainRoots, antigravityTranscriptFiles, antigravityTurns, conversationWorkspaces, extractAntigravityBranch, extractAntigravityCwd, extractAntigravityEntrypoint, extractAntigravityPrLinks, isAntigravityToolError, loadAntigravitySessions, unwrapUserRequest } from "./antigravity.js";
 import { sessionPrs } from "../metrics/prs.js";
 import { Transcript, usage, writeProjects } from "./testing/transcripts.js";
 import * as transcripts from "./transcripts.js";
@@ -1745,6 +1745,75 @@ describe("antigravity brain roots and deduplication", () => {
       { url: "https://github.com/o/r/pull/500", number: 500, repository: "o/r", at: "2026-12-25T09:02:00Z" },
       { url: "https://github.com/o/r/pull/501", number: 501, repository: "o/r", at: "2026-12-25T09:04:00Z" },
     ]);
+  });
+
+  test("unwrapUserRequest keeps full prompt when <USER_REQUEST> quotes <user_request> mid-body while unwrapping top-level and T3 envelopes", () => {
+    // 1. Managed worker prompt inside <USER_REQUEST> quoting <user_request>...</user_request> and <USER_REQUEST>...</USER_REQUEST>.
+    const workerPrompt = [
+      "# Worker",
+      "",
+      "You do one assigned task in your own worktree on a task branch.",
+      "Body mentions before <user_request>...</user_request> and <USER_REQUEST>sample</USER_REQUEST> inline.",
+    ].join("\n");
+    const wrappedWorker = [
+      "<USER_REQUEST>",
+      workerPrompt,
+      "</USER_REQUEST>",
+      "<ADDITIONAL_METADATA>",
+      "The current local time is: 2026-12-31T22:17:02+08:00.",
+      "</ADDITIONAL_METADATA>",
+      "<USER_SETTINGS_CHANGE>",
+      "Model changed.",
+      "</USER_SETTINGS_CHANGE>",
+    ].join("\n");
+    expect(unwrapUserRequest(wrappedWorker)).toBe(workerPrompt);
+
+    // 2. Top-level <user_request> (bare and nested directly inside <USER_REQUEST>).
+    expect(unwrapUserRequest("<user_request>Hello</user_request>")).toBe("Hello");
+    expect(unwrapUserRequest("<USER_REQUEST>\n<user_request>\nFix the factory scorer\n</user_request>\n</USER_REQUEST>")).toBe("Fix the factory scorer");
+
+    // 3. T3 <t3_code_instructions> (+ multiple leading instruction blocks, quoted <user_request> inside instructions and body, trailing <runtime_info>).
+    const t3Envelope = [
+      "<USER_REQUEST>",
+      "<t3_code_instructions>",
+      "User prompts are wrapped in <user_request>...</user_request>.",
+      "</t3_code_instructions>",
+      "<t3_code_orchestration_instructions>",
+      "Coordinate carefully.",
+      "</t3_code_orchestration_instructions>",
+      "",
+      "<user_request>",
+      "Fix how unwrapUserRequest handles <user_request>quoted</user_request> tags",
+      "</user_request><runtime_info>Running in T3 Code.</runtime_info>",
+      "</USER_REQUEST>",
+      "<ADDITIONAL_METADATA>",
+      "now",
+      "</ADDITIONAL_METADATA>",
+    ].join("\n");
+    expect(unwrapUserRequest(t3Envelope)).toBe("Fix how unwrapUserRequest handles <user_request>quoted</user_request> tags");
+
+    // 4. Leading <RULE[...]> + <user_request> and standalone <instructions> + <user_request>.
+    expect(unwrapUserRequest("<RULE[/Users/test/projects/app/AGENTS.md]>\n<user_request>Hi</user_request>")).toBe("Hi");
+    expect(unwrapUserRequest("<instructions>Rules</instructions>\n<user_request>Do work</user_request>")).toBe("Do work");
+
+    // 5. Inline or prose-followed <user_request> mentions are not unwrapped.
+    expect(unwrapUserRequest("Check why <user_request>foo</user_request> breaks")).toBe("Check why <user_request>foo</user_request> breaks");
+    expect(unwrapUserRequest("<USER_REQUEST>\n<user_request>foo</user_request> is how T3 wraps prompts\n</USER_REQUEST>")).toBe(
+      "<user_request>foo</user_request> is how T3 wraps prompts",
+    );
+
+    // 6. End-to-end through loadAntigravitySessions and antigravityTurns.
+    const brain = join(scratch, "brain-unwrap");
+    const logs = join(brain, "conv-worker", ".system_generated", "logs");
+    mkdirSync(logs, { recursive: true });
+    const txFile = join(logs, "transcript.jsonl");
+    writeFileSync(
+      txFile,
+      JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-12-31T10:00:00Z", content: wrappedWorker }) + "\n",
+    );
+    const [session] = loadAntigravitySessions({ roots: [brain] });
+    expect(session.prompts[0].text).toBe(workerPrompt);
+    expect(antigravityTurns(txFile).turns[0].prompt).toBe(workerPrompt);
   });
 
   test("loadAntigravitySessions reports accurate entrypoints for T3, standalone antigravity-cli, non-T3 ACP, and custom roots", () => {
