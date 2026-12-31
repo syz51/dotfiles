@@ -16,21 +16,29 @@ const FISH_VALUE_OPTIONS = new Set([
 const SHELL_KEYWORDS = new Set(["!", "{", "}", "if", "then", "else", "elif", "do", "while", "until"]);
 const DECLARATION_BUILTINS = new Set(["declare", "export", "float", "integer", "local", "private", "readonly", "typeset"]);
 const LITERAL_DECLARATION_BUILTINS = new Set(["declare", "export", "readonly", "typeset"]);
-const TAINT_ALL_BUILTINS = new Set(["nameref", "let", "zparseopts", "sysread", "zselect"]);
-const PRINTF_NUMERIC_SPEC = /(?:^|[^%])(?:%%)*%[-+ #0']*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljtzL])?[diuoxXfFeEgGaA]/;
+const TAINT_ALL_BUILTINS = new Set([
+  "nameref", "let", "zparseopts", "sysread", "zselect",
+  "alias", "unalias", "disable", "enable", "setopt", "unsetopt", "shopt", "emulate",
+  "zmodload", "zstyle", "zstat", "zregexparse", "zsystem", "pcre_match", "ztcp", "zsocket", "zpty",
+  "autoload", "functions",
+]);
+const PRINTF_NUMERIC_SPEC = /(?:^|[^%])(?:%%)*%[-+ #0']*(?:\d+\$)?[-+ #0']*(?:\*(?:\d+\$)?|(?:\d+)?(?:\.\*(?:\d+\$)?|(?:\.\d+)?(?:hh|ll|[hljtzL])?[diuoxXfFeEgGaA]))/;
 const SIMPLE_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // Shell-managed or dynamically changing variables that must never be cached as static literal paths.
 const SPECIAL_SHELL_VARS = new Set([
-  "PWD", "OLDPWD", "HOME", "IFS", "CDPATH", "PATH",
+  "PWD", "OLDPWD", "HOME", "IFS", "CDPATH", "PATH", "cdpath", "path", "fpath",
   "OPTIND", "OPTARG", "RANDOM", "SECONDS", "LINENO",
   "EPOCHSECONDS", "EPOCHREALTIME", "SRANDOM", "SHLVL",
-  "PIPESTATUS", "STATUS", "REPLY", "_",
+  "PIPESTATUS", "pipestatus", "STATUS", "status", "REPLY", "reply", "_",
+  "MAPFILE", "BASH_REMATCH", "MATCH", "MBEGIN", "MEND", "match", "mbegin", "mend",
+  "DIRSTACK", "dirstack", "TRY_BLOCK_ERROR", "TRY_BLOCK_INTERRUPT",
+  "ERRNO", "HISTCMD", "FUNCNAME", "BASH_ARGV", "BASH_ARGC", "GROUPS",
 ]);
 const VAR_MUTATING_BUILTINS = new Set(["read", "mapfile", "readarray", "vared", "getopts"]);
-const LOOP_KEYWORDS = new Set(["while", "until", "for", "select", "repeat"]);
+const LOOP_KEYWORDS = new Set(["while", "until", "for", "select", "repeat", "foreach"]);
 const ASSIGNMENT_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*\+?=$/;
 const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\n]*\])?\+?=/;
-const COMPOUND_OPEN = { while: "done", until: "done", for: "done", select: "done", repeat: "done", if: "fi", case: "esac" };
+const COMPOUND_OPEN = { while: "done", until: "done", for: "done", select: "done", repeat: "done", foreach: "end", if: "fi", case: "esac" };
 const COMPOUND_CLOSE = new Set(Object.values(COMPOUND_OPEN));
 const STDIN_PATHS = new Set(["/dev/stdin", "/dev/fd/0", "-"]);
 /** git's global options that take the next word as their value, for the guards that read git commands. */
@@ -808,6 +816,15 @@ export function substitutionsIn(text) {
  */
 export function parseScript(source) {
   const commands = [];
+  const casePatterns = [];
+  const definedFuncs = new Set();
+  const recordFuncNames = (argv, startIdx, endIdx) => {
+    for (let k = startIdx; k < endIdx; k += 1) {
+      const w = argv[k];
+      if (!w || SHELL_KEYWORDS.has(w) || w === "function" || w === "time" || w === "-p" || basename(w) === "coproc") continue;
+      definedFuncs.add(w);
+    }
+  };
   const fresh = () => ({
     argv: [],
     quoted: [],
@@ -900,6 +917,7 @@ export function parseScript(source) {
         // `function NAME … { …; }` defines a function, and zsh's `function { …; }` runs one
         // at once. Drop the keyword and names so the body reads as a `{ …; }` group, checked
         // like the body of `NAME() { …; }`.
+        recordFuncNames(current.argv, fnIdx + 1, current.argv.length - 1);
         current.argv.splice(fnIdx, Infinity, "{");
         current.quoted.splice(fnIdx, Infinity, false);
         current.spans.splice(fnIdx, Infinity, span);
@@ -908,6 +926,7 @@ export function parseScript(source) {
         expectCaseIn = false;
       } else if (!wordQuoted && Object.hasOwn(COMPOUND_OPEN, word) && isUnquotedFunction && current.argv.length > fnIdx + 2) {
         // `function NAME case …` / `function NAME if …` etc. (compound-command function body).
+        recordFuncNames(current.argv, fnIdx + 1, current.argv.length - 1);
         current.argv.splice(fnIdx, Infinity, word);
         current.quoted.splice(fnIdx, Infinity, false);
         current.spans.splice(fnIdx, Infinity, span);
@@ -963,6 +982,7 @@ export function parseScript(source) {
     }
     const fnIdx = functionKeywordIndex(current.argv, current.quoted);
     const isFunctionHeader = next === "\n" && fnIdx !== -1;
+    if (isFunctionHeader) recordFuncNames(current.argv, fnIdx + 1, current.argv.length);
     if (current.argv.length > 0 || current.inputs.length > 0) {
       pushWithCaseEvents(current, next);
       current = fresh();
@@ -1144,7 +1164,7 @@ export function parseScript(source) {
     } else if (c === "(" && nesting.at(-1) === "case" && word === undefined && current.argv.length === pattern) {
       patternSawParen = true;
       i += 1; // the optional `(` before a case pattern
-    } else if (c === "(" && source[i + 1] === "(" && nesting.at(-1) !== "case"
+    } else if (c === "(" && source[i + 1] === "(" && !inPattern()
       && (word === undefined || (!wordQuoted && (word === "{" || word === "!" || word === "for")))) {
       const arithEnd = arithmetic(source, i, current.substitutions, current.substitutionSpans);
       if (arithEnd !== undefined) {
@@ -1187,6 +1207,7 @@ export function parseScript(source) {
       // The end of a case pattern: drop the pattern's words, and run what follows as a command.
       endWord();
       const wildcard = patternHasWildcard || patternAltIsWildcard;
+      if (pattern < current.argv.length) casePatterns.push(...current.argv.slice(pattern));
       current.argv.length = Math.min(current.argv.length, pattern);
       current.quoted.length = current.argv.length;
       current.spans.length = current.argv.length;
@@ -1202,6 +1223,9 @@ export function parseScript(source) {
         current.opens -= 1; // an empty `()`, as in a function definition (or zsh anonymous `() { … }`)
         if (!(commands.at(-1)?.next === "(" && /=$/.test(commands.at(-1).argv.at(-1) ?? ""))) {
           current.funcBody = true;
+          if (commands.at(-1)?.next === "(") {
+            recordFuncNames(commands.at(-1).argv, 0, commands.at(-1).argv.length);
+          }
         }
       } else if (commands.length > 0) {
         const prev = commands.at(-1);
@@ -1279,7 +1303,7 @@ export function parseScript(source) {
     }
   }
   endCommand(undefined);
-  return { commands };
+  return { commands, casePatterns, definedFuncs };
 }
 
 /** Shell source that runs exactly `words`, each single-quoted. */
@@ -1607,7 +1631,7 @@ function parseLiteralAssignment(raw, homeModified = false) {
  * result contains no remaining expansions or globs, or `undefined` otherwise.
  */
 function resolveLiteralPathRaw(raw, vars, ifsModified = false, homeModified = false) {
-  if (typeof raw !== "string" || !vars || vars.size === 0) return undefined;
+  if (typeof raw !== "string" || !vars || vars.size === 0 || raw.startsWith("=")) return undefined;
   let out = "";
   let expandedAny = false;
   let i = 0;
@@ -1692,7 +1716,7 @@ function resolveLiteralPathRaw(raw, vars, ifsModified = false, homeModified = fa
  * variables that are assigned once as a simple literal and never reassigned, unset, shadowed,
  * or dynamically mutated anywhere in the script (including loops, branches, and function bodies).
  */
-function analyzeVariableWrites(source, commands) {
+function analyzeVariableWrites(source, commands, casePatterns = [], definedFuncs = undefined) {
   const writeCounts = new Map();
   const taintedVars = new Set();
   let taintAll = false;
@@ -1700,17 +1724,26 @@ function analyzeVariableWrites(source, commands) {
   let cdpathModified = false;
   let homeModified = false;
 
+  if (definedFuncs) {
+    for (const fn of definedFuncs) {
+      if (DECLARATION_BUILTINS.has(fn) || fn === "cd" || fn === "pushd" || fn === "popd") {
+        taintAll = true;
+        break;
+      }
+    }
+  }
+
   const noteWrite = (name, isSimpleLiteral) => {
     if (!name || !SIMPLE_VAR_NAME.test(name)) return;
     if (name === "IFS") ifsModified = true;
-    if (name === "CDPATH") cdpathModified = true;
+    if (name === "CDPATH" || name === "cdpath") cdpathModified = true;
     if (name === "HOME") homeModified = true;
     const count = (writeCounts.get(name) ?? 0) + 1;
     writeCounts.set(name, count);
     if (!isSimpleLiteral || count > 1) taintedVars.add(name);
   };
 
-  const ARITH_MUT_RE = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:(?:\+\+|--)|(?:[+\-*/%&|^]|<<|>>)?=(?!=))|(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)/g;
+  const ARITH_MUT_RE = /([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[[^\]]*\])*\s*(?:(?:\+\+|--)|(?:\*\*|&&|\|\||\^\^|<<|>>|[+\-*/%&|^])?=(?!=))|(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)/g;
   const PARAM_ASSIGN_RE = /([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(?:::?=|:=|=)/g;
   const findMatchingBracket = (text, open) => {
     let depth = 1;
@@ -1731,6 +1764,9 @@ function analyzeVariableWrites(source, commands) {
   };
   const scanArithExpr = (expr) => {
     if (typeof expr !== "string") return;
+    if ((expr.includes("$") || expr.includes("`")) && /(?:^|[^=!<>])=(?!=)|\+\+|--/.test(expr)) {
+      taintAll = true;
+    }
     ARITH_MUT_RE.lastIndex = 0;
     let m;
     while ((m = ARITH_MUT_RE.exec(expr)) !== null) noteWrite(m[1] || m[2], false);
@@ -1834,6 +1870,8 @@ function analyzeVariableWrites(source, commands) {
     }
   };
 
+  for (const patternWord of casePatterns) scanWordExpansions(patternWord);
+
   let braceDepth = 0;
   let inDoubleBracket = false;
   const compoundStack = [];
@@ -1849,6 +1887,9 @@ function analyzeVariableWrites(source, commands) {
     let j = 0;
     while (j < command.argv.length && !command.quoted?.[j]) {
       const word = command.argv[j];
+      if (word === "always" || word === "foreach") {
+        taintAll = true;
+      }
       if (basename(word) === "coproc") {
         const next2 = command.argv[j + 2];
         const hasCompoundName = !command.quoted?.[j + 2] && (next2 === "{" || Object.hasOwn(COMPOUND_OPEN, next2));
@@ -1875,13 +1916,15 @@ function analyzeVariableWrites(source, commands) {
         if (isFuncBody) openedFuncBody = true;
         compoundStack.push({ close: COMPOUND_OPEN[word], isLoop: LOOP_KEYWORDS.has(word), isFuncBody });
         if (word === "for" || word === "select") {
+          if (command.arithmetics?.length > 0 && command.argv.length > j + 1) taintAll = true;
           for (let k = j + 1; k < command.argv.length; k += 1) {
             const target = command.argv[k];
             if (!command.quoted?.[k] && (target === "in" || target === "do")) break;
             if (SIMPLE_VAR_NAME.test(target)) noteWrite(target, false);
           }
-        } else if (word === "repeat" && command.argv[j + 1] !== undefined) {
-          scanArithExpr(command.argv[j + 1]);
+        } else if (word === "repeat") {
+          if (command.argv[j + 1] !== undefined) scanArithExpr(command.argv[j + 1]);
+          if (command.argv.length > j + 2) taintAll = true;
         }
       }
       if (word === "time" && !command.quoted?.[j + 1] && command.argv[j + 1] === "-p") {
@@ -1900,6 +1943,7 @@ function analyzeVariableWrites(source, commands) {
       for (let k = Math.max(0, startIdx); k < command.argv.length; k += 1) {
         if (!command.quoted?.[k] && command.argv[k] === "]]") {
           inDoubleBracket = false;
+          if (k + 1 < command.argv.length) taintAll = true;
           break;
         }
         scanArithExpr(command.argv[k]);
@@ -1940,7 +1984,7 @@ function analyzeVariableWrites(source, commands) {
           const flag = run.words[k];
           k += 1;
           if (flag === "--" || flag === "-") break;
-          if (expands(flag) || GLOB.test(flag) || (flag.startsWith("-") && !flag.startsWith("--") && /[nT]/.test(flag))) {
+          if (expands(flag) || GLOB.test(flag) || (flag.startsWith("-") && !flag.startsWith("--") && /[nTm]/.test(flag))) {
             taintAll = true;
             allFlagsSafe = false;
           } else if (!/^-[xr]+$/.test(flag)) {
@@ -2017,6 +2061,10 @@ function analyzeVariableWrites(source, commands) {
             afterDash = true;
             continue;
           }
+          if (!afterDash && (arg.startsWith("-") || arg.startsWith("+")) && arg.includes("m")) {
+            taintAll = true;
+            continue;
+          }
           if (!afterDash && /^-[fv]+$/.test(arg)) continue;
           if (expands(arg) || GLOB.test(arg)) {
             taintAll = true;
@@ -2024,6 +2072,27 @@ function analyzeVariableWrites(source, commands) {
             scanSubscriptArith(arg);
             const varName = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(arg)?.[1];
             noteWrite(varName, false);
+          }
+        }
+      } else if (cmdName === "stat") {
+        for (let k = 1; k < run.words.length; k += 1) {
+          const arg = run.words[k];
+          if (arg === "--" || !arg.startsWith("-") || arg === "-") break;
+          if (expands(arg) || GLOB.test(arg)) {
+            taintAll = true;
+            break;
+          }
+          for (let m = 1; m < arg.length; m += 1) {
+            const ch = arg[m];
+            if (ch === "A" || ch === "H") {
+              const target = m + 1 < arg.length ? arg.slice(m + 1) : run.words[++k];
+              if (target === undefined || expands(target) || GLOB.test(target)) taintAll = true;
+              else {
+                scanSubscriptArith(target);
+                noteWrite(/^([A-Za-z_][A-Za-z0-9_]*)/.exec(target)?.[1], false);
+              }
+              break;
+            }
           }
         }
       } else if (cmdName === "printf") {
@@ -2172,7 +2241,7 @@ function analyzeVariableWrites(source, commands) {
             taintAll = true;
             continue;
           }
-          if (!afterDash && arg.startsWith("-") && arg.length > 1) {
+          if (!afterDash && (arg.startsWith("-") || arg.startsWith("+")) && arg.length > 1) {
             if (cmdName === "read") {
               for (let m = 1; m < arg.length; m += 1) {
                 const ch = arg[m];
@@ -3130,9 +3199,9 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   const inXargs = state.inXargs === true;
   // Whether an enclosing repeating wrapper (`xargs`, `find -exec`, or `watch`) may run this script more than once.
   const inRepeating = state.repeating === true;
-  const { commands } = parseScript(source);
+  const { commands, casePatterns, definedFuncs } = parseScript(source);
   const cmdMeta = analyzeCommands(commands, state.piped, state.background);
-  const varAnalysis = analyzeVariableWrites(source, commands);
+  const varAnalysis = analyzeVariableWrites(source, commands, casePatterns, definedFuncs);
   const taintedVars = new Set([...(state.taintedVars ?? []), ...varAnalysis.taintedVars]);
   for (const written of varAnalysis.writeCounts.keys()) {
     if (state.vars.has(written)) taintedVars.add(written);
@@ -3141,6 +3210,14 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
   const ifsModified = Boolean(state.ifsModified) || varAnalysis.ifsModified;
   const cdpathModified = Boolean(state.cdpathModified) || varAnalysis.cdpathModified;
   const homeModified = Boolean(state.homeModified) || varAnalysis.homeModified;
+  let runtimeTaintAll = false;
+  let runtimeIfsModified = false;
+  let runtimeCdpathModified = false;
+  let runtimeHomeModified = false;
+  const isTaintAll = () => taintAllVars || runtimeTaintAll;
+  const isIfsModified = () => ifsModified || runtimeIfsModified;
+  const isCdpathModified = () => cdpathModified || runtimeCdpathModified;
+  const isHomeModified = () => homeModified || runtimeHomeModified;
   if (taintAllVars) state.vars.clear();
   else for (const name of taintedVars) state.vars.delete(name);
   const cloneEntry = (entry) => ({ dir: entry.dir, dirs: entry.dirs ? [...entry.dirs] : undefined });
@@ -3157,6 +3234,10 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     cdCount: state.cdCount,
     cdLen: state.cdTargets.length,
     stackChanged: state.stackChanged,
+    runtimeTaintAll,
+    runtimeIfsModified,
+    runtimeCdpathModified,
+    runtimeHomeModified,
   });
   const restoreDir = (snap) => {
     if (!snap) return;
@@ -3172,6 +3253,10 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
     state.cdCount = snap.cdCount;
     state.cdTargets.length = snap.cdLen;
     state.stackChanged = snap.stackChanged;
+    if (snap.runtimeTaintAll !== undefined) runtimeTaintAll = snap.runtimeTaintAll;
+    if (snap.runtimeIfsModified !== undefined) runtimeIfsModified = snap.runtimeIfsModified;
+    if (snap.runtimeCdpathModified !== undefined) runtimeCdpathModified = snap.runtimeCdpathModified;
+    if (snap.runtimeHomeModified !== undefined) runtimeHomeModified = snap.runtimeHomeModified;
   };
   const stacksEqual = (a, b) => {
     if (a.length !== b.length) return false;
@@ -3404,9 +3489,10 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         lastListSucc = null;
         lastListFail = null;
       } else if (word === "then" && compounds.at(-1)?.kind === "if" && compounds.at(-1).subshellDepth === subshells.length) {
+        const top = compounds.at(-1);
+        top.sawThen = true;
         if (!here) {
           flushAndOr();
-          const top = compounds.at(-1);
           if (lastListSucc) restoreDir(lastListSucc);
           top.condAfter = snapshotDir();
           top.condFail = lastListFail ?? top.condAfter;
@@ -3416,9 +3502,10 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         lastListSucc = null;
         lastListFail = null;
       } else if (word === "elif" && compounds.at(-1)?.kind === "if" && compounds.at(-1).subshellDepth === subshells.length) {
+        const top = compounds.at(-1);
+        top.sawThen = false;
         if (!here) {
           flushAndOr();
-          const top = compounds.at(-1);
           top.branches.push(snapshotDir());
           if (lastListFail) top.branchFails.push(lastListFail);
           restoreDir(mergeDirSnaps([top.before, top.condFail ?? top.condAfter]));
@@ -3430,9 +3517,10 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         lastListSucc = null;
         lastListFail = null;
       } else if (word === "else" && compounds.at(-1)?.kind === "if" && compounds.at(-1).subshellDepth === subshells.length) {
+        const top = compounds.at(-1);
+        top.sawThen = true;
         if (!here) {
           flushAndOr();
-          const top = compounds.at(-1);
           top.branches.push(snapshotDir());
           if (lastListFail) top.branchFails.push(lastListFail);
           top.hasElse = true;
@@ -3443,9 +3531,10 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         lastListSucc = null;
         lastListFail = null;
       } else if (word === "do" && compounds.at(-1)?.kind === "loop" && compounds.at(-1).subshellDepth === subshells.length) {
+        const top = compounds.at(-1);
+        top.sawDo = true;
         if (!here) {
           flushAndOr();
-          const top = compounds.at(-1);
           if (top.loopKind === "while") {
             top.condExit = lastListFail ?? snapshotDir();
             if (lastListSucc) restoreDir(lastListSucc);
@@ -3489,10 +3578,12 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
             branches: [],
             branchFails: [],
             hasElse: false,
+            sawThen: false,
           }),
           ...(kind === "loop" && {
             loopKind: word,
             condExit: null,
+            sawDo: false,
           }),
         });
         coprocHere = false;
@@ -3590,7 +3681,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       lastListFail = null;
     }
     if (pipeline.length === 0) pipelineStartSnap = cmdClosedBefore ?? snapshotDir();
-    const run = program(command.argv, state.dir, here, state.dirs, command.quoted, command.spans, source, state.vars, ifsModified, homeModified);
+    const run = program(command.argv, state.dir, here, state.dirs, command.quoted, command.spans, source, state.vars, isIfsModified(), isHomeModified());
     for (let k = 0; k < command.opens + (!command.quoted?.[0] && command.argv[0] === "{" ? 1 : 0); k += 1) groups.push([]);
     const text = run.words.length > 0 ? printed(run.words) : undefined;
     run.printed = text === undefined ? [] : [text];
@@ -3631,11 +3722,11 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       const lastInShell = !background && index === pipeline.length - 1 && !here;
       const topLevel = depth === 0 && !grouped && !piped && !inBackground;
       const isRepeating = inRepeating || repeating === true;
-      const activeVars = !here && !taintAllVars && state.vars.size > 0 ? new Map(state.vars) : undefined;
+      const activeVars = !here && !isTaintAll() && state.vars.size > 0 ? new Map(state.vars) : undefined;
       const resolvePath = activeVars && rawWords
         ? (wordIdx, fallback) => {
           const raw = rawWords[wordIdx];
-          return (raw !== undefined ? resolveLiteralPathRaw(raw, activeVars, ifsModified, homeModified) : undefined) ?? fallback;
+          return (raw !== undefined ? resolveLiteralPathRaw(raw, activeVars, isIfsModified(), isHomeModified()) : undefined) ?? fallback;
         }
         : undefined;
       // Its substitutions, which the shell running it expands first, process substitutions
@@ -3704,10 +3795,10 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           dirStack: inheritShellState && !onRemote ? state.dirStack.map(cloneEntry) : [],
           vars: inheritShellState && !onRemote ? new Map(state.vars) : new Map(),
           taintedVars: inheritShellState && !onRemote ? new Set(taintedVars) : new Set(),
-          taintAllVars: inheritShellState && !onRemote ? taintAllVars : false,
-          ifsModified: inheritShellState && !onRemote ? ifsModified : false,
-          cdpathModified: inheritShellState && !onRemote ? cdpathModified : false,
-          homeModified: inheritShellState && !onRemote ? homeModified : false,
+          taintAllVars: inheritShellState && !onRemote ? isTaintAll() : false,
+          ifsModified: inheritShellState && !onRemote ? isIfsModified() : false,
+          cdpathModified: inheritShellState && !onRemote ? isCdpathModified() : false,
+          homeModified: inheritShellState && !onRemote ? isHomeModified() : false,
           remote: onRemote,
           appended: added || adds === true,
           inXargs: inXargs || scriptInXargs === true,
@@ -3736,6 +3827,10 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
       }
       if ((lastInShell && (name === "eval" || sourced !== undefined)) || (readerInShell && index === reader)) {
         state.vars = new Map();
+        runtimeTaintAll = true;
+        runtimeIfsModified = true;
+        runtimeCdpathModified = true;
+        runtimeHomeModified = true;
       }
       // Words xargs adds that make a command the guard cannot see: ssh and watch parse them
       // again as a script, wrappers with no command run them as one, a shell's `-c` without its
@@ -3778,11 +3873,11 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           const parsed = parseDirCommand(name, words);
           const resolveDirArg = ({ word, afterDash, index: argIndex }) => {
             const raw = rawWords?.[argIndex];
-            const expanded = raw !== undefined && activeVars ? resolveLiteralPathRaw(raw, activeVars, ifsModified, homeModified) : undefined;
+            const expanded = raw !== undefined && activeVars ? resolveLiteralPathRaw(raw, activeVars, isIfsModified(), isHomeModified()) : undefined;
             if (expanded === undefined) return { word, fromVar: false, invalid: false };
             const invalid = (!afterDash && expanded.startsWith("-"))
               || /^[+-]\d+$/.test(expanded)
-              || (cdpathModified && !expanded.startsWith("/") && !expanded.startsWith("./") && !expanded.startsWith("../")
+              || (isCdpathModified() && !expanded.startsWith("/") && !expanded.startsWith("./") && !expanded.startsWith("../")
                 && expanded !== "." && expanded !== "..");
             return { word: expanded, fromVar: true, invalid };
           };
@@ -3798,11 +3893,16 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
               state.dir = undefined;
               state.dirs = undefined;
             } else if (parsed.args.length === 0) {
-              ({ dir: state.dir, dirs: state.dirs } = moveDir(before, beforeDirs, undefined, false));
+              if (isHomeModified()) {
+                state.dir = undefined;
+                state.dirs = undefined;
+              } else {
+                ({ dir: state.dir, dirs: state.dirs } = moveDir(before, beforeDirs, undefined, false));
+              }
             } else {
               const { afterDash } = parsed.args[0];
               const { word, fromVar, invalid } = resolveDirArg(parsed.args[0]);
-              if (invalid) {
+              if (invalid || (!fromVar && isHomeModified() && (word === "~" || word.startsWith("~/")))) {
                 state.dir = undefined;
                 state.dirs = undefined;
               } else if (!fromVar && !afterDash && (word === "-" || word === "~-")) {
@@ -3835,7 +3935,7 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
             } else {
               const { afterDash } = parsed.args[0];
               const { word, fromVar, invalid } = resolveDirArg(parsed.args[0]);
-              if (invalid || /^[+-]\d+$/.test(word)) {
+              if (invalid || /^[+-]\d+$/.test(word) || (!fromVar && isHomeModified() && (word === "~" || word.startsWith("~/")))) {
                 // zsh treats +N/-N as directory-stack indices even after `--`.
                 state.dirStack = [];
                 state.dir = undefined;
@@ -3893,8 +3993,9 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
           state.cdTargets.push(...candidatesOf(state.dir, state.dirs));
         }
       } else if (words.length > 0) {
-        if (LITERAL_DECLARATION_BUILTINS.has(name) && pipeline.length === 1 && !background && !inBackground && !here
-          && !taintAllVars && !isSingleCmdFuncBody && wrappers.length === 0 && assignments.length === 0
+        const inUnenteredCompound = compounds.some((c) => (c.kind === "if" && !c.sawThen) || (c.kind === "loop" && !c.sawDo) || (c.kind === "case" && !c.inArm));
+        if (LITERAL_DECLARATION_BUILTINS.has(name) && words[0] === name && pipeline.length === 1 && !background && !inBackground && !here
+          && !isTaintAll() && !inUnenteredCompound && !isSingleCmdFuncBody && wrappers.length === 0 && assignments.length === 0
           && !hasRedirects && redirects.length === 0 && inputs.length === 0 && !appended && rawWords) {
           let allFlagsSafe = true;
           let k = 1;
@@ -3908,18 +4009,28 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
             }
           }
           if (allFlagsSafe) {
-            const beforeAssign = snapshotDir();
-            let assigned = false;
+            const pending = [];
+            let allOperandsValid = true;
             for (; k < words.length; k += 1) {
+              const op = words[k];
               const raw = rawWords[k];
-              if (!raw || !raw.includes("=")) continue;
-              const parsed = parseLiteralAssignment(raw, homeModified);
-              if (parsed && !taintedVars.has(parsed.name)) {
-                state.vars.set(parsed.name, parsed.value);
-                assigned = true;
+              if (!op.includes("=")) {
+                if (!SIMPLE_VAR_NAME.test(op) || SPECIAL_SHELL_VARS.has(op) || taintedVars.has(op)) {
+                  allOperandsValid = false;
+                  break;
+                }
+                continue;
               }
+              const parsed = raw !== undefined ? parseLiteralAssignment(raw, isHomeModified()) : undefined;
+              if (!parsed || taintedVars.has(parsed.name)) {
+                allOperandsValid = false;
+                break;
+              }
+              pending.push(parsed);
             }
-            if (assigned) {
+            if (allOperandsValid && pending.length > 0) {
+              const beforeAssign = snapshotDir();
+              for (const { name: varName, value } of pending) state.vars.set(varName, value);
               simpleAssignCmd = true;
               simpleAssignBefore = beforeAssign;
             }
@@ -3945,22 +4056,26 @@ function inspect(source, state, visit, depth, tooDeep, onAssignments) {
         });
         if (violation) return violation;
       } else if (assignments.length > 0) {
-        if (pipeline.length === 1 && !background && !inBackground && !here && !taintAllVars && !isSingleCmdFuncBody
+        const inUnenteredCompound = compounds.some((c) => (c.kind === "if" && !c.sawThen) || (c.kind === "loop" && !c.sawDo) || (c.kind === "case" && !c.inArm));
+        if (pipeline.length === 1 && !background && !inBackground && !here && !isTaintAll() && !inUnenteredCompound && !isSingleCmdFuncBody
           && wrappers.length === 0 && !hasRedirects && redirects.length === 0 && inputs.length === 0) {
-          const beforeAssign = snapshotDir();
-          let assigned = false;
+          const pending = [];
+          let allAssignmentsValid = true;
           for (let k = 0; k < argv.length; k += 1) {
             const arg = argv[k];
             if (!quoted?.[k] && SHELL_KEYWORDS.has(arg)) continue;
             if (!ASSIGNMENT_WORD.test(arg)) break;
             const span = spans?.[k];
-            const parsed = span ? parseLiteralAssignment(source.slice(span.start, span.end), homeModified) : undefined;
-            if (parsed && !taintedVars.has(parsed.name)) {
-              state.vars.set(parsed.name, parsed.value);
-              assigned = true;
+            const parsed = span ? parseLiteralAssignment(source.slice(span.start, span.end), isHomeModified()) : undefined;
+            if (!parsed || taintedVars.has(parsed.name)) {
+              allAssignmentsValid = false;
+              break;
             }
+            pending.push(parsed);
           }
-          if (assigned) {
+          if (allAssignmentsValid && pending.length > 0) {
+            const beforeAssign = snapshotDir();
+            for (const { name: varName, value } of pending) state.vars.set(varName, value);
             simpleAssignCmd = true;
             simpleAssignBefore = beforeAssign;
           }
