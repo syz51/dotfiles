@@ -23,6 +23,7 @@ import {
 } from "./checks.js";
 import { NARROW_WIDTH, STEP_FLAGS } from "./config.js";
 import { compositeFilmstrip } from "./filmstrip.js";
+import { globToRegExp, hasGlobWildcard } from "./glob.js";
 import { captureNative } from "./native-capture.js";
 
 const FETCH_TIMEOUT_MS = 10_000;
@@ -99,20 +100,21 @@ async function runSteps(commands, cwd, what, { env = childEnv(process.env), time
 export const runSetup = (config, root) => runSteps(config.setup ?? [], root, "setup", { env: stepEnv(config, root) });
 export const runChecks = (config, root = config.rootDir) => runSteps(config.checks ?? [], root, "check", { env: stepEnv(config, root) });
 
-function matchImmutablePath(changedPath, pattern) {
-  const norm = changedPath.replaceAll("\\", "/").replace(/^\.\//, "");
-  const pat = pattern.replaceAll("\\", "/").replace(/^\.\//, "");
-  if (!pat) return false;
-  if (pat.endsWith("/**")) {
-    const prefix = pat.slice(0, -3).replace(/\/+$/, "");
-    return norm === prefix || norm.startsWith(`${prefix}/`);
-  }
+export function matchImmutablePath(changedPath, pattern) {
+  const norm = String(changedPath ?? "").replaceAll("\\", "/").replace(/^\.\//, "");
+  const pat = String(pattern ?? "").replaceAll("\\", "/").replace(/^\.\//, "");
+  if (!norm || !pat) return false;
   if (pat.endsWith("/")) {
+    if (hasGlobWildcard(pat)) {
+      const trimmed = pat.replace(/\/+$/, "");
+      if (!trimmed) return false;
+      const dirRe = new RegExp(`${globToRegExp(trimmed, { path: true }).source.slice(0, -1)}/.*$`);
+      return dirRe.test(norm);
+    }
     return norm.startsWith(pat);
   }
-  if (pat.includes("*")) {
-    const escaped = pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("\\*\\*", ".*").replaceAll("\\*", "[^/]*");
-    return new RegExp(`^${escaped}$`).test(norm);
+  if (hasGlobWildcard(pat)) {
+    return globToRegExp(pat, { path: true }).test(norm);
   }
   return norm === pat || norm.startsWith(`${pat}/`);
 }
@@ -128,13 +130,26 @@ export async function runBoundaryGuard(config, root, baselineSha, baselineRev, {
   const violations = [];
 
   if (guard.immutablePaths?.length) {
-    const committed = await git(repo, ["diff", "--name-only", `${baselineSha}...${headRef}`]).catch(() => "");
-    const changed = new Set(committed.split("\n").map((l) => l.trim()).filter(Boolean));
+    const changed = new Set();
+    const addPaths = (output) => {
+      for (const line of output.split("\n").map((l) => l.trim()).filter(Boolean)) changed.add(line);
+    };
+    try {
+      addPaths(await git(repo, ["diff", "--name-only", `${baselineSha}...${headRef}`]));
+    } catch (err) {
+      violations.push(`boundaryGuard failed to inspect committed changes (${baselineSha}...${headRef}): ${err.message}`);
+    }
     if (dirty && headRef === "HEAD") {
-      const unstaged = await git(repo, ["diff", "--name-only", baselineSha]).catch(() => "");
-      for (const line of unstaged.split("\n").map((l) => l.trim()).filter(Boolean)) changed.add(line);
-      const untracked = await git(repo, ["ls-files", "--others", "--exclude-standard"]).catch(() => "");
-      for (const line of untracked.split("\n").map((l) => l.trim()).filter(Boolean)) changed.add(line);
+      try {
+        addPaths(await git(repo, ["diff", "--name-only", baselineSha]));
+      } catch (err) {
+        violations.push(`boundaryGuard failed to inspect working-tree changes (${baselineSha}): ${err.message}`);
+      }
+      try {
+        addPaths(await git(repo, ["ls-files", "--others", "--exclude-standard"]));
+      } catch (err) {
+        violations.push(`boundaryGuard failed to inspect untracked files: ${err.message}`);
+      }
     }
     for (const filePath of [...changed].sort()) {
       for (const pat of guard.immutablePaths) {
