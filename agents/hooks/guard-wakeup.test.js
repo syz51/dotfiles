@@ -3375,3 +3375,212 @@ test("enforces identical phantom-wait guards without ~/.t3/ or T3CODE_* env on s
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("dotfiles-1270: parallel invoke_subagent + manage_subagents list preserves newly launched subagents across later turns", () => {
+  const agyMeta = "Created At: 2026-12-31T22:50:11+08:00\nCompleted At: 2026-12-31T22:50:19+08:00\n";
+  const waitReply = "Opened `syz51/vps` PR #454 (`https://github.com/syz51/vps/pull/454`); waiting for the `dotfiles` `diff-review` subagent to finish.";
+
+  // 1. Exact board-feedback-1896 incident replay:
+  //    Earlier subagent (040bf155) is running; a parallel batch calls invoke_subagent (c1399a78)
+  //    alongside manage_subagents("list"), whose concurrent snapshot only includes 040bf155.
+  //    Later 040bf155 replies and is killed, a background run_command finishes, and a subsequent
+  //    tool-less turn ends waiting on c1399a78 -> Stop must NOT block.
+  const incident = [
+    { type: "USER_INPUT", content: "Run both diff reviews" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { Role: '"VPS Diff Reviewer"', TypeName: '"self"' } }] },
+    { type: "GENERIC", status: "DONE", content: `${agyMeta}Created the following subagent:\n{"conversationId": "040bf155-f00a-4ab8-a927-0e53a921f047"}` },
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "invoke_subagent", args: { Role: '"Dotfiles Diff Reviewer"', TypeName: '"self"' } },
+        { name: "manage_subagents", args: { Action: '"list"' } },
+      ],
+    },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: `${agyMeta}Created the following subagent:\n{\n  "conversationId": "c1399a78-ceb5-4c6a-a692-29e234e9c8b2"\n}\nThe subagent will send you a message when it has completed its task.`,
+    },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content:
+        `${agyMeta}You have 1 active subagent(s):\n`
+        + JSON.stringify([
+          { role: "VPS Diff Reviewer", type: "self", conversationId: "040bf155-f00a-4ab8-a927-0e53a921f047", state: "running", stateDetail: "thinking" },
+        ]),
+    },
+    { type: "PLANNER_RESPONSE", content: "Waiting for the two parallel read-only `diff-review` checks to complete before opening PRs." },
+    { type: "SYSTEM_MESSAGE", content: "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-31T14:50:38Z sender=040bf155-f00a-4ab8-a927-0e53a921f047 priority=MESSAGE_PRIORITY_HIGH content=[]\n</SYSTEM_MESSAGE>" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_subagents", args: { Action: '"kill"', ConversationIds: '["040bf155-f00a-4ab8-a927-0e53a921f047"]' } }] },
+    { type: "GENERIC", status: "DONE", content: `${agyMeta}Successfully killed 1 subagent(s) and their descendants.\nKilled roles: VPS Diff Reviewer` },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"gh pr create"' } }] },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-477" },
+    { type: "SYSTEM_MESSAGE", content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-31T14:51:19Z sender=conv/task-477 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv/task-477" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>' },
+    { type: "PLANNER_RESPONSE", content: waitReply },
+  ];
+  withTranscript(incident, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }, { ORCA_AGENT_SESSION_ID: "orca-74bd" }).block).toBe(false);
+    // Still does not satisfy a timed check-back promise.
+    expect(checkStopWakeup({ last_assistant_message: "Checking back in 3 minutes.", transcript_path: tp }, { ORCA_AGENT_SESSION_ID: "orca-74bd" }).block).toBe(true);
+  });
+
+  // Once c1399a78 replies, activeSubagents clears cleanly and waiting again blocks Stop.
+  withTranscript(
+    [
+      ...incident,
+      { type: "SYSTEM_MESSAGE", content: "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-31T14:55:52Z sender=c1399a78-ceb5-4c6a-a692-29e234e9c8b2 priority=MESSAGE_PRIORITY_HIGH content=[]\n</SYSTEM_MESSAGE>" },
+      { type: "PLANNER_RESPONSE", content: waitReply },
+    ],
+    (tp) => {
+      expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }, { ORCA_AGENT_SESSION_ID: "orca-74bd" }).block).toBe(true);
+    },
+  );
+
+  // 2. Parallel invoke_subagent + manage_subagents("list") returning 0 / empty array or transient idle/unspecified state still keeps sub-new active.
+  for (const listContent of [
+    `${agyMeta}You have 0 active subagent(s):\n[]`,
+    `${agyMeta}No active subagents.`,
+    `${agyMeta}You have 1 active subagent(s):\n${JSON.stringify([{ conversationId: "sub-new", state: "unspecified" }])}`,
+  ]) {
+    const transcript = [
+      {
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          { name: "invoke_subagent", args: { Role: '"Reviewer"' } },
+          { name: "manage_subagents", args: { Action: '"list"' } },
+        ],
+      },
+      { type: "GENERIC", status: "DONE", content: `${agyMeta}Created the following subagent:\n{"conversationId": "sub-new"}` },
+      { type: "GENERIC", status: "DONE", content: listContent },
+      { type: "USER_INPUT", content: "Still waiting?" },
+      { type: "PLANNER_RESPONSE", content: waitReply },
+    ];
+    withTranscript(transcript, (tp) => {
+      expect(activeWakeups(tp), listContent).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+      expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block, listContent).toBe(false);
+    });
+  }
+
+  // 3. Parallel send_message + stale manage_subagents("list") showing idle preserves the revived subagent.
+  const parallelSendAndList = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { Role: '"Reviewer"' } }] },
+    { type: "GENERIC", status: "DONE", content: `${agyMeta}Created the following subagent:\n{"conversationId": "sub-resume"}` },
+    { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=t1 sender=sub-resume priority=HIGH content=Round 1 done" },
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "send_message", args: { Recipient: '"sub-resume"', Message: '"Re-check please"' } },
+        { name: "manage_subagents", args: { Action: '"list"' } },
+      ],
+    },
+    { type: "GENERIC", status: "DONE", content: `${agyMeta}Message sent to "sub-resume".` },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: `${agyMeta}You have 1 active subagent(s):\n${JSON.stringify([{ conversationId: "sub-resume", state: "idle" }])}`,
+    },
+  ];
+  withTranscript(parallelSendAndList, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(false);
+  });
+
+  // 4. Parallel manage_subagents("kill" / "kill_all") + stale manage_subagents("list") does NOT resurrect killed subagents.
+  const parallelKillAndList = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { Role: '"Reviewer"' } }] },
+    { type: "GENERIC", status: "DONE", content: `${agyMeta}Created the following subagent:\n{"conversationId": "sub-dead"}` },
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "manage_subagents", args: { Action: '"kill"', ConversationIds: '["sub-dead"]' } },
+        { name: "manage_subagents", args: { Action: '"list"' } },
+      ],
+    },
+    { type: "GENERIC", status: "DONE", content: `${agyMeta}Successfully killed 1 subagent(s) and their descendants.` },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: `${agyMeta}You have 1 active subagent(s):\n${JSON.stringify([{ conversationId: "sub-dead", state: "running" }])}`,
+    },
+  ];
+  withTranscript(parallelKillAndList, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(true);
+  });
+
+  // 5. Subsequent-turn manage_subagents("list") confirming state:"running" persists across later turns without new tool calls.
+  const listConfirmPersistsAcrossTurns = [
+    { type: "CHECKPOINT", status: "DONE", content: "# Compacted" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_subagents", args: { Action: '"list"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: `${agyMeta}You have 1 active subagent(s):\n${JSON.stringify([{ conversationId: "c1399a78-ceb5-4c6a-a692-29e234e9c8b2", state: "running" }])}`,
+    },
+    { type: "USER_INPUT", content: "Status update?" },
+    { type: "PLANNER_RESPONSE", content: waitReply },
+  ];
+  withTranscript(listConfirmPersistsAcrossTurns, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: waitReply, transcript_path: tp }).block).toBe(false);
+  });
+
+  // 6. Parallel schedule + stale manage_task("list") preserves the newly scheduled timer,
+  //    and parallel manage_task("kill") + stale manage_task("list") does not resurrect a killed task.
+  const parallelScheduleAndTaskList = [
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "schedule", args: { DurationSeconds: "180", Prompt: '"Check CI"' } },
+        { name: "manage_task", args: { Action: '"list"' } },
+      ],
+    },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-new\nTask Description: Timer: 3m" },
+    { type: "GENERIC", status: "DONE", content: `${agyMeta}No background tasks are currently running.` },
+  ];
+  withTranscript(parallelScheduleAndTaskList, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: true, hasAsync: true, readable: true });
+    expect(checkStopWakeup({ last_assistant_message: "Checking back in 3 minutes.", transcript_path: tp }).block).toBe(false);
+  });
+
+  const parallelTaskKillAndList = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "schedule", args: { DurationSeconds: "180", Prompt: '"Old timer"' } }] },
+    { type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-old\nTask Description: Timer: 3m" },
+    {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "manage_task", args: { Action: '"kill"', TaskId: '"conv/task-old"' } },
+        { name: "manage_task", args: { Action: '"list"' } },
+      ],
+    },
+    { type: "GENERIC", status: "DONE", content: `${agyMeta}Killed task conv/task-old.` },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      content: `${agyMeta}${JSON.stringify([{ taskId: "conv/task-old", status: "RUNNING", toolName: "schedule", description: "Timer: 3m" }])}`,
+    },
+  ];
+  withTranscript(parallelTaskKillAndList, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: false, readable: true });
+  });
+
+  // 7. Compact transcript record truncation (truncated_fields: ["content"]) on manage_subagents("list")
+  //    must not clear unrelated live subagents.
+  const compactTruncatedList = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { Role: '"Keep"' } }] },
+    { type: "GENERIC", status: "DONE", content: `${agyMeta}Created the following subagent:\n{"conversationId": "sub-keep"}` },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_subagents", args: { Action: '"list"' } }] },
+    {
+      type: "GENERIC",
+      status: "DONE",
+      truncated_fields: ["content"],
+      content: `${agyMeta}You have 2 active subagent(s):\n[{"conversationId":"sub-other","state":"idle"}]`,
+    },
+  ];
+  withTranscript(compactTruncatedList, (tp) => {
+    expect(activeWakeups(tp)).toEqual({ hasTimer: false, hasAsync: true, readable: true });
+  });
+});
