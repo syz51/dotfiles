@@ -482,7 +482,7 @@ process.exit(1);
       writeFileSync(join(tools, tool), "#!/bin/sh\n");
       chmodSync(join(tools, tool), 0o755);
     }
-    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg, CLAUDE_FACTORY_PLATFORM: "darwin", CLAUDE_FACTORY_LAUNCH_AGENTS: agents, CLAUDE_FACTORY_LAUNCHCTL: launchctl, PATH: `${tools}:/usr/bin:/bin` });
+    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg, CLAUDE_FACTORY_PLATFORM: "darwin", CLAUDE_FACTORY_LAUNCH_AGENTS: agents, CLAUDE_FACTORY_LAUNCHCTL: launchctl, PATH: tools });
     // Without cargo, which only tests agent-board proposals, the run is still scheduled.
     expect(await run(["install"])).toBe(0);
     const file = join(agents, `${LABEL}.plist`);
@@ -497,7 +497,7 @@ process.exit(1);
     mkdirSync(cargo);
     writeFileSync(join(cargo, "cargo"), "#!/bin/sh\n");
     chmodSync(join(cargo, "cargo"), 0o755);
-    setEnv({ PATH: `${tools}:${cargo}:/usr/bin:/bin` });
+    setEnv({ PATH: `${tools}:${cargo}` });
     expect(await run(["install"])).toBe(0);
     expect(readFileSync(file, "utf8")).toMatch(new RegExp(`<string>[^<]*${cargo}[^<]*</string>`));
     expect(readFileSync(log, "utf8")).toMatch(new RegExp(`bootout gui/\\d+/${LABEL}\\nbootstrap gui/\\d+ ${file.replace(/[.]/g, "\\.")}`));
@@ -505,7 +505,7 @@ process.exit(1);
     expect(existsSync(file)).toBe(false);
     // Missing agy-run fails install rather than requiring claude.
     rmSync(join(tools, "agy-run"));
-    setEnv({ PATH: `${tools}:/usr/bin:/bin` });
+    setEnv({ PATH: tools });
     await expect(run(["install"])).rejects.toThrow("agy-run is not on PATH");
   }, 20_000);
 
@@ -618,7 +618,7 @@ process.exit(1);
       CLAUDE_FACTORY_PLATFORM: "darwin",
       CLAUDE_FACTORY_LAUNCH_AGENTS: agents,
       CLAUDE_FACTORY_LAUNCHCTL: launchctl,
-      PATH: `${tools}:/usr/bin:/bin`,
+      PATH: tools,
       STORAGE_CATALOG: "/Users/test/Library/Application Support/Sai & Storage/storage.yml",
       STORAGE_MACHINE: "air",
       STORAGE_CREDENTIAL_DIR: "/Users/test/.config/storage-creds",
@@ -910,7 +910,7 @@ exit 0
       STORAGE_CATALOG: undefined,
       STORAGE_MACHINE: undefined,
       STORAGE_CREDENTIAL_DIR: undefined,
-      PATH: `${tools}:/usr/bin:/bin`,
+      PATH: tools,
     });
 
     // --print outputs both service and timer without writing unit files.

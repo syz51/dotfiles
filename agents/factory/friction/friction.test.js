@@ -1839,7 +1839,7 @@ process.exit(1);
       CLAUDE_FACTORY_PLATFORM: "darwin",
       CLAUDE_FACTORY_LAUNCH_AGENTS: agents,
       CLAUDE_FACTORY_LAUNCHCTL: launchctl,
-      PATH: `${tools}:${brewBin}:/usr/bin:/bin`,
+      PATH: `${tools}:${brewBin}`,
       STORAGE_CATALOG: "/Users/test/Library/Application Support/Sai Storage/storage.yml",
       STORAGE_MACHINE: "pro",
       STORAGE_CREDENTIAL_DIR: "/Users/test/.config/storage-creds",
@@ -1867,7 +1867,7 @@ process.exit(1);
     expect(readFileSync(join(scratch, "launchctl.log"), "utf8")).toMatch(new RegExp(`bootout gui/\\d+/${LABEL}\\nbootstrap gui/\\d+ .*\\nprint gui/\\d+/${LABEL}`));
     expect(await run(["uninstall"])).toBe(0);
     expect(existsSync(file)).toBe(false);
-    setEnv({ PATH: "/usr/bin:/bin" });
+    setEnv({ PATH: join(scratch, "empty-path") });
     await expect(run(["install"])).rejects.toThrow("agy-run is not on PATH");
   }, 20_000);
 
@@ -2395,7 +2395,7 @@ exit 0
       STORAGE_CATALOG: undefined,
       STORAGE_MACHINE: undefined,
       STORAGE_CREDENTIAL_DIR: undefined,
-      PATH: `${tools}:/usr/bin:/bin`,
+      PATH: tools,
     });
 
     // --print outputs unit files without writing to disk.
