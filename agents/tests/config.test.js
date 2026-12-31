@@ -890,6 +890,13 @@ describe("full stop and ui-climb", () => {
     expect(read("agents/factory/ui/ledger.js")).toContain('"physics_defects"');
     expect(read("agents/factory/ui/ledger.js")).toContain('"pairwise_verdict"');
   });
+
+  test("the ui-climb skill documents agent-factory state and hub paths", () => {
+    const climb = read("agents/skills/ui-climb/SKILL.md");
+    expect(climb).toContain("${XDG_DATA_HOME:-~/.local/share}/agent-factory/ui/<name>/runs/<id>/");
+    expect(climb).toContain("${XDG_DATA_HOME:-~/.local/share}/agent-factory/hub/");
+    expect(climb).not.toContain("${XDG_DATA_HOME:-~/.local/share}/claude-factory/");
+  });
 });
 
 describe("desktop MCP launcher", () => {
