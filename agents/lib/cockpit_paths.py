@@ -60,13 +60,6 @@ def default_fallback_registry() -> dict[str, Any]:
                 "exclude": list(MANDATORY_SECRET_EXCLUDES),
             },
             {
-                "id": "investment-legacy-t3",
-                "root": "~/.t3/projects/investment",
-                "allowlist": ["sources", ".research"],
-                "legacy": True,
-                "exclude": list(MANDATORY_SECRET_EXCLUDES),
-            },
-            {
                 "id": "investment-state",
                 "root": "~/.local/state/investment",
                 "allowlist": ["portfolio", "reports"],
@@ -75,7 +68,7 @@ def default_fallback_registry() -> dict[str, Any]:
             },
             {
                 "id": "chess",
-                "root": "~/.t3/projects",
+                "root": "~/Developer",
                 "allowlist": ["chess"],
                 "legacy": False,
                 "exclude": list(MANDATORY_SECRET_EXCLUDES),
@@ -84,7 +77,7 @@ def default_fallback_registry() -> dict[str, Any]:
         "cockpits": [
             {
                 "id": "t3",
-                "enabled": True,
+                "enabled": False,
                 "entrypoint": "t3-code",
                 "transcript_globs": [
                     "~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl",

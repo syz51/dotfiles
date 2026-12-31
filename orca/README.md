@@ -1,6 +1,6 @@
 # Orca macOS Host Setup & Policy
 
-Stock signed zero-fork Orca (`Orca.app`) runs as the Layer-3 interactive cockpit alongside `agent-board` (`[interactive_host] kind = "orca"`), keeping `com.syz51.t3code.desktop` untouched until T3 Code is explicitly retired.
+Stock signed zero-fork Orca (`Orca.app`) runs as the sole Layer-3 interactive cockpit alongside `agent-board` (`[interactive_host] kind = "orca"`). T3 Code (`com.syz51.t3code.desktop`, `/Applications/T3 Code (Beta).app`, `~/.t3`) was formally retired and archived to `gdrive-c:archive/t3code-retirement-2026-12-31/` on 2026-12-31.
 
 ## Verified macOS Paths (`agents/cockpit-paths.toml`)
 
@@ -31,13 +31,12 @@ uv run --no-project --python 3.11 python -B orca/orca_host.py install-serve --bi
 uv run --no-project --python 3.11 python -B orca/orca_host.py restart-serve
 ```
 
-### Coexistence with `com.syz51.t3code.desktop` on Air
+### Retired T3 Code (`com.syz51.t3code.desktop`)
 
-`com.syz51.t3code.desktop` (`~/Library/LaunchAgents/com.syz51.t3code.desktop.plist`, symlinked to the host-local gitignored `~/.config/t3/com.syz51.t3code.desktop.plist`) is intentionally kept loaded on Air—and absent on Pro—while `com.syz51.orca.serve` runs alongside it:
+T3 Code was formally retired on 2026-12-31:
 
-- Air acts as the headless T3 Connect desktop host, so the login launcher starts `T3 Code (Beta).app` in the background (`open -g -a "/Applications/T3 Code (Beta).app"`, `RunAtLoad = true`, exiting 0 once launched) while Pro opens `T3 Code (Beta).app` interactively when needed.
-- Both `t3` and `orca` remain `enabled = true` in `agents/cockpit-paths.toml` until T3 Code is explicitly retired.
-- When T3 Code is explicitly retired on Air, disable the login launcher without deleting historical `~/.t3` data via `launchctl bootout "gui/$(id -u)/com.syz51.t3code.desktop"` and `unlink "$HOME/Library/LaunchAgents/com.syz51.t3code.desktop.plist"`.
+- `com.syz51.t3code.desktop` has been unloaded and removed on Air, and `t3` is set to `enabled = false` in `agents/cockpit-paths.toml`.
+- Historical threads, scrubbed `statev2.sqlite`, Antigravity transcripts, attachments, settings/logs, and stranded worktree diffs from both Macs are permanently archived at `gdrive-c:archive/t3code-retirement-2026-12-31/`.
 
 ### Clean Restarts (`ExitTimeOut`, `AbandonProcessGroup`, and `restart-serve`)
 
