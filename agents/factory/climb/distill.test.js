@@ -860,4 +860,114 @@ writeFileSync(resPath, JSON.stringify({
     expect(rows[1].verdict).toBe("keep");
     expect(rows[1].artifact_bytes_delta).toBe("-1536");
   });
+
+  test("monorepo subdirectory sim-distill config prefixes git artifact lookups and --simplify diff exclusions", async () => {
+    const repo = join(scratch, "monorepo-distill");
+    const subDir = join(repo, "packages", "policy");
+    mkdirSync(join(subDir, "data", "holdout"), { recursive: true });
+    writeFileSync(join(subDir, "data", "holdout", "secret.jsonl"), '{"q":"secret","a":"42"}\n');
+    git(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "README.md"), "# monorepo\n");
+
+    const cfgPath = scaffoldDistillRepo(subDir);
+    const cfgRaw = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfgRaw.name = "subdir-distill";
+    writeFileSync(cfgPath, JSON.stringify(cfgRaw, null, 2) + "\n");
+
+    // Commit an initial pretty-printed artifact on origin/main so Round 1 exercises
+    // gitShowBuffer(repo, champion.sha, <prefix>/artifacts/policy-table.json) for artifact_bytes_delta.
+    writeFileSync(
+      join(subDir, "src", "policy_spec.json"),
+      JSON.stringify({
+        prettyPrint: true,
+        rules: [
+          { id: "core-route", w: 0.10, note: "baseline routing rule" },
+          { id: "dead-rule-1", w: 0.0, note: "redundant dead rule padding bytes 111111111111" },
+          { id: "dead-rule-2", w: 0.0, note: "redundant dead rule padding bytes 222222222222" },
+        ],
+      }) + "\n",
+    );
+    expect(await climbRun(["distill", "--config", cfgPath])).toBe(0);
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "initial monorepo baseline with subdir artifact");
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+    git(repo, "checkout", "-q", "-b", "feat/subdir-distill");
+
+    // Round 1: improve score and change canonical artifact bytes relative to baseline
+    writeFileSync(
+      join(subDir, "src", "policy_spec.json"),
+      JSON.stringify({
+        prettyPrint: true,
+        rules: [
+          { id: "core-route", w: 0.16, note: "improved primary routing rule with extra detail" },
+          { id: "dead-rule-1", w: 0.0, note: "redundant dead rule padding bytes 111111111111" },
+          { id: "dead-rule-2", w: 0.0, note: "redundant dead rule padding bytes 222222222222" },
+        ],
+      }) + "\n",
+    );
+    expect(await climbRun(["distill", "--config", cfgPath])).toBe(0);
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "improve subdir policy");
+    expect(await climbRun(["round", "--config", cfgPath, "--no-sync", "-m", "improve subdir policy"])).toBe(0);
+
+    const runObj = findRun(loadConfig(cfgPath));
+    const rows1 = readDecisions(join(runObj.dir, "decision.tsv"));
+    expect(rows1).toHaveLength(1);
+    expect(rows1[0].verdict).toBe("keep");
+    expect(rows1[0].artifact_bytes_delta).not.toBe("");
+    expect(Number(rows1[0].artifact_bytes_delta)).toBeGreaterThan(0);
+
+    const rounds1 = readFileSync(join(runObj.dir, "rounds.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(typeof rounds1[0].artifact_bytes_delta).toBe("number");
+    expect(rounds1[0].artifact_bytes_delta).toBeGreaterThan(0);
+
+    // Anti-whitespace gaming: switch prettyPrint -> false (minified JSON -> large negative raw netLoc,
+    // identical canonical artifact, codeNetLoc === 0). Must be rejected by --simplify!
+    const champSha = git(repo, "rev-parse", "HEAD");
+    writeFileSync(
+      join(subDir, "src", "policy_spec.json"),
+      JSON.stringify({
+        prettyPrint: false,
+        rules: [
+          { id: "core-route", w: 0.16, note: "improved primary routing rule with extra detail" },
+          { id: "dead-rule-1", w: 0.0, note: "redundant dead rule padding bytes 111111111111" },
+          { id: "dead-rule-2", w: 0.0, note: "redundant dead rule padding bytes 222222222222" },
+        ],
+      }) + "\n",
+    );
+    expect(await climbRun(["distill", "--config", cfgPath])).toBe(0);
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "whitespace-only minify in subdir");
+    expect(await climbRun(["round", "--config", cfgPath, "--simplify", "--no-sync", "-m", "minify subdir json"])).toBe(2);
+    git(repo, "reset", "--hard", "-q", champSha);
+
+    // Genuine canonical shrinkage: prune dead-rule-1 & dead-rule-2 while keeping codeNetLoc === 0
+    // (policy_spec.json stays 1 line; raw netLoc < 0 only because the prefixed artifact/manifest shrank).
+    writeFileSync(
+      join(subDir, "src", "policy_spec.json"),
+      JSON.stringify({
+        prettyPrint: false,
+        rules: [{ id: "core-route", w: 0.16, note: "improved primary routing rule with extra detail" }],
+      }) + "\n",
+    );
+    expect(await climbRun(["distill", "--config", cfgPath])).toBe(0);
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "prune dead rules in subdir");
+    expect(await climbRun(["round", "--config", cfgPath, "--simplify", "--no-sync", "-m", "prune subdir dead rules"])).toBe(0);
+
+    const rows2 = readDecisions(join(runObj.dir, "decision.tsv"));
+    expect(rows2).toHaveLength(2);
+    expect(rows2[1].verdict).toBe("keep");
+    expect(Number(rows2[1].artifact_bytes_delta)).toBeLessThan(0);
+    expect(rows2[1].note).toContain("B canonical");
+    expect(rows2[1].note).toContain("-2 entries");
+
+    const rounds2 = readFileSync(join(runObj.dir, "rounds.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(rounds2[1].artifact_bytes_delta).toBeLessThan(0);
+    expect(rounds2[1].simplifyStats.artifact.shrunk).toBe(true);
+    expect(rounds2[1].simplifyStats.changedFiles).toBe(3);
+    expect(rounds2[1].simplifyStats.netLoc).toBeLessThan(0);
+    expect(rounds2[1].simplifyStats.codeChangedFiles).toBe(1);
+    expect(rounds2[1].simplifyStats.codeNetLoc).toBe(0);
+  });
 });
