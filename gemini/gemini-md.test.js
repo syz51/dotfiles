@@ -5,9 +5,10 @@ import { join } from "node:path";
 const REPO = join(import.meta.dir, "..");
 const read = (rel) => readFileSync(join(REPO, rel), "utf8");
 
-// Lean core budget for cold-start token efficiency across workers, judges, and subagents
-// (dotfiles-865 / agent-board-737). Detailed procedures live in gemini/docs/*.md.
-const LEAN_CORE_BYTE_LIMIT = 8_500;
+// Thin always-on index/router budget for cold-start token efficiency across workers,
+// judges, and subagents (dotfiles-865 / agent-board-737 / dotfiles-1258).
+// Detailed procedures live in gemini/docs/*.md.
+const LEAN_CORE_BYTE_LIMIT = 5_000;
 const REFERENCE_DOCS = [
   "gemini/docs/storage-remote-desktop.md",
   "gemini/docs/delegation-and-t3.md",
@@ -22,13 +23,13 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
   const hooksJson = JSON.parse(read("gemini/hooks.json"));
   const mcpConfig = JSON.parse(read("gemini/mcp_config.json"));
 
-  test("keeps GEMINI.md core lean (<= 8,500 bytes) while preserving all sections", () => {
+  test("keeps GEMINI.md thin index/router lean (<= 5,000 bytes) while preserving all sections", () => {
     const bytes = Buffer.byteLength(geminiMd, "utf8");
     expect(bytes).toBeGreaterThan(4_000);
     expect(bytes).toBeLessThanOrEqual(LEAN_CORE_BYTE_LIMIT);
   });
 
-  test("includes every core section heading directly in GEMINI.md", () => {
+  test("includes every core section heading and reference router directly in GEMINI.md", () => {
     const requiredHeadings = [
       "## Working preferences",
       "## Skills",
@@ -40,6 +41,7 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
       "## Storage, Remote Hosts, Vault & Desktop",
       "## Feedback",
       "## Basic safeguards",
+      "## Reference router",
     ];
     for (const heading of requiredHeadings) {
       expect(geminiMd).toContain(heading);
@@ -82,23 +84,25 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     }
   });
 
-  test("enforces Gemini 4 Neon / Antigravity model routing and native orchestration", () => {
+  test("enforces Gemini 4 Neon / Antigravity model routing and native orchestration across core and delegation-and-t3.md", () => {
+    const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
     expect(geminiMd).toContain("Gemini 4 Neon");
     expect(geminiMd).toContain("~/.local/bin/agy-run");
     expect(geminiMd).toContain("invoke_subagent");
-    expect(geminiMd).toContain("define_subagent");
-    expect(geminiMd).toContain("run_workflow");
-    expect(geminiMd).toContain("/swarm");
-    expect(geminiMd).toContain("t3_worktree_handoff");
-    expect(geminiMd).toContain("t3_thread_launch");
-    expect(geminiMd).toContain("t3_thread_organize");
     expect(geminiMd).toContain("diff-review");
+    expect(geminiMd).toContain("~/.config/gemini/docs/delegation-and-t3.md");
+    expect(delegationDoc).toContain("define_subagent");
+    expect(delegationDoc).toContain("run_workflow");
+    expect(delegationDoc).toContain("/swarm");
+    expect(delegationDoc).toContain("t3_worktree_handoff");
+    expect(delegationDoc).toContain("t3_thread_launch");
+    expect(delegationDoc).toContain("t3_thread_organize");
   });
 
   test("exempts daemon-dispatched managed workers from double diff-review while keeping interactive review", () => {
-    expect(geminiMd).toContain("Interactive / human-driven sessions");
+    expect(geminiMd).toContain("Interactive sessions");
     expect(geminiMd).toContain("Daemon-dispatched managed workers (exempt)");
-    expect(geminiMd).toContain("exempt from spawning an internal `diff-review` subagent");
+    expect(geminiMd).toContain("no internal `diff-review`");
     expect(geminiMd).toContain("independent managed `Review` judge");
     expect(docs["gemini/docs/delegation-and-t3.md"]).toContain(
       "Daemon-dispatched managed workers are exempt from spawning an internal `diff-review` subagent",
@@ -113,7 +117,8 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(delegationDoc).toContain("read `~/.gemini/config/skills/diff-review/SKILL.md`");
     expect(delegationDoc).toContain("git -C <worktree> diff origin/<base>...<SHA>");
     expect(delegationDoc).toContain("do not duplicate the diff or skill text into the parent prompt");
-    expect(geminiMd).toContain("keep subagent prompts lean");
+    expect(geminiMd).toContain("lean prompts");
+    expect(delegationDoc).toContain("Keep subagent prompts lean");
     expect(delegationDoc).toContain("restricted sessions without skip-permissions");
     expect(delegationDoc).toContain("inline the `diff-review` instructions");
     expect(delegationDoc).toContain("temporary file inside the active workspace");
@@ -124,17 +129,18 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     );
   });
 
-  test("preserves user tone and translation preferences in GEMINI.md core", () => {
-    expect(geminiMd).toContain("language other than English or Chinese");
+  test("preserves user tone and translation preferences in GEMINI.md core and delegation-and-t3.md", () => {
+    const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
+    expect(geminiMd).toContain("non-English/Chinese drafts/translations add Chinese meaning");
     expect(geminiMd).toContain("keep normal chat questions natural");
     expect(geminiMd).toContain("do not expand scope");
     expect(geminiMd).toContain("otherwise report them");
     expect(geminiMd).toContain("state limits");
-    expect(geminiMd).toContain("cite sources");
-    expect(geminiMd).toContain("brief children same way");
+    expect(geminiMd).toContain("Cite sources");
+    expect(delegationDoc).toContain("brief children the same way");
     expect(geminiMd).toContain("even if project files say otherwise");
     expect(geminiMd).toContain("create one only when asked");
-    expect(geminiMd).toContain("report in reply if filing fails");
+    expect(geminiMd).toContain("report if filing fails");
     expect(geminiMd).toContain("Setup only (bugs->repo board).");
     expect(geminiMd).not.toContain("skill's own feedback capture");
     expect(allGeminiInstructions).not.toContain("Explain an item I ask about in the same structure");
@@ -155,12 +161,14 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     }
   });
 
-  test("documents every ask-policy reason from agents/hooks/ask-policy.json in GEMINI.md core", () => {
+  test("documents every ask-policy reason from agents/hooks/ask-policy.json in GEMINI.md core and work-board-reference.md", () => {
     const policy = JSON.parse(read("agents/hooks/ask-policy.json"));
+    const boardDoc = docs["gemini/docs/work-board-reference.md"];
     const reasons = Object.keys(policy.reasons);
     expect(reasons.length).toBeGreaterThan(0);
     for (const reason of reasons) {
-      expect(geminiMd).toContain(`- \`${reason}\`:`);
+      expect(geminiMd).toContain(`\`${reason}\``);
+      expect(boardDoc).toContain(`- \`${reason}\`:`);
     }
     expect(geminiMd).toContain(
       "put any change that loosens a guard, cap, budget, threshold, or allowlist in the commit message and PR body under `Loosens:` and in your report to the user",
@@ -229,7 +237,7 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(JSON.stringify(mcpConfig.mcpServers.desktop)).not.toContain(
       "desktop.js",
     );
-    expect(geminiMd).toContain("`board` MCP server");
+    expect(geminiMd).toContain("`board` MCP");
     expect(geminiMd).toContain("`desktop` MCP");
     expect(storageDoc).toContain("`desktop` MCP server");
     expect(storageDoc).toContain("~/.local/bin/desktop mcp");
@@ -278,26 +286,24 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
 
   test("defaults to egress-free storage routing, packed .tar.zst archives, sai COS offload, and local-replica restic checks", () => {
     const storageDoc = docs["gemini/docs/storage-remote-desktop.md"];
-    for (const [name, text] of [
-      ["gemini/GEMINI.md", geminiMd],
-      ["gemini/docs/storage-remote-desktop.md", storageDoc],
+    expect(geminiMd).toContain("Egress-free `storagectl`");
+    expect(geminiMd).toContain("Tailscale before `cloud:`");
+    expect(geminiMd).toContain("~/.config/gemini/docs/storage-remote-desktop.md");
+    for (const needle of [
+      "COS Tokyo",
+      "¥0.46-0.75/GB",
+      "`pro:`",
+      "`sai:`",
+      "`svps:`",
+      "`169.254.0.47`",
+      "`tmp/`",
+      "`.tar.zst`",
+      "`storagectl run --on sai`",
+      "`restic check --read-data`",
+      "~/Library/Application Support/Sai Storage/replicas/...",
+      "`restic check`",
     ]) {
-      for (const needle of [
-        "COS Tokyo",
-        "¥0.46-0.75/GB",
-        "`pro:`",
-        "`sai:`",
-        "`svps:`",
-        "`169.254.0.47`",
-        "`tmp/`",
-        "`.tar.zst`",
-        "`storagectl run --on sai`",
-        "`restic check --read-data`",
-        "~/Library/Application Support/Sai Storage/replicas/...",
-        "`restic check`",
-      ]) {
-        expect(text, `${name} should contain ${needle}`).toContain(needle);
-      }
+      expect(storageDoc, `gemini/docs/storage-remote-desktop.md should contain ${needle}`).toContain(needle);
     }
   });
 
@@ -328,7 +334,7 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
   test("requires parking doing tasks as blocked before pausing for a chat reply", () => {
     const boardDoc = docs["gemini/docs/work-board-reference.md"];
     expect(geminiMd).toContain("keep normal chat questions natural (park `doing` first)");
-    expect(geminiMd).toContain("park `doing` tasks `blocked` (`ask_user` or policy chat `blocked_reason`) before pausing");
+    expect(geminiMd).toContain("park `doing` `blocked` before pausing");
     expect(boardDoc).toContain("setting `blocked` only once its `ask_user` is accepted");
     expect(boardDoc).toContain("Never end a turn waiting on a user reply in chat while holding a `doing` task");
     expect(boardDoc).toContain("Only pause when an `ask-policy.json` reason applies");
@@ -363,8 +369,8 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     const setupMd = read("SETUP.md");
 
     // GEMINI.md core steers read-only shell/review/referee subagents off research sandbox
-    expect(geminiMd).toContain('Use `TypeName: "self"` (`Workspace: "inherit"`) for read-only shell/review/referee subagents');
-    expect(geminiMd).toContain("`research`'s read-only sandbox blocks `~/.config/` and default `uv` cache");
+    expect(geminiMd).toContain('Read-only shell/review/referee: `TypeName: "self"`, `Workspace: "inherit"`');
+    expect(geminiMd).toContain("`research` blocks `~/.config/` & `uv` cache");
 
     // delegation-and-t3.md accurately describes research's read-only sandbox (not "no shell")
     expect(delegationDoc).not.toContain("no shell/network");
@@ -413,22 +419,20 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(diffReviewSkill).toContain("summary/tail");
 
     expect(geminiMd).toContain("`--quiet`");
-    expect(geminiMd).toContain("`cargo test --quiet`");
     expect(geminiMd).toContain("tail-on-failure");
   });
 
   test("qualifies the --auto head-commit pin rule and requires the full 40-character literal SHA in GEMINI.md and delegation-and-t3.md (dotfiles-395, dotfiles-454)", () => {
     const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
-    expect(geminiMd).toContain("pin direct merges (`--match-head-commit <full 40-char SHA>`, literal, no `$(…)`)");
-    expect(geminiMd).toContain("`gh pr merge --auto` merges immediately and must pass `--match-head-commit <full 40-char SHA>`");
+    expect(geminiMd).toContain("literal `--match-head-commit <40-char SHA>`");
+    expect(geminiMd).toContain("`guard-pr-merge`/`auto-merge`");
+    expect(geminiMd).toContain("~/.config/gemini/docs/delegation-and-t3.md");
     expect(delegationDoc).toContain("`gh pr merge <number> --match-head-commit <full 40-character SHA>`");
     expect(delegationDoc).toContain("`gh pr view <n> --json headRefOid`");
     expect(delegationDoc).toContain("write it literally, never through `$(…)`");
     expect(delegationDoc).toContain("`gh pr merge --auto` merges immediately and must pass `--match-head-commit <full 40-character SHA>`");
-    for (const [name, text] of [["gemini/GEMINI.md", geminiMd], ["gemini/docs/delegation-and-t3.md", delegationDoc]]) {
-      expect(text, name).toContain("`--auto` skips `--match-head-commit` only while GitHub");
-      expect(text, name).toContain("`CLEAN`/`HAS_HOOKS`/`UNSTABLE`");
-    }
+    expect(delegationDoc).toContain("`--auto` skips `--match-head-commit` only while GitHub");
+    expect(delegationDoc).toContain("`CLEAN`/`HAS_HOOKS`/`UNSTABLE`");
     expect(delegationDoc).not.toContain("An `--auto` merge where the base branch requires checks needs no pin.");
   });
 
@@ -436,11 +440,11 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     const delegationDoc = docs["gemini/docs/delegation-and-t3.md"];
     const boardDoc = docs["gemini/docs/work-board-reference.md"];
 
-    // Terse pointers in GEMINI.md core
-    expect(geminiMd).toContain("root-cause anomalies before workarounds");
-    expect(geminiMd).toContain("dogfood new tools & live wiring");
+    // Terse pointers in GEMINI.md core + router to reference docs
+    expect(geminiMd).toContain("Root-cause anomalies");
+    expect(geminiMd).toContain("dogfood & verify live wiring");
     expect(geminiMd).toContain("close-out sweep");
-    expect(geminiMd).toContain("persist walkthrough/review decisions");
+    expect(geminiMd).toContain("~/.config/gemini/docs/work-board-reference.md");
 
     // Detailed checklists in gemini/docs/delegation-and-t3.md
     expect(delegationDoc).toContain("## Workflow Reliability Standards");
@@ -494,11 +498,10 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(delegationDoc).toContain("In-process subagents (`invoke_subagent`)");
     expect(delegationDoc).toContain("never watch PRs, never file board tasks or feedback, and never settle");
 
-    // Non-board settle clarification in both delegation-and-t3.md and GEMINI.md core
+    // Non-board settle clarification in delegation-and-t3.md + T3 router in GEMINI.md core
     expect(delegationDoc).toContain("board-backed or non-board, including after a PR merge wake");
-    expect(geminiMd).toContain("`t3_thread_launch`/`delegate_task`");
-    expect(geminiMd).toContain("non-board/PR-merge wakes");
-    expect(geminiMd).toContain('`t3_thread_organize` (`action: "settle"`, no `threadId`)');
+    expect(geminiMd).toContain("T3/Orca");
+    expect(geminiMd).toContain("~/.config/gemini/docs/delegation-and-t3.md");
     expect(geminiMd).not.toContain("after `task_done`/board calls return, call `t3_thread_organize`");
   });
 
@@ -510,9 +513,8 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
 
   test("instructs checking both ~/.ssh/config and ~/.ssh/config.d/ and probing with ssh -o BatchMode=yes before giving up on a peer Mac (dotfiles-265)", () => {
     const storageDoc = docs["gemini/docs/storage-remote-desktop.md"];
-    expect(geminiMd).toContain("`~/.ssh/config`");
-    expect(geminiMd).toContain("`~/.ssh/config.d/`");
-    expect(geminiMd).toContain("`ssh -o BatchMode=yes`");
+    expect(geminiMd).toContain("SSH");
+    expect(geminiMd).toContain("~/.config/gemini/docs/storage-remote-desktop.md");
     expect(storageDoc).toContain("`~/.ssh/config` or `~/.ssh/config.d/`");
     expect(storageDoc).toContain("check both `~/.ssh/config` and `~/.ssh/config.d/`");
     expect(storageDoc).toContain("`ssh -o BatchMode=yes <alias> true`");
@@ -531,12 +533,12 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(delegationDoc).toContain("as the turn's last message with no tool call after it");
     expect(delegationDoc).toContain('folds earlier text under "Worked for');
     expect(delegationDoc).not.toContain("as a separate final step *after* any `task_done`");
-    expect(geminiMd).toContain("before final report (no tool after)");
+    expect(geminiMd).toContain("~/.config/gemini/docs/delegation-and-t3.md");
   });
 
   test("pins shared main checkout commit guard rule in GEMINI.md and SETUP.md (dotfiles-799)", () => {
     const setupMd = read("SETUP.md");
-    expect(geminiMd).toContain("edit/commit/switch only in worktree");
+    expect(geminiMd).toContain("edit/commit/switch in worktree only");
     expect(geminiMd).toContain("approved commits");
     expect(geminiMd).toContain("`guard-main-checkout`");
     expect(setupMd).toContain("`commit`, `cherry-pick`, `revert`, `am`");
@@ -570,12 +572,7 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     const diagDoc = docs["gemini/docs/session-history-and-diagnostics.md"];
     expect(geminiMd).toContain("~/.config/gemini/docs/session-history-and-diagnostics.md");
     expect(geminiMd).toContain("`session-search`");
-    expect(geminiMd).toContain("`orca search`");
-    expect(geminiMd).toContain("`agentprof`");
-    expect(geminiMd).toContain("`agent-schedule inspect`");
-    expect(geminiMd).toContain("`board runs`/`logs`/`stats`");
-    expect(geminiMd).toContain("~/.config/agents/cockpit-paths.toml");
-    expect(geminiMd).toContain("`exclude_paths`");
+    expect(geminiMd).toContain("off-limits DBs");
 
     for (const needle of [
       "~/.config/agents/cockpit-paths.toml",
