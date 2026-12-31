@@ -11,10 +11,10 @@ import { parseArgs } from "node:util";
 import { claudeTempDir, removeSessionArtifacts } from "../../tests/lib/cleanup.js";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { resultEvent } from "../../tests/lib/stream.js";
-import { BUDGET_OPTION_DEFS, createBudget, extractUsage, parseBudgetOptions } from "../lib/budget.js";
+import { BUDGET_OPTION_DEFS, createBudget, extractUsage, normalizeBudgetLimits, parseBudgetOptions } from "../lib/budget.js";
 import { ClaudeCallError, runTask } from "../lib/claude.js";
 import { clip } from "../lib/proposal.js";
-import { statePath, writeJsonAtomic } from "../lib/state.js";
+import { readJson, statePath, stateReadPath, writeJsonAtomic } from "../lib/state.js";
 import { benchSettings } from "../bench/runner.js";
 import { call, listTasks } from "../board/cli.js";
 
@@ -52,19 +52,62 @@ the confirmed ones as proposals on that board. Settings: ${CONFIG_FILE}.
 const LEVELS = ["low", "medium", "high", "xhigh", "max"];
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const FULL_MODEL_ID = /^(?:claude|gemini)-[a-z0-9.-]+$/;
+const SLUG = /^[a-z0-9][a-z0-9-]*$/;
+const GITHUB_REPO = /^github\.com\/([\w.-]+)\/([\w.-]+)$/;
 
-// The config, checked: { boards, days, branch, model, level, verifyModel, verifyEffort,
-// reviewBudgetUsd, verifyBudgetUsd }.
+export const DEFAULT_LIMITS = {
+  maxCalls: 20,
+  maxUncachedInputTokens: 4_000_000,
+  maxOutputTokens: 400_000,
+  maxWallMs: 7_200_000,
+};
+
+function validateBudgetFields(obj, prefix, problems) {
+  for (const key of ["maxCalls", "maxUncachedInputTokens", "maxOutputTokens", "maxWallMs"]) {
+    if (obj[key] === undefined || obj[key] === null) continue;
+    if (typeof obj[key] !== "number" || !Number.isInteger(obj[key]) || obj[key] < 0)
+      problems.push(`${prefix}${key} must be a non-negative integer`);
+  }
+  for (const key of ["maxUsd", "maxTotalUsd"]) {
+    if (obj[key] === undefined || obj[key] === null) continue;
+    if (typeof obj[key] !== "number" || !Number.isFinite(obj[key]) || obj[key] < 0)
+      problems.push(`${prefix}${key} must be a non-negative number`);
+  }
+}
+
+// The config, checked: { boards, discoverAutopilot?, excludeBoards?, rotate?, days, branch,
+// model, level, verifyModel, verifyEffort, reviewBudgetUsd, verifyBudgetUsd, maxCalls?,
+// maxUncachedInputTokens?, maxOutputTokens?, maxWallMs?, maxUsd?, perBoard? }.
 export function loadConfig(file = CONFIG_FILE) {
   const config = JSON.parse(readFileSync(file, "utf8"));
   const problems = [];
-  if (!Array.isArray(config.boards) || !config.boards.length || !config.boards.every((slug) => typeof slug === "string" && /^[a-z0-9][a-z0-9-]*$/.test(slug))) problems.push("boards must be a non-empty list of board slugs");
+  if (config.discoverAutopilot !== undefined && typeof config.discoverAutopilot !== "boolean")
+    problems.push("discoverAutopilot must be a boolean");
+  const discover = config.discoverAutopilot === true;
+  if (config.rotate !== undefined && typeof config.rotate !== "boolean")
+    problems.push("rotate must be a boolean");
+  if (config.excludeBoards !== undefined && (!Array.isArray(config.excludeBoards) || !config.excludeBoards.every((slug) => typeof slug === "string" && SLUG.test(slug))))
+    problems.push("excludeBoards must be a list of board slugs");
+  const boardsValid = Array.isArray(config.boards) && config.boards.every((slug) => typeof slug === "string" && SLUG.test(slug));
+  if (!boardsValid || (!discover && !config.boards.length))
+    problems.push(discover ? "boards must be a list of board slugs" : "boards must be a non-empty list of board slugs");
+  else if (!discover && Array.isArray(config.excludeBoards)) {
+    const excluded = new Set(config.excludeBoards);
+    if (config.boards.every((slug) => excluded.has(slug)))
+      problems.push("boards must leave at least one board after excludeBoards");
+  }
   if (!Number.isInteger(config.days) || config.days < 1) problems.push("days must be a positive integer");
   if (typeof config.branch !== "string" || !/^[\w./-]+$/.test(config.branch)) problems.push("branch must be a branch name");
   for (const key of ["model", "verifyModel"]) if (!FULL_MODEL_ID.test(config[key] ?? "")) problems.push(`${key} must be a full model ID`);
   if (!LEVELS.includes(config.level)) problems.push(`level must be one of ${LEVELS.join(", ")}`);
   if (!EFFORTS.includes(config.verifyEffort)) problems.push(`verifyEffort must be one of ${EFFORTS.join(", ")}`);
   for (const key of ["reviewBudgetUsd", "verifyBudgetUsd"]) if (!(typeof config[key] === "number" && config[key] > 0)) problems.push(`${key} must be a positive number`);
+  validateBudgetFields(config, "", problems);
+  if (config.perBoard !== undefined && config.perBoard !== null) {
+    if (typeof config.perBoard !== "object" || Array.isArray(config.perBoard))
+      problems.push("perBoard must be an object");
+    else validateBudgetFields(config.perBoard, "perBoard.", problems);
+  }
   if (problems.length) throw new Error(`${file}: ${problems.join("; ")}`);
   return config;
 }
@@ -72,7 +115,7 @@ export function loadConfig(file = CONFIG_FILE) {
 // Where to clone a board's repository from, such as github.com/o/n. CLAUDE_FACTORY_REVIEW_REMOTE
 // replaces GitHub with a folder holding one repository per name (tests use local ones).
 export function remoteUrl(repo, env = process.env) {
-  const match = /^github\.com\/([\w.-]+)\/([\w.-]+)$/.exec(repo);
+  const match = GITHUB_REPO.exec(repo);
   if (!match) throw new Error(`${repo}: only github.com/<owner>/<name> repositories are supported`);
   return env.CLAUDE_FACTORY_REVIEW_REMOTE ? join(env.CLAUDE_FACTORY_REVIEW_REMOTE, match[2]) : `git@github.com:${match[1]}/${match[2]}.git`;
 }
@@ -88,6 +131,122 @@ export async function boardRepos(slugs) {
     if (!Array.isArray(board.repos) || !board.repos.length) throw new Error(`board ${slug} has no repository`);
     return board.repos.map((repo) => ({ board: slug, repo }));
   });
+}
+
+// Resolves configured boards (and, when discoverAutopilot is true, any additional active
+// autopilot project boards with GitHub repositories) into [{ board, repo }] targets.
+// Boards in excludeBoards are skipped. When onlyBoards is supplied (--board), every slug
+// must belong to the resolved set and only those boards are expanded.
+export async function resolveTargets(config, { onlyBoards = null, boards = null } = {}) {
+  const allBoards = boards ?? await call(["boards", "--json"]);
+  if (!Array.isArray(allBoards)) throw new Error("board boards: expected a list of boards");
+  const bySlug = new Map();
+  for (const entry of allBoards) {
+    if (typeof entry?.slug === "string") bySlug.set(entry.slug, entry);
+  }
+  const exclude = new Set(config.excludeBoards ?? []);
+  const explicitSlugs = [];
+  const seen = new Set();
+  for (const slug of config.boards ?? []) {
+    if (exclude.has(slug) || seen.has(slug)) continue;
+    seen.add(slug);
+    explicitSlugs.push(slug);
+  }
+  const discovered = [];
+  if (config.discoverAutopilot) {
+    for (const entry of allBoards) {
+      const slug = entry?.slug;
+      if (typeof slug !== "string" || seen.has(slug) || exclude.has(slug)) continue;
+      if (entry.status !== "active" || entry.autopilot !== true || entry.kind === "inbox") continue;
+      const repos = (Array.isArray(entry.repos) ? entry.repos : []).filter((repo) => typeof repo === "string" && GITHUB_REPO.test(repo));
+      if (!repos.length) continue;
+      seen.add(slug);
+      discovered.push({ slug, repos });
+    }
+    discovered.sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+  const discoveredBySlug = new Map(discovered.map((entry) => [entry.slug, entry.repos]));
+  const allowedSlugs = [...explicitSlugs, ...discovered.map((entry) => entry.slug)];
+  const allowedSet = new Set(allowedSlugs);
+  if (onlyBoards?.length) {
+    const unknown = onlyBoards.filter((slug) => !allowedSet.has(slug));
+    if (unknown.length) return { targets: [], boards: allowedSlugs, unknown };
+  }
+  const selectedSlugs = onlyBoards?.length ? [...new Set(onlyBoards)] : allowedSlugs;
+  const targets = selectedSlugs.flatMap((slug) => {
+    if (discoveredBySlug.has(slug)) return discoveredBySlug.get(slug).map((repo) => ({ board: slug, repo }));
+    const board = bySlug.get(slug);
+    if (!board) throw new Error(`board ${slug} does not exist`);
+    if (!Array.isArray(board.repos) || !board.repos.length) throw new Error(`board ${slug} has no repository`);
+    return board.repos.map((repo) => ({ board: slug, repo }));
+  });
+  return { targets, boards: selectedSlugs, unknown: [] };
+}
+
+export const targetKey = ({ board, repo }) => `${board}:${repo}`;
+
+export function rotateTargets(targets, nextKey) {
+  if (!nextKey || targets.length <= 1) return targets;
+  const index = targets.findIndex((target) => targetKey(target) === nextKey);
+  return index > 0 ? [...targets.slice(index), ...targets.slice(0, index)] : targets;
+}
+
+const isBudgetSkipped = (record) =>
+  (typeof record?.skipped === "string" && /^(?:quota|per-board) budget reached\b/.test(record.skipped))
+  || (typeof record?.error === "string" && /^verify skipped: (?:quota|per-board) budget reached\b/.test(record.error));
+
+export function nextRotationKey(records) {
+  const first = records.find(isBudgetSkipped);
+  return first ? targetKey(first) : null;
+}
+
+// Per-board budget whose wall-clock stopwatch runs only while that board's repositories
+// are actively executing, so time spent on other boards never penalizes a board.
+export function createBoardBudget(limits, clock = Date.now) {
+  let accumulatedMs = 0;
+  let activeSince = null;
+  const now = () => accumulatedMs + (activeSince === null ? 0 : Math.max(0, clock() - activeSince));
+  const budget = createBudget(limits, { startedAt: 0, now });
+  return {
+    ...budget,
+    enter() {
+      if (activeSince === null) activeSince = clock();
+    },
+    leave() {
+      if (activeSince !== null) {
+        accumulatedMs += Math.max(0, clock() - activeSince);
+        activeSince = null;
+      }
+    },
+  };
+}
+
+// Clamps a session timeout so neither the run-level nor per-board maxWallMs is overshot.
+export function effectiveTimeout(defaultMs, budgets = []) {
+  let limit = defaultMs;
+  for (const b of budgets) {
+    if (!b || b.limits?.maxWallMs === null || b.limits?.maxWallMs === undefined) continue;
+    const remaining = b.limits.maxWallMs - b.elapsedMs();
+    if (remaining < limit) limit = remaining;
+  }
+  return Math.max(1, Math.floor(limit));
+}
+
+function checkBudgets(budget, boardBudget, next = { nextCalls: 1 }) {
+  if (budget) {
+    const check = budget.check(next);
+    if (!check.ok) return { ok: false, scope: "run", label: `quota budget reached (${check.reason})` };
+  }
+  if (boardBudget) {
+    const check = boardBudget.check(next);
+    if (!check.ok) return { ok: false, scope: "board", label: `per-board budget reached (${check.reason})` };
+  }
+  return { ok: true, scope: null, label: null };
+}
+
+function recordBudgets(budget, boardBudget, entry) {
+  if (budget) budget.record(entry);
+  if (boardBudget) boardBudget.record(entry);
 }
 
 async function git(args, cwd) {
@@ -203,60 +362,64 @@ const sessionError = (task) => {
 // verifyCostUSD, confirmed: [finding + task (+ error when filing failed)],
 // rejected: [finding], skipped, error }. A failed session or board call ends the
 // repository with error set; what it spent and every confirmed finding are kept.
-export async function reviewRepo({ board, repo }, config, { file = true, now = Date.now(), env = process.env, budget = null } = {}) {
+export async function reviewRepo({ board, repo }, config, { file = true, now = Date.now(), env = process.env, budget = null, boardBudget = null } = {}) {
   const date = new Date(now).toISOString().slice(0, 10);
   const record = { board, repo, base: null, head: null, commits: null, recipe: null, reviewCostUSD: 0, verifyCostUSD: 0, confirmed: [], rejected: [], skipped: null, error: null };
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "claude-factory-review-")));
-  const sessionEnv = { CLAUDE_CODE_TMPDIR: root, TMPDIR: root };
+  boardBudget?.enter?.();
+  let root = null;
   try {
+    const preCheck = checkBudgets(budget, boardBudget, { nextCalls: 1 });
+    if (!preCheck.ok) return { ...record, skipped: preCheck.label };
+    root = realpathSync(mkdtempSync(join(tmpdir(), "claude-factory-review-")));
+    const sessionEnv = { CLAUDE_CODE_TMPDIR: root, TMPDIR: root };
     const dir = join(root, "repo");
     Object.assign(record, await prepare(remoteUrl(repo, env), dir, { branch: config.branch, days: config.days, now }));
     // A repository younger than the window would need a review of its whole history, a
     // different and costlier job; it is skipped until it is old enough.
     if (!record.base) return { ...record, skipped: `${config.branch} has no commit older than ${config.days} days` };
     if (record.commits === 0) return record;
-    if (budget) {
-      const check = budget.check({ nextCalls: 1 });
-      if (!check.ok) return { ...record, skipped: `quota budget reached (${check.reason})` };
-    }
+    const reviewCheck = checkBudgets(budget, boardBudget, { nextCalls: 1 });
+    if (!reviewCheck.ok) return { ...record, skipped: reviewCheck.label };
     const settings = join(root, "settings.json");
     writeFileSync(settings, JSON.stringify(benchSettings()));
     let task;
     try {
       task = await runTask({
         prompt: reviewPrompt({ base: record.base, head: record.head }), cwd: dir, model: config.model, effort: config.level,
-        settings, tools: REVIEW_TOOLS, budgetUsd: config.reviewBudgetUsd, timeoutMs: REVIEW_TIMEOUT_MS, env: sessionEnv,
+        settings, tools: REVIEW_TOOLS, budgetUsd: config.reviewBudgetUsd,
+        timeoutMs: effectiveTimeout(REVIEW_TIMEOUT_MS, [budget, boardBudget]), env: sessionEnv,
       });
     } catch (error) {
       if (!(error instanceof ClaudeCallError)) throw error;
-      if (budget) budget.record({ calls: 1, usage: extractUsage(error), usd: error.costUSD ?? config.reviewBudgetUsd });
+      recordBudgets(budget, boardBudget, { calls: 1, usage: extractUsage(error), usd: error.costUSD ?? config.reviewBudgetUsd });
       return { ...record, reviewCostUSD: error.costUSD ?? config.reviewBudgetUsd, error: `review session: ${error.message}` };
     }
     record.reviewCostUSD = task.costUSD;
-    if (budget) budget.record({ calls: 1, usage: extractUsage(task), usd: task.costUSD });
+    recordBudgets(budget, boardBudget, { calls: 1, usage: extractUsage(task), usd: task.costUSD });
     record.recipe = `diff-review (${config.level})`;
     if (!task.ok) return { ...record, error: `review session ended without a result (${sessionError(task)})` };
     const reviewOutput = task.finalText.trim();
     if (!reviewOutput) return { ...record, error: "review session returned no output" };
     if (isEmptyReview(reviewOutput)) return record;
-    if (budget) {
-      const check = budget.check({ nextCalls: 1 });
-      if (!check.ok) return { ...record, error: `verify skipped: quota budget reached (${check.reason})` };
-    }
+    const verifyCheck = checkBudgets(budget, boardBudget, { nextCalls: 1 });
+    if (!verifyCheck.ok) return { ...record, error: `verify skipped: ${verifyCheck.label}` };
     const titles = await openTitles(board);
+    const postTitlesCheck = checkBudgets(budget, boardBudget, { nextCalls: 1 });
+    if (!postTitlesCheck.ok) return { ...record, error: `verify skipped: ${postTitlesCheck.label}` };
     let verify;
     try {
       verify = await runTask({
         prompt: verifyPrompt({ base: record.base, head: record.head, output: reviewOutput, titles }), cwd: dir, model: config.verifyModel,
-        effort: config.verifyEffort, settings, tools: VERIFY_TOOLS, schema: verifySchema, budgetUsd: config.verifyBudgetUsd, timeoutMs: VERIFY_TIMEOUT_MS, env: sessionEnv,
+        effort: config.verifyEffort, settings, tools: VERIFY_TOOLS, schema: verifySchema, budgetUsd: config.verifyBudgetUsd,
+        timeoutMs: effectiveTimeout(VERIFY_TIMEOUT_MS, [budget, boardBudget]), env: sessionEnv,
       });
     } catch (error) {
       if (!(error instanceof ClaudeCallError)) throw error;
-      if (budget) budget.record({ calls: 1, usage: extractUsage(error), usd: error.costUSD ?? config.verifyBudgetUsd });
+      recordBudgets(budget, boardBudget, { calls: 1, usage: extractUsage(error), usd: error.costUSD ?? config.verifyBudgetUsd });
       return { ...record, verifyCostUSD: error.costUSD ?? config.verifyBudgetUsd, error: `verify session: ${error.message}` };
     }
     record.verifyCostUSD = verify.costUSD;
-    if (budget) budget.record({ calls: 1, usage: extractUsage(verify), usd: verify.costUSD });
+    recordBudgets(budget, boardBudget, { calls: 1, usage: extractUsage(verify), usd: verify.costUSD });
     const findings = verify.output?.findings;
     if (!verify.ok || !Array.isArray(findings)) return { ...record, error: `verify session ended without findings (${verify.ok ? "no structured output" : sessionError(verify)})` };
     record.rejected = findings.filter((finding) => finding.verdict === "rejected");
@@ -291,8 +454,11 @@ export async function reviewRepo({ board, repo }, config, { file = true, now = D
   } catch (error) {
     return { ...record, error: error.message };
   } finally {
-    removeSessionArtifacts({ bases: [join(homedir(), ".claude", "projects"), claudeTempDir()], roots: [root] });
-    rmSync(root, { recursive: true, force: true });
+    boardBudget?.leave?.();
+    if (root) {
+      removeSessionArtifacts({ bases: [join(homedir(), ".claude", "projects"), claudeTempDir()], roots: [root] });
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 }
 
@@ -343,31 +509,74 @@ export async function run(argv) {
     return 0;
   }
   const config = loadConfig(values.config ?? CONFIG_FILE);
-  const unknown = (values.board ?? []).filter((slug) => !config.boards.includes(slug));
-  if (unknown.length) {
-    console.error(`Not in the config's boards: ${unknown.join(", ")}`);
-    return 2;
-  }
   let quota;
   try {
     quota = parseBudgetOptions(values, {
-      maxCalls: config.maxCalls ?? 20,
-      maxUncachedInputTokens: config.maxUncachedInputTokens ?? 4_000_000,
-      maxOutputTokens: config.maxOutputTokens ?? 400_000,
-      maxWallMs: config.maxWallMs ?? 7_200_000,
+      maxCalls: config.maxCalls ?? DEFAULT_LIMITS.maxCalls,
+      maxUncachedInputTokens: config.maxUncachedInputTokens ?? DEFAULT_LIMITS.maxUncachedInputTokens,
+      maxOutputTokens: config.maxOutputTokens ?? DEFAULT_LIMITS.maxOutputTokens,
+      maxWallMs: config.maxWallMs ?? DEFAULT_LIMITS.maxWallMs,
+      maxUsd: config.maxUsd ?? config.maxTotalUsd,
     });
   } catch (error) {
     console.error(`${error.message}\n\n${USAGE}`);
     return 2;
   }
+  const requestedBoards = values.board?.length ? values.board : null;
+  const resolved = await resolveTargets(config, { onlyBoards: requestedBoards });
+  if (resolved.unknown.length) {
+    console.error(`Not in the config's boards: ${resolved.unknown.join(", ")}`);
+    return 2;
+  }
+  const useRotation = Boolean(config.rotate && !requestedBoards);
+  const savedRotation = useRotation ? readJson(stateReadPath(["review", "rotation.json"]), null) : null;
+  const startedFrom = typeof savedRotation?.nextKey === "string" ? savedRotation.nextKey : null;
+  const orderedTargets = useRotation ? rotateTargets(resolved.targets, startedFrom) : resolved.targets;
+
   const budget = createBudget(quota);
+  const perBoardLimits = config.perBoard && Object.keys(config.perBoard).length ? normalizeBudgetLimits(config.perBoard) : null;
+  const boardBudgets = new Map();
+  const getBoardBudget = (slug) => {
+    if (!perBoardLimits) return null;
+    let b = boardBudgets.get(slug);
+    if (!b) {
+      b = createBoardBudget(perBoardLimits);
+      boardBudgets.set(slug, b);
+    }
+    return b;
+  };
   const startedAt = new Date();
-  const result = { startedAt: startedAt.toISOString(), days: config.days, level: config.level, model: config.model, dryRun: values["dry-run"], repos: [], costUSD: 0 };
-  for (const target of await boardRepos(values.board ?? config.boards))
-    result.repos.push(await reviewRepo(target, config, { file: !values["dry-run"], now: startedAt.getTime(), budget }));
+  const result = {
+    startedAt: startedAt.toISOString(),
+    days: config.days,
+    level: config.level,
+    model: config.model,
+    dryRun: values["dry-run"],
+    boards: resolved.boards,
+    repos: [],
+    costUSD: 0,
+  };
+  for (const target of orderedTargets) {
+    result.repos.push(await reviewRepo(target, config, {
+      file: !values["dry-run"],
+      now: startedAt.getTime(),
+      budget,
+      boardBudget: getBoardBudget(target.board),
+    }));
+  }
   result.costUSD = result.repos.reduce((sum, repo) => sum + repo.reviewCostUSD + repo.verifyCostUSD, 0);
   result.quota = budget.snapshot();
+  if (boardBudgets.size) {
+    result.boardQuotas = Object.fromEntries([...boardBudgets.entries()].map(([slug, b]) => [slug, b.snapshot()]));
+  }
   result.finishedAt = new Date().toISOString();
+  if (useRotation) {
+    const nextKey = nextRotationKey(result.repos);
+    result.rotation = { startedFrom, nextKey };
+    if (!values["dry-run"]) {
+      writeJsonAtomic(statePath("review", "rotation.json"), { nextKey, updatedAt: result.finishedAt });
+    }
+  }
   writeJsonAtomic(statePath("review", `main-${result.startedAt.slice(0, 10)}.json`), result);
   console.log(values.json ? JSON.stringify(result, null, 2) : summaryLines(result).join("\n"));
   return result.repos.some((repo) => repo.error) ? 1 : 0;
