@@ -46,6 +46,12 @@ function writeJsonl(filePath, records) {
   );
 }
 
+function writeT3EnabledOverlay(home) {
+  const p = join(home, "t3-enabled-overlay.toml");
+  writeFileSync(p, '[[cockpits]]\nid = "t3"\nenabled = true\n', "utf8");
+  return p;
+}
+
 function seedAllFourSources(home) {
   // 1. Historical T3 Code (with truncated turn-0 t3_code_instructions + sibling transcript_full.jsonl)
   const t3Compact = join(
@@ -211,13 +217,24 @@ afterEach(() => {
 });
 
 describe("agents/bin/session-search", () => {
-  test("discovers and extracts metadata across all 4 transcript sources (t3, orca, agy-cli, board)", () => {
+  test("discovers and extracts metadata across all 4 transcript sources (t3 opt-in, orca, agy-cli, board)", () => {
     const home = makeTempHome();
     const paths = seedAllFourSources(home);
+    const t3On = writeT3EnabledOverlay(home);
+
+    const defaultOut = searchSessions({
+      configPath: BASE_CONFIG,
+      localPath: null,
+      home,
+      env: { HOME: home },
+      limit: 20,
+    });
+    expect(defaultOut.sources).toEqual(["orca", "agy-cli", "board"]);
+    expect(defaultOut.count).toBe(3);
 
     const out = searchSessions({
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
       limit: 20,
@@ -424,12 +441,13 @@ transcript_globs = [
   test("filters by keyword, --full, --case-sensitive, --source, --cwd/--project, --since, and --limit", () => {
     const home = makeTempHome();
     seedAllFourSources(home);
+    const t3On = writeT3EnabledOverlay(home);
 
-    // Keyword in truncated T3 turn-0 prompt matches by default
+    // Keyword in truncated T3 turn-0 prompt matches when t3 overlay enabled
     const t3PromptHit = searchSessions({
       query: "t3-truncated-prompt-needle",
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
     });
@@ -440,7 +458,7 @@ transcript_globs = [
     const compactMiss = searchSessions({
       query: "deep-full-only-marker",
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
       includeFull: false,
@@ -450,7 +468,7 @@ transcript_globs = [
     const fullHit = searchSessions({
       query: "deep-full-only-marker",
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
       includeFull: true,
@@ -464,7 +482,7 @@ transcript_globs = [
       query: "ORCA-VOICE-NEEDLE",
       caseSensitive: true,
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
     });
@@ -474,7 +492,7 @@ transcript_globs = [
       query: "ORCA-VOICE-NEEDLE",
       caseSensitive: false,
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
     });
@@ -485,7 +503,7 @@ transcript_globs = [
     const sourceFiltered = searchSessions({
       sources: ["t3-code", "agent-board"],
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
     });
@@ -495,7 +513,7 @@ transcript_globs = [
     const dotfilesOnly = searchSessions({
       cwdFilters: ["dotfiles"],
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
     });
@@ -504,7 +522,7 @@ transcript_globs = [
     const tildeCwd = searchSessions({
       cwdFilters: ["~/Developer/dotfiles"],
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
     });
@@ -515,7 +533,7 @@ transcript_globs = [
     const since2h = searchSessions({
       sinceMs: parseSince("2h", nowMs),
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
     });
@@ -524,7 +542,7 @@ transcript_globs = [
     const sinceIso = searchSessions({
       sinceMs: parseSince("2026-12-25T00:00:00Z", nowMs),
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
     });
@@ -534,7 +552,7 @@ transcript_globs = [
     const limited = searchSessions({
       limit: 2,
       configPath: BASE_CONFIG,
-      localPath: null,
+      localPath: t3On,
       home,
       env: { HOME: home },
     });
@@ -600,7 +618,7 @@ transcript_globs = [
     expect(textRun.status, textRun.stderr).toBe(0);
     expect(textRun.stdout).toContain("[board]");
     expect(textRun.stdout).toContain("[orca]");
-    expect(textRun.stdout).toContain("Showing 2 of 4 sessions");
+    expect(textRun.stdout).toContain("Showing 2 of 3 sessions");
 
     const badSince = spawnSync(linked, ["--since", "not-a-date"], {
       env: cliEnv,
@@ -668,10 +686,11 @@ transcript_globs = [
       COCKPIT_PATHS_LOCAL: join(hostRoot, "nonexistent-local.toml"),
     };
 
-    // Sanity check: un-isolated BOARD_HOME/T3CODE_HOME would redirect discovery to host transcripts.
+    // Sanity check: un-isolated BOARD_HOME/T3CODE_HOME would redirect discovery to host transcripts when t3 is enabled.
+    const t3On = writeT3EnabledOverlay(home);
     const unisolatedRun = spawnSync(
       BIN,
-      ["--limit", "10", "--config", BASE_CONFIG, "--no-local-config", "--json"],
+      ["--limit", "10", "--config", BASE_CONFIG, "--local-config", t3On, "--json"],
       {
         env: { ...makeIsolatedCliEnv(home), BOARD_HOME: hostBoardHome, T3CODE_HOME: hostT3Home },
         encoding: "utf8",
@@ -691,7 +710,7 @@ transcript_globs = [
 
     const isolatedRun = spawnSync(
       BIN,
-      ["--limit", "10", "--config", BASE_CONFIG, "--no-local-config", "--json"],
+      ["--limit", "10", "--config", BASE_CONFIG, "--local-config", t3On, "--json"],
       {
         env: isolatedEnv,
         encoding: "utf8",

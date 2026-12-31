@@ -276,7 +276,6 @@ describe("proposal rules", () => {
         "Read(~/.config/zenodo/**)",
         "Read(~/.local/share/vps-infra/recovery/**)",
         "Read(~/.local/share/vps-infra/secrets/**)",
-        `Read(/${t3Brain}/**)`,
         `Read(/${t3Providers}/**)`,
         `Read(/${join(t3Home, "userdata", "statev2.sqlite")})`,
         `Read(/${join(t3Home, "userdata", "statev2.sqlite-wal")})`,

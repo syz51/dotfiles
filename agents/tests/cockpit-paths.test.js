@@ -22,7 +22,7 @@ const root = mkdtempSync(join(tmpdir(), "cockpit-paths-test-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 describe("agents/cockpit-paths.toml schema and parser", () => {
-  test("tracked agents/cockpit-paths.toml validates cleanly with t3 and orca enabled, real macOS Orca paths, project backups, and secret excludes", () => {
+  test("tracked agents/cockpit-paths.toml validates cleanly with t3 retired, orca enabled, real macOS Orca paths, project backups, and secret excludes", () => {
     const fakeHome = join(root, "home-tracked");
     const reg = loadCockpitPaths({
       configPath: REPO_REGISTRY,
@@ -50,24 +50,20 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
       allowlist: ["sources", ".research"],
       legacy: false,
     });
-    expect(backupById["investment-legacy-t3"]).toMatchObject({
-      root: "~/.t3/projects/investment",
-      allowlist: ["sources", ".research"],
-      legacy: true,
-    });
+    expect(backupById["investment-legacy-t3"]).toBeUndefined();
     expect(backupById["investment-state"]).toMatchObject({
       root: "~/.local/state/investment",
       allowlist: ["portfolio", "reports"],
       legacy: false,
     });
     expect(backupById.chess).toMatchObject({
-      root: "~/.t3/projects",
+      root: "~/Developer",
       allowlist: ["chess"],
       legacy: false,
     });
 
     const cockpitById = Object.fromEntries(reg.cockpits.map((c) => [c.id, c]));
-    expect(cockpitById.t3.enabled).toBe(true);
+    expect(cockpitById.t3.enabled).toBe(false);
     expect(cockpitById.t3.retention.lsof_guard).toBe(true);
     expect(cockpitById.t3.retention.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.t3.retention.exclude).toContain("~/.local/share/agent-board/token");
@@ -150,7 +146,7 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(cockpitById.orca.backup.exclude).toContain(
       "~/Library/Application Support/orca/agent-session-authority.key",
     );
-    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["t3", "orca"]);
+    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["orca"]);
   });
 
   test("falls back safely when default cockpit-paths.toml is absent", () => {
