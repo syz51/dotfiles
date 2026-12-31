@@ -813,6 +813,12 @@ function validateV3Config(raw, file, { briefText: providedBrief, only } = {}) {
     round: number(file, rawLegacyBudget.round ?? perRound.maxUsd ?? undefined, "budgetUsd.round", { min: 0.01, max: 1000, fallback: 15 }),
     run: number(file, rawLegacyBudget.run ?? perRun.maxUsd ?? undefined, "budgetUsd.run", { min: 0.01, max: 10_000, fallback: 100 }),
   };
+  if (rawLegacyBudget.round !== undefined) {
+    perRound.maxUsd = perRound.maxUsd != null ? Math.min(perRound.maxUsd, budgetUsd.round) : budgetUsd.round;
+  }
+  if (rawLegacyBudget.run !== undefined) {
+    perRun.maxUsd = perRun.maxUsd != null ? Math.min(perRun.maxUsd, budgetUsd.run) : budgetUsd.run;
+  }
 
   // plateau
   const rawPlateau = plainObject(file, raw.plateau, "plateau");

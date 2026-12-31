@@ -48,9 +48,12 @@ import {
 import { evaluateGates } from "./gates.js";
 import { HubError, publishTsvRun, publishUiRun } from "./hub.js";
 import {
+  addQuotaTotals,
   appendDecisionRow,
   checkBudgets,
   CLIMB_DECISION_COLUMNS,
+  effectiveUsdCaps,
+  emptyQuotaTotals,
   jobLedger,
   markJobChecks,
   readDecisions,
@@ -82,7 +85,7 @@ import {
   withSource,
 } from "./run.js";
 import { LeakDetectedError, scrubBlindBundle } from "./scrubber.js";
-import { runTextPairwise } from "./text-pairwise.js";
+import { BudgetExceededError, estimateTextPairwiseCalls, runTextPairwise } from "./text-pairwise.js";
 import { runTournament, TournamentError } from "./tournament.js";
 
 const UI_USAGE = `Usage: bun ~/.config/agents/factory/cli.js ui <subcommand> [options]
@@ -768,27 +771,25 @@ async function verifyJudgeCommand(config, values, { call = undefined } = {}) {
   const unlock = lockRun(run);
   try {
     const configDir = dirname(config.file);
-    const hasUsdCap =
-      config.version === 2 ||
-      config.budgets?.perRound?.maxUsd != null ||
-      config.budgets?.perRun?.maxUsd != null;
+    const { roundUsdCap, runUsdCap } = effectiveUsdCaps(config);
+    const hasUsdCap = roundUsdCap != null || runUsdCap != null;
+    const effectiveBudgetUsd = hasUsdCap
+      ? {
+          ...(roundUsdCap != null ? { round: roundUsdCap } : {}),
+          ...(runUsdCap != null ? { run: runUsdCap } : {}),
+        }
+      : null;
+    const roundTotals = emptyQuotaTotals();
+    const roomFn = () =>
+      Math.min(
+        roundUsdCap != null ? roundUsdCap - roundTotals.usd : Infinity,
+        runUsdCap != null ? runUsdCap - spent(run) : Infinity,
+      );
 
-    const checkVerifyBudget = (neededCalls) => {
+    const emitVerifyBudgetStop = (reason, neededCalls) => {
       const needUsd = neededCalls * config.budgetUsd.call;
       const runTotalsNow = ledgerTotals(run);
-      const quotaBudget = checkBudgets({
-        runTotals: runTotalsNow,
-        roundsCount: 0,
-        budgets: config.budgets,
-        budgetUsd: config.budgetUsd,
-        neededCalls,
-        neededUsd: hasUsdCap ? needUsd : 0,
-      });
-      const exceedsV2Run = config.version === 2 && spent(run) + needUsd > config.budgetUsd.run;
-      if (!exceedsV2Run && quotaBudget.ok) return null;
-      const reason = exceedsV2Run
-        ? `verify-judge needs up to ${money(needUsd)}; ${money(config.budgetUsd.run - spent(run))} left.`
-        : quotaBudget.reason;
+      const remainingUSD = roomFn();
       if (values.json) {
         console.log(
           JSON.stringify(
@@ -797,9 +798,7 @@ async function verifyJudgeCommand(config, values, { call = undefined } = {}) {
               stage: "budget",
               ok: false,
               reason,
-              ...(hasUsdCap
-                ? { neededUSD: needUsd, remainingUSD: config.budgetUsd.run - spent(run) }
-                : {}),
+              ...(hasUsdCap ? { neededUSD: needUsd, remainingUSD } : {}),
               neededCalls,
               totals: runTotalsNow,
             },
@@ -811,6 +810,31 @@ async function verifyJudgeCommand(config, values, { call = undefined } = {}) {
         console.log(`Budget check: ${reason}`);
       }
       return 3;
+    };
+
+    const evaluateVerifyBudget = (neededCalls) => {
+      const needUsd = neededCalls * config.budgetUsd.call;
+      const runTotalsNow = ledgerTotals(run);
+      const quotaBudget = checkBudgets({
+        runTotals: runTotalsNow,
+        roundTotals,
+        roundsCount: 0,
+        budgets: config.budgets,
+        budgetUsd: effectiveBudgetUsd,
+        neededCalls,
+        neededUsd: hasUsdCap ? needUsd : 0,
+      });
+      const exceedsV2Run = config.version === 2 && spent(run) + needUsd > config.budgetUsd.run;
+      if (!exceedsV2Run && quotaBudget.ok) return { ok: true, reason: null, scope: null };
+      const reason = exceedsV2Run
+        ? `verify-judge needs up to ${money(needUsd)}; ${money(config.budgetUsd.run - spent(run))} left.`
+        : quotaBudget.reason;
+      return { ok: false, reason, scope: exceedsV2Run ? "run" : quotaBudget.scope };
+    };
+
+    const checkVerifyBudget = (neededCalls) => {
+      const check = evaluateVerifyBudget(neededCalls);
+      return check.ok ? null : emitVerifyBudgetStop(check.reason, neededCalls);
     };
 
     const preBudgetExit = checkVerifyBudget(2);
@@ -842,23 +866,32 @@ async function verifyJudgeCommand(config, values, { call = undefined } = {}) {
         if (textBudgetExit !== null) return textBudgetExit;
       }
       log(`Verifying text judge ${judgeKey(judge)} on ${textCases.length} baseline-vs-baseline swapped case${textCases.length === 1 ? "" : "s"}…`);
-      result = await runTextPairwise({
-        judge,
-        championCases: textCases,
-        candidateCases: textCases,
-        config,
-        checkpointDir: null,
-        roundDir: null,
-        roundId: "verify-judge",
-        budgetUsd: config.budgetUsd.call,
-        shortCircuit: false,
-        room: () => (hasUsdCap ? config.budgetUsd.run - spent(run) : Infinity),
-        spend: (usd, telemetryUsage) => {
-          cost += usd;
-          record(run, `verify-judge ${judgeKey(judge)}`, usd, telemetryUsage);
-        },
-        ...(call ? { call } : {}),
-      });
+      try {
+        result = await runTextPairwise({
+          judge,
+          championCases: textCases,
+          candidateCases: textCases,
+          config,
+          checkpointDir: null,
+          roundDir: null,
+          roundId: "verify-judge",
+          budgetUsd: config.budgetUsd.call,
+          shortCircuit: false,
+          room: roomFn,
+          beforePair: ({ neededCalls }) => evaluateVerifyBudget(neededCalls),
+          spend: (usd, telemetryUsage) => {
+            cost += usd ?? 0;
+            addQuotaTotals(roundTotals, usd, telemetryUsage);
+            record(run, `verify-judge ${judgeKey(judge)}`, usd, telemetryUsage);
+          },
+          ...(call ? { call } : {}),
+        });
+      } catch (err) {
+        if (err instanceof BudgetExceededError) {
+          return emitVerifyBudgetStop(err.message, 2);
+        }
+        throw err;
+      }
     } else {
       let shots = baseline;
       let telemetry = baselineRound?.blindBundle?.telemetry ?? {};
@@ -894,9 +927,10 @@ async function verifyJudgeCommand(config, values, { call = undefined } = {}) {
         budgetUsd: config.budgetUsd.call,
         shortCircuit: false,
         referenceAssets,
-        room: () => (hasUsdCap ? config.budgetUsd.run - spent(run) : Infinity),
+        room: roomFn,
         spend: (usd, telemetryUsage) => {
-          cost += usd;
+          cost += usd ?? 0;
+          addQuotaTotals(roundTotals, usd, telemetryUsage);
           record(run, `verify-judge ${judgeKey(judge)}`, usd, telemetryUsage);
         },
         ...(call ? { call } : {}),
@@ -1320,15 +1354,36 @@ async function roundCommand(config, values, { call = undefined } = {}) {
         }
 
         if (!scrubberViolation) {
-          const runTotalsNow = ledgerTotals(run);
-          const budgetCheck = checkBudgets({
-            runTotals: runTotalsNow,
-            roundsCount: previous.length,
-            budgets: config.budgets,
-            budgetUsd: config.budgetUsd,
-            neededCalls: 2,
-            neededUsd: config.version === 2 ? 2 * config.budgetUsd.call : (config.budgets.perRound.maxUsd || config.budgets.perRun.maxUsd ? 2 * config.budgetUsd.call : 0),
+          const { roundUsdCap, runUsdCap } = effectiveUsdCaps(config);
+          const hasUsdCap = roundUsdCap != null || runUsdCap != null;
+          const effectiveBudgetUsd = hasUsdCap
+            ? {
+                ...(roundUsdCap != null ? { round: roundUsdCap } : {}),
+                ...(runUsdCap != null ? { run: runUsdCap } : {}),
+              }
+            : null;
+          const roundTotals = emptyQuotaTotals();
+          const checkTextRoundBudget = (neededCalls) =>
+            checkBudgets({
+              runTotals: ledgerTotals(run),
+              roundTotals,
+              roundsCount: previous.length,
+              budgets: config.budgets,
+              budgetUsd: effectiveBudgetUsd,
+              neededCalls,
+              neededUsd: hasUsdCap ? neededCalls * config.budgetUsd.call : 0,
+            });
+          const champCases = champBundle.textCases ?? [];
+          const candCases = candBundle.textCases ?? [];
+          const estimate = estimateTextPairwiseCalls({
+            judge: roundJudge,
+            championCases: champCases,
+            candidateCases: candCases,
+            config,
+            checkpointDir: ckDir,
+            shortCircuit: true,
           });
+          const budgetCheck = estimate.neededCalls > 0 ? checkTextRoundBudget(estimate.neededCalls) : { ok: true };
           if (!budgetCheck.ok) {
             stage = "budget";
             error = budgetCheck.reason;
@@ -1336,24 +1391,36 @@ async function roundCommand(config, values, { call = undefined } = {}) {
             try {
               textRes = await runTextPairwise({
                 judge: roundJudge,
-                championCases: champBundle.textCases ?? [],
-                candidateCases: candBundle.textCases ?? [],
+                championCases: champCases,
+                candidateCases: candCases,
                 config,
                 checkpointDir: ckDir,
                 roundDir: join(run.dir, "rounds"),
                 roundId,
                 budgetUsd: config.budgetUsd.call,
-                room: () => Math.min(config.budgetUsd.round - cost, config.budgetUsd.run - spent(run)),
+                room: () =>
+                  Math.min(
+                    roundUsdCap != null ? roundUsdCap - roundTotals.usd : Infinity,
+                    runUsdCap != null ? runUsdCap - spent(run) : Infinity,
+                  ),
+                beforePair: ({ neededCalls }) => checkTextRoundBudget(neededCalls),
                 spend: (usd, telemetry) => {
-                  cost += usd;
+                  cost += usd ?? 0;
+                  addQuotaTotals(roundTotals, usd, telemetry);
                   record(run, `${roundId} ${judgeKey(roundJudge)}`, usd, telemetry);
                 },
                 ...(call ? { call } : {}),
               });
             } catch (err) {
-              if (!(err instanceof JudgeFailedError)) throw err;
-              stage = "error";
-              error = err.message;
+              if (err instanceof BudgetExceededError) {
+                stage = "budget";
+                error = err.message;
+              } else if (err instanceof JudgeFailedError) {
+                stage = "error";
+                error = err.message;
+              } else {
+                throw err;
+              }
             }
           }
         }
@@ -1565,14 +1632,22 @@ async function roundCommand(config, values, { call = undefined } = {}) {
         };
       } else {
         const need = 2 * config.budgetUsd.call;
+        const { roundUsdCap, runUsdCap } = effectiveUsdCaps(config);
+        const hasUsdCap = roundUsdCap != null || runUsdCap != null;
+        const effectiveBudgetUsd = hasUsdCap
+          ? {
+              ...(roundUsdCap != null ? { round: roundUsdCap } : {}),
+              ...(runUsdCap != null ? { run: runUsdCap } : {}),
+            }
+          : null;
         const runTotalsNow = ledgerTotals(run);
         const quotaBudget = checkBudgets({
           runTotals: runTotalsNow,
           roundsCount: previous.length,
           budgets: config.budgets,
-          budgetUsd: config.budgetUsd,
+          budgetUsd: effectiveBudgetUsd,
           neededCalls: 2,
-          neededUsd: config.version === 2 ? need : (config.budgets.perRound.maxUsd || config.budgets.perRun.maxUsd ? need : 0),
+          neededUsd: hasUsdCap ? need : 0,
         });
         const exceedsRound = config.version === 2 && need > config.budgetUsd.round;
         const exceedsRun = config.version === 2 && spent(run) + need > config.budgetUsd.run;
@@ -1615,7 +1690,11 @@ async function roundCommand(config, values, { call = undefined } = {}) {
               candidateVersion: { key: "candidate", shots: candShotsForJudge, telemetry: candTelemetry },
               config,
               budgetUsd: config.budgetUsd.call,
-              room: () => Math.min(config.budgetUsd.round - cost, config.budgetUsd.run - spent(run)),
+              room: () =>
+                Math.min(
+                  roundUsdCap != null ? roundUsdCap - cost : Infinity,
+                  runUsdCap != null ? runUsdCap - spent(run) : Infinity,
+                ),
               spend: (usd, telemetry) => {
                 cost += usd;
                 record(run, `${roundId} ${judgeKey(roundJudge)}`, usd, telemetry);

@@ -148,6 +148,51 @@ export function sumQuotaEntries(entries) {
   return totals;
 }
 
+const minNullable = (a, b) => (a != null && b != null ? Math.min(a, b) : (a ?? b ?? null));
+const USD_EPS = 1e-9;
+
+// Resolves effective per-round and per-run USD caps (tighter of budgets.*.maxUsd and budgetUsd).
+// For v2 configs, budgetUsd.{round,run} always apply; for v3 configs, config.js folds explicit
+// budgetUsd.{round,run} into budgets.{perRound,perRun}.maxUsd so quota-only v3 runs without
+// explicit USD caps remain uncapped in USD.
+export function effectiveUsdCaps(config) {
+  const perRoundMax = config?.budgets?.perRound?.maxUsd ?? null;
+  const perRunMax = config?.budgets?.perRun?.maxUsd ?? null;
+  if (config?.version === 2) {
+    return {
+      roundUsdCap: minNullable(perRoundMax, config?.budgetUsd?.round ?? null),
+      runUsdCap: minNullable(perRunMax, config?.budgetUsd?.run ?? null),
+    };
+  }
+  return {
+    roundUsdCap: perRoundMax != null ? minNullable(perRoundMax, config?.budgetUsd?.round ?? null) : null,
+    runUsdCap: perRunMax != null ? minNullable(perRunMax, config?.budgetUsd?.run ?? null) : null,
+  };
+}
+
+export function emptyQuotaTotals() {
+  return {
+    usd: 0,
+    calls: 0,
+    uncachedInputTokens: 0,
+    cacheReadTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    durationMs: 0,
+  };
+}
+
+export function addQuotaTotals(totals, usd, telemetry = {}) {
+  totals.usd += Number.isFinite(usd) ? usd : 0;
+  totals.calls += Number.isFinite(telemetry?.calls) ? telemetry.calls : 0;
+  totals.uncachedInputTokens += Number.isFinite(telemetry?.uncachedInputTokens) ? telemetry.uncachedInputTokens : 0;
+  totals.cacheReadTokens += Number.isFinite(telemetry?.cacheReadTokens) ? telemetry.cacheReadTokens : 0;
+  totals.outputTokens += Number.isFinite(telemetry?.outputTokens) ? telemetry.outputTokens : 0;
+  totals.thinkingTokens += Number.isFinite(telemetry?.thinkingTokens) ? telemetry.thinkingTokens : 0;
+  totals.durationMs += Number.isFinite(telemetry?.durationMs) ? telemetry.durationMs : 0;
+  return totals;
+}
+
 // Evaluates quota-aware and USD budgets for per-round and per-run caps.
 export function checkBudgets({
   runTotals,
@@ -188,12 +233,27 @@ export function checkBudgets({
   if (perRun.maxWallMs != null && runTotals.durationMs >= perRun.maxWallMs) {
     return { ok: false, scope: "run", reason: `per-run wall-time cap reached (${runTotals.durationMs}ms >= ${perRun.maxWallMs}ms)` };
   }
-  const roundUsdCap = perRound.maxUsd ?? budgetUsd?.round ?? null;
-  if (roundUsdCap != null && neededUsd > 0 && roundTotals.usd + neededUsd > roundUsdCap) {
-    return { ok: false, scope: "round", reason: `round needs $${(roundTotals.usd + neededUsd).toFixed(2)} > round cap ($${roundUsdCap.toFixed(2)})` };
+  const roundUsdCap = minNullable(perRound.maxUsd ?? null, budgetUsd?.round ?? null);
+  if (
+    roundUsdCap != null &&
+    ((neededUsd > 0 && roundTotals.usd + neededUsd > roundUsdCap + USD_EPS) ||
+      (neededCalls > 0 && roundTotals.usd >= roundUsdCap - USD_EPS))
+  ) {
+    return {
+      ok: false,
+      scope: "round",
+      reason:
+        neededUsd > 0
+          ? `round needs $${(roundTotals.usd + neededUsd).toFixed(2)} > round cap ($${roundUsdCap.toFixed(2)})`
+          : `round budget spent ($${roundTotals.usd.toFixed(2)} of $${roundUsdCap.toFixed(2)})`,
+    };
   }
-  const runUsdCap = perRun.maxUsd ?? budgetUsd?.run ?? null;
-  if (runUsdCap != null && neededUsd > 0 && runTotals.usd + neededUsd > runUsdCap) {
+  const runUsdCap = minNullable(perRun.maxUsd ?? null, budgetUsd?.run ?? null);
+  if (
+    runUsdCap != null &&
+    ((neededUsd > 0 && runTotals.usd + neededUsd > runUsdCap + USD_EPS) ||
+      (neededCalls > 0 && runTotals.usd >= runUsdCap - USD_EPS))
+  ) {
     return { ok: false, scope: "run", reason: `budget spent ($${runTotals.usd.toFixed(2)} of $${runUsdCap.toFixed(2)})` };
   }
   return { ok: true, scope: null, reason: null };

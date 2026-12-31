@@ -16,6 +16,14 @@ import { JudgeFailedError, JudgeOutputError, judgeKey, sumTokenUsage, systemProm
 import { usageToQuota } from "./ledger.js";
 import { withTransientRetry } from "./retry.js";
 
+export class BudgetExceededError extends Error {
+  constructor(message, { scope = null } = {}) {
+    super(message);
+    this.name = "BudgetExceededError";
+    this.scope = scope;
+  }
+}
+
 export const codepointLen = (text) => [...String(text ?? "")].length;
 export const normalizeWhitespace = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 
@@ -164,6 +172,60 @@ function readTextPairOutput(output, { aKey, bKey }) {
   };
 }
 
+// Counts the exact minimum LLM judge calls needed for uncached, non-short-circuited text cases
+// (uncachedCases * 2 * baseSamples; returns 0 on hard guard failures).
+export function estimateTextPairwiseCalls({
+  judge,
+  championCases = [],
+  candidateCases = [],
+  config,
+  checkpointDir = null,
+  shortCircuit = true,
+}) {
+  const failedGuards = shortCircuit ? candidateCases.filter((tc) => tc.kind === "guard" && tc.hardPass === false) : [];
+  if (failedGuards.length > 0) {
+    return { pairedCases: 0, uncachedCases: 0, baseSamples: 0, neededCalls: 0 };
+  }
+  const sampling = config?.judge?.sampling ?? { samples: 1, tieBreaker: false, failRateThreshold: 0.5 };
+  const baseSamples = Math.max(1, sampling.samples ?? 1);
+  const champById = new Map(championCases.map((tc) => [tc.caseId, tc]));
+  let pairedCases = 0;
+  let uncachedCases = 0;
+  for (const cand of candidateCases) {
+    const champ = champById.get(cand.caseId);
+    if (!champ) continue;
+    pairedCases++;
+    if (shortCircuit && normalizeWhitespace(champ.output) === normalizeWhitespace(cand.output)) {
+      continue;
+    }
+    const prompt = cand.prompt || champ.prompt || "";
+    const ckKey = textCheckpointKey({
+      judge,
+      promptMode: config?.judge?.promptMode ?? "behavioral-qa",
+      briefHash: config?.briefHash ?? "",
+      caseId: cand.caseId,
+      prompt,
+      championOutput: champ.output,
+      candidateOutput: cand.output,
+      sampling,
+    });
+    const ckFile = checkpointDir ? join(checkpointDir, `${ckKey}.json`) : null;
+    if (ckFile && existsSync(ckFile)) {
+      const cached = readJson(ckFile, null);
+      if (cached && cached.key === ckKey && ["candidate", "champion", "tie"].includes(cached.winner)) {
+        continue;
+      }
+    }
+    uncachedCases++;
+  }
+  return {
+    pairedCases,
+    uncachedCases,
+    baseSamples,
+    neededCalls: uncachedCases * 2 * baseSamples,
+  };
+}
+
 export async function runTextPairwise({
   judge,
   championCases = [],
@@ -175,6 +237,7 @@ export async function runTextPairwise({
   budgetUsd = 2,
   spend = () => {},
   room = () => Infinity,
+  beforePair = null,
   call = callJudge,
   shortCircuit = true,
   maxTransientRetries = 3,
@@ -235,11 +298,24 @@ export async function runTextPairwise({
   const usages = [];
   const caseResults = [];
 
-  const invokePairPass = async (promptText, respA, respB, notesA, notesB, aKey, bKey) => {
+  const canAffordRetry = (caseId) => {
+    const remaining = room();
+    if (Number.isFinite(remaining) && remaining + 1e-9 < budgetUsd) return false;
+    if (!beforePair) return true;
+    try {
+      const decision = beforePair({ caseId, retry: true, neededCalls: 1, neededUsd: budgetUsd });
+      return !(decision && decision.ok === false);
+    } catch (err) {
+      if (err instanceof BudgetExceededError) return false;
+      throw err;
+    }
+  };
+
+  const invokePairPass = async (caseId, promptText, respA, respB, notesA, notesB, aKey, bKey) => {
     const userPrompt = buildTextPairPrompt(promptText, respA, respB, notesA, notesB);
     let lastError;
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0 && room() < budgetUsd) {
+      if (attempt > 0 && !canAffordRetry(caseId)) {
         throw new JudgeFailedError(`${judgeKey(judge)} text pass failed with no budget room to retry: ${lastError.message}`);
       }
       let result;
@@ -273,7 +349,7 @@ export async function runTextPairwise({
             maxRetries: maxTransientRetries,
             baseDelayMs: effectiveRetryDelayMs,
             sleep,
-            canRetry: () => room() >= budgetUsd,
+            canRetry: () => canAffordRetry(caseId),
           },
         );
       } catch (err) {
@@ -290,10 +366,28 @@ export async function runTextPairwise({
     throw new JudgeFailedError(`${judgeKey(judge)} text pass failed twice: ${lastError.message}`);
   };
 
-  const runSwappedTextPair = async (pair) => {
+  const runSwappedTextPair = async (pair, { sampleIndex = 0, tieBreaker = false } = {}) => {
+    if (beforePair) {
+      const decision = beforePair({
+        caseId: pair.caseId,
+        sampleIndex,
+        tieBreaker,
+        neededCalls: 2,
+        neededUsd: 2 * budgetUsd,
+      });
+      if (decision && decision.ok === false) {
+        throw new BudgetExceededError(decision.reason || "budget exhausted", { scope: decision.scope ?? null });
+      }
+    }
+    const remaining = room();
+    if (Number.isFinite(remaining) && remaining + 1e-9 < 2 * budgetUsd) {
+      throw new BudgetExceededError(
+        `insufficient budget room for swapped text pair ($${Math.max(0, remaining).toFixed(2)} left; need $${(2 * budgetUsd).toFixed(2)})`,
+      );
+    }
     const [p1, p2] = await Promise.all([
-      invokePairPass(pair.prompt, pair.champion.output, pair.candidate.output, pair.champion.deterministicNotes, pair.candidate.deterministicNotes, "champion", "candidate"),
-      invokePairPass(pair.prompt, pair.candidate.output, pair.champion.output, pair.candidate.deterministicNotes, pair.champion.deterministicNotes, "candidate", "champion"),
+      invokePairPass(pair.caseId, pair.prompt, pair.champion.output, pair.candidate.output, pair.champion.deterministicNotes, pair.candidate.deterministicNotes, "champion", "candidate"),
+      invokePairPass(pair.caseId, pair.prompt, pair.candidate.output, pair.champion.output, pair.candidate.deterministicNotes, pair.champion.deterministicNotes, "candidate", "champion"),
     ]);
     const orderFlip = (p1.winner === "candidate" && p2.winner === "champion") || (p1.winner === "champion" && p2.winner === "candidate");
     let winner = "tie";
@@ -354,7 +448,7 @@ export async function runTextPairwise({
 
     const sampleOutcomes = [];
     for (let s = 0; s < baseSamples; s++) {
-      sampleOutcomes.push(await runSwappedTextPair(pair));
+      sampleOutcomes.push(await runSwappedTextPair(pair, { sampleIndex: s, tieBreaker: false }));
     }
 
     let candWins = sampleOutcomes.filter((s) => s.winner === "candidate").length;
@@ -363,7 +457,7 @@ export async function runTextPairwise({
 
     // 2+1 tie-breaker sampling when samples > 1 and split without decisive majority.
     if (baseSamples > 1 && useTieBreaker && candWins === champWins) {
-      const tb = await runSwappedTextPair(pair);
+      const tb = await runSwappedTextPair(pair, { sampleIndex: baseSamples, tieBreaker: true });
       sampleOutcomes.push(tb);
       tieBreakerUsed = true;
       candWins = sampleOutcomes.filter((s) => s.winner === "candidate").length;

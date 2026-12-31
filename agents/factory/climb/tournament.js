@@ -11,7 +11,7 @@ import { compareEnvFingerprints, runCustomAdapter } from "./adapter.js";
 import { repoRoot, resolveRev, runBoundaryGuard, runChecks } from "./capture.js";
 import { runSwappedPairwise } from "./council.js";
 import { evaluateGates } from "./gates.js";
-import { checkBudgets } from "./ledger.js";
+import { checkBudgets, effectiveUsdCaps } from "./ledger.js";
 import { evaluateMetricRound } from "./metric.js";
 import {
   candidateShots,
@@ -23,7 +23,7 @@ import {
   withSource,
 } from "./run.js";
 import { scrubBlindBundle } from "./scrubber.js";
-import { runTextPairwise } from "./text-pairwise.js";
+import { BudgetExceededError, estimateTextPairwiseCalls, runTextPairwise } from "./text-pairwise.js";
 import { dirname } from "node:path";
 import { writeJsonAtomic } from "../lib/state.js";
 
@@ -366,31 +366,19 @@ export async function runTournament({
 
   // Pairwise single-elimination O(N) bracket (visual-pairwise, text-pairwise, or metric+text-pairwise)
   const perRunBudgets = config.budgets?.perRun ?? {};
-  const runUsdCap =
-    perRunBudgets.maxUsd != null && config.budgetUsd?.run != null
-      ? Math.min(perRunBudgets.maxUsd, config.budgetUsd.run)
-      : (perRunBudgets.maxUsd ?? config.budgetUsd?.run ?? null);
+  const { runUsdCap } = effectiveUsdCaps(config);
+  const hasRunUsdCap = runUsdCap != null;
 
-  const checkMatchBudget = () => {
+  const checkMatchBudget = (neededCalls = 2) => {
     const runTotals = ledgerTotals(run);
-    const neededCalls = 2;
-    const neededUsd = neededCalls * (config.budgetUsd?.call ?? 0);
-    const budgetCheck = checkBudgets({
+    const neededUsd = hasRunUsdCap ? neededCalls * (config.budgetUsd?.call ?? 0) : 0;
+    return checkBudgets({
       runTotals,
-      budgets: { perRun: { ...perRunBudgets, ...(runUsdCap != null ? { maxUsd: runUsdCap } : {}) } },
-      budgetUsd: runUsdCap != null ? { run: runUsdCap } : null,
+      budgets: { perRun: { ...perRunBudgets, ...(hasRunUsdCap ? { maxUsd: runUsdCap } : {}) } },
+      budgetUsd: hasRunUsdCap ? { run: runUsdCap } : null,
       neededCalls,
       neededUsd,
     });
-    if (!budgetCheck.ok) return budgetCheck;
-    if (runUsdCap != null && runTotals.usd >= runUsdCap) {
-      return {
-        ok: false,
-        scope: "run",
-        reason: `budget spent ($${runTotals.usd.toFixed(2)} of $${runUsdCap.toFixed(2)})`,
-      };
-    }
-    return budgetCheck;
   };
 
   const budgetOutcome = (reason, completedMatches) => ({
@@ -410,48 +398,79 @@ export async function runTournament({
   });
 
   const comparePair = async (left, right, label) => {
-    const budgetCheck = checkMatchBudget();
-    if (!budgetCheck.ok) {
-      log(`Tournament ${tournamentId}: stopping before ${label} — ${budgetCheck.reason}`);
-      return {
-        budgetExceeded: true,
-        budgetReason: budgetCheck.reason,
-        winner: null,
-        verdict: "budget",
-        orderFlip: false,
-        costUSD: 0,
-        detail: null,
-      };
+    const isTextMode = config.mode === "text-pairwise" || config.mode === "metric+text-pairwise";
+    const neededCalls = isTextMode
+      ? estimateTextPairwiseCalls({
+          judge: roundJudge,
+          championCases: left.textCases ?? [],
+          candidateCases: right.textCases ?? [],
+          config,
+          checkpointDir: ckDir,
+          shortCircuit: true,
+        }).neededCalls
+      : 2;
+
+    if (neededCalls > 0) {
+      const budgetCheck = checkMatchBudget(neededCalls);
+      if (!budgetCheck.ok) {
+        log(`Tournament ${tournamentId}: stopping before ${label} — ${budgetCheck.reason}`);
+        return {
+          budgetExceeded: true,
+          budgetReason: budgetCheck.reason,
+          winner: null,
+          verdict: "budget",
+          orderFlip: false,
+          costUSD: 0,
+          detail: null,
+        };
+      }
     }
 
     let matchCost = 0;
     const spendFn = (usd, telemetry) => {
-      matchCost += usd;
-      totalCost += usd;
+      matchCost += usd ?? 0;
+      totalCost += usd ?? 0;
       record(run, `${tournamentId} ${label}`, usd, telemetry);
     };
-    const roomFn = () => (runUsdCap != null ? runUsdCap - spent(run) : Infinity);
+    const roomFn = () => (hasRunUsdCap ? runUsdCap - spent(run) : Infinity);
 
-    if (config.mode === "text-pairwise" || config.mode === "metric+text-pairwise") {
-      const res = await runTextPairwise({
-        judge: roundJudge,
-        championCases: left.textCases ?? [],
-        candidateCases: right.textCases ?? [],
-        config,
-        checkpointDir: ckDir,
-        roundId: `${tournamentId}-${label}`,
-        budgetUsd: config.budgetUsd.call,
-        spend: spendFn,
-        room: roomFn,
-        ...(call ? { call } : {}),
-      });
-      return {
-        winner: res.pairwiseVerdict === "candidate" ? "right" : res.pairwiseVerdict === "champion" ? "left" : "tie",
-        verdict: res.pairwiseVerdict,
-        orderFlip: res.orderFlip,
-        costUSD: matchCost,
-        detail: res,
-      };
+    if (isTextMode) {
+      try {
+        const res = await runTextPairwise({
+          judge: roundJudge,
+          championCases: left.textCases ?? [],
+          candidateCases: right.textCases ?? [],
+          config,
+          checkpointDir: ckDir,
+          roundId: `${tournamentId}-${label}`,
+          budgetUsd: config.budgetUsd.call,
+          spend: spendFn,
+          room: roomFn,
+          beforePair: ({ neededCalls: pairCalls }) => checkMatchBudget(pairCalls),
+          ...(call ? { call } : {}),
+        });
+        return {
+          winner: res.pairwiseVerdict === "candidate" ? "right" : res.pairwiseVerdict === "champion" ? "left" : "tie",
+          verdict: res.pairwiseVerdict,
+          orderFlip: res.orderFlip,
+          costUSD: matchCost,
+          detail: res,
+        };
+      } catch (err) {
+        if (err instanceof BudgetExceededError) {
+          log(`Tournament ${tournamentId}: stopping during ${label} — ${err.message}`);
+          return {
+            budgetExceeded: true,
+            budgetReason: err.message,
+            winner: null,
+            verdict: "budget",
+            orderFlip: false,
+            costUSD: matchCost,
+            detail: null,
+          };
+        }
+        throw err;
+      }
     }
 
     const res = await runSwappedPairwise({
