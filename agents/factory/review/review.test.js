@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { main } from "../cli.js";
 import { readJsonl } from "../lib/state.js";
 import {
-  AGENT, CONFIG_FILE, DIFF_REVIEW_SKILL, diffReviewInstructions, isEmptyReview,
-  loadConfig, openTitles, prepare, proposalBody, remoteUrl, reviewPrompt, reviewRepo, summaryLines,
+  AGENT, CONFIG_FILE, createBoardBudget, DEFAULT_LIMITS, DIFF_REVIEW_SKILL, diffReviewInstructions,
+  effectiveTimeout, isEmptyReview, loadConfig, nextRotationKey, openTitles, prepare, proposalBody,
+  remoteUrl, resolveTargets, reviewPrompt, reviewRepo, rotateTargets, summaryLines, targetKey,
   verifyPrompt, verifySchema,
 } from "./cli.js";
 
@@ -51,6 +52,18 @@ function makeRemote(name, ages) {
   });
 }
 
+const ACTIVE_AUTOPILOT_BOARDS = [
+  "dotfiles",
+  "agent-board",
+  "fleet-hub",
+  "vps",
+  "kb-rag",
+  "investment",
+  "agent-desktop",
+  "orca-plugins",
+  "research-factory",
+];
+
 // A fake board CLI: logs its argv to FAKE_BOARD_LOG and answers boards, ls and add.
 function fakeBoard() {
   const path = join(scratch, "fake-board.js");
@@ -58,8 +71,25 @@ function fakeBoard() {
 const fs = require("fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_BOARD_LOG, JSON.stringify(args) + "\\n");
-if (args[0] === "boards") console.log(JSON.stringify([
-  { slug: "dotfiles", repos: ["github.com/o/dotfiles"] }, { slug: "agent-board", repos: ["github.com/o/agent-board"] }, { slug: "empty", repos: [] }]));
+if (args[0] === "boards") {
+  const list = process.env.FAKE_BOARD_BOARDS_FILE
+    ? JSON.parse(fs.readFileSync(process.env.FAKE_BOARD_BOARDS_FILE, "utf8"))
+    : [
+        { slug: "dotfiles", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/dotfiles"] },
+        { slug: "agent-board", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/agent-board"] },
+        { slug: "fleet-hub", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/fleet-hub"] },
+        { slug: "vps", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/vps"] },
+        { slug: "kb-rag", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/kb-rag"] },
+        { slug: "investment", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/investment"] },
+        { slug: "agent-desktop", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/agent-desktop"] },
+        { slug: "orca-plugins", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/orca-plugins"] },
+        { slug: "research-factory", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/research-factory"] },
+        { slug: "board-feedback", status: "active", autopilot: true, kind: "inbox", repos: [] },
+        { slug: "paused-proj", status: "paused", autopilot: false, kind: "project", repos: ["github.com/o/paused-proj"] },
+        { slug: "empty", status: "active", autopilot: false, kind: "project", repos: [] },
+      ];
+  console.log(JSON.stringify(list));
+}
 if (args[0] === "ls") {
   const opt = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
   let list = process.env.FAKE_BOARD_LS_FILE
@@ -132,7 +162,7 @@ beforeEach(() => {
   setEnv({
     CLAUDE_FACTORY_BIN: FAKE, CLAUDE_FACTORY_AGY_BIN: undefined, CLAUDE_FACTORY_PROVIDER: undefined,
     CLAUDE_FACTORY_STATE: join(scratch, "state"), FAKE_CLAUDE_MODE: "script", FAKE_CLAUDE_SCRIPT: SCRIPT,
-    CLAUDE_FACTORY_BOARD: fakeBoard(), FAKE_BOARD_LOG: join(scratch, "board.jsonl"), FAKE_BOARD_LS_FILE: undefined, CLAUDE_FACTORY_REVIEW_REMOTE: remotes,
+    CLAUDE_FACTORY_BOARD: fakeBoard(), FAKE_BOARD_LOG: join(scratch, "board.jsonl"), FAKE_BOARD_BOARDS_FILE: undefined, FAKE_BOARD_LS_FILE: undefined, CLAUDE_FACTORY_REVIEW_REMOTE: remotes,
     FAKE_REVIEW_LOG: join(scratch, "sessions.jsonl"), FAKE_REVIEW_TEXT: DEFAULT_REVIEW_JSON,
     FAKE_REVIEW_FAIL: undefined, FAKE_REVIEW_EMPTY: undefined, FAKE_VERIFY_NONE: undefined, FAKE_BOARD_ADD_FAIL: undefined, FAKE_BOARD_ADD_FAIL_ON: undefined, FAKE_BOARD_NO_REGISTER: undefined,
   });
@@ -152,29 +182,122 @@ const boardCalls = () => readJsonl(join(scratch, "board.jsonl"));
 const target = { board: "dotfiles", repo: "github.com/o/dotfiles" };
 
 describe("config", () => {
-  test("the shipped config reviews dotfiles and agent-board on gemini-4-neon at high within a per-repository cap", () => {
+  test("the shipped config covers all active autopilot boards on gemini-4-neon at high with bounded run and per-board caps", () => {
     const shipped = loadConfig(CONFIG_FILE);
-    expect(shipped.boards).toEqual(["dotfiles", "agent-board"]);
+    expect(shipped.boards).toEqual(ACTIVE_AUTOPILOT_BOARDS);
+    expect([shipped.discoverAutopilot, shipped.rotate, shipped.excludeBoards]).toEqual([true, true, []]);
     expect([shipped.days, shipped.branch, shipped.model, shipped.level, shipped.verifyModel, shipped.verifyEffort])
       .toEqual([7, "main", "gemini-4-neon", "high", "gemini-4-neon", "high"]);
     expect(shipped.reviewBudgetUsd + shipped.verifyBudgetUsd).toBeLessThanOrEqual(10);
+    expect(shipped.maxCalls).toBeLessThanOrEqual(DEFAULT_LIMITS.maxCalls);
+    expect(shipped.maxUncachedInputTokens).toBeLessThanOrEqual(DEFAULT_LIMITS.maxUncachedInputTokens);
+    expect(shipped.maxOutputTokens).toBeLessThanOrEqual(DEFAULT_LIMITS.maxOutputTokens);
+    expect(shipped.maxWallMs).toBeLessThanOrEqual(DEFAULT_LIMITS.maxWallMs);
+    expect(shipped.perBoard.maxCalls).toBeGreaterThanOrEqual(2);
+    expect(shipped.perBoard.maxCalls).toBeLessThanOrEqual(shipped.maxCalls);
+    expect(shipped.perBoard.maxWallMs).toBeGreaterThan(0);
+    expect(shipped.perBoard.maxWallMs).toBeLessThanOrEqual(shipped.maxWallMs);
   });
 
-  test("loadConfig accepts both gemini-* and claude-* full model IDs and rejects short aliases", () => {
+  test("loadConfig accepts both gemini-* and claude-* full model IDs, discovery/budget fields, and rejects invalid values", () => {
     const okFile = join(scratch, "ok.json");
     writeFileSync(okFile, JSON.stringify({
       boards: ["dotfiles"], days: 7, branch: "main",
       model: "gemini-4-neon", level: "high", verifyModel: "claude-opus-5-5", verifyEffort: "medium",
       reviewBudgetUsd: 5, verifyBudgetUsd: 2,
+      maxCalls: 16, maxWallMs: 3_600_000,
+      perBoard: { maxCalls: 4, maxWallMs: 900_000 },
     }));
     expect(loadConfig(okFile).model).toBe("gemini-4-neon");
+
+    const dynamicFile = join(scratch, "dynamic.json");
+    writeFileSync(dynamicFile, JSON.stringify({
+      boards: [], discoverAutopilot: true, excludeBoards: ["investment"], rotate: true,
+      days: 7, branch: "main", model: "gemini-4-neon", level: "high",
+      verifyModel: "gemini-4-neon", verifyEffort: "high", reviewBudgetUsd: 5, verifyBudgetUsd: 2,
+    }));
+    expect(loadConfig(dynamicFile).discoverAutopilot).toBe(true);
 
     const badFile = join(scratch, "bad.json");
     writeFileSync(badFile, JSON.stringify({
       boards: [], days: 0, branch: "main", model: "opus", level: "ultra",
       verifyModel: "neon", verifyEffort: "high", reviewBudgetUsd: 0, verifyBudgetUsd: 1,
+      discoverAutopilot: "yes", rotate: 1, excludeBoards: ["BAD_SLUG"],
+      maxCalls: -1, maxWallMs: 1.5, perBoard: { maxCalls: "4", maxOutputTokens: -10 },
     }));
-    expect(() => loadConfig(badFile)).toThrow(/boards must be.*days must be.*model must be.*verifyModel must be.*level must be.*reviewBudgetUsd must be/);
+    expect(() => loadConfig(badFile)).toThrow(/discoverAutopilot must be.*rotate must be.*excludeBoards must be.*boards must be.*days must be.*model must be.*verifyModel must be.*level must be.*reviewBudgetUsd must be.*maxCalls must be.*maxWallMs must be.*perBoard\.maxCalls must be.*perBoard\.maxOutputTokens must be/);
+
+    const allExcludedFile = join(scratch, "excluded.json");
+    writeFileSync(allExcludedFile, JSON.stringify({
+      boards: ["dotfiles"], excludeBoards: ["dotfiles"], days: 7, branch: "main",
+      model: "gemini-4-neon", level: "high", verifyModel: "gemini-4-neon", verifyEffort: "high",
+      reviewBudgetUsd: 5, verifyBudgetUsd: 2,
+    }));
+    expect(() => loadConfig(allExcludedFile)).toThrow(/excludeBoards/);
+  });
+
+  test("resolveTargets discovers active autopilot project boards with GitHub repos, skips inboxes/non-GitHub/excluded, and filters --board", async () => {
+    const sampleBoards = [
+      { slug: "dotfiles", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/dotfiles"] },
+      { slug: "board-feedback", status: "active", autopilot: true, kind: "inbox", repos: [] },
+      { slug: "local-only", status: "active", autopilot: true, kind: "project", repos: ["local://foo"] },
+      { slug: "zeta", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/zeta", "local://ignored"] },
+      { slug: "alpha", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/alpha"] },
+      { slug: "excluded", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/excluded"] },
+      { slug: "paused", status: "paused", autopilot: true, kind: "project", repos: ["github.com/o/paused"] },
+      { slug: "manual", status: "active", autopilot: false, kind: "project", repos: ["github.com/o/manual"] },
+    ];
+    const cfg = { boards: ["dotfiles"], discoverAutopilot: true, excludeBoards: ["excluded"] };
+    const resolved = await resolveTargets(cfg, { boards: sampleBoards });
+    expect(resolved.unknown).toEqual([]);
+    expect(resolved.boards).toEqual(["dotfiles", "alpha", "zeta"]);
+    expect(resolved.targets).toEqual([
+      { board: "dotfiles", repo: "github.com/o/dotfiles" },
+      { board: "alpha", repo: "github.com/o/alpha" },
+      { board: "zeta", repo: "github.com/o/zeta" },
+    ]);
+
+    const onlyDiscovered = await resolveTargets(cfg, { onlyBoards: ["zeta"], boards: sampleBoards });
+    expect(onlyDiscovered.unknown).toEqual([]);
+    expect(onlyDiscovered.targets).toEqual([{ board: "zeta", repo: "github.com/o/zeta" }]);
+
+    const rejected = await resolveTargets(cfg, { onlyBoards: ["paused", "excluded", "board-feedback"], boards: sampleBoards });
+    expect(rejected.unknown).toEqual(["paused", "excluded", "board-feedback"]);
+  });
+
+  test("rotateTargets, nextRotationKey, createBoardBudget, and effectiveTimeout bound and rotate cleanly", () => {
+    const targets = [
+      { board: "dotfiles", repo: "github.com/o/dotfiles" },
+      { board: "fleet-hub", repo: "github.com/o/fleet-hub" },
+      { board: "vps", repo: "github.com/o/vps" },
+    ];
+    expect(rotateTargets(targets, targetKey(targets[1]))).toEqual([targets[1], targets[2], targets[0]]);
+    expect(rotateTargets(targets, "missing:github.com/o/missing")).toEqual(targets);
+    expect(nextRotationKey([
+      { ...targets[0], skipped: null, error: null },
+      { ...targets[1], skipped: "per-board budget reached (maxCalls (2 + 1 > 2))", error: null },
+      { ...targets[2], skipped: "quota budget reached (maxCalls (4 + 1 > 4))", error: null },
+    ])).toBe("fleet-hub:github.com/o/fleet-hub");
+    expect(nextRotationKey([
+      { ...targets[0], skipped: null, error: null },
+      { ...targets[1], skipped: "main has no commit older than 7 days", error: null },
+    ])).toBeNull();
+
+    // Per-board stopwatch counts only active intervals inside enter/leave.
+    let clock = 1000;
+    const bb = createBoardBudget({ maxCalls: 4, maxWallMs: 5000 }, () => clock);
+    bb.enter();
+    clock += 2000;
+    bb.leave();
+    // 10 seconds pass on another board while paused: board elapsed stays 2000ms.
+    clock += 10_000;
+    expect(bb.elapsedMs()).toBe(2000);
+    expect(effectiveTimeout(40_000, [bb])).toBe(3000);
+    bb.enter();
+    clock += 3000;
+    expect(bb.check({ nextCalls: 1 }).ok).toBe(false);
+    expect(bb.check({ nextCalls: 1 }).reason).toContain("maxWallMs");
+    bb.leave();
   });
 
   test("repositories clone from GitHub over SSH, or from the test folder", () => {
@@ -463,28 +586,130 @@ describe("the review command", () => {
     }
   }
 
-  test("reviews each configured board's repositories and keeps the result in the state folder", async () => {
+  test("reviews active autopilot boards, skips zero-commit repos with zero calls, and keeps the result in the state folder", async () => {
     makeRemote("agent-board", [9, 2]);
+    // Quiet boards have no commits in the 7-day window and must consume 0 LLM sessions.
+    for (const quiet of ["fleet-hub", "vps", "kb-rag", "investment", "agent-desktop", "orca-plugins", "research-factory"]) {
+      makeRemote(quiet, [20, 12]);
+    }
     const { code, out } = await capture(() => main(["review", "--json", "--dry-run"]));
     expect(code).toBe(0);
     const result = JSON.parse(out);
-    expect(result.repos.map((repo) => [repo.repo, repo.commits, repo.confirmed.length, repo.rejected.length])).toEqual([["github.com/o/dotfiles", 2, 1, 1], ["github.com/o/agent-board", 1, 1, 1]]);
+    expect(result.boards).toEqual(ACTIVE_AUTOPILOT_BOARDS);
+    expect(result.repos).toHaveLength(9);
+    const active = result.repos.filter((repo) => repo.commits > 0);
+    const quiet = result.repos.filter((repo) => repo.commits === 0);
+    expect(active.map((repo) => [repo.repo, repo.commits, repo.confirmed.length, repo.rejected.length])).toEqual([
+      ["github.com/o/dotfiles", 2, 1, 1],
+      ["github.com/o/agent-board", 1, 1, 1],
+    ]);
+    expect(quiet).toHaveLength(7);
+    expect(quiet.every((repo) => repo.reviewCostUSD === 0 && repo.verifyCostUSD === 0 && repo.error === null)).toBe(true);
+    expect(result.quota.calls).toBe(4);
     expect(result.costUSD).toBeCloseTo(2.2);
     expect(boardCalls().filter(([command]) => command === "add")).toEqual([]);
     const kept = JSON.parse(readFileSync(join(scratch, "state", "review", `main-${result.startedAt.slice(0, 10)}.json`), "utf8"));
-    expect(kept.repos.length).toBe(2);
+    expect(kept.repos.length).toBe(9);
+    // Dry run must not persist rotation state.
+    expect(existsSync(join(scratch, "state", "review", "rotation.json"))).toBe(false);
   }, REVIEW_TIMEOUT);
 
-  test("enforces quota caps (--max-calls) across repositories on $0 runs", async () => {
+  test("enforces quota caps (--max-calls and --max-wall-ms) across repositories on $0 runs without cloning skipped repos", async () => {
     makeRemote("agent-board", [9, 2]);
     setEnv({ FAKE_CLAUDE_COST: "0" });
     const { code, out } = await capture(() => main(["review", "--json", "--dry-run", "--max-calls", "2"]));
     expect(code).toBe(0);
     const result = JSON.parse(out);
-    // First repo uses 2 calls (review + verify), hitting maxCalls=2 so second repo is skipped.
-    expect(result.repos).toHaveLength(2);
+    // First repo uses 2 calls (review + verify), hitting maxCalls=2 so all remaining repos are skipped without cloning.
+    expect(result.repos).toHaveLength(9);
     expect(result.repos[0].confirmed).toHaveLength(1);
     expect(result.repos[1].skipped).toContain("maxCalls");
+    expect(result.repos[1].base).toBeNull();
+    expect(result.repos.slice(1).every((repo) => repo.skipped?.includes("maxCalls") && repo.error === null)).toBe(true);
+
+    // Wall-time cap (0ms) immediately skips every repository with 0 calls.
+    const wall = await capture(() => main(["review", "--json", "--dry-run", "--max-wall-ms", "0"]));
+    expect(wall.code).toBe(0);
+    const wallResult = JSON.parse(wall.out);
+    expect(wallResult.quota.calls).toBe(0);
+    expect(wallResult.repos.every((repo) => repo.skipped?.includes("maxWallMs") && repo.error === null)).toBe(true);
+  }, REVIEW_TIMEOUT);
+
+  test("enforces per-board caps on multi-repo boards without starving other boards, and rotates skipped targets across runs", async () => {
+    const boardsFile = join(scratch, "boards.json");
+    writeFileSync(boardsFile, JSON.stringify([
+      { slug: "research-factory", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/rf-a", "github.com/o/rf-b"] },
+      { slug: "dotfiles", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/dotfiles"] },
+      { slug: "fleet-hub", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/fleet-hub"] },
+    ]));
+    const cfgFile = join(scratch, "rotate-config.json");
+    writeFileSync(cfgFile, JSON.stringify({
+      boards: ["research-factory", "dotfiles"],
+      discoverAutopilot: true,
+      rotate: true,
+      days: 7,
+      branch: "main",
+      model: "gemini-4-neon",
+      level: "high",
+      verifyModel: "gemini-4-neon",
+      verifyEffort: "high",
+      reviewBudgetUsd: 5,
+      verifyBudgetUsd: 2,
+      maxCalls: 8,
+      maxWallMs: 7_200_000,
+      perBoard: { maxCalls: 2, maxWallMs: 1_800_000 },
+    }));
+    makeRemote("rf-a", [10, 2]);
+    makeRemote("rf-b", [10, 2]);
+    makeRemote("fleet-hub", [10, 2]);
+    setEnv({ FAKE_BOARD_BOARDS_FILE: boardsFile, FAKE_CLAUDE_COST: "0" });
+
+    // Run 1: rf-a uses 2 calls (hits research-factory per-board cap), rf-b is skipped by per-board cap,
+    // dotfiles (2 calls) and fleet-hub (discovered autopilot board, 2 calls) both still complete!
+    const run1 = await capture(() => main(["review", "--json", "--config", cfgFile]));
+    expect(run1.code).toBe(0);
+    const res1 = JSON.parse(run1.out);
+    expect(res1.boards).toEqual(["research-factory", "dotfiles", "fleet-hub"]);
+    expect(res1.repos.map((r) => [r.board, r.repo, r.skipped])).toEqual([
+      ["research-factory", "github.com/o/rf-a", null],
+      ["research-factory", "github.com/o/rf-b", expect.stringContaining("per-board budget reached")],
+      ["dotfiles", "github.com/o/dotfiles", null],
+      ["fleet-hub", "github.com/o/fleet-hub", null],
+    ]);
+    expect(res1.rotation).toEqual({ startedFrom: null, nextKey: "research-factory:github.com/o/rf-b" });
+    const rotFile = join(scratch, "state", "review", "rotation.json");
+    expect(JSON.parse(readFileSync(rotFile, "utf8")).nextKey).toBe("research-factory:github.com/o/rf-b");
+
+    // Run 2 starts from rf-b (previously skipped), runs rf-b, dotfiles, fleet-hub, and skips rf-a by per-board cap.
+    const run2 = await capture(() => main(["review", "--json", "--config", cfgFile]));
+    expect(run2.code).toBe(0);
+    const res2 = JSON.parse(run2.out);
+    expect(res2.repos.map((r) => [r.board, r.repo, r.skipped])).toEqual([
+      ["research-factory", "github.com/o/rf-b", null],
+      ["dotfiles", "github.com/o/dotfiles", null],
+      ["fleet-hub", "github.com/o/fleet-hub", null],
+      ["research-factory", "github.com/o/rf-a", expect.stringContaining("per-board budget reached")],
+    ]);
+    expect(res2.rotation).toEqual({ startedFrom: "research-factory:github.com/o/rf-b", nextKey: "research-factory:github.com/o/rf-a" });
+
+    // A --board targeted run neither rotates nor overwrites rotation.json.
+    const targeted = await capture(() => main(["review", "--json", "--config", cfgFile, "--board", "fleet-hub"]));
+    expect(targeted.code).toBe(0);
+    expect(JSON.parse(targeted.out).repos.map((r) => r.board)).toEqual(["fleet-hub"]);
+    expect(JSON.parse(readFileSync(rotFile, "utf8")).nextKey).toBe("research-factory:github.com/o/rf-a");
+
+    // When a subsequent run completes without hitting any cap, rotation resets nextKey to null.
+    const generousCfg = join(scratch, "generous-config.json");
+    writeFileSync(generousCfg, JSON.stringify({
+      ...JSON.parse(readFileSync(cfgFile, "utf8")),
+      perBoard: { maxCalls: 6, maxWallMs: 1_800_000 },
+    }));
+    const run3 = await capture(() => main(["review", "--json", "--config", generousCfg]));
+    expect(run3.code).toBe(0);
+    const res3 = JSON.parse(run3.out);
+    expect(res3.repos.every((r) => r.skipped === null && r.error === null)).toBe(true);
+    expect(res3.rotation).toEqual({ startedFrom: "research-factory:github.com/o/rf-a", nextKey: null });
+    expect(JSON.parse(readFileSync(rotFile, "utf8")).nextKey).toBeNull();
   }, REVIEW_TIMEOUT);
 
   test("--board limits the run; a board outside the config is refused; a failed repository exits 1", async () => {

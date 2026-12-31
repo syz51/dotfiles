@@ -1,5 +1,18 @@
 {
-  "boards": ["dotfiles", "agent-board"],
+  "boards": [
+    "dotfiles",
+    "agent-board",
+    "fleet-hub",
+    "vps",
+    "kb-rag",
+    "investment",
+    "agent-desktop",
+    "orca-plugins",
+    "research-factory"
+  ],
+  "discoverAutopilot": true,
+  "excludeBoards": [],
+  "rotate": true,
   "days": 7,
   "branch": "main",
   "model": "gemini-4-neon",
@@ -7,5 +20,15 @@
   "verifyModel": "gemini-4-neon",
   "verifyEffort": "high",
   "reviewBudgetUsd": 5,
-  "verifyBudgetUsd": 2
+  "verifyBudgetUsd": 2,
+  "maxCalls": 20,
+  "maxUncachedInputTokens": 4000000,
+  "maxOutputTokens": 400000,
+  "maxWallMs": 7200000,
+  "perBoard": {
+    "maxCalls": 6,
+    "maxUncachedInputTokens": 1200000,
+    "maxOutputTokens": 120000,
+    "maxWallMs": 2700000
+  }
 }
