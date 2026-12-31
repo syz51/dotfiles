@@ -369,8 +369,16 @@ describe("LaunchAgent", () => {
 
     const text = plist({ bun: "/b/bun", cli: "/c/cli.js", path: "/x:/y", home: "/h&o", logs: "/logs" });
     expect(text).toContain(`<string>${LABEL}</string>`);
-    for (const value of ["/b/bun", "/c/cli.js", "weekly", "run", "--notify", "/x:/y", "/h&amp;o", "/logs/weekly-launchd.log"]) expect(text).toContain(`<string>${value}</string>`);
+    for (const value of ["/b/bun", "/c/cli.js", "weekly", "run", "--notify", "/x:/y", "/h&amp;o", "/logs/weekly-launchd.log", "/logs/weekly-launchd-error.log"]) expect(text).toContain(`<string>${value}</string>`);
     expect(text).toMatch(/<key>Weekday<\/key>\s*<integer>1<\/integer>\s*<key>Hour<\/key>\s*<integer>13<\/integer>\s*<key>Minute<\/key>\s*<integer>30<\/integer>/);
+
+    // Default logs path resolves to XDG_DATA_HOME/agent-factory (never legacy claude-factory).
+    const xdg = join(scratch, "xdg-default");
+    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg });
+    const xdgPlist = plist({ bun: "/b/bun", cli: "/c/cli.js", path: "/x:/y", home: "/h" });
+    expect(xdgPlist).toContain(`<key>StandardOutPath</key>\n\t<string>${join(xdg, "agent-factory", "weekly-launchd.log")}</string>`);
+    expect(xdgPlist).toContain(`<key>StandardErrorPath</key>\n\t<string>${join(xdg, "agent-factory", "weekly-launchd-error.log")}</string>`);
+    expect(xdgPlist).not.toContain(join(xdg, "claude-factory"));
   });
 
   test("multi-host snapshot sync pulls remote host snapshots via storagectl, deduplicates scores, and renders weekly sync summary", async () => {
@@ -462,6 +470,7 @@ process.exit(1);
 
   test("install writes and loads the plist; uninstall unloads and removes it", async () => {
     const agents = join(scratch, "agents");
+    const xdg = join(scratch, "xdg-install");
     const log = join(scratch, "launchctl.log");
     const launchctl = join(scratch, "launchctl");
     writeFileSync(launchctl, `#!/bin/sh\necho "$@" >> "${log}"\n[ "$1" = bootout ] && exit 3\nexit 0\n`);
@@ -473,11 +482,16 @@ process.exit(1);
       writeFileSync(join(tools, tool), "#!/bin/sh\n");
       chmodSync(join(tools, tool), 0o755);
     }
-    setEnv({ CLAUDE_FACTORY_LAUNCH_AGENTS: agents, CLAUDE_FACTORY_LAUNCHCTL: launchctl, PATH: `${tools}:/usr/bin:/bin` });
+    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg, CLAUDE_FACTORY_LAUNCH_AGENTS: agents, CLAUDE_FACTORY_LAUNCHCTL: launchctl, PATH: `${tools}:/usr/bin:/bin` });
     // Without cargo, which only tests agent-board proposals, the run is still scheduled.
     expect(await run(["install"])).toBe(0);
     const file = join(agents, `${LABEL}.plist`);
-    expect(readFileSync(file, "utf8")).toContain("<string>weekly</string>");
+    const installedXml = readFileSync(file, "utf8");
+    expect(installedXml).toContain("<string>weekly</string>");
+    expect(installedXml).toContain(`<key>StandardOutPath</key>\n\t<string>${join(xdg, "agent-factory", "weekly-launchd.log")}</string>`);
+    expect(installedXml).toContain(`<key>StandardErrorPath</key>\n\t<string>${join(xdg, "agent-factory", "weekly-launchd-error.log")}</string>`);
+    expect(installedXml).not.toContain(join(xdg, "claude-factory"));
+    expect(existsSync(join(xdg, "agent-factory"))).toBe(true);
     // With it, its folder is on the job's PATH.
     const cargo = join(scratch, "cargo-bin");
     mkdirSync(cargo);

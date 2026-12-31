@@ -1662,8 +1662,16 @@ describe("LaunchAgent", () => {
 
     const text = plist({ bun: "/b/bun", cli: "/c/cli.js", path: "/x:/y", home: "/h", logs: "/logs" });
     expect(text).toContain(`<string>${LABEL}</string>`);
-    for (const value of ["/b/bun", "/c/cli.js", "friction", "run", "/x:/y", "/logs/friction-launchd.log"]) expect(text).toContain(`<string>${value}</string>`);
+    for (const value of ["/b/bun", "/c/cli.js", "friction", "run", "/x:/y", "/logs/friction-launchd.log", "/logs/friction-launchd-error.log"]) expect(text).toContain(`<string>${value}</string>`);
     expect(text).toMatch(/<key>StartInterval<\/key>\s*<integer>3600<\/integer>/);
+
+    // Default logs path resolves to XDG_DATA_HOME/agent-factory (never legacy claude-factory).
+    const xdg = join(scratch, "xdg-default");
+    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg });
+    const xdgPlist = plist({ bun: "/b/bun", cli: "/c/cli.js", path: "/x:/y", home: "/h" });
+    expect(xdgPlist).toContain(`<key>StandardOutPath</key>\n\t<string>${join(xdg, "agent-factory", "friction-launchd.log")}</string>`);
+    expect(xdgPlist).toContain(`<key>StandardErrorPath</key>\n\t<string>${join(xdg, "agent-factory", "friction-launchd-error.log")}</string>`);
+    expect(xdgPlist).not.toContain(join(xdg, "claude-factory"));
   });
 
   test("scans both T3 and ACP Antigravity brain roots without duplicates, uses host-qualified identities, and maps $BOARD_HOME/worktrees", async () => {
@@ -1814,6 +1822,7 @@ process.exit(1);
 
   test("install loads it, status reports it, uninstall removes it", async () => {
     const agents = join(scratch, "agents");
+    const xdg = join(scratch, "xdg-install");
     const launchctl = script(join(scratch, "launchctl"), `#!/bin/sh\necho "$@" >> "${join(scratch, "launchctl.log")}"\n[ "$1" = bootout ] && exit 3\nexit 0\n`);
     const tools = join(scratch, "tools");
     const brewBin = join(scratch, "brew-bin");
@@ -1823,6 +1832,9 @@ process.exit(1);
     script(join(tools, "storagectl"), "#!/bin/sh\n");
     script(join(brewBin, "rclone"), "#!/bin/sh\n");
     setEnv({
+      AGENT_FACTORY_STATE: undefined,
+      CLAUDE_FACTORY_STATE: undefined,
+      XDG_DATA_HOME: xdg,
       CLAUDE_FACTORY_LAUNCH_AGENTS: agents,
       CLAUDE_FACTORY_LAUNCHCTL: launchctl,
       PATH: `${tools}:${brewBin}:/usr/bin:/bin`,
@@ -1835,6 +1847,10 @@ process.exit(1);
     const installedPlist = readFileSync(file, "utf8");
     expect(installedPlist).toContain(`<string>${tools}:`);
     expect(installedPlist).toContain(brewBin);
+    expect(installedPlist).toContain(`<key>StandardOutPath</key>\n\t<string>${join(xdg, "agent-factory", "friction-launchd.log")}</string>`);
+    expect(installedPlist).toContain(`<key>StandardErrorPath</key>\n\t<string>${join(xdg, "agent-factory", "friction-launchd-error.log")}</string>`);
+    expect(installedPlist).not.toContain(join(xdg, "claude-factory"));
+    expect(existsSync(join(xdg, "agent-factory"))).toBe(true);
     expect(installedPlist).toContain("<key>STORAGE_CATALOG</key>\n\t\t<string>/Users/test/Library/Application Support/Sai Storage/storage.yml</string>");
     expect(installedPlist).toContain("<key>STORAGE_MACHINE</key>\n\t\t<string>pro</string>");
     expect(installedPlist).toContain("<key>STORAGE_CREDENTIAL_DIR</key>\n\t\t<string>/Users/test/.config/storage-creds</string>");

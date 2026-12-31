@@ -734,8 +734,9 @@ git config --global core.excludesFile "$HOME/.config/git/ignore"
 and headless `AcpRunner` sessions under `~/.gemini/antigravity-cli/brain`, deduplicated by
 conversation id and path), Codex rollouts (`${CODEX_HOME:-~/.codex}/sessions`),
 and historical Claude Code transcripts (`~/.claude/projects`), keeping its reports, scores,
-benchmark results and proposal records in `${XDG_DATA_HOME:-~/.local/share}/claude-factory/`,
-never in this repository. Commands that call a model state a budget and stay within it.
+benchmark results, LaunchAgent logs (`{weekly,friction}-launchd*.log`), and proposal records in
+`${XDG_DATA_HOME:-~/.local/share}/agent-factory/` (with automatic read-fallback from legacy
+`claude-factory/`), never in this repository. Commands that call a model state a budget and stay within it.
 
 ```sh
 bun ~/.config/agents/factory/cli.js metrics            # last 7 days vs the week before

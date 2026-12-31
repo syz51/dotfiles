@@ -567,7 +567,20 @@ describe("host posture checks", () => {
     });
     writeOrcaDb(join(hostHome, "Library", "Application Support", "orca", "profiles", "local-default", "profile-state.db"), { agentStatusHooksEnabled: false });
     writeOrcaDb(join(hostHome, "Library", "Application Support", "orca", "browser-sidecar-profile", "profiles", "local-default", "profile-state.db"), { agentStatusHooksEnabled: false });
-    write(join(hostHome, "Library", "LaunchAgents", "com.syz51.factory.weekly.plist"), "<plist><dict><key>Label</key><string>com.syz51.factory.weekly</string></dict></plist>\n");
+    write(join(hostHome, "Library", "LaunchAgents", "com.syz51.factory.weekly.plist"), [
+      "<plist><dict>",
+      "<key>Label</key><string>com.syz51.factory.weekly</string>",
+      `<key>StandardOutPath</key><string>${join(hostHome, ".local", "share", "agent-factory", "weekly-launchd.log")}</string>`,
+      `<key>StandardErrorPath</key><string>${join(hostHome, ".local", "share", "agent-factory", "weekly-launchd-error.log")}</string>`,
+      "</dict></plist>",
+    ].join("\n"));
+    write(join(hostHome, "Library", "LaunchAgents", "com.syz51.factory.friction.plist"), [
+      "<plist><dict>",
+      "<key>Label</key><string>com.syz51.factory.friction</string>",
+      `<key>StandardOutPath</key><string>${join(hostHome, ".local", "share", "agent-factory", "friction-launchd.log")}</string>`,
+      `<key>StandardErrorPath</key><string>${join(hostHome, ".local", "share", "agent-factory", "friction-launchd-error.log")}</string>`,
+      "</dict></plist>",
+    ].join("\n"));
     write(join(hostHome, "Library", "LaunchAgents", "com.syz51.config-sync.plist"), [
       "<plist><dict>",
       "<key>Label</key><string>com.syz51.config-sync</string>",
@@ -588,6 +601,7 @@ describe("host posture checks", () => {
     expect(found["posture.cockpit-paths.ok"]).toMatchObject({ severity: "info", title: "cockpit-paths.toml valid (4 core exclude_paths)" });
     expect(found["posture.orca-hooks.ok"]).toMatchObject({ severity: "info", title: "Orca managed status hooks disabled across 2 profiles" });
     expect(found["posture.factory-weekly-launchagent.ok"]).toMatchObject({ severity: "info" });
+    expect(found["posture.factory-friction-launchagent.ok"]).toMatchObject({ severity: "info" });
     expect(found["posture.config-sync-plist-path.ok"]).toMatchObject({ severity: "info" });
   }, AUDIT_TIMEOUT);
 
@@ -628,5 +642,33 @@ describe("host posture checks", () => {
     expect(missing["posture.orca-hooks.injected"]).toMatchObject({ severity: "medium" });
     expect(missing["posture.factory-weekly-launchagent.missing"]).toMatchObject({ severity: "medium" });
     expect(missing["posture.config-sync-plist-path.absent"]).toMatchObject({ severity: "info" });
+
+    // Legacy claude-factory log paths in weekly and friction LaunchAgents
+    const legacyHome = join(scratch, "legacy-logs-host");
+    writeHealthyHost(legacyHome);
+    write(join(legacyHome, "Library", "LaunchAgents", "com.syz51.factory.weekly.plist"), [
+      "<plist><dict>",
+      "<key>Label</key><string>com.syz51.factory.weekly</string>",
+      `<key>StandardOutPath</key><string>${join(legacyHome, ".local", "share", "claude-factory", "weekly-launchd.log")}</string>`,
+      `<key>StandardErrorPath</key><string>${join(legacyHome, ".local", "share", "claude-factory", "weekly-launchd-error.log")}</string>`,
+      "</dict></plist>",
+    ].join("\n"));
+    write(join(legacyHome, "Library", "LaunchAgents", "com.syz51.factory.friction.plist"), [
+      "<plist><dict>",
+      "<key>Label</key><string>com.syz51.factory.friction</string>",
+      `<key>StandardOutPath</key><string>${join(legacyHome, ".local", "share", "claude-factory", "friction-launchd.log")}</string>`,
+      `<key>StandardErrorPath</key><string>${join(legacyHome, ".local", "share", "claude-factory", "friction-launchd-error.log")}</string>`,
+      "</dict></plist>",
+    ].join("\n"));
+    const legacyFindings = hostPostureFindings({ paths: { home: legacyHome, hostChecks: true } });
+    const legacy = Object.fromEntries(legacyFindings.map((f) => [f.id, f]));
+    expect(legacy["posture.factory-weekly-launchagent.legacy-log-path"]).toMatchObject({
+      severity: "medium",
+      title: expect.stringContaining("claude-factory/weekly-launchd.log"),
+    });
+    expect(legacy["posture.factory-friction-launchagent.legacy-log-path"]).toMatchObject({
+      severity: "medium",
+      title: expect.stringContaining("claude-factory/friction-launchd.log"),
+    });
   });
 });

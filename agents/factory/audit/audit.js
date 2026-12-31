@@ -624,6 +624,16 @@ function extractPlistEnvPath(plistXml) {
   return pathMatch ? pathMatch[1].trim() : null;
 }
 
+function legacyFactoryLogPaths(plistXml) {
+  const legacy = [];
+  for (const key of ["StandardOutPath", "StandardErrorPath"]) {
+    const match = new RegExp(`<key>${key}<\\/key>\\s*<string>([\\s\\S]*?)<\\/string>`, "i").exec(plistXml);
+    const value = match ? match[1].trim() : "";
+    if (/(?:^|\/)claude-factory\//.test(value)) legacy.push(value);
+  }
+  return legacy;
+}
+
 function readOrcaSettingsDb(dbPath) {
   const open = (target, uri) => {
     const db = new Database(
@@ -810,7 +820,7 @@ export function hostPostureFindings({ paths, geminiHooks, env = process.env }) {
     ));
   }
 
-  // 5. com.syz51.factory.weekly LaunchAgent installed
+  // 5. com.syz51.factory.weekly (and installed com.syz51.factory.friction) LaunchAgent posture
   const weeklyPlist = join(launchAgentsDir, "com.syz51.factory.weekly.plist");
   if (!existsSync(weeklyPlist)) {
     findings.push(finding(
@@ -820,7 +830,31 @@ export function hostPostureFindings({ paths, geminiHooks, env = process.env }) {
       "Run `bun ~/.config/agents/factory/cli.js weekly install`",
     ));
   } else {
-    findings.push(finding("posture.factory-weekly-launchagent.ok", "info", `com.syz51.factory.weekly LaunchAgent installed (${weeklyPlist})`, "None needed"));
+    const legacyWeeklyLogs = legacyFactoryLogPaths(readFileSync(weeklyPlist, "utf8"));
+    if (legacyWeeklyLogs.length) {
+      findings.push(finding(
+        "posture.factory-weekly-launchagent.legacy-log-path",
+        "medium",
+        `com.syz51.factory.weekly LaunchAgent logs to legacy claude-factory path (${legacyWeeklyLogs.join(", ")})`,
+        "Run `bun ~/.config/agents/factory/cli.js weekly install` to log under ~/.local/share/agent-factory/",
+      ));
+    } else {
+      findings.push(finding("posture.factory-weekly-launchagent.ok", "info", `com.syz51.factory.weekly LaunchAgent installed (${weeklyPlist})`, "None needed"));
+    }
+  }
+  const frictionPlist = join(launchAgentsDir, "com.syz51.factory.friction.plist");
+  if (existsSync(frictionPlist)) {
+    const legacyFrictionLogs = legacyFactoryLogPaths(readFileSync(frictionPlist, "utf8"));
+    if (legacyFrictionLogs.length) {
+      findings.push(finding(
+        "posture.factory-friction-launchagent.legacy-log-path",
+        "medium",
+        `com.syz51.factory.friction LaunchAgent logs to legacy claude-factory path (${legacyFrictionLogs.join(", ")})`,
+        "Run `bun ~/.config/agents/factory/cli.js friction install` to log under ~/.local/share/agent-factory/",
+      ));
+    } else {
+      findings.push(finding("posture.factory-friction-launchagent.ok", "info", `com.syz51.factory.friction LaunchAgent installed (${frictionPlist})`, "None needed"));
+    }
   }
 
   // 6. com.syz51.config-sync plist PATH includes ~/.bun/bin and ~/.blood/bin
