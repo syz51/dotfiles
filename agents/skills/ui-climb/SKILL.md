@@ -143,11 +143,11 @@ Hand over the **Champion**, never a regressed round:
 ## Costs, Exit Codes, and State
 
 - Exit codes: `0` pass, `1` fail (physics fail, failing jobChecks, tie, or revert), `2` usage/setup/judge error, `3` budget spent.
-- State lives in `${XDG_DATA_HOME:-~/.local/share}/claude-factory/ui/<name>/runs/<id>/`:
+- State lives in `${XDG_DATA_HOME:-~/.local/share}/agent-factory/ui/<name>/runs/<id>/` (with automatic read-fallback from legacy `claude-factory`):
   - `run.json`, `decision.tsv`, `rounds.jsonl`, `ledger.jsonl`, `report.html`
   - `versions/baseline/` and `versions/round-N/` (screens, `<journey>.<view>.steps/*.png`, composited filmstrip PNGs, `capture.json`, `server.log` or `capture.log`)
   - `rounds/round-N.json` (full physics telemetry, binary jobCheck citations, Pass 1/Pass 2 pairwise rationale)
-- Live Observatory Hub lives in `${XDG_DATA_HOME:-~/.local/share}/claude-factory/hub/`:
+- Live Observatory Hub lives in `${XDG_DATA_HOME:-~/.local/share}/agent-factory/hub/` (with automatic read-fallback from legacy `claude-factory`):
   - `index.html` (unified run index across UI, `eval`, and `bench` climbs with live `RUNNING` / `CHAMPION READY` / `PLATEAUED` status)
   - `assets/<sha256>.webp` (SHA-256 deduplicated WebP q=82 via `cwebp`/`ffmpeg`, falling back to `.png`)
   - `runs/<project>/<run-id>/{report.html,run-manifest.json,decision.tsv}` (`run-manifest.json` separates `keep_assets` for Baseline + Champion from `intermediate_assets` for safe pruning)
