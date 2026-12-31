@@ -18,7 +18,7 @@ export const DEFAULT_MAX_REGRESSION_TASKS = 3;
 export const DEFAULT_RECURRENCE_THRESHOLD = 3;
 export const DEFAULT_BOARD = "dotfiles";
 
-const UNKNOWN_REGISTER_FLAG = /(?:unexpected|unknown|unrecognized)\s+(?:argument|option|flag)\s+['"`]?--register\b|found argument\s+['"`]?--register\b.*wasn't expected/i;
+export const UNKNOWN_REGISTER_FLAG = /(?:unexpected|unknown|unrecognized)\s+(?:argument|option|flag)\s+['"`]?--register\b|found argument\s+['"`]?--register\b.*wasn't expected/i;
 const UNKNOWN_ICEBOX_FLAG = /(?:unexpected|unknown|unrecognized)\s+(?:argument|option|flag)\s+['"`]?--icebox\b|found argument\s+['"`]?--icebox\b.*wasn't expected/i;
 
 const ACTIVE_STATUSES = new Set(["adopted", "verified"]);
@@ -638,7 +638,7 @@ export function buildCompilationTask(candidate) {
   return { title, body, accept, priority, size: "s" };
 }
 
-async function listBoardTasksAllStatuses(board) {
+export async function listBoardTasksAllStatuses(board) {
   const activeAndClosed = await listTasks(["--board", board, "--detailed", "--fields", "id,title,status,body"]);
   let icebox = [];
   try {

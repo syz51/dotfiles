@@ -4,6 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkTasks, report, run, summaryLines } from "./cli.js";
 import {
+  buildClarityProposal,
+  buildStaleRoutedProposal,
+  clarityHygieneKey,
+  countPostDeclineReports,
+  extractLastActivityAt,
+  findExistingClarityProposal,
+  findExistingStaleProposal,
+  groupStaleRoutedByBoard,
+  hygieneSummaryLines,
+  isoWeek,
+  staleHygieneKey,
+} from "./hygiene.js";
+import {
   AGENT as COMPILE_AGENT,
   buildCompilationTask,
   buildRegressionTask,
@@ -69,7 +82,26 @@ describe("report", () => {
     expect(of("hooks").declinedWithReports).toEqual([{ id: "f6", reports: 4 }]);
     expect(of("nope:thing").title).toBeNull();
     expect(of("factory").untriaged).toEqual([{ id: "f5", ageHours: 24 }]);
-    expect(result.totals).toEqual({ items: 9, reports: 14, untriaged: 3, routedOpen: 1, fixed: 1, recurrences: 1, declinedWithReports: 1 });
+    expect(result.totals).toEqual({
+      items: 9,
+      reports: 14,
+      untriaged: 3,
+      routedOpen: 1,
+      staleRouted: 0,
+      fixed: 1,
+      recurrences: 1,
+      declinedWithReports: 1,
+      recurringDeclined: 1,
+    });
+    expect(result.staleRouted).toEqual([]);
+    expect(result.recurringDeclined).toHaveLength(1);
+    expect(result.recurringDeclined[0]).toMatchObject({
+      id: "f6",
+      about: "hooks",
+      reports: 4,
+      postDeclineReports: 3,
+      candidateKind: "refusal-message-clarity",
+    });
     expect(result.legacy).toBe(1);
   });
 
@@ -100,7 +132,9 @@ describe("report", () => {
     const lines = summaryLines({ ...result, errors: ["board show dotfiles-1 exited 1: no such task"] });
     expect(lines[0]).toBe("Feedback in the last 7 days: 9 items, 14 reports; untriaged 3; routed and open 1; fixed 1; recurrences 1; declined but reported again 1");
     expect(lines).toContain("- board (Work board): 4 items, 6 reports (agent 3, capture 1, signal 0); untriaged 1: f1 2 h; routed and open 1: agent-board-12 doing 4 d");
-    expect(lines).toContain("- hooks (Hooks): 2 items, 5 reports (agent 2, capture 0, signal 0); declined but reported again 1: f6");
+    expect(lines).toContain("- hooks (Hooks): 2 items, 5 reports (agent 2, capture 0, signal 0); declined but reported again 1: f6; refusal-clarity candidates 1: f6 (3x)");
+    expect(lines).toContain("Refusal-message clarity candidates (declined, >= 3x post-decline): 1 item(s)");
+    expect(lines).toContain('- f6 [hooks] 3 post-decline (4 total): "item f6" — declined: by design');
     expect(lines).toContain("- factory (Factory): 2 items, 2 reports (agent 1, capture 0, signal 1); untriaged 1: f5 24 h; fixed 1; recurrences 1");
     expect(lines).toContain("- nope:thing (not in setups.toml): 1 items, 1 reports (agent 1, capture 0, signal 0); untriaged 1: f8 24 h");
     expect(lines).toContain("Tasks without a feedback record (filed before the server kept them): 1");
@@ -175,15 +209,20 @@ if (args[0] === "ls") {
   const limit = Number(opt("--limit") ?? "1000");
   console.log(JSON.stringify(list.slice(0, limit)));
 } else if (args[0] === "show") {
-  const task = JSON.parse(process.env.FAKE_BOARD_OWNERS)[args[1]];
-  if (!task) { console.error("error: no such task " + args[1]); process.exit(1); }
-  console.log(JSON.stringify({ task: { id: args[1], ...task }, notes: [], evidence: [], blocks: [], children: [], history: [] }));
+  const entry = JSON.parse(process.env.FAKE_BOARD_OWNERS)[args[1]];
+  if (!entry) { console.error("error: no such task " + args[1]); process.exit(1); }
+  const { notes = [], history = [], ...taskFields } = entry;
+  console.log(JSON.stringify({ task: { id: args[1], ...taskFields }, notes, evidence: [], blocks: [], children: [], history }));
 } else if (args[0] === "boards") {
+  if (process.env.FAKE_BOARD_BOARDS_FAIL === "1") {
+    console.error("error: board server unavailable");
+    process.exit(1);
+  }
   const raw = process.env.FAKE_BOARD_BOARDS ?? JSON.stringify([
-    { slug: "dotfiles", repos: ["github.com/syz51/dotfiles"] },
-    { slug: "research-factory", repos: ["github.com/syz51/research-factory"] },
-    { slug: "fleet-hub", repos: ["github.com/syz51/fleet-hub"] },
-    { slug: "t3code", repos: ["github.com/syz51/t3code"] },
+    { slug: "dotfiles", status: "active", repos: ["github.com/syz51/dotfiles"] },
+    { slug: "research-factory", status: "active", repos: ["github.com/syz51/research-factory"] },
+    { slug: "fleet-hub", status: "active", repos: ["github.com/syz51/fleet-hub"] },
+    { slug: "t3code", status: "active", repos: ["github.com/syz51/t3code"] },
   ]);
   console.log(raw);
 } else if (args[0] === "add") {
@@ -211,6 +250,7 @@ if (args[0] === "ls") {
       FAKE_BOARD_ICEBOX_BY_BOARD: undefined,
       FAKE_BOARD_LS_FAIL_BOARD: undefined,
       FAKE_BOARD_BOARDS: undefined,
+      FAKE_BOARD_BOARDS_FAIL: undefined,
       FAKE_BOARD_NO_REGISTER: undefined,
       FAKE_BOARD_NO_ICEBOX: undefined,
       FAKE_BOARD_ADD_FAIL_BOARD: undefined,
@@ -269,6 +309,11 @@ if (args[0] === "ls") {
     expect(await run(["--json"])).toBe(1);
     expect(JSON.parse(output[0])).toMatchObject({ totals: null, setups: null, errors: ["board ls: f1 has an unreadable feedback record"] });
     expect(await run(["--days", "0"])).toBe(2);
+    expect(await run(["--stale-days", "0"])).toBe(2);
+    expect(await run(["--stale-threshold", "0"])).toBe(2);
+    expect(await run(["--recurring-decline", "0"])).toBe(2);
+    expect(await run(["--max-stale", "-1"])).toBe(2);
+    expect(await run(["--max-clarity", "-1"])).toBe(2);
     expect(await run(["--max-compile", "-1"])).toBe(2);
     expect(await run(["--max-regressions", "-1"])).toBe(2);
     expect(await run(["--recurrence", "0"])).toBe(2);
@@ -1060,6 +1105,298 @@ adopted: "2026-12-10T00:00:00Z"
     expect(adds[0]).toContain("--register");
     expect(adds[1]).not.toContain("--register");
   }, EVOLVE_TIMEOUT);
+
+  test("surfaces stale 30d+ routed tasks and >=3x post-decline refusal candidates with bounded deduplicated escalation", async () => {
+    const now = Date.now();
+    const daysAgo = (days) => new Date(now - days * 24 * 3_600_000).toISOString();
+    const daysFromNow = (days) => new Date(now + days * 24 * 3_600_000).toISOString();
+    const mkFeedback = (id, { about, source = "agent", title = `item ${id}`, reports = 1, createdDays = 45, reportedDays = createdDays, resolution } = {}) => ({
+      id,
+      title,
+      status: resolution ? "done" : "open",
+      created_at: daysAgo(createdDays),
+      feedback: {
+        about,
+        source,
+        signature: `sig-${id}`,
+        reports,
+        reporters: ["antigravity:a"],
+        last_reported_at: daysAgo(reportedDays),
+        ...(resolution ? { resolution } : {}),
+      },
+    });
+
+    const feedbackTasks = [
+      // Active board "agent-board": 2 stale open tasks (1 auto-cooled via ttl_cooled 10d ago, last real activity 45d ago; 1 untouched 34d)
+      mkFeedback("bf-1", { about: "board", createdDays: 54, resolution: { kind: "routed", at: daysAgo(54), by: "t3:triage", task: "agent-board-112" } }),
+      mkFeedback("bf-2", { about: "board", createdDays: 40, resolution: { kind: "routed", at: daysAgo(40), by: "t3:triage", task: "agent-board-200" } }),
+      // Duplicate feedback item routed to the same stale owner agent-board-112 (must deduplicate!)
+      mkFeedback("bf-3", { about: "board", createdDays: 35, resolution: { kind: "routed", at: daysAgo(35), by: "t3:triage", task: "agent-board-112" } }),
+      // Active board "vps": 2 stale open tasks -> eligible, deferred by --max-stale 1
+      mkFeedback("bf-4", { about: "storage", createdDays: 54, resolution: { kind: "routed", at: daysAgo(54), by: "t3:triage", task: "vps-61" } }),
+      mkFeedback("bf-5", { about: "storage", createdDays: 42, resolution: { kind: "routed", at: daysAgo(42), by: "t3:triage", task: "vps-70" } }),
+      // Active board "dotfiles": 2 stale open tasks -> already has open stale-triage proposal -> duplicate (does not consume cap!)
+      mkFeedback("bf-6", { about: "factory", createdDays: 48, resolution: { kind: "routed", at: daysAgo(48), by: "t3:triage", task: "dotfiles-401" } }),
+      mkFeedback("bf-7", { about: "factory", createdDays: 32, resolution: { kind: "routed", at: daysAgo(32), by: "t3:triage", task: "dotfiles-402" } }),
+      // Active board "dotfiles": recently touched (6d ago) -> NOT stale!
+      mkFeedback("bf-8", { about: "hooks", createdDays: 49, resolution: { kind: "routed", at: daysAgo(49), by: "t3:triage", task: "dotfiles-500" } }),
+      // Active board "dotfiles": scheduled revisit with future not_before -> EXCLUDED!
+      mkFeedback("bf-9", { about: "factory", createdDays: 50, resolution: { kind: "routed", at: daysAgo(50), by: "t3:triage", task: "dotfiles-501" } }),
+      // Paused board "t3code" -> EXCLUDED!
+      mkFeedback("bf-10", { about: "t3", createdDays: 50, resolution: { kind: "routed", at: daysAgo(50), by: "t3:triage", task: "t3code-128" } }),
+      // Closed board "codex-commit" -> EXCLUDED!
+      mkFeedback("bf-11", { about: "other", createdDays: 50, resolution: { kind: "routed", at: daysAgo(50), by: "t3:triage", task: "codex-commit-9" } }),
+      // Non-open status "doing" -> EXCLUDED!
+      mkFeedback("bf-12", { about: "board", createdDays: 50, resolution: { kind: "routed", at: daysAgo(50), by: "t3:triage", task: "agent-board-999" } }),
+
+      // Recurring declined refusal-clarity candidates:
+      // 1. board-feedback-1513: 6 total, 5 post-decline (hooks -> dotfiles) -> filed!
+      mkFeedback("board-feedback-1513", {
+        about: "hooks",
+        source: "capture",
+        title: "guard-pr-merge blocks gh pr merge after cd with $TMPDIR variable",
+        reports: 6,
+        createdDays: 24,
+        reportedDays: 2,
+        resolution: { kind: "declined", at: daysAgo(23), by: "triage", reason: "Working as intended: pass -R OWNER/REPO <N> instead of cd $TMPDIR." },
+      }),
+      // 2. board-feedback-1791: 61 total, 59 post-decline (hooks -> dotfiles, >= 10 -> p2!) -> filed!
+      mkFeedback("board-feedback-1791", {
+        about: "hooks",
+        source: "capture",
+        title: "guard-main-checkout blocks git -C commit using a shell variable path",
+        reports: 61,
+        createdDays: 6,
+        reportedDays: 1,
+        resolution: { kind: "declined", at: daysAgo(5), by: "triage", reason: "Working as intended: use a literal worktree path." },
+      }),
+      // 3. board-feedback-1363: 4 total, 3 post-decline (hooks -> dotfiles) -> capped by --max-clarity 2!
+      mkFeedback("board-feedback-1363", {
+        about: "hooks",
+        source: "agent",
+        title: "guard-asks pre-tool hook blocks read-only `board ask list`",
+        reports: 4,
+        createdDays: 34,
+        reportedDays: 2,
+        resolution: { kind: "declined", at: daysAgo(33), by: "triage", reason: "Use `board asks` instead of `board ask list`." },
+      }),
+      // 4. board-feedback-1716: 8 total, 7 post-decline -> already tracked by closed clarity proposal -> duplicate (does not consume cap!)
+      mkFeedback("board-feedback-1716", {
+        about: "hooks",
+        source: "capture",
+        title: "guard-pr-merge blocks acp-mcp-call before merge",
+        reports: 8,
+        createdDays: 10,
+        reportedDays: 1,
+        resolution: { kind: "declined", at: daysAgo(9), by: "triage", reason: "Run unwatch separately." },
+      }),
+      // 5. board-feedback-1769: 4 total, but first post-decline note says "(4 reports)" -> only 1 post-decline -> NOT flagged!
+      mkFeedback("board-feedback-1769", {
+        about: "board",
+        source: "agent",
+        title: "invalid_transition on unaccepted proposal",
+        reports: 4,
+        createdDays: 6,
+        reportedDays: 2,
+        resolution: { kind: "declined", at: daysAgo(5), by: "triage", reason: "Working as intended." },
+      }),
+      // 6. board-feedback-1554: server signal (not an agent refusal) -> NOT flagged!
+      mkFeedback("board-feedback-1554", {
+        about: "board",
+        source: "signal",
+        title: "board: research-factory had 9 agent drops",
+        reports: 26,
+        createdDays: 10,
+        reportedDays: 1,
+        resolution: { kind: "declined", at: daysAgo(9), by: "triage", reason: "Intentional migration." },
+      }),
+    ];
+
+    const fakeShow = {
+      "agent-board-112": {
+        board: "agent-board",
+        status: "open",
+        title: "Let agents look up peer T3 thread",
+        created_at: daysAgo(54),
+        cooled_at: daysAgo(10),
+        updated_at: daysAgo(10),
+        history: [
+          { type: "task_created", at: daysAgo(54), actor: "t3:a", payload: {} },
+          { type: "task_updated", at: daysAgo(45), actor: "t3:a", payload: { fields: ["rank"] } },
+          { type: "task_updated", at: daysAgo(10), actor: "server", payload: { cause: "ttl_cooled", last_activity_at: daysAgo(45) } },
+        ],
+      },
+      "agent-board-200": { board: "agent-board", status: "open", title: "Second stale agent-board task", updated_at: daysAgo(34) },
+      "agent-board-999": { board: "agent-board", status: "doing", title: "In progress task", updated_at: daysAgo(40) },
+      "vps-61": { board: "vps", status: "open", title: "Cut svps Ansible rollout time", updated_at: daysAgo(54) },
+      "vps-70": { board: "vps", status: "open", title: "Second stale vps task", updated_at: daysAgo(40) },
+      "dotfiles-401": { board: "dotfiles", status: "open", title: "First stale dotfiles task", updated_at: daysAgo(48) },
+      "dotfiles-402": { board: "dotfiles", status: "open", title: "Second stale dotfiles task", updated_at: daysAgo(32) },
+      "dotfiles-500": { board: "dotfiles", status: "open", title: "Recently updated dotfiles task", cooled_at: daysAgo(9), updated_at: daysAgo(6) },
+      "dotfiles-501": { board: "dotfiles", status: "open", title: "Deferred revisit task", updated_at: daysAgo(50), not_before: daysFromNow(14) },
+      "t3code-128": { board: "t3code", status: "open", title: "Paused board task", updated_at: daysAgo(50) },
+      "codex-commit-9": { board: "codex-commit", status: "open", title: "Closed board task", updated_at: daysAgo(50) },
+      "board-feedback-1513": {
+        board: "board-feedback",
+        status: "done",
+        notes: [
+          { kind: "feedback", at: daysAgo(20), text: "reported again (2 reports): cd $TMPDIR" },
+          { kind: "feedback", at: daysAgo(15), text: "reported again (3 reports): cd $TMPDIR" },
+          { kind: "feedback", at: daysAgo(10), text: "reported again (4 reports): cd $TMPDIR" },
+          { kind: "feedback", at: daysAgo(5), text: "reported again (5 reports): cd $TMPDIR" },
+          { kind: "feedback", at: daysAgo(2), text: "reported again (6 reports): cd $TMPDIR" },
+        ],
+      },
+      "board-feedback-1791": {
+        board: "board-feedback",
+        status: "done",
+        notes: [
+          { kind: "feedback", at: daysAgo(5.5), text: "reported again (2 reports): pre-decline" },
+          { kind: "feedback", at: daysAgo(4), text: "reported again (3 reports): post-decline" },
+          { kind: "feedback", at: daysAgo(1), text: "reported again (61 reports): post-decline coalesced" },
+        ],
+      },
+      "board-feedback-1363": {
+        board: "board-feedback",
+        status: "done",
+        notes: [
+          { kind: "feedback", at: daysAgo(20), text: "reported again (2 reports): board ask list" },
+          { kind: "feedback", at: daysAgo(10), text: "reported again (3 reports): board ask list" },
+          { kind: "feedback", at: daysAgo(2), text: "reported again (4 reports): board ask list" },
+        ],
+      },
+      "board-feedback-1716": {
+        board: "board-feedback",
+        status: "done",
+        notes: [{ kind: "feedback", at: daysAgo(5), text: "reported again (2 reports): post-decline" }],
+      },
+      "board-feedback-1769": {
+        board: "board-feedback",
+        status: "done",
+        notes: [{ kind: "feedback", at: daysAgo(2), text: "reported again (4 reports): single post-decline report" }],
+      },
+    };
+
+    setEnv({
+      FAKE_BOARD_LS: JSON.stringify(feedbackTasks),
+      FAKE_BOARD_OWNERS: JSON.stringify(fakeShow),
+      FAKE_BOARD_BOARDS: JSON.stringify([
+        { slug: "agent-board", status: "active" },
+        { slug: "dotfiles", status: "active" },
+        { slug: "vps", status: "active" },
+        { slug: "t3code", status: "paused" },
+        { slug: "codex-commit", status: "closed" },
+      ]),
+      FAKE_BOARD_LS_BY_BOARD: JSON.stringify({
+        "agent-board": [],
+        vps: [],
+        dotfiles: [
+          // Existing open stale-triage proposal for dotfiles must deduplicate without consuming --max-stale!
+          { id: "dotfiles-880", title: "Proposal: triage stale routed tasks", status: "open", body: "Hygiene-Key: stale-routed:dotfiles\nHygiene-Week: 2026-W50" },
+          // Existing done clarity proposal for board-feedback-1716 must deduplicate without consuming --max-clarity!
+          { id: "dotfiles-881", title: "Proposal: clarify hooks refusal", status: "done", body: "Clarity-Key: refusal-clarity:board-feedback-1716\nFeedback-ID: board-feedback-1716" },
+          // Unrelated feature task mentioning board-feedback-1363 as an example in its body must NOT suppress board-feedback-1363!
+          { id: "dotfiles-1260", title: "Add recurring-decline refusal hint surfacing", status: "doing", body: "Example: board-feedback-1363 and board-feedback-1513." },
+        ],
+      }),
+    });
+
+    // 1. Live escalation run with --stale-threshold 2 --max-stale 1 --max-clarity 2
+    output.length = 0;
+    expect(await run(["--days", "7", "--escalate", "--stale-threshold", "2", "--max-stale", "1", "--max-clarity", "2", "--json"])).toBe(0);
+    const parsed = JSON.parse(output[0]);
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.totals.staleRouted).toBe(6);
+    expect(parsed.staleRouted.map((item) => item.task)).toEqual([
+      "vps-61",
+      "dotfiles-401",
+      "agent-board-112",
+      "vps-70",
+      "agent-board-200",
+      "dotfiles-402",
+    ]);
+    // agent-board-112 merges both routed feedback items bf-1 and bf-3 and ignores ttl_cooled!
+    const ab112 = parsed.staleRouted.find((item) => item.task === "agent-board-112");
+    expect(ab112.feedbackIds.sort()).toEqual(["bf-1", "bf-3"]);
+    expect(ab112.idleDays).toBeGreaterThanOrEqual(44);
+
+    // Recurring declined candidates exclude board-feedback-1769 (1 post-decline) and board-feedback-1554 (signal).
+    expect(parsed.totals.recurringDeclined).toBe(4);
+    expect(parsed.recurringDeclined.map((item) => [item.id, item.postDeclineReports])).toEqual([
+      ["board-feedback-1791", 59],
+      ["board-feedback-1716", 7],
+      ["board-feedback-1513", 5],
+      ["board-feedback-1363", 3],
+    ]);
+
+    // Stale escalation: vps (2, oldest 54d) filed; dotfiles deduplicated by dotfiles-880; agent-board capped by --max-stale 1.
+    expect(parsed.hygiene.stale.eligible).toBe(3);
+    expect(parsed.hygiene.stale.filed.map((f) => [f.board, f.count, f.priority])).toEqual([["vps", 2, "p3"]]);
+    expect(parsed.hygiene.stale.duplicates).toEqual([
+      { board: "dotfiles", count: 2, existingTask: "dotfiles-880", existingStatus: "open" },
+    ]);
+    expect(parsed.hygiene.stale.capped.map((c) => c.board)).toEqual(["agent-board"]);
+
+    // Clarity escalation: 1791 (p2, 59x) and 1513 (p3, 5x) filed; 1716 deduplicated by dotfiles-881; 1363 capped by --max-clarity 2.
+    expect(parsed.hygiene.clarity.eligible).toBe(4);
+    expect(parsed.hygiene.clarity.filed.map((f) => [f.id, f.board, f.priority, f.postDeclineReports])).toEqual([
+      ["board-feedback-1791", "dotfiles", "p2", 59],
+      ["board-feedback-1513", "dotfiles", "p3", 5],
+    ]);
+    expect(parsed.hygiene.clarity.duplicates.map((d) => [d.id, d.existingTask, d.existingStatus])).toEqual([
+      ["board-feedback-1716", "dotfiles-881", "done"],
+    ]);
+    expect(parsed.hygiene.clarity.capped.map((c) => c.id)).toEqual(["board-feedback-1363"]);
+
+    // Verify exact `board add` calls use --auto false and include Hygiene-Key / Clarity-Key metadata.
+    const adds = calls().filter((args) => args[0] === "add");
+    expect(adds).toHaveLength(3);
+    const opt = (args, flag) => args[args.indexOf(flag) + 1];
+    expect(opt(adds[0], "--board")).toBe("vps");
+    expect(opt(adds[0], "--auto")).toBe("false");
+    expect(opt(adds[0], "--body")).toContain("Hygiene-Key: stale-routed:vps");
+    expect(opt(adds[0], "--body")).toContain("vps-61");
+    expect(opt(adds[1], "--board")).toBe("dotfiles");
+    expect(opt(adds[1], "--priority")).toBe("p2");
+    expect(opt(adds[1], "--auto")).toBe("false");
+    expect(opt(adds[1], "--body")).toContain("Clarity-Key: refusal-clarity:board-feedback-1791");
+    expect(opt(adds[2], "--board")).toBe("dotfiles");
+    expect(opt(adds[2], "--priority")).toBe("p3");
+    expect(opt(adds[2], "--body")).toContain("Clarity-Key: refusal-clarity:board-feedback-1513");
+
+    // 2. --dry-run prints Markdown summary sections and makes zero `board add` calls.
+    const addsBeforeDryRun = calls().filter((args) => args[0] === "add").length;
+    output.length = 0;
+    expect(await run(["--days", "7", "--escalate", "--dry-run", "--stale-threshold", "2", "--max-stale", "1", "--max-clarity", "2"])).toBe(0);
+    expect(calls().filter((args) => args[0] === "add").length).toBe(addsBeforeDryRun);
+    const text = output.join("\n");
+    expect(text).toContain("Stale routed feedback (>= 30d open & untouched): 6 task(s) across 3 board(s)");
+    expect(text).toContain("- vps-61 [vps, storage] open");
+    expect(text).toContain("Refusal-message clarity candidates (declined, >= 3x post-decline): 4 item(s)");
+    expect(text).toContain("- board-feedback-1513 [hooks] 5 post-decline (6 total):");
+    expect(text).toContain("Stale routed-feedback escalation (>= 2 tasks/board >= 30d): 3 board(s) eligible (1 would file, 1 duplicate, 1 capped; limit 1)");
+    expect(text).toContain("Refusal-message clarity escalation (>= 3x post-decline): 4 candidate(s) eligible (2 would file, 1 duplicate, 1 capped; limit 2)");
+
+    // 3. Fail closed when `board boards --json` fails: zero `board add` calls and exits 1.
+    setEnv({ FAKE_BOARD_BOARDS_FAIL: "1" });
+    output.length = 0;
+    expect(await run(["--days", "7", "--escalate", "--stale-threshold", "2", "--json"])).toBe(1);
+    const failedBoards = JSON.parse(output[0]);
+    expect(failedBoards.hygiene.stale.filed).toEqual([]);
+    expect(failedBoards.hygiene.clarity.filed).toEqual([]);
+    expect(failedBoards.hygiene.stale.skipped.every((s) => s.reason === "board statuses unavailable")).toBe(true);
+    expect(calls().filter((args) => args[0] === "add").length).toBe(addsBeforeDryRun);
+
+    // 4. Fail closed when `board ls` fails for one target board (dotfiles): never files on dotfiles, still files on vps, exits 1.
+    setEnv({ FAKE_BOARD_BOARDS_FAIL: undefined, FAKE_BOARD_LS_FAIL_BOARD: "dotfiles" });
+    output.length = 0;
+    expect(await run(["--days", "7", "--escalate", "--stale-threshold", "2", "--max-stale", "1", "--json"])).toBe(1);
+    const failedLs = JSON.parse(output[0]);
+    expect(failedLs.hygiene.stale.filed.map((f) => f.board)).toEqual(["vps"]);
+    expect(failedLs.hygiene.clarity.filed).toEqual([]);
+    expect(failedLs.hygiene.clarity.skipped.every((s) => s.reason === "dedup check failed for board dotfiles")).toBe(true);
+    expect(failedLs.errors.some((err) => err.includes("hygiene: dotfiles:"))).toBe(true);
+  }, EVOLVE_TIMEOUT);
 });
 
 describe("compile helpers and safety rails", () => {
@@ -1251,5 +1588,178 @@ Body text.
       expect(typeof lesson.metric?.rule).toBe("string");
       expect(Number.isNaN(Date.parse(lesson.adopted ?? "")), lesson.id).toBe(false);
     }
+  });
+});
+
+describe("feedback hygiene (staleRouted and recurringDeclined)", () => {
+  const daysBefore = (days) => new Date(NOW - days * 24 * 3_600_000).toISOString();
+  const daysAfter = (days) => new Date(NOW + days * 24 * 3_600_000).toISOString();
+
+  test("staleRouted detects >=30d open untouched tasks and excludes paused/closed boards, future/recent not_before, and non-open tasks", () => {
+    const tasks = [
+      item("s1", { about: "board", created: 45 * 24, resolution: resolved("routed", 45 * 24, "agent-board-10") }),
+      item("s2", { about: "board", created: 30 * 24, resolution: resolved("routed", 30 * 24, "agent-board-11") }),
+      item("s3", { about: "board", created: 40 * 24, resolution: resolved("routed", 40 * 24, "agent-board-12") }),
+      item("s4", { about: "board", created: 40 * 24, resolution: resolved("routed", 40 * 24, "agent-board-13") }),
+      item("s5", { about: "board", created: 50 * 24, resolution: resolved("routed", 50 * 24, "agent-board-14") }),
+      item("s6", { about: "board", created: 70 * 24, resolution: resolved("routed", 70 * 24, "agent-board-15") }),
+      item("s7", { about: "hooks", created: 50 * 24, resolution: resolved("routed", 50 * 24, "t3code-10") }),
+      item("s8", { about: "hooks", created: 50 * 24, resolution: resolved("routed", 50 * 24, "codex-commit-10") }),
+      item("s9", { about: "hooks", created: 50 * 24, resolution: resolved("routed", 50 * 24, "dotfiles-10") }),
+    ];
+    const ownerStates = new Map([
+      // 45d untouched, active board -> INCLUDED
+      ["agent-board-10", { status: "open", board: "agent-board", updatedAt: daysBefore(45), title: "Old task" }],
+      // Exact 30d boundary, active board -> INCLUDED
+      ["agent-board-11", { status: "open", board: "agent-board", updatedAt: daysBefore(30), title: "Boundary task" }],
+      // 29d untouched -> EXCLUDED (< 30d)
+      ["agent-board-12", { status: "open", board: "agent-board", updatedAt: daysBefore(29), title: "Not quite stale" }],
+      // Future not_before revisit -> EXCLUDED
+      ["agent-board-13", { status: "open", board: "agent-board", updatedAt: daysBefore(40), notBefore: daysAfter(7), title: "Future revisit" }],
+      // Past not_before only 10d ago (effective idle = 10d < 30d) -> EXCLUDED
+      ["agent-board-14", { status: "open", board: "agent-board", updatedAt: daysBefore(50), notBefore: daysBefore(10), title: "Recently un-deferred" }],
+      // Past not_before 35d ago (effective idle = 35d >= 30d) -> INCLUDED
+      ["agent-board-15", { status: "open", board: "agent-board", updatedAt: daysBefore(70), notBefore: daysBefore(35), title: "Expired revisit" }],
+      // Paused board -> EXCLUDED
+      ["t3code-10", { status: "open", board: "t3code", updatedAt: daysBefore(50), title: "Paused board task" }],
+      // Closed board -> EXCLUDED
+      ["codex-commit-10", { status: "open", board: "codex-commit", updatedAt: daysBefore(50), title: "Closed board task" }],
+      // Non-open status (blocked) -> EXCLUDED
+      ["dotfiles-10", { status: "blocked", board: "dotfiles", updatedAt: daysBefore(50), title: "Blocked task" }],
+    ]);
+    const boardStatuses = new Map([
+      ["agent-board", "active"],
+      ["dotfiles", "active"],
+      ["t3code", "paused"],
+      ["codex-commit", "closed"],
+    ]);
+
+    const res = report(tasks, ownerStates, { days: 7, now: NOW, setups: SETUPS, boardStatuses });
+    expect(res.totals.staleRouted).toBe(3);
+    expect(res.staleRouted.map((entry) => [entry.task, entry.idleDays])).toEqual([
+      ["agent-board-10", 45],
+      ["agent-board-15", 35],
+      ["agent-board-11", 30],
+    ]);
+    expect(res.setups.find((s) => s.id === "board").staleRouted.map((e) => e.task)).toEqual([
+      "agent-board-10",
+      "agent-board-15",
+      "agent-board-11",
+    ]);
+    expect(res.setups.find((s) => s.id === "hooks").staleRouted).toEqual([]);
+  });
+
+  test("extractLastActivityAt ignores ttl_cooled server housekeeping but respects later real edits", () => {
+    const cooledOnly = extractLastActivityAt({
+      task: { status: "open", created_at: daysBefore(54), cooled_at: daysBefore(24), updated_at: daysBefore(24) },
+      history: [
+        { type: "task_created", at: daysBefore(54), actor: "user", payload: {} },
+        { type: "note_added", at: daysBefore(40), actor: "t3:a", payload: {} },
+        { type: "task_updated", at: daysBefore(24), actor: "server", payload: { cause: "ttl_cooled", last_activity_at: daysBefore(40) } },
+      ],
+    });
+    expect(cooledOnly).toBe(daysBefore(40));
+
+    const editedAfterCooling = extractLastActivityAt({
+      task: { status: "open", created_at: daysBefore(54), cooled_at: daysBefore(10), updated_at: daysBefore(6) },
+      history: [
+        { type: "task_updated", at: daysBefore(10), actor: "server", payload: { cause: "ttl_cooled", last_activity_at: daysBefore(40) } },
+        { type: "task_updated", at: daysBefore(6), actor: "t3:b", payload: { fields: ["body"] } },
+      ],
+    });
+    expect(editedAfterCooling).toBe(daysBefore(6));
+  });
+
+  test("countPostDeclineReports handles exact notes, coalesced counts, pre-decline reports, and fallback", () => {
+    const declinedAt = daysBefore(10);
+    const baseTask = (reports, extra = {}) => ({
+      id: "bf-test",
+      feedback: {
+        about: "hooks",
+        source: "agent",
+        reports,
+        last_reported_at: daysBefore(1),
+        resolution: { kind: "declined", at: declinedAt },
+        ...extra,
+      },
+    });
+    // 4 total, first post-decline note is (2 reports) -> 3 post-decline
+    expect(countPostDeclineReports(baseTask(4), [
+      { kind: "feedback", at: daysBefore(8), text: "reported again (2 reports): x" },
+      { kind: "feedback", at: daysBefore(4), text: "reported again (3 reports): x" },
+      { kind: "feedback", at: daysBefore(1), text: "reported again (4 reports): x" },
+    ])).toBe(3);
+    // 61 total, pre-decline note (2 reports), first post-decline note (3 reports) -> 59 post-decline
+    expect(countPostDeclineReports(baseTask(61), [
+      { kind: "feedback", at: daysBefore(11), text: "reported again (2 reports): pre" },
+      { kind: "feedback", at: daysBefore(9), text: "reported again (3 reports): post" },
+    ])).toBe(59);
+    // 4 total, only 1 post-decline note saying (4 reports) -> 1 post-decline
+    expect(countPostDeclineReports(baseTask(4), [
+      { kind: "feedback", at: daysBefore(1), text: "reported again (4 reports): x" },
+    ])).toBe(1);
+    // Fallback without notes -> reports - 1
+    expect(countPostDeclineReports(baseTask(4), null)).toBe(3);
+    expect(countPostDeclineReports(baseTask(3), null)).toBe(2);
+    // Explicit override
+    expect(countPostDeclineReports(baseTask(5, { post_decline_reports: 1 }), null)).toBe(1);
+  });
+
+  test("stale and clarity dedup helpers enforce weekly cooldown, open-proposal dedup, and strict token boundaries", () => {
+    const week = isoWeek(NOW);
+    expect(week).toBe("2026-W46");
+    expect(staleHygieneKey("dotfiles")).toBe("stale-routed:dotfiles");
+    expect(clarityHygieneKey("board-feedback-1363")).toBe("refusal-clarity:board-feedback-1363");
+
+    // Open stale proposal always deduplicates even from an older week.
+    const oldOpen = { id: "dotfiles-1", status: "open", body: "Hygiene-Key: stale-routed:dotfiles\nHygiene-Week: 2026-W40", created_at: daysBefore(40) };
+    expect(findExistingStaleProposal([oldOpen], "dotfiles", { now: NOW })).toBe(oldOpen);
+    // Closed stale proposal from same week deduplicates.
+    const sameWeekDone = { id: "dotfiles-2", status: "done", body: `Hygiene-Key: stale-routed:dotfiles\nHygiene-Week: ${week}`, created_at: daysBefore(2) };
+    expect(findExistingStaleProposal([sameWeekDone], "dotfiles", { now: NOW })).toBe(sameWeekDone);
+    // Closed stale proposal from an earlier week outside cooldown allows a fresh weekly proposal.
+    const oldDone = { id: "dotfiles-3", status: "done", body: "Hygiene-Key: stale-routed:dotfiles\nHygiene-Week: 2026-W40", created_at: daysBefore(40), updated_at: daysBefore(39) };
+    expect(findExistingStaleProposal([oldDone], "dotfiles", { now: NOW })).toBeNull();
+
+    // Clarity dedup avoids partial ID collisions and body-only mentions in feature tasks.
+    const candidate = { id: "board-feedback-136", about: "hooks", title: "x", reports: 5, postDeclineReports: 4, declinedAt: daysBefore(10), lastReportedAt: daysBefore(1) };
+    const partial = { id: "dotfiles-4", status: "done", title: "Proposal: clarify refusal for board-feedback-1363", body: "Clarity-Key: refusal-clarity:board-feedback-1363" };
+    const bodyMention = { id: "dotfiles-5", status: "doing", title: "Add refusal surfacing to evolve", body: "For example board-feedback-136 keeps firing." };
+    const manualTitle = { id: "dotfiles-6", status: "open", title: "Clarify refusal message for board-feedback-136", body: "Update guard." };
+    expect(findExistingClarityProposal([partial, bodyMention], candidate)).toBeNull();
+    expect(findExistingClarityProposal([partial, bodyMention, manualTitle], candidate)).toBe(manualTitle);
+
+    const { eligible, belowThreshold } = groupStaleRoutedByBoard([
+      { task: "a-1", board: "a", idleDays: 40, ageDays: 45, id: "f1", about: "board" },
+      { task: "a-2", board: "a", idleDays: 31, ageDays: 35, id: "f2", about: "board" },
+      { task: "b-1", board: "b", idleDays: 50, ageDays: 50, id: "f3", about: "hooks" },
+    ], { threshold: 2 });
+    expect(eligible.map((g) => g.board)).toEqual(["a"]);
+    expect(belowThreshold.map((g) => g.board)).toEqual(["b"]);
+
+    const staleSpec = buildStaleRoutedProposal(eligible[0], { staleDays: 30, now: NOW });
+    expect(staleSpec.title).toStartWith("Proposal: triage 2 stale routed feedback tasks on a");
+    expect(staleSpec.body).toContain("Hygiene-Key: stale-routed:a");
+    expect(staleSpec.body).toContain(`Hygiene-Week: ${week}`);
+
+    const claritySpec = buildClarityProposal(candidate);
+    expect(claritySpec.title).toStartWith("Proposal: clarify hooks refusal for ");
+    expect(claritySpec.priority).toBe("p3");
+    expect(claritySpec.body).toContain("Clarity-Key: refusal-clarity:board-feedback-136");
+    expect(hygieneSummaryLines({
+      dryRun: true,
+      staleDays: 30,
+      staleThreshold: 5,
+      recurringDeclineThreshold: 3,
+      maxStale: 2,
+      maxClarity: 3,
+      stale: { eligible: 1, filed: [{ board: "a", count: 6, oldestIdleDays: 45, title: staleSpec.title, dryRun: true }], duplicates: [], capped: [] },
+      clarity: { eligible: 1, filed: [{ id: "board-feedback-136", board: "dotfiles", postDeclineReports: 4, title: claritySpec.title, dryRun: true }], duplicates: [], capped: [] },
+    })).toEqual([
+      "Stale routed-feedback escalation (>= 5 tasks/board >= 30d): 1 board(s) eligible (1 would file, 0 duplicate, 0 capped; limit 2)",
+      `- Would file [a] (6 stale, oldest 45d): ${staleSpec.title}`,
+      "Refusal-message clarity escalation (>= 3x post-decline): 1 candidate(s) eligible (1 would file, 0 duplicate, 0 capped; limit 3)",
+      `- Would file [dotfiles] board-feedback-136 (4 post-decline): ${claritySpec.title}`,
+    ]);
   });
 });
