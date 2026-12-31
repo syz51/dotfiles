@@ -12,7 +12,7 @@ import { parseScript, visitCommands } from "../../hooks/shell.js";
 import { mayInvoke } from "../../tests/lib/command.js";
 import { boardBranchFromMessage, FULL_TOOL_ARGS, isAntigravityToolError, parseAntigravityArg, parseAntigravityArgs, readAntigravityRecords, unwrapUserRequest } from "../lib/antigravity.js";
 import { isCodeReview, isReviewerRun, readRecords, TEMP_DIRS } from "../lib/transcripts.js";
-import { boardCheckouts, gitCheckout, gitIgnored, loadReviewScope, locate, realFile, reviewMatcher, t3Checkout, t3Projects } from "./review-scope.js";
+import { boardCheckouts, boardWorktreeRoots, gitCheckout, gitIgnored, loadReviewScope, locate, realFile, reviewMatcher, t3Checkout, t3Projects } from "./review-scope.js";
 
 const EVIDENCE = 300;
 const clip = (text, max = EVIDENCE) => {
@@ -870,20 +870,37 @@ const isReview = (call) => isReviewerRun(call) || isCodeReview(call) || (call.na
 // Optional T3 Code banner prepended to tool-originated thread messages.
 const T3_TOOL_NOTICE = /^\s*\[T3 Code:[^\n]*\]\s*/;
 // The brief agent-board's daemon dispatcher starts every managed worker session with
-// (agent-board/prompts/worker.md): `# Worker` followed by the dispatcher worktree opener.
+// (agent-board/prompts/worker.md): `# Worker` followed by the worktree opener (current
+// or legacy dispatcher phrasing), or `# Worker` running in a managed board worktree.
 const MANAGED_WORKER_HEADER = /^\s*# Worker[ \t]*\r?\n+/;
-const MANAGED_WORKER_OPENER = /\bThe board's dispatcher started you in\s+your own\s+worktree\b/;
+const MANAGED_WORKER_OPENER = /\b(?:You\s+do\s+one\s+assigned\s+task\s+in|The\s+board's\s+dispatcher\s+started\s+you\s+in)\s+your\s+own\s+worktree\b/;
+const MANAGED_WORKTREE_CWD = /(?:^|\/)agent-board\/worktrees\/[^/]+\/run-[^/]+(?:\/|$)/;
+const MANAGED_WORKTREE_RUN = /^[^/]+\/run-[^/]+(?:\/|$)/;
+
+function isManagedWorktreeCwd(cwd, env = process.env) {
+  if (typeof cwd !== "string" || !cwd) return false;
+  const normalized = cwd.replace(/\\/g, "/");
+  if (!normalized.startsWith("/")) return false;
+  if (MANAGED_WORKTREE_CWD.test(normalized)) return true;
+  const resolved = realFile(join(normalized, "_")).slice(0, -2);
+  for (const root of boardWorktreeRoots(env)) {
+    for (const candidate of [normalized, resolved]) {
+      if (candidate.startsWith(`${root}/`) && MANAGED_WORKTREE_RUN.test(candidate.slice(root.length + 1))) return true;
+    }
+  }
+  return false;
+}
 
 // Whether the session is a daemon-dispatched managed worker. Its PR always receives an
 // independent managed Review judge, so the Review rule exempts it from spawning an
 // internal reviewer subagent.
-export function isManagedWorker(actions) {
+export function isManagedWorker(actions, env = process.env) {
   const first = actions.prompts?.[0]?.text;
   if (typeof first !== "string") return false;
   const body = first.replace(T3_TOOL_NOTICE, "");
   if (!MANAGED_WORKER_HEADER.test(body)) return false;
   const intro = body.replace(MANAGED_WORKER_HEADER, "").split(/\r?\n[ \t]*\r?\n/, 1)[0];
-  return MANAGED_WORKER_OPENER.test(intro);
+  return MANAGED_WORKER_OPENER.test(intro) || isManagedWorktreeCwd(actions.cwd, env);
 }
 
 // Pushes and merges of changes with no review, which is a `reviewer` agent run or a
@@ -901,7 +918,7 @@ export function isManagedWorker(actions) {
 // daemon-dispatched managed workers (which receive an independent managed Review judge)
 // and when the session pushed no edit that needs a review.
 export function reviewSkipped(actions, context) {
-  if (isManagedWorker(actions)) return verdictOf(false, []);
+  if (isManagedWorker(actions, context?.env)) return verdictOf(false, []);
   const events = [];
   for (const call of actions.calls) {
     if (call.name !== "Bash" || typeof call.input.command !== "string") continue;

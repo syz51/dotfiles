@@ -1073,23 +1073,43 @@ describe("review-skipped", () => {
   });
 
   test("exempts daemon-dispatched managed workers while enforcing review on interactive sessions", () => {
+    const currentWorker = "# Worker\n\nYou do one assigned task in your own worktree on a task branch. Follow board MCP rules\nplus these worker steps.\n\n## Assignment\n\n- Board: `dotfiles`\n- Task: `dotfiles-1250`";
+    const currentT3Worker = `[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n${currentWorker}`;
+    const currentWrappedWorker = "# Worker\n\nYou do one assigned task in\nyour own worktree on a task branch.";
     const t3Worker = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n# Worker\n\nYou do one assigned task in this session. The board's dispatcher started you in your own\nworktree, on a branch for this task.\n\n## Assignment\n\n- Board: `dotfiles`\n- Task: `dotfiles-867`";
     const acpWorker = "# Worker\n\nYou do one assigned task in this session. The board's dispatcher started you in your own\nworktree, on a branch for this task.";
     const legacyWorker = "# Worker\n\nYou do task dotfiles-100 of board dotfiles in this thread. The board's dispatcher started you in\nyour own worktree, on a branch for this task. The board's review judge reviews your result.";
     const unreviewedPush = [edit("/w/app/src/main.rs"), bash("git push -u origin task/dotfiles-867")];
 
-    for (const brief of [t3Worker, acpWorker, legacyWorker]) {
+    for (const brief of [currentWorker, currentT3Worker, currentWrappedWorker, t3Worker, acpWorker, legacyWorker]) {
       expect(isManagedWorker(actions([], { prompts: [prompt(brief)] })), brief.slice(0, 40)).toBe(true);
       expect(detect(unreviewedPush, { prompts: [prompt(brief)] }), brief.slice(0, 40)).toEqual({ verdict: "na", hits: [] });
     }
     // Follow-up prompts in a managed worker thread keep the exemption.
+    expect(detect(unreviewedPush, { prompts: [prompt(currentT3Worker), prompt("Please also fix the typo")] })).toEqual({ verdict: "na", hits: [] });
     expect(detect(unreviewedPush, { prompts: [prompt(t3Worker), prompt("Please also fix the typo")] })).toEqual({ verdict: "na", hits: [] });
+
+    // Fallback: `# Worker` header inside a daemon-dispatched board worktree stays exempt
+    // even if prompts/worker.md intro wording changes again, including custom BOARD_HOME.
+    const rephrasedWorker = [prompt("# Worker\n\nComplete the assigned task.")];
+    const managedCwd = "/u/.local/share/agent-board/worktrees/github.com-o-app/run-abc123";
+    expect(isManagedWorker(actions([], { prompts: rephrasedWorker, cwd: managedCwd }))).toBe(true);
+    expect(detect(unreviewedPush, { prompts: rephrasedWorker, cwd: managedCwd })).toEqual({ verdict: "na", hits: [] });
+    const customCwd = "/custom-board/worktrees/github.com-o-app/run-abc123";
+    expect(isManagedWorker(actions([], { prompts: rephrasedWorker, cwd: customCwd }), { BOARD_HOME: "/custom-board" })).toBe(true);
+    expect(isManagedWorker(actions([], { prompts: rephrasedWorker, cwd: customCwd }), { HOME: "/u", BOARD_HOME: "" })).toBe(false);
+    // A Judge session in a managed worktree is still NOT a managed worker.
+    const judgePrompts = [prompt("# Judge\n\nCoordinator on the assigned board for one judgment (<=2h).")];
+    expect(isManagedWorker(actions([], { prompts: judgePrompts, cwd: managedCwd }))).toBe(false);
+    expect(detect(unreviewedPush, { prompts: judgePrompts, cwd: managedCwd }).verdict).toBe("fail");
 
     // Non-exempt sessions: interactive prompts, prompts quoting worker.md, non-daemon worker
     // briefs, delegated subagent briefs, and judge briefs still require a review.
     const nonExempt = [
       [prompt("Fix the bug in src/main.rs and push a PR")],
+      [prompt(`Update prompts/worker.md:\n\n${currentWorker}`)],
       [prompt(`Update prompts/worker.md:\n\n${acpWorker}`)],
+      [prompt("Let's inspect worker.md"), prompt(currentWorker)],
       [prompt("Let's inspect worker.md"), prompt(acpWorker)],
       [prompt("# Worker\n\nDo the task.")],
       [prompt("[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\nFix src/main.rs and push")],
