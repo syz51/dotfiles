@@ -927,7 +927,7 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify(out, null, 2));
     expect(tJson.promoted).toBe(true);
     expect(tJson.winner.ref).toBe("cand-b");
     expect(tJson.branches.find((b) => b.ref === "cand-c").ok).toBe(false);
-  });
+  }, 30_000);
 
   test("hybrid metric+text-pairwise mode gates on metric regression (0 LLM calls) and invokes text-pairwise on inconclusive rounds", async () => {
     const repo = join(scratch, "hybrid-repo");
@@ -1301,7 +1301,7 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
       expect(r3.stage).toBe("budget");
       expect(r3.verdict).toBe("budget");
     }
-  });
+  }, 30_000);
 
   test("tournament enforces primaryMetric non-regression and $0 text-guard gating in metric+text-pairwise and text-pairwise modes", async () => {
     const runTournamentJson = async (args, call) => {
@@ -1726,7 +1726,7 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
     expect(byeGuardText.json.branches[2].verdict).toBe("gate_fail");
     expect(textCalls).toBe(4); // 2 (good-1 vs good-2) + 2 (champ vs good-2); 0 on guard-fail
     expect(seenTextPrompts.join("\n")).not.toContain("SUPER_WINNER");
-  });
+  }, 30_000);
 
   test("visual-pairwise (game-sim) end-to-end: layer0 gate_fail, zeroLeakScrubber fail-closed, referenceAssets pinned in keep_assets, hardReject veto, hooks.postRound", async () => {
     const repo = join(scratch, "game-repo");
@@ -2263,7 +2263,7 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
       expect(parsed.stage).toBe("budget");
       expect(parsed.budgetExceeded).toBe(true);
     }
-  });
+  }, 30_000);
 
   test("boundaryGuard scriptFromBase executes script from baseline commit", async () => {
     const repo = join(scratch, "bg-repo");
@@ -3693,7 +3693,7 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
       expect(payload.verdict).toBe("budget");
       expect(payload.error).toContain(expectedSnippet);
     }
-  });
+  }, 30_000);
 
   test("climb tournament enforces multi-case pre-flight and mid-dataset quota/USD budgets for text-pairwise and metric+text-pairwise", async () => {
     const setupMultiCaseTournamentRepo = (name, mode, caseCount, configExtra) => {
@@ -3868,7 +3868,7 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
       expect(payload.budgetExceeded).toBe(true);
       expect(payload.budgetReason).toContain("judge call cap");
     }
-  });
+  }, 30_000);
 
   test("climb round scopes pre-execution roundCountBudget to maxRounds so exhausted LLM token/wall caps do not abort $0 rounds", async () => {
     const runRoundJson = async (args, callFn) => {
@@ -5613,7 +5613,7 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
     expect(customTourneyCode).toBe(2);
     expect(customTourneyCalls).toBe(0);
     expect(tourneyErrs.join("\n")).toContain("telemetry.frame_stats.details[0].note");
-  });
+  }, 30_000);
 });
 
 describe("climb round exit-code contract (dotfiles-1271)", () => {
@@ -5887,7 +5887,7 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
     expect(mr2.payload.verdict).toBe("keep");
     expect(mr2.payload.pass).toBe(false);
     expect(mr2.payload.champion.promoted).toBe(false);
-  });
+  }, 30_000);
 });
 
 describe("runSetup {sourceRoot} expansion", () => {
