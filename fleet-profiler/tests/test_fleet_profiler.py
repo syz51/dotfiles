@@ -666,10 +666,10 @@ repo-a\t M config.toml;
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # 1. Tracked registry validates cleanly in Python with full backup parity
+            # 1. Tracked registry validates cleanly in Python with t3 retired and full backup parity
             reg = cp.load_cockpit_paths(config_path=repo_registry, disable_local=True, home=root, env={"HOME": str(root)})
             self.assertEqual(reg["schema_version"], 1)
-            self.assertEqual([c["id"] for c in cp.enabled_cockpits(reg)], ["t3", "orca"])
+            self.assertEqual([c["id"] for c in cp.enabled_cockpits(reg)], ["orca"])
 
             expected_t3_settings = [
                 "~/.t3/userdata/settings.json",
@@ -702,15 +702,16 @@ repo-a\t M config.toml;
                 reg,
                 cp.load_cockpit_paths(disable_local=True, home=root / "empty-home", env={"HOME": str(root / "empty-home")}),
             ):
+                self.assertEqual([c["id"] for c in cp.enabled_cockpits(loaded)], ["orca"])
                 pb_by_id = {b["id"]: b for b in loaded["project_backups"]}
                 self.assertEqual(
                     set(pb_by_id.keys()),
-                    {"investment", "investment-legacy-t3", "investment-state", "chess"},
+                    {"investment", "investment-state", "chess"},
                 )
                 self.assertEqual(pb_by_id["investment-state"]["root"], "~/.local/state/investment")
                 self.assertEqual(pb_by_id["investment-state"]["allowlist"], ["portfolio", "reports"])
                 self.assertFalse(pb_by_id["investment-state"]["legacy"])
-                self.assertEqual(pb_by_id["chess"]["root"], "~/.t3/projects")
+                self.assertEqual(pb_by_id["chess"]["root"], "~/Developer")
                 self.assertEqual(pb_by_id["chess"]["allowlist"], ["chess"])
                 self.assertFalse(pb_by_id["chess"]["legacy"])
                 t3_backup = next(c["backup"] for c in loaded["cockpits"] if c["id"] == "t3")

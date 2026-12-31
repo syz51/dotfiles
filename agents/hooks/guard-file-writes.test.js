@@ -216,22 +216,24 @@ describe("guard-file-writes helpers", () => {
       const customBoard = join(tmp, "custom-board");
       mkdirSync(fakeHome, { recursive: true });
 
-      // Default fallback: t3 and orca enabled + core board root
+      // Default fallback: orca enabled + core board root (t3 disabled by default)
       expect(resolveWorktreeRoots({ home: fakeHome, env: {} })).toEqual({
-        t3WorktreesRoot: join(fakeHome, ".t3", "worktrees"),
+        t3WorktreesRoot: null,
         boardWorktreesRoot: join(fakeHome, ".local", "share", "agent-board", "worktrees"),
         extraWorktreeRoots: [join(fakeHome, "orca", "workspaces")],
       });
 
-      // T3CODE_HOME and BOARD_HOME env vars
-      expect(resolveWorktreeRoots({ home: fakeHome, env: { T3CODE_HOME: customT3, BOARD_HOME: customBoard } })).toEqual({
+      // T3CODE_HOME and BOARD_HOME env vars (with t3 opted in via overlay)
+      const t3OnOverlay = join(tmp, "t3-on.local.toml");
+      writeFileSync(t3OnOverlay, 'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = true\n');
+      expect(resolveWorktreeRoots({ home: fakeHome, env: { T3CODE_HOME: customT3, BOARD_HOME: customBoard, COCKPIT_PATHS_LOCAL: t3OnOverlay } })).toEqual({
         t3WorktreesRoot: join(customT3, "worktrees"),
         boardWorktreesRoot: join(customBoard, "worktrees"),
         extraWorktreeRoots: [join(fakeHome, "orca", "workspaces")],
       });
 
-      // Tilde-prefixed T3CODE_HOME expands against home
-      expect(resolveWorktreeRoots({ home: fakeHome, env: { T3CODE_HOME: "~/alt-t3" } })).toEqual({
+      // Tilde-prefixed T3CODE_HOME expands against home (when t3 opted in)
+      expect(resolveWorktreeRoots({ home: fakeHome, env: { T3CODE_HOME: "~/alt-t3", COCKPIT_PATHS_LOCAL: t3OnOverlay } })).toEqual({
         t3WorktreesRoot: join(fakeHome, "alt-t3", "worktrees"),
         boardWorktreesRoot: join(fakeHome, ".local", "share", "agent-board", "worktrees"),
         extraWorktreeRoots: [join(fakeHome, "orca", "workspaces")],
@@ -293,9 +295,9 @@ describe("guard-file-writes helpers", () => {
       const inRepoT3 = join(tmp, "repo", ".t3", "userdata", "providers", "antigravity", "h1", "brain", "conv-1", "scratch", ".env");
       const nonScratchBrain = join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-1", "notes", "plan.md");
 
-      // Default (t3 and orca both enabled; legacy ~/.orca/userdata is not registered)
+      // Default (orca enabled, t3 disabled; legacy ~/.orca/userdata is not registered)
       expect(isScratchPath(cliScratch, [], { home: fakeHome, env: {} })).toBe(true);
-      expect(isScratchPath(t3Scratch, [], { home: fakeHome, env: {} })).toBe(true);
+      expect(isScratchPath(t3Scratch, [], { home: fakeHome, env: {} })).toBe(false);
       expect(isScratchPath(customT3Scratch, [], { home: fakeHome, env: { T3CODE_HOME: customT3 } })).toBe(true);
       expect(isScratchPath(orcaAgyScratch, [], { home: fakeHome, env: {} })).toBe(true);
       expect(isScratchPath(orcaUserdataScratch, [], { home: fakeHome, env: {} })).toBe(false);
@@ -668,7 +670,9 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
       runGitChecked(mainRepo, "worktree", "add", "-q", customT3WtA, "-b", "custom-t3-a");
       runGitChecked(mainRepo, "worktree", "add", "-q", customT3WtB, "-b", "custom-t3-b");
 
-      const t3EnvOpts = opts({ t3WorktreesRoot: undefined, env: { T3CODE_HOME: customT3Home } });
+      const t3OnOverlay = join(root, "custom-t3-on.local.toml");
+      writeFileSync(t3OnOverlay, 'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = true\n');
+      const t3EnvOpts = opts({ t3WorktreesRoot: undefined, env: { T3CODE_HOME: customT3Home, COCKPIT_PATHS_LOCAL: t3OnOverlay } });
       const t3Phantom = findFileWriteViolation(
         { toolName: "write_file", filePath: join(customT3RepoContainer, "wt-phantom", "src", "a.ts"), cwd: customT3WtA },
         t3EnvOpts,
@@ -1436,12 +1440,14 @@ describe("guard-file-writes Parts A, B, and C against real filesystems and git r
     };
 
     test("blocks Part A, Part B, and Part C with exit 2 and allows legitimate writes with exit 0", () => {
-      // Part A: phantom sibling (T3)
+      // Part A: phantom sibling (T3 opted in via overlay)
+      const cliT3Overlay = join(root, "cli-t3-on.local.toml");
+      writeFileSync(cliT3Overlay, 'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = true\n');
       const partA = runHook({
         tool_name: "Write",
         tool_input: { file_path: join(t3RepoContainer, "phantom-cli", "a.ts") },
         cwd: t3WtA,
-      });
+      }, { COCKPIT_PATHS_LOCAL: cliT3Overlay });
       expect(partA.status).toBe(2);
       expect(partA.stderr).toContain("Blocked by the guard-file-writes hook:");
       expect(partA.stderr).toContain("not an existing git worktree");

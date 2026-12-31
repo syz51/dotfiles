@@ -1695,7 +1695,9 @@ describe("LaunchAgent", () => {
       { type: "PLANNER_RESPONSE", created_at: "2026-11-01T10:05:05Z", content: "I had to work around the board outage." },
     ]);
 
-    const roots = antigravityBrainRoots({ HOME: fakeHome });
+    const t3Overlay = join(scratch, "t3-on-friction.local.toml");
+    writeFileSync(t3Overlay, 'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = true\n');
+    const roots = antigravityBrainRoots({ HOME: fakeHome, COCKPIT_PATHS_LOCAL: t3Overlay });
     expect(roots).toEqual([t3Brain, acpBrain]);
     expect(antigravityTranscriptFiles(roots).map((f) => f.id).sort()).toEqual(["acp-only", "shared-conv"]);
 

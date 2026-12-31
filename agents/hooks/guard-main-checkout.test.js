@@ -883,7 +883,9 @@ describe("hook process", () => {
     );
     symlinkSync(main, scratchLinkToMain);
 
-    const homeEnv = { HOME: fakeHome, T3CODE_HOME: "" };
+    const t3Overlay = join(root, "t3-on-overlay.toml");
+    writeFileSync(t3Overlay, 'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = true\n');
+    const homeEnv = { HOME: fakeHome, T3CODE_HOME: "", COCKPIT_PATHS_LOCAL: t3Overlay };
 
     // T3 conversation scratch/ clone -> allowed directly and via `git -C` from main
     expect(run("git checkout -b release/v0.1.4", t3ScratchClone, otherTmp, homeEnv)).toEqual({ code: 0, stderr: "" });
@@ -1779,9 +1781,7 @@ describe("Antigravity and T3 conversation scratch/ directory exemption (dotfiles
     findMainCheckoutViolation(command, cwd, fakeMainGit, [], options);
 
   test.each([
-    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/a7ed4f55-c6e1-458d-8c4d-b4add1ea82f4/scratch/repo`,
-    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/scratch`,
-    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/scratch/nested/repo`,
+    `${home}/Library/Application Support/orca/agy-sessions/s1/brain/a7ed4f55-c6e1-458d-8c4d-b4add1ea82f4/scratch/repo`,
     `${home}/.gemini/antigravity-cli/brain/conv-1/scratch/repo`,
     `${home}/.gemini/antigravity-acp/brain/conv-1/scratch/repo`,
     `${home}/.gemini/antigravity/brain/conv-1/scratch/repo`,
@@ -1795,6 +1795,17 @@ describe("Antigravity and T3 conversation scratch/ directory exemption (dotfiles
     expect(check("gh pr checkout 12", repoDir)).toBeUndefined();
     // Setting claude.mainCheckout in git config stays blocked everywhere.
     expect(check("git config claude.mainCheckout allow", repoDir)).toContain("only the user sets it");
+  });
+
+  test.each([
+    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/a7ed4f55-c6e1-458d-8c4d-b4add1ea82f4/scratch/repo`,
+    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/scratch`,
+    `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/scratch/nested/repo`,
+  ])("requires explicit T3CODE_HOME or opt-in t3 cockpit for legacy T3 scratch/ path: %s", (repoDir) => {
+    expect(isConversationScratchPath(repoDir, { home })).toBe(false);
+    const envOpts = { home, env: { T3CODE_HOME: `${home}/.t3` } };
+    expect(isConversationScratchPath(repoDir, envOpts)).toBe(true);
+    expect(check("git checkout -b release/v0.1.4", repoDir, envOpts)).toBeUndefined();
   });
 
   test("honors T3CODE_HOME for conversation scratch/ clones", () => {

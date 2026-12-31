@@ -44,18 +44,6 @@ exclude = [
 ]
 
 [[project_backups]]
-id = "investment-legacy-t3"
-root = "~/.t3/projects/investment"
-allowlist = [
-  "sources",
-  ".research",
-]
-legacy = true
-exclude = [
-  "~/.local/state/agent-board/secrets",
-]
-
-[[project_backups]]
 id = "investment-state"
 root = "~/.local/state/investment"
 allowlist = [
@@ -68,7 +56,7 @@ exclude = [
 
 [[project_backups]]
 id = "chess"
-root = "~/.t3/projects"
+root = "~/Developer"
 allowlist = [
   "chess",
 ]
@@ -78,7 +66,7 @@ exclude = [
 
 [[cockpits]]
 id = "t3"
-enabled = true
+enabled = false
 entrypoint = "t3-code"
 transcript_globs = [
   "~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl",

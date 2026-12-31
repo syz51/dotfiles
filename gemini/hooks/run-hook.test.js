@@ -4481,16 +4481,16 @@ esac
 
   test("PreToolUse guard-main-checkout allows conversation scratch/ clones and blocks shared main checkouts (dotfiles-1068)", () => {
     const home = "/Users/tester";
-    const t3ScratchRepo = `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/scratch/release-clone`;
+    const orcaScratchRepo = `${home}/Library/Application Support/orca/agy-sessions/s1/brain/conv-1/scratch/release-clone`;
     const cliScratchRepo = `${home}/.gemini/antigravity-cli/brain/conv-2/scratch/cli-clone`;
     const sharedMainRepo = `${home}/Developer/real-repo`;
-    const nonScratchBrainRepo = `${home}/.t3/userdata/providers/antigravity/ac0a3dfd/antigravity-acp/brain/conv-1/repo`;
+    const nonScratchBrainRepo = `${home}/Library/Application Support/orca/agy-sessions/s1/brain/conv-1/repo`;
     const makeGit = (repoDir) => (_dir, args) =>
       args[0] === "rev-parse" && args.includes("--git-common-dir")
         ? `${repoDir}/.git\n${repoDir}/.git\n${repoDir}`
         : undefined;
 
-    for (const scratchRepo of [t3ScratchRepo, cliScratchRepo]) {
+    for (const scratchRepo of [orcaScratchRepo, cliScratchRepo]) {
       const allowed = runAdaptedHook(
         "pre-tool-use",
         "guard-main-checkout",

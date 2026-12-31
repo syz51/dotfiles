@@ -1250,15 +1250,21 @@ describe("antigravity brain roots and deduplication", () => {
     // Symlinked duplicate pointing to the same physical brain dir as hash-a.
     symlinkSync(t3BrainA, t3BrainB);
 
-    const roots = antigravityBrainRoots({ HOME: fakeHome });
+    // Default registry has t3 disabled, so only ~/.gemini/antigravity-cli/brain is returned.
+    expect(antigravityBrainRoots({ HOME: fakeHome })).toEqual([acpBrain]);
+
+    // When t3 is opted in via cockpit-paths.local.toml, T3 brain roots are included without duplicates.
+    const t3Overlay = join(scratch, "t3-on.local.toml");
+    writeFileSync(t3Overlay, 'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = true\n');
+    const roots = antigravityBrainRoots({ HOME: fakeHome, COCKPIT_PATHS_LOCAL: t3Overlay });
     expect(roots).toEqual([t3BrainA, acpBrain]);
 
     // When AGY_BRAIN_ROOT is set, only that root is returned.
-    expect(antigravityBrainRoots({ HOME: fakeHome, AGY_BRAIN_ROOT: "/custom/brain" })).toEqual(["/custom/brain"]);
+    expect(antigravityBrainRoots({ HOME: fakeHome, COCKPIT_PATHS_LOCAL: t3Overlay, AGY_BRAIN_ROOT: "/custom/brain" })).toEqual(["/custom/brain"]);
 
-    // When ~/.gemini/antigravity-cli/brain is absent, only existing T3 roots are returned.
+    // When ~/.gemini/antigravity-cli/brain is absent, only existing opted-in T3 roots are returned.
     rmSync(acpBrain, { recursive: true });
-    expect(antigravityBrainRoots({ HOME: fakeHome })).toEqual([t3BrainA]);
+    expect(antigravityBrainRoots({ HOME: fakeHome, COCKPIT_PATHS_LOCAL: t3Overlay })).toEqual([t3BrainA]);
   });
 
   test("antigravityTranscriptFiles deduplicates across roots by conversation id (keeping newest mtime) and canonical path", () => {
@@ -1357,22 +1363,31 @@ describe("antigravity brain roots and deduplication", () => {
       { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: "2026-11-24T10:05:00Z", content: "<user_request>Just chat</user_request>" },
     ]);
 
-    const byId = Object.fromEntries(loadAntigravitySessions({ roots: [brain] }).map((s) => [s.id, s]));
-    expect(byId["conv-db"].cwd).toBe("/Users/test/My Repo");
-    expect(byId["conv-db"].project).toBe("-Users-test-My-Repo");
-    expect(byId["conv-db"].branch).toBe("task/dotfiles-826");
-    expect(byId["conv-db"].automation).toBe(false);
-    expect(byId["conv-auto"].cwd).toBe("/private/var/folders/x/T/agy-run-1/empty-work");
-    expect(byId["conv-auto"].automation).toBe(true);
-    expect(byId["conv-worktree"].cwd).toBe("/Users/test/.t3/worktrees/.config/task-dotfiles-826-abc");
-    expect(byId["conv-git"].cwd).toBe(realRepo);
-    expect(byId["conv-rule"].cwd).toBe("/Users/test/projects/app");
-    expect(byId["conv-none"].cwd).toBeNull();
-    expect(byId["conv-none"].project).toBe("antigravity");
+    const t3Overlay = join(scratch, "t3-on-cwd.local.toml");
+    writeFileSync(t3Overlay, 'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = true\n');
+    const prevLocal = process.env.COCKPIT_PATHS_LOCAL;
+    process.env.COCKPIT_PATHS_LOCAL = t3Overlay;
+    try {
+      const byId = Object.fromEntries(loadAntigravitySessions({ roots: [brain] }).map((s) => [s.id, s]));
+      expect(byId["conv-db"].cwd).toBe("/Users/test/My Repo");
+      expect(byId["conv-db"].project).toBe("-Users-test-My-Repo");
+      expect(byId["conv-db"].branch).toBe("task/dotfiles-826");
+      expect(byId["conv-db"].automation).toBe(false);
+      expect(byId["conv-auto"].cwd).toBe("/private/var/folders/x/T/agy-run-1/empty-work");
+      expect(byId["conv-auto"].automation).toBe(true);
+      expect(byId["conv-worktree"].cwd).toBe("/Users/test/.t3/worktrees/.config/task-dotfiles-826-abc");
+      expect(byId["conv-git"].cwd).toBe(realRepo);
+      expect(byId["conv-rule"].cwd).toBe("/Users/test/projects/app");
+      expect(byId["conv-none"].cwd).toBeNull();
+      expect(byId["conv-none"].project).toBe("antigravity");
 
-    // antigravityTurns also extracts cwd from conversation_summaries.db and transcript fallback.
-    expect(antigravityTurns(dbFile).cwd).toBe("/Users/test/My Repo");
-    expect(antigravityTurns(wtFile).cwd).toBe("/Users/test/.t3/worktrees/.config/task-dotfiles-826-abc");
+      // antigravityTurns also extracts cwd from conversation_summaries.db and transcript fallback.
+      expect(antigravityTurns(dbFile).cwd).toBe("/Users/test/My Repo");
+      expect(antigravityTurns(wtFile).cwd).toBe("/Users/test/.t3/worktrees/.config/task-dotfiles-826-abc");
+    } finally {
+      if (prevLocal === undefined) delete process.env.COCKPIT_PATHS_LOCAL;
+      else process.env.COCKPIT_PATHS_LOCAL = prevLocal;
+    }
 
     // Direct helper edge cases: Command Working Directory, explicit Cwd arg, board worktree, exit_code error.
     expect(extractAntigravityCwd([{ type: "USER_INPUT", content: "Command Working Directory:\n/Users/test/cli-repo\n" }])).toBe("/Users/test/cli-repo");
@@ -1758,9 +1773,11 @@ describe("antigravity brain roots and deduplication", () => {
     writeSession(genericBrain, "conv-generic", [plainPrompt]);
     writeSession(genericBrain, "conv-explicit", [{ ...plainPrompt, entrypoint: "orca-acp" }]);
 
+    const t3Overlay = join(scratch, "t3-on-ep.local.toml");
+    writeFileSync(t3Overlay, 'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = true\n');
     const sessions = loadAntigravitySessions({
       roots: [t3Brain, customT3Brain, cliBrain, acpBrain, genericBrain],
-      env: { T3CODE_HOME: customT3Home },
+      env: { T3CODE_HOME: customT3Home, COCKPIT_PATHS_LOCAL: t3Overlay },
     });
     const epById = Object.fromEntries(sessions.map((s) => [s.id, s.entrypoint]));
     expect(epById).toEqual({
@@ -1775,7 +1792,7 @@ describe("antigravity brain roots and deduplication", () => {
 
     expect(extractAntigravityEntrypoint([plainPrompt], { file: "/Users/me/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl" })).toBe("antigravity-cli");
     expect(extractAntigravityEntrypoint([plainPrompt], { file: "/opt/host/antigravity-acp/brain/c2/.system_generated/logs/transcript.jsonl" })).toBe("antigravity-acp");
-    expect(extractAntigravityEntrypoint([plainPrompt], { file: "/Users/me/.t3/userdata/providers/antigravity/abc/antigravity-acp/brain/c3/.system_generated/logs/transcript.jsonl" })).toBe("t3-code");
+    expect(extractAntigravityEntrypoint([plainPrompt], { file: "/Users/me/.t3/userdata/providers/antigravity/abc/antigravity-acp/brain/c3/.system_generated/logs/transcript.jsonl", env: { COCKPIT_PATHS_LOCAL: t3Overlay } })).toBe("t3-code");
   });
 
   test("antigravity discovery, CWD inference, noise filtering, and entrypoint derive from cockpit-paths.toml overlay (T3 off, Orca on)", () => {
