@@ -205,6 +205,9 @@ describe("proposal rules", () => {
       [
         "schema_version = 1",
         "[[cockpits]]",
+        'id = "t3"',
+        "enabled = true",
+        "[[cockpits]]",
         'id = "herdr"',
         "enabled = false",
         'transcript_globs = ["~/.herdr/sessions/*/transcript.jsonl"]',

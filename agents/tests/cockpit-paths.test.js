@@ -22,7 +22,7 @@ const root = mkdtempSync(join(tmpdir(), "cockpit-paths-test-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 describe("agents/cockpit-paths.toml schema and parser", () => {
-  test("tracked agents/cockpit-paths.toml validates cleanly with t3 and orca enabled, real macOS Orca paths, project backups, and secret excludes", () => {
+  test("tracked agents/cockpit-paths.toml validates cleanly with t3 retired, orca enabled, real macOS Orca paths, project backups, and secret excludes", () => {
     const fakeHome = join(root, "home-tracked");
     const reg = loadCockpitPaths({
       configPath: REPO_REGISTRY,
@@ -50,24 +50,20 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
       allowlist: ["sources", ".research"],
       legacy: false,
     });
-    expect(backupById["investment-legacy-t3"]).toMatchObject({
-      root: "~/.t3/projects/investment",
-      allowlist: ["sources", ".research"],
-      legacy: true,
-    });
+    expect(backupById["investment-legacy-t3"]).toBeUndefined();
     expect(backupById["investment-state"]).toMatchObject({
       root: "~/.local/state/investment",
       allowlist: ["portfolio", "reports"],
       legacy: false,
     });
     expect(backupById.chess).toMatchObject({
-      root: "~/.t3/projects",
+      root: "~/Developer",
       allowlist: ["chess"],
       legacy: false,
     });
 
     const cockpitById = Object.fromEntries(reg.cockpits.map((c) => [c.id, c]));
-    expect(cockpitById.t3.enabled).toBe(true);
+    expect(cockpitById.t3.enabled).toBe(false);
     expect(cockpitById.t3.retention.lsof_guard).toBe(true);
     expect(cockpitById.t3.retention.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.t3.retention.exclude).toContain("~/.local/share/agent-board/token");
@@ -150,7 +146,7 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(cockpitById.orca.backup.exclude).toContain(
       "~/Library/Application Support/orca/agent-session-authority.key",
     );
-    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["t3", "orca"]);
+    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["orca"]);
   });
 
   test("falls back safely when default cockpit-paths.toml is absent", () => {
@@ -158,7 +154,7 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     const reg = loadCockpitPaths({ home: emptyHome, env: { HOME: emptyHome } });
     expect(reg.source).toBe("fallback");
     expect(reg.schema_version).toBe(1);
-    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["t3", "orca"]);
+    expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["orca"]);
     expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
       join(emptyHome, ".local", "state", "agent-board", "secrets"),
     );
@@ -178,7 +174,8 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
       join(emptyHome, "Library", "Application Support", "orca", "agent-session-authority.key"),
     );
     const backupIds = reg.project_backups.map((b) => b.id);
-    expect(backupIds).toEqual(["investment", "investment-legacy-t3", "investment-state", "chess"]);
+    expect(backupIds).toEqual(["investment", "investment-state", "chess"]);
+    expect(reg.project_backups.find((b) => b.id === "chess").root).toBe("~/Developer");
     const t3 = reg.cockpits.find((c) => c.id === "t3");
     expect(t3.backup.settings_allowlist).toHaveLength(7);
     expect(t3.backup.attachments_allowlist).toEqual(["~/.t3/userdata/attachments"]);
@@ -244,6 +241,30 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(activeNoiseFragments(reg)).toContain("Library/Application Support/orca");
     expect(activeNoiseFragments(reg)).toContain(".herdr/userdata");
     expect(activeNoiseFragments(reg)).not.toContain(".t3/userdata");
+
+    // Flip existing cockpit enabled states in both directions (t3: false->true, orca: true->false)
+    const flippedOverlay = join(root, "cockpit-paths.flipped.toml");
+    writeFileSync(
+      flippedOverlay,
+      [
+        "schema_version = 1",
+        "[[cockpits]]",
+        'id = "t3"',
+        "enabled = true",
+        "[[cockpits]]",
+        'id = "orca"',
+        "enabled = false",
+      ].join("\n"),
+    );
+    const flippedReg = loadCockpitPaths({
+      configPath: REPO_REGISTRY,
+      localPath: flippedOverlay,
+      home: fakeHome,
+      env: { HOME: fakeHome },
+    });
+    expect(enabledCockpits(flippedReg).map((c) => c.id)).toEqual(["t3"]);
+    expect(activeNoiseFragments(flippedReg)).toContain(".t3/userdata");
+    expect(activeNoiseFragments(flippedReg)).not.toContain("Library/Application Support/orca");
 
     const orcaAgyBrain = join(fakeHome, "Library", "Application Support", "orca", "agy-sessions", "sess-1", "brain");
     mkdirSync(orcaAgyBrain, { recursive: true });

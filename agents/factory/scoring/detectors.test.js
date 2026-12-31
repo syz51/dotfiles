@@ -985,7 +985,7 @@ describe("review-skipped", () => {
     expect(locate("/u/.local/share/agent-board/worktrees/github.com-o-app/run-123/src/main.rs", checkouts, defaultEnv)).toEqual({ ...app, path: "src/main.rs" });
   });
 
-  test("t3Projects skips opening statev2.sqlite (including a corrupt file) when t3 is disabled in cockpit-paths.local.toml and T3CODE_HOME is unset", () => {
+  test("t3Projects skips opening statev2.sqlite (including a corrupt file) when t3 is disabled by default or in overlay and T3CODE_HOME is unset", () => {
     const fakeHome = realpathSync(mkdtempSync(join(tmpdir(), "review-t3-disabled-")));
     cleanup.push(fakeHome);
     const t3Userdata = join(fakeHome, ".t3", "userdata");
@@ -993,12 +993,16 @@ describe("review-skipped", () => {
     const corruptDb = join(t3Userdata, "statev2.sqlite");
     writeFileSync(corruptDb, "not a sqlite database");
 
-    // With t3 enabled by default, opening the corrupt DB fails loudly.
+    // With t3 disabled by default, opening statev2.sqlite is skipped when T3CODE_HOME is unset.
+    expect(t3Projects({ HOME: fakeHome })).toEqual({ worktrees: join(fakeHome, ".t3", "worktrees"), roots: [] });
+
+    // Opting t3 back in via cockpit-paths.local.toml opens the DB and fails loudly on corruption.
+    const stateDir = join(fakeHome, ".local", "state", "agents");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "cockpit-paths.local.toml"), '[[cockpits]]\nid = "t3"\nenabled = true\n');
     expect(() => t3Projects({ HOME: fakeHome })).toThrow(`T3 Code project list in ${corruptDb}:`);
 
     // Disabling t3 in cockpit-paths.local.toml skips opening statev2.sqlite when T3CODE_HOME is unset.
-    const stateDir = join(fakeHome, ".local", "state", "agents");
-    mkdirSync(stateDir, { recursive: true });
     writeFileSync(join(stateDir, "cockpit-paths.local.toml"), '[[cockpits]]\nid = "t3"\nenabled = false\n');
     expect(t3Projects({ HOME: fakeHome })).toEqual({ worktrees: join(fakeHome, ".t3", "worktrees"), roots: [] });
 
@@ -1023,7 +1027,7 @@ describe("review-skipped", () => {
 
     expect(process.env.T3CODE_HOME).toBe(isolatedT3Home);
     expect(process.env.BOARD_HOME).toBe(isolatedBoardHome);
-    expect(() => t3Projects({ HOME: fakeHome })).toThrow(`T3 Code project list in ${badDb}:`);
+    expect(() => t3Projects({ HOME: fakeHome, T3CODE_HOME: join(fakeHome, ".t3") })).toThrow(`T3 Code project list in ${badDb}:`);
     expect(t3Projects({ HOME: fakeHome, T3CODE_HOME: process.env.T3CODE_HOME })).toEqual({
       worktrees: realFile(join(isolatedT3Home, "worktrees", "_")).slice(0, -2),
       roots: [],
