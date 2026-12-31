@@ -1031,14 +1031,44 @@ function parseJsonArrayTail(text) {
 }
 
 function applyManageTaskList(body, sets) {
-  const { activeBgTasks, activeTimers, activeCrons, daemonTasks, endedTasks } = sets;
-  const { text, truncated } = stripAgyToolOutputPrefix(body);
+  const {
+    activeBgTasks,
+    activeTimers,
+    activeCrons,
+    daemonTasks,
+    endedTasks,
+    batchActiveBgTasks = null,
+    batchActiveTimers = null,
+    batchActiveCrons = null,
+    recordTruncated = false,
+  } = sets;
+  const { text, truncated: bodyTruncated } = stripAgyToolOutputPrefix(body);
+  const truncated = bodyTruncated || recordTruncated;
   if (!text) return;
+
+  const reapplyBatchTasks = () => {
+    if (batchActiveBgTasks) {
+      for (const id of batchActiveBgTasks) {
+        if (!endedTasks.has(id) && !daemonTasks.has(id)) activeBgTasks.add(id);
+      }
+    }
+    if (batchActiveTimers) {
+      for (const id of batchActiveTimers) {
+        if (!endedTasks.has(id)) activeTimers.add(id);
+      }
+    }
+    if (batchActiveCrons) {
+      for (const id of batchActiveCrons) {
+        if (!endedTasks.has(id)) activeCrons.add(id);
+      }
+    }
+  };
 
   if (/^No background tasks are currently running\b/i.test(text)) {
     activeBgTasks.clear();
     activeTimers.clear();
     activeCrons.clear();
+    reapplyBatchTasks();
     return;
   }
 
@@ -1057,6 +1087,7 @@ function applyManageTaskList(body, sets) {
           endedTasks.add(info.id);
           continue;
         }
+        if (endedTasks.has(info.id)) continue;
         if (info.isDaemon) {
           daemonTasks.add(info.id);
           continue;
@@ -1071,6 +1102,7 @@ function applyManageTaskList(body, sets) {
       for (const id of nextTimers) activeTimers.add(id);
       activeCrons.clear();
       for (const id of nextCrons) activeCrons.add(id);
+      reapplyBatchTasks();
       return;
     }
 
@@ -1124,13 +1156,41 @@ function classifyManageSubagentItem(item) {
   };
 }
 
-function applyManageSubagentsList(body, { activeSubagents, knownSubagents }) {
-  const { text, truncated } = stripAgyToolOutputPrefix(body);
+function applyManageSubagentsList(
+  body,
+  {
+    activeSubagents,
+    knownSubagents,
+    batchActiveSubagents = null,
+    batchKnownSubagents = null,
+    batchKilledSubagents = null,
+    batchKilledAllSubagents = false,
+    recordTruncated = false,
+  },
+) {
+  const { text, truncated: bodyTruncated } = stripAgyToolOutputPrefix(body);
+  const truncated = bodyTruncated || recordTruncated;
   if (!text) return;
+
+  const reapplyBatchSubagents = () => {
+    if (batchKnownSubagents) {
+      for (const id of batchKnownSubagents) knownSubagents.add(id);
+    }
+    if (batchActiveSubagents) {
+      for (const id of batchActiveSubagents) activeSubagents.add(id);
+    }
+  };
+
+  const isBatchKilled = (id) =>
+    Boolean(
+      (batchKilledAllSubagents && !batchKnownSubagents?.has(id) && !batchActiveSubagents?.has(id))
+      || batchKilledSubagents?.has(id),
+    );
 
   if (/^(?:No active subagents\b|You have 0 active subagent\(s\)\b)/i.test(text)) {
     activeSubagents.clear();
     knownSubagents.clear();
+    reapplyBatchSubagents();
     return;
   }
 
@@ -1142,6 +1202,7 @@ function applyManageSubagentsList(body, { activeSubagents, knownSubagents }) {
     if (parsed.length === 0) {
       activeSubagents.clear();
       knownSubagents.clear();
+      reapplyBatchSubagents();
       return;
     }
     const nextKnown = new Set();
@@ -1151,7 +1212,7 @@ function applyManageSubagentsList(body, { activeSubagents, knownSubagents }) {
       const info = classifyManageSubagentItem(item);
       if (!info) continue;
       matchedAny = true;
-      if (info.isDead) continue;
+      if (info.isDead || isBatchKilled(info.id)) continue;
       nextKnown.add(info.id);
       if (info.isRunning || (!info.isIdle && activeSubagents.has(info.id))) {
         nextActive.add(info.id);
@@ -1162,6 +1223,7 @@ function applyManageSubagentsList(body, { activeSubagents, knownSubagents }) {
     for (const id of nextKnown) knownSubagents.add(id);
     activeSubagents.clear();
     for (const id of nextActive) activeSubagents.add(id);
+    reapplyBatchSubagents();
     return;
   }
 
@@ -1169,15 +1231,16 @@ function applyManageSubagentsList(body, { activeSubagents, knownSubagents }) {
   for (const obj of extractJsonObjects(tail)) {
     const info = classifyManageSubagentItem(obj);
     if (!info) continue;
+    if (isBatchKilled(info.id)) continue;
     if (info.isDead) {
-      knownSubagents.delete(info.id);
-      activeSubagents.delete(info.id);
+      if (!batchKnownSubagents?.has(info.id)) knownSubagents.delete(info.id);
+      if (!batchActiveSubagents?.has(info.id)) activeSubagents.delete(info.id);
       continue;
     }
     knownSubagents.add(info.id);
     if (info.isRunning) {
       activeSubagents.add(info.id);
-    } else if (info.isIdle) {
+    } else if (info.isIdle && !batchActiveSubagents?.has(info.id)) {
       activeSubagents.delete(info.id);
     }
   }
@@ -1668,6 +1731,27 @@ export function activeWakeups(transcriptPath) {
   const pendingClaudeCalls = new Map(); // tool_use id -> { name, input }
   let subagentFallbackSeq = 0;
 
+  // Same-PLANNER_RESPONSE parallel batch state: Antigravity executes sibling tool_calls
+  // concurrently, so a concurrent manage_subagents("list") / manage_task("list") can capture
+  // a snapshot before a sibling invoke_subagent / send_message / kill / schedule completes.
+  const batchKnownSubagents = new Set();
+  const batchActiveSubagents = new Set();
+  const batchKilledSubagents = new Set();
+  let batchKilledAllSubagents = false;
+  const batchActiveBgTasks = new Set();
+  const batchActiveTimers = new Set();
+  const batchActiveCrons = new Set();
+
+  function resetAgyBatchState() {
+    batchKnownSubagents.clear();
+    batchActiveSubagents.clear();
+    batchKilledSubagents.clear();
+    batchKilledAllSubagents = false;
+    batchActiveBgTasks.clear();
+    batchActiveTimers.clear();
+    batchActiveCrons.clear();
+  }
+
   for (const rawLine of text.split("\n")) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -1684,6 +1768,7 @@ export function activeWakeups(transcriptPath) {
       wakeState.currentTurnHasTimer = false;
       wakeState.currentTurnHasAsync = false;
       pendingAgyCalls = [];
+      resetAgyBatchState();
       const userBody = typeof rec.content === "string" ? rec.content : "";
       reconcilePrWatchPrompt(activePrWatches, userBody);
       reconcileDelegatePrompt(wakeState, userBody);
@@ -1718,18 +1803,24 @@ export function activeWakeups(transcriptPath) {
               }
               activeTimers.delete(sender);
               activeBgTasks.delete(sender);
+              batchActiveTimers.delete(sender);
+              batchActiveBgTasks.delete(sender);
             }
             activeSubagents.delete(sender);
+            batchActiveSubagents.delete(sender);
           }
         }
       }
       continue;
     }
 
-    if (rec.type === "PLANNER_RESPONSE" && Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) {
-      pendingAgyCalls = [];
-      for (const tc of rec.tool_calls) {
-        pendingAgyCalls.push(unwrapMcpTool(tc?.name ?? "", tc?.args ?? {}));
+    if (rec.type === "PLANNER_RESPONSE") {
+      resetAgyBatchState();
+      if (Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) {
+        pendingAgyCalls = [];
+        for (const tc of rec.tool_calls) {
+          pendingAgyCalls.push(unwrapMcpTool(tc?.name ?? "", tc?.args ?? {}));
+        }
       }
       continue;
     }
@@ -1743,6 +1834,8 @@ export function activeWakeups(transcriptPath) {
 
       if (errored) continue;
 
+      const recordTruncated = Array.isArray(rec.truncated_fields) && rec.truncated_fields.includes("content");
+
       // Background task started (schedule timer/cron, non-daemon run_command, run_workflow)
       const bgMatch = AGY_BG_TASK_ID_RE.exec(body);
       if (bgMatch && rec.status === "RUNNING") {
@@ -1752,11 +1845,14 @@ export function activeWakeups(transcriptPath) {
           daemonTasks.add(id);
         } else {
           activeBgTasks.add(id);
+          batchActiveBgTasks.add(id);
           if (name === "schedule" || AGY_BG_CRON_RE.test(body) || /Task Description:\s*Timer:/i.test(body)) {
             activeTimers.add(id);
+            batchActiveTimers.add(id);
           }
           if (AGY_BG_CRON_RE.test(body) || (name === "schedule" && Boolean(unquoteArg(args?.CronExpression ?? "")))) {
             activeCrons.add(id);
+            batchActiveCrons.add(id);
           }
         }
       }
@@ -1777,11 +1873,18 @@ export function activeWakeups(transcriptPath) {
           if (subId) {
             knownSubagents.add(subId);
             activeSubagents.add(subId);
+            batchKnownSubagents.add(subId);
+            batchActiveSubagents.add(subId);
+            batchKilledSubagents.delete(subId);
           } else {
-            activeSubagents.add(`subagent-${++subagentFallbackSeq}`);
+            const fallbackId = `subagent-${++subagentFallbackSeq}`;
+            activeSubagents.add(fallbackId);
+            batchActiveSubagents.add(fallbackId);
           }
         } else {
-          activeSubagents.add(`subagent-${++subagentFallbackSeq}`);
+          const fallbackId = `subagent-${++subagentFallbackSeq}`;
+          activeSubagents.add(fallbackId);
+          batchActiveSubagents.add(fallbackId);
         }
       } else if (name === "send_message") {
         const { text: strippedBody } = stripAgyToolOutputPrefix(body);
@@ -1790,6 +1893,9 @@ export function activeWakeups(transcriptPath) {
           const recipient = typeof rawRecipient === "string" ? rawRecipient.trim() : "";
           if (recipient && knownSubagents.has(recipient)) {
             activeSubagents.add(recipient);
+            batchKnownSubagents.add(recipient);
+            batchActiveSubagents.add(recipient);
+            batchKilledSubagents.delete(recipient);
           }
         }
       } else if (name === "manage_task") {
@@ -1800,6 +1906,9 @@ export function activeWakeups(transcriptPath) {
           activeTimers.delete(taskId);
           activeCrons.delete(taskId);
           activeBgTasks.delete(taskId);
+          batchActiveTimers.delete(taskId);
+          batchActiveCrons.delete(taskId);
+          batchActiveBgTasks.delete(taskId);
         } else if (action === "status") {
           const statusInfo = parseManageTaskStatus(body, taskId);
           if (statusInfo) {
@@ -1812,16 +1921,32 @@ export function activeWakeups(transcriptPath) {
               activeTimers.delete(statusInfo.taskId);
               activeCrons.delete(statusInfo.taskId);
               activeBgTasks.delete(statusInfo.taskId);
+              batchActiveTimers.delete(statusInfo.taskId);
+              batchActiveCrons.delete(statusInfo.taskId);
+              batchActiveBgTasks.delete(statusInfo.taskId);
             }
           }
         } else if (action === "list") {
-          applyManageTaskList(body, { activeBgTasks, activeTimers, activeCrons, daemonTasks, endedTasks });
+          applyManageTaskList(body, {
+            activeBgTasks,
+            activeTimers,
+            activeCrons,
+            daemonTasks,
+            endedTasks,
+            batchActiveBgTasks,
+            batchActiveTimers,
+            batchActiveCrons,
+            recordTruncated,
+          });
         }
       } else if (name === "manage_subagents") {
         const action = String(unquoteArg(args?.Action ?? "")).trim().toLowerCase();
         if (action === "kill_all") {
           activeSubagents.clear();
           knownSubagents.clear();
+          batchActiveSubagents.clear();
+          batchKnownSubagents.clear();
+          batchKilledAllSubagents = true;
         } else if (action === "kill") {
           let ids = args?.ConversationIds;
           if (typeof ids === "string") {
@@ -1837,10 +1962,21 @@ export function activeWakeups(transcriptPath) {
               if (!sid) continue;
               activeSubagents.delete(sid);
               knownSubagents.delete(sid);
+              batchActiveSubagents.delete(sid);
+              batchKnownSubagents.delete(sid);
+              batchKilledSubagents.add(sid);
             }
           }
         } else if (action === "list") {
-          applyManageSubagentsList(body, { activeSubagents, knownSubagents });
+          applyManageSubagentsList(body, {
+            activeSubagents,
+            knownSubagents,
+            batchActiveSubagents,
+            batchKnownSubagents,
+            batchKilledSubagents,
+            batchKilledAllSubagents,
+            recordTruncated,
+          });
         }
       }
       continue;
