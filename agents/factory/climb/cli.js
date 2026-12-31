@@ -2020,6 +2020,7 @@ async function tournamentCommand(config, values, { call = undefined } = {}) {
   const unlock = lockRun(run);
   try {
     const previous = rounds(run);
+    const fullPrevious = fullRounds(run, previous);
     const champion = championOf(previous, run);
     const { baseline, baselineRound, baselineResultPath } = await baselineVersions(config, run, { log });
     const championData = loadChampionData(config, run, champion, baseline, baselineRound, baselineResultPath);
@@ -2037,6 +2038,7 @@ async function tournamentCommand(config, values, { call = undefined } = {}) {
       baselineResultPath,
       roundJudge,
       concurrency,
+      history: fullPrevious,
       call,
       log,
       tournamentId,
