@@ -113,7 +113,7 @@ Repeat until every `jobCheck` passes and the Champion beats baseline cleanly, or
 3. Record the round on the task with `task_note` using the printed `score:` line, and update your handoff.
 4. Act on the verdict:
    - **`pass` (exit 0):** All binary `jobChecks` passed in both passes and Candidate beat/matched Champion cleanly — Candidate is the new Champion. Proceed to Phase 3 (or polish further if the brief calls for it).
-   - **`keep` (exit 1):** Candidate promoted to Champion (better pairwise or more `jobChecks` passed), with remaining `FAIL` jobChecks. Fix every failing `jobCheck` using its concrete `region` citation and `fix`.
+   - **`keep` (exit 0 when promoted; exit 1 with `--allow-dirty`):** Candidate promoted to Champion (better pairwise or more `jobChecks` passed), with remaining `FAIL` jobChecks. Fix every failing `jobCheck` using its concrete `region` citation and `fix`.
    - **`tie` (exit 1):** Order flip (`tie(flip)`) or equal quality with no new jobChecks fixed. Champion stays — try a stronger, cleaner change rather than micro-tweaks.
    - **`revert` (exit 1):** Regression vs Champion. By default, committed rounds **auto-revert** non-destructively to Champion (keeping `ui-climb.json` and `ui-brief.md` intact) and record the revert SHA in `decision.tsv`. Pass `--no-auto-revert` if you want only the printed restore command.
 5. **Unrestricted `--structural` rounds on plateau:** When `$UI status` reports a plateau (2 consecutive judged rounds with no new Champion), try one bold `--structural` round (`$UI round --structural -m "<structural hypothesis>"`) that rethinks layout architecture, visual hierarchy, typography, palette, or component composition against `ui-brief.md`, followed by one fix round on a new commit to resolve any remaining `jobChecks` it surfaced. Stop if that pair does not promote a new Champion.
@@ -142,7 +142,7 @@ Hand over the **Champion**, never a regressed round:
 
 ## Costs, Exit Codes, and State
 
-- Exit codes: `0` pass, `1` fail (physics fail, failing jobChecks, tie, or revert), `2` usage/setup/judge error, `3` budget spent.
+- Exit codes: `0` pass or promoted `keep`, `1` fail/unpromoted (physics fail, tie, revert, or `--allow-dirty` trial), `2` usage/setup/judge error, `3` budget spent.
 - State lives in `${XDG_DATA_HOME:-~/.local/share}/agent-factory/ui/<name>/runs/<id>/` (with automatic read-fallback from legacy `claude-factory`):
   - `run.json`, `decision.tsv`, `rounds.jsonl`, `ledger.jsonl`, `report.html`
   - `versions/baseline/` and `versions/round-N/` (screens, `<journey>.<view>.steps/*.png`, composited filmstrip PNGs, `capture.json`, `server.log` or `capture.log`)

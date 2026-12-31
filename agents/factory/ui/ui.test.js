@@ -2485,7 +2485,7 @@ Bun.serve({ hostname: "127.0.0.1", port, async fetch(request) {
         candidateChecks: { "clear-cta": true, "clean-expand": false },
       }),
     });
-    expect(r2.code, `${r2.stderr}\n${r2.stdout}`).toBe(1); // 1/2 jobChecks -> keep (not full pass yet)
+    expect(r2.code, `${r2.stderr}\n${r2.stdout}`).toBe(0); // 1/2 jobChecks -> keep & promoted to Champion (exit 0)
     expect(r2.stdout).toContain("UX physics floor: 0 defects");
     expect(r2.stdout).toContain("Champion updated: round-2");
     expect(r2.stdout).toContain("score: round 2 keep · physics=0 · jobs=1/2 · pairwise=candidate · new champion");

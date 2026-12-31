@@ -3891,7 +3891,7 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
       git(repo, "commit", "-m", "round 2 clear metric gain");
       const r2Sha = git(repo, "rev-parse", "HEAD");
       const r2 = await runRoundJson(["--config", configPath, "--baseline", baseSha], exhaustCall);
-      expect(r2.code).toBe(1);
+      expect(r2.code).toBe(0);
       expect(calls).toBe(2);
       expect(r2.payload.stage).toBe("metric");
       expect(r2.payload.verdict).toBe("keep");
@@ -4145,8 +4145,9 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
       const r1 = await runRoundJson(["--config", configPath, "--baseline", baseSha], async () => {
         throw new Error("should not call judge");
       });
-      expect(r1.code).toBe(1);
+      expect(r1.code).toBe(0);
       expect(r1.payload.verdict).toBe("keep");
+      expect(r1.payload.champion.promoted).toBe(true);
       expect(existsSync(markerFile)).toBe(true);
 
       // Remove marker and run Round 2 -> hits maxRounds=1 pre-execution without executing adapter
@@ -5519,5 +5520,279 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
     expect(customTourneyCode).toBe(2);
     expect(customTourneyCalls).toBe(0);
     expect(tourneyErrs.join("\n")).toContain("telemetry.frame_stats.details[0].note");
+  });
+});
+
+describe("climb round exit-code contract (dotfiles-1271)", () => {
+  test("climb round exits 0 when a round is kept and promoted as champion, and 1 when unpromoted", async () => {
+    const runRoundJson = async (args, callFn) => {
+      const out = [];
+      const origLog = console.log;
+      console.log = (...a) => out.push(a.join(" "));
+      let code;
+      try {
+        code = await climbCliRun(["round", "--json", ...args, "--no-sync"], { call: callFn });
+      } finally {
+        console.log = origLog;
+      }
+      return { code, payload: JSON.parse(out.join("\n")) };
+    };
+
+    // 1. visual-pairwise with partial jobChecks: promoted `keep` exits 0; `--allow-dirty` unpromoted `keep`,
+    //    `tie`, and `revert` exit 1; full `pass` exits 0.
+    const visRepo = join(scratch, "exit-keep-visual-repo");
+    const visState = join(scratch, "exit-keep-visual-state");
+    setEnv({ AGENT_FACTORY_STATE: visState, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(visRepo);
+
+    writeFileSync(
+      join(visRepo, "visual-adapter.js"),
+      `#!/usr/bin/env bun
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { encodePng } from ${JSON.stringify(join(import.meta.dir, "filmstrip.js"))};
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const cfg = JSON.parse(readFileSync(join(req.workDir, "scene.json"), "utf8"));
+mkdirSync(process.env.CLIMB_OUT_DIR, { recursive: true });
+const [r, g, b] = cfg.rgb;
+const data = new Uint8Array(8 * 8 * 4);
+for (let i = 0; i < 64; i++) {
+  data[i * 4] = r; data[i * 4 + 1] = g; data[i * 4 + 2] = b; data[i * 4 + 3] = 255;
+}
+const shot = join(process.env.CLIMB_OUT_DIR, "home.png");
+writeFileSync(shot, encodePng({ width: 8, height: 8, data }));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  blindBundle: {
+    kind: "visual",
+    referenceAssets: [],
+    assets: [{ id: "home", path: shot, label: "Home" }],
+    telemetry: {},
+    textCases: [],
+  },
+}));
+`,
+    );
+    writeFileSync(join(visRepo, "ui-brief.md"), "# Brief\nClear hierarchy and legible action bar.\n");
+    writeFileSync(join(visRepo, "scene.json"), JSON.stringify({ rgb: [20, 30, 40] }));
+    const visCfg = join(visRepo, "climb.json");
+    writeFileSync(
+      visCfg,
+      JSON.stringify({
+        version: 3,
+        name: "exit-keep-visual",
+        mode: "visual-pairwise",
+        baseline: "HEAD",
+        brief: "ui-brief.md",
+        adapter: { driver: "custom", command: ["bun", "visual-adapter.js"] },
+        jobChecks: [
+          { id: "hero-clarity", screen: "all", assertion: "Hero hierarchy is immediately scannable." },
+          { id: "cta-contrast", screen: "all", assertion: "Primary action stands out cleanly." },
+        ],
+        judge: { model: "gemini-4-neon", effort: "high" },
+        hub: { kind: "ui", autoPublish: false },
+      }),
+    );
+    git(visRepo, "add", ".");
+    git(visRepo, "commit", "-m", "visual baseline");
+    const visBaseSha = git(visRepo, "rev-parse", "HEAD");
+
+    const makeVisualJudge = ({ winner, candidateChecks, championChecks }) => {
+      let n = 0;
+      return async () => {
+        n++;
+        const isPass1 = n % 2 === 1; // pass 1: A=champion, B=candidate; pass 2: A=candidate, B=champion
+        const pick =
+          winner === "candidate" ? (isPass1 ? "B" : "A") : winner === "champion" ? (isPass1 ? "A" : "B") : "tie";
+        const aChecks = isPass1 ? championChecks : candidateChecks;
+        const bChecks = isPass1 ? candidateChecks : championChecks;
+        return {
+          output: {
+            winner: pick,
+            confidence: "clear",
+            rationale: `${winner} wins`,
+            improvements: [],
+            regressions: [],
+            jobChecks: Object.keys(candidateChecks).map((id) => ({
+              id,
+              designA: {
+                pass: aChecks[id],
+                region: "top",
+                reason: aChecks[id] ? "ok" : "needs work",
+                fix: aChecks[id] ? "" : "refine",
+              },
+              designB: {
+                pass: bChecks[id],
+                region: "top",
+                reason: bChecks[id] ? "ok" : "needs work",
+                fix: bChecks[id] ? "" : "refine",
+              },
+            })),
+          },
+          costUSD: 0,
+          usage: { input_tokens: 100, output_tokens: 40 },
+        };
+      };
+    };
+
+    // Round 1: physics=0, wins pairwise, 1/2 jobChecks -> keep + promoted Champion -> exit 0!
+    writeFileSync(join(visRepo, "scene.json"), JSON.stringify({ rgb: [40, 80, 120] }));
+    git(visRepo, "add", "scene.json");
+    git(visRepo, "commit", "-m", "round 1 partial job checks");
+    const vr1 = await runRoundJson(
+      ["--config", visCfg, "--baseline", visBaseSha],
+      makeVisualJudge({
+        winner: "candidate",
+        championChecks: { "hero-clarity": false, "cta-contrast": false },
+        candidateChecks: { "hero-clarity": true, "cta-contrast": false },
+      }),
+    );
+    expect(vr1.code).toBe(0);
+    expect(vr1.payload.verdict).toBe("keep");
+    expect(vr1.payload.pass).toBe(false);
+    expect(vr1.payload.champion.promoted).toBe(true);
+    expect(vr1.payload.gates.physicsDefects).toBe(0);
+
+    // Round 2: another promoted keep (still 1/2 jobChecks) -> exit 0!
+    writeFileSync(join(visRepo, "scene.json"), JSON.stringify({ rgb: [55, 95, 135] }));
+    git(visRepo, "add", "scene.json");
+    git(visRepo, "commit", "-m", "round 2 keep again");
+    const vr2 = await runRoundJson(
+      ["--config", visCfg, "--baseline", visBaseSha],
+      makeVisualJudge({
+        winner: "candidate",
+        championChecks: { "hero-clarity": true, "cta-contrast": false },
+        candidateChecks: { "hero-clarity": true, "cta-contrast": false },
+      }),
+    );
+    expect(vr2.code).toBe(0);
+    expect(vr2.payload.verdict).toBe("keep");
+    expect(vr2.payload.pass).toBe(false);
+    expect(vr2.payload.champion.promoted).toBe(true);
+
+    // Round 3: --allow-dirty winning trial -> keep, NOT promoted -> still exits 1!
+    writeFileSync(join(visRepo, "scene.json"), JSON.stringify({ rgb: [65, 105, 145] }));
+    const vr3 = await runRoundJson(
+      ["--allow-dirty", "--config", visCfg, "--baseline", visBaseSha],
+      makeVisualJudge({
+        winner: "candidate",
+        championChecks: { "hero-clarity": true, "cta-contrast": false },
+        candidateChecks: { "hero-clarity": true, "cta-contrast": true },
+      }),
+    );
+    expect(vr3.code).toBe(1);
+    expect(vr3.payload.verdict).toBe("keep");
+    expect(vr3.payload.pass).toBe(false);
+    expect(vr3.payload.champion.promoted).toBe(false);
+    git(visRepo, "checkout", "--", "scene.json");
+
+    // Round 4: tie (not promoted) -> exits 1
+    writeFileSync(join(visRepo, "scene.json"), JSON.stringify({ rgb: [75, 115, 155] }));
+    git(visRepo, "add", "scene.json");
+    git(visRepo, "commit", "-m", "round 4 tie");
+    const vr4 = await runRoundJson(
+      ["--config", visCfg, "--baseline", visBaseSha],
+      makeVisualJudge({
+        winner: "tie",
+        championChecks: { "hero-clarity": true, "cta-contrast": false },
+        candidateChecks: { "hero-clarity": true, "cta-contrast": false },
+      }),
+    );
+    expect(vr4.code).toBe(1);
+    expect(vr4.payload.verdict).toBe("tie");
+    expect(vr4.payload.champion.promoted).toBe(false);
+
+    // Round 5: regression -> auto-revert -> exits 1
+    writeFileSync(join(visRepo, "scene.json"), JSON.stringify({ rgb: [200, 20, 20] }));
+    git(visRepo, "add", "scene.json");
+    git(visRepo, "commit", "-m", "round 5 regression");
+    const vr5 = await runRoundJson(
+      ["--config", visCfg, "--baseline", visBaseSha],
+      makeVisualJudge({
+        winner: "champion",
+        championChecks: { "hero-clarity": true, "cta-contrast": false },
+        candidateChecks: { "hero-clarity": true, "cta-contrast": false },
+      }),
+    );
+    expect(vr5.code).toBe(1);
+    expect(vr5.payload.verdict).toBe("revert");
+    expect(vr5.payload.champion.promoted).toBe(false);
+
+    // Round 6: 2/2 jobChecks + pairwise win -> pass -> exits 0
+    writeFileSync(join(visRepo, "scene.json"), JSON.stringify({ rgb: [15, 130, 95] }));
+    git(visRepo, "add", "scene.json");
+    git(visRepo, "commit", "-m", "round 6 full pass");
+    const vr6 = await runRoundJson(
+      ["--config", visCfg, "--baseline", visBaseSha],
+      makeVisualJudge({
+        winner: "candidate",
+        championChecks: { "hero-clarity": true, "cta-contrast": false },
+        candidateChecks: { "hero-clarity": true, "cta-contrast": true },
+      }),
+    );
+    expect(vr6.code).toBe(0);
+    expect(vr6.payload.verdict).toBe("pass");
+    expect(vr6.payload.pass).toBe(true);
+    expect(vr6.payload.champion.promoted).toBe(true);
+
+    // 2. metric mode with targetScore not yet reached: promoted `keep` exits 0, dirty unpromoted `keep` exits 1.
+    const metRepo = join(scratch, "exit-keep-metric-repo");
+    const metState = join(scratch, "exit-keep-metric-state");
+    setEnv({ AGENT_FACTORY_STATE: metState, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(metRepo);
+    writeFileSync(
+      join(metRepo, "metric-adapter.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "score.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  metric: { primary: { name: "accuracy", value: data.score, direction: "higher", noiseBand: 0.01 }, secondary: {}, hardGatesOk: true, failedGates: [] },
+}));
+`,
+    );
+    writeFileSync(join(metRepo, "score.json"), JSON.stringify({ score: 0.7 }));
+    const metCfg = join(metRepo, "climb.json");
+    writeFileSync(
+      metCfg,
+      JSON.stringify({
+        version: 3,
+        name: "exit-keep-metric",
+        mode: "metric",
+        baseline: "HEAD",
+        adapter: { driver: "custom", command: ["bun", "metric-adapter.js"] },
+        metric: { primary: "accuracy", direction: "higher", noiseBand: 0.01, minDelta: 0.02, targetScore: 0.95, minAttempts: 1 },
+        hub: { kind: "bench", autoPublish: false },
+      }),
+    );
+    git(metRepo, "add", ".");
+    git(metRepo, "commit", "-m", "metric baseline");
+    const metBaseSha = git(metRepo, "rev-parse", "HEAD");
+
+    writeFileSync(join(metRepo, "score.json"), JSON.stringify({ score: 0.85 }));
+    git(metRepo, "add", "score.json");
+    git(metRepo, "commit", "-m", "metric gain below target");
+    const mr1 = await runRoundJson(["--config", metCfg, "--baseline", metBaseSha]);
+    expect(mr1.code).toBe(0);
+    expect(mr1.payload.verdict).toBe("keep");
+    expect(mr1.payload.pass).toBe(false);
+    expect(mr1.payload.champion.promoted).toBe(true);
+
+    writeFileSync(join(metRepo, "score.json"), JSON.stringify({ score: 0.92 }));
+    const mr2 = await runRoundJson(["--allow-dirty", "--config", metCfg, "--baseline", metBaseSha]);
+    expect(mr2.code).toBe(1);
+    expect(mr2.payload.verdict).toBe("keep");
+    expect(mr2.payload.pass).toBe(false);
+    expect(mr2.payload.champion.promoted).toBe(false);
   });
 });

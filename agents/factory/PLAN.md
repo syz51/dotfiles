@@ -877,3 +877,13 @@ coordination). This file keeps the goal, evidence, decisions and log.
   carried-forward `[unfixed since round N]` FAILs; 100% identical rounds still short-circuit
   with 0 judge calls and `councilVersion()` is unchanged. Added unit and swapped-pairwise
   regression tests in `agents/factory/ui/ui.test.js`.
+- 2027-01-01: Exit `0` from `climb round` / `ui round` when a round is kept and promoted as
+  Champion (`dotfiles-1271`, from `board-feedback-1898`). `agents/factory/climb/cli.js`
+  `roundCommand()` now returns `result.pass || result.champion?.promoted ? 0 : 1` (after the
+  `stage === "budget"` -> `3` and `stage === "error"` -> `2` checks), matching
+  `tournamentCommand()`'s `outcome.promoted ? 0 : 1` contract so clean rounds that promote a
+  new Champion (`verdict === "keep"`) exit `0` while unpromoted rounds (`--allow-dirty`
+  trials, `tie`, `inconclusive`, `revert`, `gate_fail`, `physics_fail`) still exit `1`.
+  Updated `UI_USAGE`, `CLIMB_USAGE`, `agents/skills/ui-climb/SKILL.md`, and regression tests
+  in `agents/factory/climb/climb.test.js`, `agents/factory/climb/distill.test.js`, and
+  `agents/factory/ui/ui.test.js`.

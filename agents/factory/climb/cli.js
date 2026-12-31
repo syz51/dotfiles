@@ -146,7 +146,7 @@ Options
   --no-sync           capture, round, publish-tsv: skip incremental rsync to configured hub target
   --json              status, round, verify-judge, publish-tsv: print JSON
 
-Exit codes: 0 pass/ok, 1 fail/regression/tie, 2 usage/setup/judge error, 3 budget spent.`;
+Exit codes: 0 pass/keep (promoted)/ok, 1 fail/regression/tie/unpromoted, 2 usage/setup/judge error, 3 budget spent.`;
 
 const CLIMB_USAGE = `Usage: bun ~/.config/agents/factory/cli.js climb <subcommand> [options]
 
@@ -197,7 +197,7 @@ Options
   --no-sync                Skip incremental rsync to configured hub target
   --json                   Print machine-readable JSON
 
-Exit codes: 0 pass/ok, 1 fail/regression/tie, 2 usage/setup/judge error, 3 budget spent.`;
+Exit codes: 0 pass/keep (promoted)/ok, 1 fail/regression/tie/unpromoted, 2 usage/setup/judge error, 3 budget spent.`;
 
 class UsageError extends Error {}
 
@@ -1999,7 +1999,7 @@ async function roundCommand(config, values, { call = undefined } = {}) {
     printRound(result, config, run, values.json, pub);
     if (result.stage === "budget") return 3;
     if (result.stage === "error") return 2;
-    return result.pass ? 0 : 1;
+    return result.pass || result.champion?.promoted ? 0 : 1;
   } finally {
     unlock();
   }
