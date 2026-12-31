@@ -34,6 +34,7 @@ import {
   appendDecisionRow,
   checkBudgets,
   CLIMB_DECISION_COLUMNS,
+  effectiveUsdCaps,
   readDecisions,
   UI_DECISION_COLUMNS,
   usageToQuota,
@@ -42,7 +43,14 @@ import { evaluateMetricRound, evaluateStopPredicate } from "./metric.js";
 import { classifyJudgeError, withTransientRetry } from "./retry.js";
 import { findRun, identity, openRun, record } from "./run.js";
 import { LeakDetectedError, scrubBlindBundle } from "./scrubber.js";
-import { codepointLen, computeVerbosityBiasReport, exportBlindHumanReview, runTextPairwise } from "./text-pairwise.js";
+import {
+  BudgetExceededError,
+  codepointLen,
+  computeVerbosityBiasReport,
+  estimateTextPairwiseCalls,
+  exportBlindHumanReview,
+  runTextPairwise,
+} from "./text-pairwise.js";
 import { runSingleEliminationBracket } from "./tournament.js";
 
 const GIT_ENV = {
@@ -2893,5 +2901,691 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
     expect(code4).toBe(3);
     expect(calls).toBe(0);
     expect(out4.join("\n")).toContain("wall-time cap");
+  });
+
+  test("verify-judge stops mid-dataset on token, wall-time, tie-breaker, and USD caps inside runTextPairwise with exit 3", async () => {
+    const repo = join(scratch, "vj-mid-repo");
+    const state = join(scratch, "vj-mid-state");
+    setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(repo);
+
+    writeFileSync(
+      join(repo, "adapter.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "cases.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  blindBundle: { kind: "text", referenceAssets: [], assets: [], telemetry: {}, textCases: data.cases }
+}));
+`,
+    );
+    writeFileSync(
+      join(repo, "cases.json"),
+      JSON.stringify({
+        cases: [
+          { caseId: "c1", kind: "bad", prompt: "Q1", output: "Answer 1", hardPass: true },
+          { caseId: "c2", kind: "bad", prompt: "Q2", output: "Answer 2", hardPass: true },
+          { caseId: "c3", kind: "bad", prompt: "Q3", output: "Answer 3", hardPass: true },
+        ],
+      }),
+    );
+
+    const makeCfg = (name, extra) => {
+      const cfgPath = join(repo, `${name}.json`);
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          version: 3,
+          name,
+          mode: "text-pairwise",
+          baseline: "HEAD",
+          adapter: { driver: "custom", command: ["bun", "adapter.js"] },
+          judge: { model: "gemini-4-neon", effort: "high", promptMode: "behavioral-qa" },
+          hub: { kind: "eval", autoPublish: false },
+          ...extra,
+        }),
+      );
+      return cfgPath;
+    };
+
+    const tokInCfg = makeCfg("vj-mid-tokin", { budgets: { perRound: { maxUncachedInputTokens: 100 } } });
+    const tokOutCfg = makeCfg("vj-mid-tokout", { budgets: { perRound: { maxOutputTokens: 20 } } });
+    const wallCfg = makeCfg("vj-mid-wall", { budgets: { perRound: { maxWallMs: 1000 } } });
+    const tbCfg = makeCfg("vj-mid-tb", {
+      judge: {
+        model: "gemini-4-neon",
+        effort: "high",
+        promptMode: "behavioral-qa",
+        sampling: { samples: 2, tieBreaker: true, failRateThreshold: 0.5 },
+      },
+      budgets: { perRun: { maxJudgeCalls: 12 } },
+    });
+    const usdCfg = makeCfg("vj-mid-usd", {
+      budgetUsd: { call: 1, round: 20, run: 20 },
+      budgets: { perRound: { maxUsd: 6 } },
+    });
+
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "mid-dataset verify-judge baseline");
+    const baseSha = git(repo, "rev-parse", "HEAD");
+
+    const runVj = async (cfgPath, callFn) => {
+      const out = [];
+      const origLog = console.log;
+      console.log = (...a) => out.push(a.join(" "));
+      try {
+        const code = await climbCliRun(["verify-judge", "--json", "--config", cfgPath, "--baseline", baseSha], {
+          call: callFn,
+        });
+        return { code, json: JSON.parse(out.join("\n")) };
+      } finally {
+        console.log = origLog;
+      }
+    };
+
+    // Mid-dataset maxUncachedInputTokens, maxOutputTokens, maxWallMs -> Case 1 runs (2 calls), stops before Case 2 with exit 3
+    for (const [cfgPath, resOpts, expectedSnippet] of [
+      [tokInCfg, { usage: { input_tokens: 60, output_tokens: 5 }, durationMs: 10, costUSD: 0 }, "uncached input token cap"],
+      [tokOutCfg, { usage: { input_tokens: 10, output_tokens: 15 }, durationMs: 10, costUSD: 0 }, "output token cap"],
+      [wallCfg, { usage: { input_tokens: 10, output_tokens: 5 }, durationMs: 600, costUSD: 0 }, "wall-time cap"],
+    ]) {
+      let calls = 0;
+      const { code, json } = await runVj(cfgPath, async () => {
+        calls++;
+        return { output: { winner: "tie", confidence: "clear", rationale: "ok" }, ...resOpts };
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(2);
+      expect(json.stage).toBe("budget");
+      expect(json.ok).toBe(false);
+      expect(json.reason).toContain(expectedSnippet);
+    }
+
+    // Mid-dataset 2+1 tie-breaker cap exhaustion: 3 cases * 2 samples = 12 calls fits pre-flight, but Case 1 tie-breaker pushes over cap=12
+    // Actually: Case 1 (2 base + 1 tie-breaker = 6 calls), Case 2 (2 base + 1 tie-breaker = 6 calls -> total 12), Case 3 stops at 12 calls before pair 1 (12+2>12)
+    {
+      let calls = 0;
+      const { code, json } = await runVj(tbCfg, async () => {
+        calls++;
+        return { output: { winner: "tie", confidence: "slight", rationale: "split" }, costUSD: 0, usage: { input_tokens: 10, output_tokens: 5 } };
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(12);
+      expect(json.stage).toBe("budget");
+      expect(json.ok).toBe(false);
+      expect(json.reason).toContain("judge call cap");
+    }
+
+    // Mid-dataset USD exhaustion: 3 cases * 2 calls * $1 = $6 passes pre-flight, Case 1 actually costs $2.50/call ($5.00), Case 2 needs $2 ($7 > $6) -> stops at 2 calls, exit 3
+    {
+      let calls = 0;
+      const { code, json } = await runVj(usdCfg, async () => {
+        calls++;
+        return { output: { winner: "tie", confidence: "clear", rationale: "costly" }, costUSD: 2.5, usage: { input_tokens: 10, output_tokens: 5 } };
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(2);
+      expect(json.stage).toBe("budget");
+      expect(json.ok).toBe(false);
+      expect(json.reason).toContain("round cap");
+    }
+  });
+});
+
+describe("Multi-case quota and USD budget enforcement in runTextPairwise, climb round, and climb tournament", () => {
+  test("runTextPairwise enforces beforePair and room() before attempt 0, skips cached/short-circuited cases, and gates tie-breakers", async () => {
+    const judge = { model: "gemini-4-neon", effort: "high" };
+    const cfg = {
+      briefHash: "bh-budget",
+      briefText: "Compare answers.",
+      judge: { promptMode: "behavioral-qa", sampling: { samples: 1, tieBreaker: false, failRateThreshold: 0.5 } },
+    };
+    const champCases = [
+      { caseId: "c1", kind: "bad", prompt: "Q1", output: "Old 1", hardPass: true },
+      { caseId: "c2", kind: "bad", prompt: "Q2", output: "Old 2", hardPass: true },
+      { caseId: "same", kind: "control", prompt: "Q3", output: "Identical text", hardPass: true },
+    ];
+    const candCases = [
+      { caseId: "c1", kind: "bad", prompt: "Q1", output: "New 1", hardPass: true },
+      { caseId: "c2", kind: "bad", prompt: "Q2", output: "New 2", hardPass: true },
+      { caseId: "same", kind: "control", prompt: "Q3", output: "Identical   text", hardPass: true },
+    ];
+
+    expect(estimateTextPairwiseCalls({ judge, championCases: champCases, candidateCases: candCases, config: cfg })).toEqual({
+      pairedCases: 3,
+      uncachedCases: 2,
+      baseSamples: 1,
+      neededCalls: 4,
+    });
+    // Hard guard failure needs 0 LLM calls
+    expect(
+      estimateTextPairwiseCalls({
+        judge,
+        championCases: champCases,
+        candidateCases: [...candCases, { caseId: "g1", kind: "guard", prompt: "G", output: "Bad", hardPass: false }],
+        config: cfg,
+      }).neededCalls,
+    ).toBe(0);
+
+    // 1. room() < 2 * budgetUsd before attempt 0 throws BudgetExceededError with 0 calls
+    let zeroCalls = 0;
+    await expect(
+      runTextPairwise({
+        judge,
+        championCases: champCases,
+        candidateCases: candCases,
+        config: cfg,
+        budgetUsd: 2,
+        room: () => 3,
+        call: async () => {
+          zeroCalls++;
+          return { output: { winner: "A", confidence: "clear", rationale: "ok" }, costUSD: 2 };
+        },
+      }),
+    ).rejects.toBeInstanceOf(BudgetExceededError);
+    expect(zeroCalls).toBe(0);
+
+    // 2. room() exhausted mid-dataset after Case 1 throws BudgetExceededError before Case 2 (2 calls total)
+    let midCalls = 0;
+    let spentUsd = 0;
+    await expect(
+      runTextPairwise({
+        judge,
+        championCases: champCases,
+        candidateCases: candCases,
+        config: cfg,
+        budgetUsd: 1,
+        room: () => 3 - spentUsd,
+        spend: (usd) => {
+          spentUsd += usd;
+        },
+        call: async () => {
+          midCalls++;
+          return { output: { winner: "B", confidence: "clear", rationale: "ok" }, costUSD: 1 };
+        },
+      }),
+    ).rejects.toBeInstanceOf(BudgetExceededError);
+    expect(midCalls).toBe(2);
+
+    // 3. Short-circuited identical cases and checkpoint-cached cases never trigger beforePair or room()
+    const ckDir = join(scratch, "tp-budget-ck");
+    let seedCalls = 0;
+    const seeded = await runTextPairwise({
+      judge,
+      championCases: champCases,
+      candidateCases: candCases,
+      config: cfg,
+      checkpointDir: ckDir,
+      call: async () => {
+        seedCalls++;
+        return { output: { winner: "tie", confidence: "clear", rationale: "ok" }, costUSD: 0 };
+      },
+    });
+    expect(seedCalls).toBe(4);
+    expect(seeded.cacheHits).toBe(0);
+    expect(
+      estimateTextPairwiseCalls({
+        judge,
+        championCases: champCases,
+        candidateCases: candCases,
+        config: cfg,
+        checkpointDir: ckDir,
+      }).neededCalls,
+    ).toBe(0);
+
+    let cachedBeforePairCalls = 0;
+    const replay = await runTextPairwise({
+      judge,
+      championCases: champCases,
+      candidateCases: candCases,
+      config: cfg,
+      checkpointDir: ckDir,
+      room: () => 0,
+      beforePair: () => {
+        cachedBeforePairCalls++;
+        return { ok: false, reason: "should not be called on cached/short-circuited cases" };
+      },
+      call: async () => {
+        throw new Error("should not call judge");
+      },
+    });
+    expect(cachedBeforePairCalls).toBe(0);
+    expect(replay.calls).toBe(0);
+    expect(replay.cacheHits).toBe(2);
+
+    // 4. 2+1 tie-breaker invokes beforePair with tieBreaker=true and throws BudgetExceededError when capped
+    const tbCfg = {
+      briefHash: "bh-tb",
+      briefText: "Compare answers.",
+      judge: { promptMode: "behavioral-qa", sampling: { samples: 2, tieBreaker: true, failRateThreshold: 0.5 } },
+    };
+    let tbCalls = 0;
+    const seenPairs = [];
+    await expect(
+      runTextPairwise({
+        judge,
+        championCases: [champCases[0]],
+        candidateCases: [candCases[0]],
+        config: tbCfg,
+        beforePair: (meta) => {
+          seenPairs.push(meta);
+          if (meta.tieBreaker) return { ok: false, scope: "round", reason: "per-round judge call cap reached (6 > 4)" };
+          return { ok: true };
+        },
+        call: async () => {
+          tbCalls++;
+          // Split 1-1: pair 1 (calls 1-2) tie, pair 2 (calls 3-4) tie -> candWins === champWins -> tie-breaker!
+          return { output: { winner: "tie", confidence: "slight", rationale: "even" }, costUSD: 0 };
+        },
+      }),
+    ).rejects.toBeInstanceOf(BudgetExceededError);
+    expect(tbCalls).toBe(4);
+    expect(seenPairs.map((p) => p.tieBreaker)).toEqual([false, false, true]);
+
+    // 5. effectiveUsdCaps resolves tighter of budgets.*.maxUsd and explicit budgetUsd, keeping quota-only v3 uncapped
+    expect(
+      effectiveUsdCaps({
+        version: 3,
+        budgets: { perRound: { maxUsd: null }, perRun: { maxUsd: null } },
+        budgetUsd: { call: 2, round: 15, run: 100 },
+      }),
+    ).toEqual({ roundUsdCap: null, runUsdCap: null });
+    expect(
+      effectiveUsdCaps({
+        version: 3,
+        budgets: { perRound: { maxUsd: 4 }, perRun: { maxUsd: 12 } },
+        budgetUsd: { call: 1, round: 15, run: 10 },
+      }),
+    ).toEqual({ roundUsdCap: 4, runUsdCap: 10 });
+  });
+
+  test("climb round enforces multi-case quota, token, wall-time, tie-breaker, and USD caps for text-pairwise and metric+text-pairwise", async () => {
+    const setupMultiCaseRoundRepo = (name, mode, caseCount, configExtra) => {
+      const repo = join(scratch, `${name}-repo`);
+      const state = join(scratch, `${name}-state`);
+      setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+      initGitRepo(repo);
+
+      writeFileSync(
+        join(repo, "adapter.js"),
+        `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "answers.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  environmentFingerprint: { seed: 1 },
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  ...(data.score !== undefined ? { metric: { primary: { name: "primary_score", value: data.score, direction: "higher", noiseBand: 0.05 }, hardGatesOk: true, failedGates: [] } } : {}),
+  blindBundle: { kind: "text", referenceAssets: [], assets: [], telemetry: {}, textCases: data.cases }
+}));
+`,
+      );
+      const makeCases = (prefix) =>
+        Array.from({ length: caseCount }, (_, i) => ({
+          caseId: `c${i + 1}`,
+          kind: "bad",
+          prompt: `Prompt ${i + 1}`,
+          output: `${prefix} output ${i + 1}`,
+          hardPass: true,
+        }));
+
+      writeFileSync(
+        join(repo, "answers.json"),
+        JSON.stringify({
+          ...(mode === "metric+text-pairwise" ? { score: 0.8 } : {}),
+          cases: makeCases("baseline"),
+        }),
+      );
+      const configPath = join(repo, "climb.json");
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          version: 3,
+          name,
+          mode,
+          baseline: "HEAD",
+          adapter: { driver: "custom", command: ["bun", "adapter.js"] },
+          judge: { model: "gemini-4-neon", effort: "high", promptMode: "behavioral-qa", alwaysPairwise: true },
+          ...(mode === "metric+text-pairwise" ? { metric: { primary: "primary_score", direction: "higher" } } : {}),
+          hub: { kind: "eval", autoPublish: false },
+          ...configExtra,
+        }),
+      );
+      git(repo, "add", ".");
+      git(repo, "commit", "-m", "baseline");
+      const baseSha = git(repo, "rev-parse", "HEAD");
+
+      writeFileSync(
+        join(repo, "answers.json"),
+        JSON.stringify({
+          ...(mode === "metric+text-pairwise" ? { score: 0.81 } : {}),
+          cases: makeCases("candidate"),
+        }),
+      );
+      git(repo, "add", "answers.json");
+      git(repo, "commit", "-m", "candidate change");
+      return { repo, configPath, baseSha };
+    };
+
+    const runRoundJson = async (configPath, baseSha, callFn) => {
+      const out = [];
+      const origLog = console.log;
+      console.log = (...a) => out.push(a.join(" "));
+      try {
+        const code = await climbCliRun(
+          ["round", "--json", "--config", configPath, "--baseline", baseSha, "--no-sync"],
+          { call: callFn },
+        );
+        return { code, payload: JSON.parse(out.join("\n")) };
+      } finally {
+        console.log = origLog;
+      }
+    };
+
+    // 1. Pre-flight multi-case maxJudgeCalls blocks 3 uncached cases (6 calls > 4) with 0 LLM calls and exit 3 in BOTH text-pairwise & metric+text-pairwise
+    for (const mode of ["text-pairwise", "metric+text-pairwise"]) {
+      const { configPath, baseSha } = setupMultiCaseRoundRepo(`r-calls-${mode.replace("+", "-")}`, mode, 3, {
+        budgets: { perRound: { maxJudgeCalls: 4 } },
+      });
+      let calls = 0;
+      const { code, payload } = await runRoundJson(configPath, baseSha, async () => {
+        calls++;
+        return { output: { winner: "B", confidence: "clear", rationale: "better" }, costUSD: 0 };
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(0);
+      expect(payload.stage).toBe("budget");
+      expect(payload.verdict).toBe("budget");
+      expect(payload.error).toContain("judge call cap");
+    }
+
+    // 2. Tighter budgets.perRound.maxUsd (< budgetUsd.round) and explicit budgetUsd.round both enforce multi-case USD cap with exit 3
+    for (const [tag, extra] of [
+      ["r-maxusd", { budgetUsd: { call: 1, round: 15, run: 100 }, budgets: { perRound: { maxUsd: 5 } } }],
+      ["r-budgetusd", { budgetUsd: { call: 1, round: 5, run: 100 } }],
+    ]) {
+      const { configPath, baseSha } = setupMultiCaseRoundRepo(tag, "text-pairwise", 3, extra);
+      let calls = 0;
+      const { code, payload } = await runRoundJson(configPath, baseSha, async () => {
+        calls++;
+        return { output: { winner: "B", confidence: "clear", rationale: "better" }, costUSD: 1 };
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(0);
+      expect(payload.stage).toBe("budget");
+      expect(payload.verdict).toBe("budget");
+      expect(payload.error).toContain("round cap");
+    }
+
+    // 3. Quota-only v3 multi-case round (10 cases = 20 calls, $0 Antigravity, no explicit USD caps) succeeds without hitting default $15 fallback
+    {
+      const { configPath, baseSha } = setupMultiCaseRoundRepo("r-quota-10", "text-pairwise", 10, {
+        budgets: { perRound: { maxJudgeCalls: 20 } },
+      });
+      let calls = 0;
+      const { code, payload } = await runRoundJson(configPath, baseSha, async ({ prompt }) => {
+        calls++;
+        const aPart = prompt.split("--- Response B ---")[0];
+        const winner = aPart.includes("candidate output") ? "A" : "B";
+        return { output: { winner, confidence: "clear", rationale: "candidate wins" }, costUSD: 0, usage: { input_tokens: 20, output_tokens: 5 } };
+      });
+      expect(code).toBe(0);
+      expect(calls).toBe(20);
+      expect(payload.stage).toBe("judges");
+      expect(payload.verdict).toBe("pass");
+    }
+
+    // 4. Mid-dataset exhaustion inside runTextPairwise for maxUncachedInputTokens, maxOutputTokens, maxWallMs -> stops after Case 1 (2 calls) with exit 3
+    for (const [tag, perRound, callRes, expectedSnippet] of [
+      ["r-mid-tokin", { maxUncachedInputTokens: 100 }, { usage: { input_tokens: 60, output_tokens: 5 }, durationMs: 10, costUSD: 0 }, "uncached input token cap"],
+      ["r-mid-tokout", { maxOutputTokens: 20 }, { usage: { input_tokens: 10, output_tokens: 15 }, durationMs: 10, costUSD: 0 }, "output token cap"],
+      ["r-mid-wall", { maxWallMs: 1000 }, { usage: { input_tokens: 10, output_tokens: 5 }, durationMs: 600, costUSD: 0 }, "wall-time cap"],
+    ]) {
+      const { configPath, baseSha } = setupMultiCaseRoundRepo(tag, "metric+text-pairwise", 3, {
+        budgets: { perRound },
+      });
+      let calls = 0;
+      const { code, payload } = await runRoundJson(configPath, baseSha, async () => {
+        calls++;
+        return { output: { winner: "tie", confidence: "clear", rationale: "even" }, ...callRes };
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(2);
+      expect(payload.stage).toBe("budget");
+      expect(payload.verdict).toBe("budget");
+      expect(payload.error).toContain(expectedSnippet);
+    }
+
+    // 5. Mid-dataset 2+1 tie-breaker exhaustion on perRound.maxJudgeCalls AND tighter perRound.maxUsd -> stops before tie-breaker with 4 calls and exit 3
+    for (const [tag, extra, costUSD, expectedSnippet] of [
+      [
+        "r-tb-calls",
+        {
+          judge: {
+            model: "gemini-4-neon",
+            effort: "high",
+            promptMode: "behavioral-qa",
+            sampling: { samples: 2, tieBreaker: true, failRateThreshold: 0.5 },
+          },
+          budgets: { perRound: { maxJudgeCalls: 4 } },
+        },
+        0,
+        "judge call cap",
+      ],
+      [
+        "r-tb-usd",
+        {
+          judge: {
+            model: "gemini-4-neon",
+            effort: "high",
+            promptMode: "behavioral-qa",
+            sampling: { samples: 2, tieBreaker: true, failRateThreshold: 0.5 },
+          },
+          budgetUsd: { call: 1, round: 15, run: 100 },
+          budgets: { perRound: { maxUsd: 5 } },
+        },
+        1,
+        "round cap",
+      ],
+    ]) {
+      const { configPath, baseSha } = setupMultiCaseRoundRepo(tag, "text-pairwise", 1, extra);
+      let calls = 0;
+      const { code, payload } = await runRoundJson(configPath, baseSha, async () => {
+        calls++;
+        return { output: { winner: "tie", confidence: "slight", rationale: "split" }, costUSD };
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(4);
+      expect(payload.stage).toBe("budget");
+      expect(payload.verdict).toBe("budget");
+      expect(payload.error).toContain(expectedSnippet);
+    }
+  });
+
+  test("climb tournament enforces multi-case pre-flight and mid-dataset quota/USD budgets for text-pairwise and metric+text-pairwise", async () => {
+    const setupMultiCaseTournamentRepo = (name, mode, caseCount, configExtra) => {
+      const repo = join(scratch, `${name}-repo`);
+      const state = join(scratch, `${name}-state`);
+      setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+      initGitRepo(repo);
+
+      writeFileSync(
+        join(repo, "adapter.js"),
+        `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "answers.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  environmentFingerprint: { seed: 1 },
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  ...(data.score !== undefined ? { metric: { primary: { name: "primary_score", value: data.score, direction: "higher", noiseBand: 0.05 }, hardGatesOk: true, failedGates: [] } } : {}),
+  blindBundle: { kind: "text", referenceAssets: [], assets: [], telemetry: {}, textCases: data.cases }
+}));
+`,
+      );
+      const makeCases = (prefix) =>
+        Array.from({ length: caseCount }, (_, i) => ({
+          caseId: `c${i + 1}`,
+          kind: "bad",
+          prompt: `Prompt ${i + 1}`,
+          output: `${prefix} output ${i + 1}`,
+          hardPass: true,
+        }));
+
+      writeFileSync(
+        join(repo, "answers.json"),
+        JSON.stringify({
+          ...(mode === "metric+text-pairwise" ? { score: 0.8 } : {}),
+          cases: makeCases("baseline"),
+        }),
+      );
+      const configPath = join(repo, "climb.json");
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          version: 3,
+          name,
+          mode,
+          baseline: "HEAD",
+          adapter: { driver: "custom", command: ["bun", "adapter.js"] },
+          judge: { model: "gemini-4-neon", effort: "high", promptMode: "behavioral-qa" },
+          ...(mode === "metric+text-pairwise" ? { metric: { primary: "primary_score", direction: "higher" } } : {}),
+          hub: { kind: "eval", autoPublish: false },
+          ...configExtra,
+        }),
+      );
+      git(repo, "add", ".");
+      git(repo, "commit", "-m", "baseline");
+      const baseSha = git(repo, "rev-parse", "HEAD");
+
+      for (const [branch, label, score] of [
+        ["cand-a", "candidate-a", 0.81],
+        ["cand-b", "candidate-b", 0.82],
+      ]) {
+        git(repo, "checkout", "-b", branch, baseSha);
+        writeFileSync(
+          join(repo, "answers.json"),
+          JSON.stringify({
+            ...(mode === "metric+text-pairwise" ? { score } : {}),
+            cases: makeCases(label),
+          }),
+        );
+        git(repo, "add", "answers.json");
+        git(repo, "commit", "-m", branch);
+      }
+      git(repo, "checkout", "main");
+      return { repo, configPath, baseSha };
+    };
+
+    const runTourneyJson = async (configPath, baseSha, callFn) => {
+      const out = [];
+      const origLog = console.log;
+      console.log = (...a) => out.push(a.join(" "));
+      try {
+        const code = await climbCliRun(
+          ["tournament", "--json", "--config", configPath, "--baseline", baseSha, "--candidates", "cand-a,cand-b", "--no-sync"],
+          { call: callFn },
+        );
+        return { code, payload: JSON.parse(out.join("\n")) };
+      } finally {
+        console.log = origLog;
+      }
+    };
+
+    // 1. Pre-flight multi-case maxJudgeCalls (3 cases = 6 calls > cap 4) stops at 0 LLM calls with exit 3 in BOTH text-pairwise & metric+text-pairwise
+    for (const mode of ["text-pairwise", "metric+text-pairwise"]) {
+      const { configPath, baseSha } = setupMultiCaseTournamentRepo(`tm-calls-${mode.replace("+", "-")}`, mode, 3, {
+        budgets: { perRun: { maxJudgeCalls: 4 } },
+      });
+      let calls = 0;
+      const { code, payload } = await runTourneyJson(configPath, baseSha, async () => {
+        calls++;
+        return { output: { winner: "B", confidence: "clear", rationale: "better" }, costUSD: 0 };
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(0);
+      expect(payload.stage).toBe("budget");
+      expect(payload.budgetExceeded).toBe(true);
+      expect(payload.budgetReason).toContain("judge call cap");
+    }
+
+    // 2. Pre-flight multi-case maxUsd (3 cases * 2 * $1 = $6 > $5) stops at 0 LLM calls with exit 3
+    {
+      const { configPath, baseSha } = setupMultiCaseTournamentRepo("tm-usd-pre", "text-pairwise", 3, {
+        budgetUsd: { call: 1, round: 15, run: 100 },
+        budgets: { perRun: { maxUsd: 5 } },
+      });
+      let calls = 0;
+      const { code, payload } = await runTourneyJson(configPath, baseSha, async () => {
+        calls++;
+        return { output: { winner: "B", confidence: "clear", rationale: "better" }, costUSD: 1 };
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(0);
+      expect(payload.stage).toBe("budget");
+      expect(payload.budgetExceeded).toBe(true);
+      expect(payload.budgetReason).toContain("budget spent");
+    }
+
+    // 3. Mid-dataset exhaustion inside runTextPairwise during match 1 for maxUncachedInputTokens, maxOutputTokens, maxWallMs -> stops at 2 calls, exit 3
+    for (const [tag, perRun, callRes, expectedSnippet] of [
+      ["tm-mid-tokin", { maxUncachedInputTokens: 100 }, { usage: { input_tokens: 60, output_tokens: 5 }, durationMs: 10, costUSD: 0 }, "uncached input token cap"],
+      ["tm-mid-tokout", { maxOutputTokens: 20 }, { usage: { input_tokens: 10, output_tokens: 15 }, durationMs: 10, costUSD: 0 }, "output token cap"],
+      ["tm-mid-wall", { maxWallMs: 1000 }, { usage: { input_tokens: 10, output_tokens: 5 }, durationMs: 600, costUSD: 0 }, "wall-time cap"],
+    ]) {
+      const { configPath, baseSha } = setupMultiCaseTournamentRepo(tag, "metric+text-pairwise", 3, {
+        budgets: { perRun },
+      });
+      let calls = 0;
+      const { code, payload } = await runTourneyJson(configPath, baseSha, async () => {
+        calls++;
+        return { output: { winner: "tie", confidence: "clear", rationale: "even" }, ...callRes };
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(2);
+      expect(payload.stage).toBe("budget");
+      expect(payload.budgetExceeded).toBe(true);
+      expect(payload.budgetReason).toContain(expectedSnippet);
+    }
+
+    // 4. Mid-dataset 2+1 tie-breaker exhaustion inside tournament match 1 -> stops before tie-breaker with 4 calls, exit 3
+    {
+      const { configPath, baseSha } = setupMultiCaseTournamentRepo("tm-mid-tb", "text-pairwise", 1, {
+        judge: {
+          model: "gemini-4-neon",
+          effort: "high",
+          promptMode: "behavioral-qa",
+          sampling: { samples: 2, tieBreaker: true, failRateThreshold: 0.5 },
+        },
+        budgets: { perRun: { maxJudgeCalls: 4 } },
+      });
+      let calls = 0;
+      const { code, payload } = await runTourneyJson(configPath, baseSha, async () => {
+        calls++;
+        return { output: { winner: "tie", confidence: "slight", rationale: "split" }, costUSD: 0 };
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(4);
+      expect(payload.stage).toBe("budget");
+      expect(payload.budgetExceeded).toBe(true);
+      expect(payload.budgetReason).toContain("judge call cap");
+    }
   });
 });
