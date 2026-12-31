@@ -22,7 +22,7 @@ import {
   versionDir,
   withSource,
 } from "./run.js";
-import { scrubBlindBundle } from "./scrubber.js";
+import { LeakDetectedError, scrubBlindBundle } from "./scrubber.js";
 import { BudgetExceededError, estimateTextPairwiseCalls, runTextPairwise } from "./text-pairwise.js";
 import { dirname } from "node:path";
 import { writeJsonAtomic } from "../lib/state.js";
@@ -125,6 +125,37 @@ export async function runTournament({
   const repo = await repoRoot(config.rootDir);
   const configDir = dirname(config.file);
   const ckDir = config.adapter?.checkpoint?.enabled ? checkpointDirOf(config, run) : null;
+  const isTextMode = config.mode === "text-pairwise" || config.mode === "metric+text-pairwise";
+
+  // Pre-flight Champion bundle scrubbing before running candidate branches or any pairwise
+  // judge matches, so a forbidden-pattern leak in Champion fails closed with 0 LLM calls and
+  // vs-champion comparisons are symmetric with scrubbed challengers.
+  let champEntry = null;
+  if (config.mode !== "metric") {
+    let champBundle = championData?.adapterRound?.blindBundle ?? {
+      kind: isTextMode ? "text" : "visual",
+      assets: championData?.shots ?? baseline ?? [],
+      referenceAssets: championData?.referenceAssets ?? [],
+      telemetry: championData?.telemetry ?? {},
+      textCases: championData?.textCases ?? [],
+    };
+    if (config.layer2?.zeroLeakScrubber?.enabled) {
+      try {
+        champBundle = scrubBlindBundle(champBundle, config.layer2.zeroLeakScrubber, { configDir }).bundle;
+      } catch (err) {
+        if (!(err instanceof LeakDetectedError)) throw err;
+        throw new TournamentError(err.message, { cause: err });
+      }
+    }
+    champEntry = {
+      ref: champion.round === null ? "baseline" : `round-${champion.round}`,
+      sha: champion.sha,
+      shots: champBundle?.assets ?? championData?.shots ?? baseline ?? [],
+      referenceAssets: champBundle?.referenceAssets ?? championData?.referenceAssets ?? [],
+      telemetry: champBundle?.telemetry ?? championData?.telemetry ?? {},
+      textCases: champBundle?.textCases ?? championData?.textCases ?? [],
+    };
+  }
 
   log(`Tournament ${tournamentId}: evaluating ${resolved.length} branches (concurrency=${effConcurrency})…`);
 
@@ -296,18 +327,61 @@ export async function runTournament({
         baseline,
         maxDefects: config.layer1?.maxDefects ?? 0,
       });
+      if (!gates.ok) {
+        return {
+          ...cand,
+          branchId,
+          ok: false,
+          verdict: "gate_fail",
+          gates,
+          shots,
+          referenceAssets: [],
+          telemetry: {},
+          textCases: [],
+          primaryMetric: null,
+          note: gates.failures[0] ?? "gate failed",
+        };
+      }
+
+      let scrubbedShots = shots;
+      if (config.layer2?.zeroLeakScrubber?.enabled) {
+        try {
+          const scrubbed = scrubBlindBundle(
+            { kind: "visual", assets: shots, referenceAssets: [], telemetry: {} },
+            config.layer2.zeroLeakScrubber,
+            { configDir },
+          );
+          scrubbedShots = scrubbed.bundle.assets ?? shots;
+        } catch (err) {
+          if (!(err instanceof LeakDetectedError)) throw err;
+          return {
+            ...cand,
+            branchId,
+            ok: false,
+            verdict: "gate_fail",
+            gates: { ...gates, ok: false, failures: [...gates.failures, err.message] },
+            shots,
+            referenceAssets: [],
+            telemetry: {},
+            textCases: [],
+            primaryMetric: null,
+            note: err.message,
+          };
+        }
+      }
+
       return {
         ...cand,
         branchId,
-        ok: gates.ok,
-        verdict: gates.ok ? "candidate" : "gate_fail",
+        ok: true,
+        verdict: "candidate",
         gates,
-        shots,
+        shots: scrubbedShots,
         referenceAssets: [],
         telemetry: {},
         textCases: [],
         primaryMetric: null,
-        note: gates.ok ? "gates passed" : (gates.failures[0] ?? "gate failed"),
+        note: "gates passed",
       };
     });
   });
@@ -398,7 +472,6 @@ export async function runTournament({
   });
 
   const comparePair = async (left, right, label) => {
-    const isTextMode = config.mode === "text-pairwise" || config.mode === "metric+text-pairwise";
     const neededCalls = isTextMode
       ? estimateTextPairwiseCalls({
           judge: roundJudge,
@@ -501,15 +574,7 @@ export async function runTournament({
   }
   const { winner: bracketWinner, matches } = bracket;
 
-  // Final match: bracketWinner vs current Champion
-  const champEntry = {
-    ref: champion.round === null ? "baseline" : `round-${champion.round}`,
-    sha: champion.sha,
-    shots: championData?.shots ?? baseline,
-    referenceAssets: championData?.referenceAssets ?? [],
-    telemetry: championData?.telemetry ?? {},
-    textCases: championData?.textCases ?? [],
-  };
+  // Final match: bracketWinner vs current Champion (already scrubbed pre-flight)
   const finalOutcome = await comparePair(champEntry, bracketWinner, "vs-champion");
   if (finalOutcome.budgetExceeded) {
     return budgetOutcome(finalOutcome.budgetReason, matches);
