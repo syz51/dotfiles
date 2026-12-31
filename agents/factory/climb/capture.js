@@ -96,7 +96,13 @@ async function runSteps(commands, cwd, what, { env = childEnv(process.env), time
   return { ok: true, results };
 }
 
-export const runSetup = (config, root) => runSteps(config.setup ?? [], root, "setup", { env: stepEnv(config, root) });
+function expandSourceRoot(commands, sourceRoot) {
+  if (!sourceRoot) return commands;
+  return commands.map((argv) => argv.map((part) => part.replaceAll("{sourceRoot}", sourceRoot)));
+}
+
+export const runSetup = (config, root) =>
+  runSteps(expandSourceRoot(config.setup ?? [], config?.rootDir), root, "setup", { env: stepEnv(config, root) });
 export const runChecks = (config, root = config.rootDir) => runSteps(config.checks ?? [], root, "check", { env: stepEnv(config, root) });
 
 function matchImmutablePath(changedPath, pattern) {

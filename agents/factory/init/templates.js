@@ -401,7 +401,7 @@ function renderClimbConfig({ name, archetype, lang, target }) {
       mode: "visual-pairwise",
       root: ".",
       baseline: "origin/main",
-      setup: [["uv", "run", "--script", "scripts/worktree-data.py", "seed"]],
+      setup: [["uv", "run", "--script", "{sourceRoot}/scripts/worktree-data.py", "seed"]],
       checks,
       boundaryGuard: {
         immutablePaths: ["docs/art-brief.md", "tools/leak-patterns.json"],
@@ -409,7 +409,7 @@ function renderClimbConfig({ name, archetype, lang, target }) {
       },
       adapter: {
         driver: "custom",
-        command: ["uv", "run", "--no-project", "python", "-B", "tools/climb_adapter.py", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"],
+        command: ["uv", "run", "--no-project", "python", "-B", "{sourceRoot}/tools/climb_adapter.py", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"],
         timeoutMs: 300000,
         worktreeMode: "clean-head-reuse",
         serializeTournament: true,
@@ -479,7 +479,7 @@ function renderClimbConfig({ name, archetype, lang, target }) {
       },
       adapter: {
         driver: "custom",
-        command: ["bun", "run", "eval/climb_adapter.ts", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"],
+        command: ["bun", "run", "{sourceRoot}/eval/climb_adapter.ts", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"],
         timeoutMs: 300000,
         worktreeMode: "clean-head-reuse",
         env: {},
@@ -614,8 +614,8 @@ function renderClimbConfig({ name, archetype, lang, target }) {
       command: lang === "rust"
         ? ["cargo", "run", "--release", "--bin", "climb_adapter", "--", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"]
         : lang === "bun"
-          ? ["bun", "run", "scripts/climb_adapter.ts", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"]
-          : ["uv", "run", "--no-project", "python", "-B", "scripts/climb_adapter.py", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"],
+          ? ["bun", "run", "{sourceRoot}/scripts/climb_adapter.ts", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"]
+          : ["uv", "run", "--no-project", "python", "-B", "{sourceRoot}/scripts/climb_adapter.py", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"],
       timeoutMs: 300000,
       worktreeMode: "clean-head-reuse",
       env: {},

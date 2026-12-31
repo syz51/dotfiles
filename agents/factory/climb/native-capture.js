@@ -195,13 +195,14 @@ export function buildNativeRequest(config, shots, { root, dir }) {
   return { request, requestPath, manifestPath };
 }
 
-export function resolveNativeCommand(command, { requestPath, dir, manifestPath }) {
+export function resolveNativeCommand(command, { requestPath, dir, manifestPath, sourceRoot = "" }) {
   const expectsManifestFile = command.some((part) => part.includes("{manifest}"));
   const argv = command.map((part) =>
     part
       .replaceAll("{request}", requestPath)
       .replaceAll("{outDir}", dir)
-      .replaceAll("{manifest}", manifestPath),
+      .replaceAll("{manifest}", manifestPath)
+      .replaceAll("{sourceRoot}", sourceRoot),
   );
   return { argv, expectsManifestFile };
 }
@@ -364,6 +365,7 @@ export async function captureNative(config, root, shots, { dir, ErrorClass = Err
     requestPath,
     dir,
     manifestPath,
+    sourceRoot: config.rootDir,
   });
   const logFile = join(dir, "capture.log");
   const env = {
