@@ -562,7 +562,7 @@ writeFileSync(resultPath, JSON.stringify(round, null, 2) + "\\n");
     // 3. Round 1 evaluates pre-merge origin/main cleanly via {sourceRoot} (no --baseline workaround!)
     //    and verifies isolated 2-run reproducibility without dirtying the working tree.
     const r1Exit = await climbRun(["round", "--config", cfgPath, "--no-sync", "-m", "initial distilled table"]);
-    expect(r1Exit).toBe(1); // keep (targetScore=null) -> exit 1 (not pass)
+    expect(r1Exit).toBe(0); // keep & promoted as Champion (targetScore=null) -> exit 0
     expect(git(repo, "status", "--porcelain")).toBe(""); // pure evaluator-only!
 
     const cfg = loadConfig(cfgPath);
@@ -610,7 +610,7 @@ writeFileSync(resultPath, JSON.stringify(round, null, 2) + "\\n");
     git(repo, "add", ".");
     git(repo, "commit", "-q", "-m", "prune redundant dead rules");
     const r2Exit = await climbRun(["round", "--config", cfgPath, "--simplify", "--no-sync", "-m", "prune 2 dead rules"]);
-    expect(r2Exit).toBe(1); // keep
+    expect(r2Exit).toBe(0); // keep & promoted as Champion -> exit 0
     const rows2 = readDecisions(join(runObj.dir, "decision.tsv"));
     expect(rows2).toHaveLength(2);
     expect(rows2[1].verdict).toBe("keep");
@@ -764,13 +764,13 @@ writeFileSync(resPath, JSON.stringify({
     writeFileSync(join(repo, "artifacts", "table.bin"), Buffer.alloc(2048, 0));
     git(repo, "add", ".");
     git(repo, "commit", "-q", "-m", "initial 2048B binary table");
-    expect(await climbRun(["round", "--config", cfgPath, "--no-sync", "-m", "bin r1"])).toBe(1);
+    expect(await climbRun(["round", "--config", cfgPath, "--no-sync", "-m", "bin r1"])).toBe(0);
 
     // Round 2: compress to 512-byte binary table (git numstat is `- -`, netLoc === 0, holdout tied at 0.95)
     writeFileSync(join(repo, "artifacts", "table.bin"), Buffer.alloc(512, 0));
     git(repo, "add", ".");
     git(repo, "commit", "-q", "-m", "compress binary table to 512B");
-    expect(await climbRun(["round", "--config", cfgPath, "--simplify", "--no-sync", "-m", "compress binary table"])).toBe(1);
+    expect(await climbRun(["round", "--config", cfgPath, "--simplify", "--no-sync", "-m", "compress binary table"])).toBe(0);
 
     const runObj = findRun(loadConfig(cfgPath));
     const rows = readDecisions(join(runObj.dir, "decision.tsv"));
