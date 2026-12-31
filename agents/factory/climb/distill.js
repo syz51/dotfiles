@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { canonicalJson } from "./config.js";
+import { escapeRegExp, globToRegExp, hasGlobWildcard } from "./glob.js";
 
 export class DistillError extends Error {}
 
@@ -52,7 +53,6 @@ const HASH_FIELD_RE = /(?:sha256|hash|commit|timestamp|generated_at|created_at|u
 
 const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const tail = (value, size = 1200) => (value.length > size ? `…${value.slice(-size)}` : value);
-const escapeRe = (s) => s.replace(/[.+^${}()|[\]\\]/g, "\\$&");
 
 function sha256Hex(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
@@ -201,8 +201,8 @@ export function matchesForbiddenSeed(seed, forbiddenSeeds = []) {
   for (const rawPat of forbiddenSeeds) {
     const pat = String(rawPat).trim();
     if (!pat) continue;
-    if (pat.includes("*")) {
-      const re = new RegExp(`^${escapeRe(pat).replaceAll("\\*", ".*")}$`, "i");
+    if (hasGlobWildcard(pat)) {
+      const re = globToRegExp(pat, { path: false, flags: "i" });
       if (re.test(seedStr)) return pat;
       continue;
     }
@@ -211,7 +211,7 @@ export function matchesForbiddenSeed(seed, forbiddenSeeds = []) {
       continue;
     }
     if (seedStr.toLowerCase() === pat.toLowerCase()) return pat;
-    const tokenRe = new RegExp(`(?:^|[^a-z0-9])${escapeRe(pat)}(?:$|[^a-z0-9])`, "i");
+    const tokenRe = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(pat)}(?:$|[^a-z0-9])`, "i");
     if (tokenRe.test(seedStr)) return pat;
   }
   return null;
@@ -221,13 +221,8 @@ export function matchForbiddenPath(relPath, pattern) {
   const norm = normPath(relPath);
   const pat = normPath(pattern);
   if (!norm || !pat) return false;
-  if (pat.endsWith("/**")) {
-    const prefix = pat.slice(0, -3).replace(/\/+$/, "");
-    return norm === prefix || norm.startsWith(`${prefix}/`);
-  }
-  if (pat.includes("*")) {
-    const re = new RegExp(`^${escapeRe(pat).replaceAll("\\*\\*", ".*").replaceAll("\\*", "[^/]*")}$`);
-    return re.test(norm);
+  if (hasGlobWildcard(pat)) {
+    return globToRegExp(pat, { path: true }).test(norm);
   }
   return norm === pat || norm.startsWith(`${pat}/`);
 }
@@ -282,10 +277,22 @@ function dirMayContainForbidden(relDir, forbiddenPaths) {
   for (const rawPat of forbiddenPaths) {
     const pat = normPath(rawPat);
     if (!pat) continue;
-    if (pat.startsWith("*") || pat.includes("**/")) return true;
-    const patHead = pat.replace(/\/\*\*$/, "");
+    const wildcardIdx = pat.search(/[*?]/);
+    if (wildcardIdx !== -1) {
+      if (!pat.includes("/") && !pat.includes("**")) {
+        if (!dir) return true;
+        continue;
+      }
+      const slashIdx = pat.slice(0, wildcardIdx).lastIndexOf("/");
+      const literalDirPrefix = slashIdx === -1 ? "" : pat.slice(0, slashIdx);
+      if (!literalDirPrefix || !dir) return true;
+      if (literalDirPrefix === dir || literalDirPrefix.startsWith(`${dir}/`) || dir.startsWith(`${literalDirPrefix}/`)) {
+        return true;
+      }
+      continue;
+    }
     if (!dir) return true;
-    if (patHead === dir || patHead.startsWith(`${dir}/`) || dir.startsWith(`${patHead}/`)) return true;
+    if (pat === dir || pat.startsWith(`${dir}/`) || dir.startsWith(`${pat}/`)) return true;
   }
   return false;
 }

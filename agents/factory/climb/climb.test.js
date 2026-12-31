@@ -6,7 +6,7 @@ import { main as factoryMain } from "../cli.js";
 import { resetLegacyStateWarning } from "../lib/state.js";
 import { buildClimbRequest, compareEnvFingerprints, runCustomAdapter, validateClimbRound } from "./adapter.js";
 import { blake3Hex, blake3Tag } from "./blake3.js";
-import { diffComplexityStats, prepareRevision, runBoundaryGuard, runSetup } from "./capture.js";
+import { diffComplexityStats, matchImmutablePath, prepareRevision, runBoundaryGuard, runSetup } from "./capture.js";
 import { checkTotals, pageChecksExpression, PHYSICS_KEYS, sumPhysicsDefects } from "./checks.js";
 import { applyAutoRevert, run as climbCliRun } from "./cli.js";
 import { canonicalJson, ConfigError, discoverConfigs, loadConfig, resolveDefaultConfigPath, validateConfig } from "./config.js";
@@ -2284,6 +2284,99 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
     const res = await runBoundaryGuard(cfg, repo, baseSha, "main");
     expect(res.ok).toBe(false);
     expect(res.violations[0]).toContain("scriptFromBase verify.sh exited 1");
+  });
+
+  test("matchImmutablePath & runBoundaryGuard handle *, **, leading-*, and ? globs without throwing", async () => {
+    // Single-star glob
+    expect(matchImmutablePath("eval/holdout/foo.json", "eval/holdout/*.json")).toBe(true);
+    expect(matchImmutablePath("eval/holdout/sub/foo.json", "eval/holdout/*.json")).toBe(false);
+    expect(matchImmutablePath("eval/holdout/foo.txt", "eval/holdout/*.json")).toBe(false);
+
+    // Double-star glob (zero, one, and multiple directories)
+    expect(matchImmutablePath("eval/holdout.json", "eval/**/holdout.json")).toBe(true);
+    expect(matchImmutablePath("eval/sub/holdout.json", "eval/**/holdout.json")).toBe(true);
+    expect(matchImmutablePath("eval/a/b/holdout.json", "eval/**/holdout.json")).toBe(true);
+    expect(matchImmutablePath("eval/a/other.json", "eval/**/holdout.json")).toBe(false);
+
+    // Leading-star glob (previously threw SyntaxError)
+    expect(matchImmutablePath("my_holdout.json", "*holdout*")).toBe(true);
+    expect(matchImmutablePath("eval/my_holdout.json", "*holdout*")).toBe(false);
+    expect(matchImmutablePath("eval/my_holdout.json", "**/*holdout*")).toBe(true);
+
+    // Single-char ? glob (does not match /)
+    expect(matchImmutablePath("eval/holdout/case_1.json", "eval/holdout/case_?.json")).toBe(true);
+    expect(matchImmutablePath("eval/holdout/case_10.json", "eval/holdout/case_?.json")).toBe(false);
+    expect(matchImmutablePath("eval/holdout/case_/.json", "eval/holdout/case_?.json")).toBe(false);
+
+    // Wildcard prefix with trailing / and /** plus regex metacharacters
+    expect(matchImmutablePath("eval/v1/holdout/secret.json", "eval/*/holdout/**")).toBe(true);
+    expect(matchImmutablePath("eval/v1/holdout/secret.json", "eval/*/holdout/")).toBe(true);
+    expect(matchImmutablePath("eval/(v1)+[a]/test.json", "eval/(v1)+[a]/*.json")).toBe(true);
+
+    // End-to-end runBoundaryGuard with wildcard immutablePaths
+    const repo = join(scratch, "bg-glob-repo");
+    const baseSha = initGitRepo(repo);
+    const cfg = {
+      boundaryGuard: {
+        immutablePaths: ["eval/holdout/*.json", "eval/**/holdout.json", "*holdout*", "eval/holdout/case_?.txt"],
+      },
+    };
+    expect((await runBoundaryGuard(cfg, repo, baseSha, "main")).ok).toBe(true);
+
+    mkdirSync(join(repo, "eval", "holdout"), { recursive: true });
+    mkdirSync(join(repo, "eval", "nested", "deep"), { recursive: true });
+    writeFileSync(join(repo, "eval", "holdout", "foo.json"), "{}\n");
+    writeFileSync(join(repo, "eval", "nested", "deep", "holdout.json"), "{}\n");
+    writeFileSync(join(repo, "root_holdout_leak.txt"), "leak\n");
+    writeFileSync(join(repo, "eval", "holdout", "case_7.txt"), "leak\n");
+    writeFileSync(join(repo, "eval", "holdout", "safe.md"), "ok\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "touch wildcard immutable paths");
+
+    const res = await runBoundaryGuard(cfg, repo, baseSha, "main");
+    expect(res.ok).toBe(false);
+    expect(res.violations).toEqual([
+      "immutable path modified: eval/holdout/case_7.txt (matches eval/holdout/case_?.txt)",
+      "immutable path modified: eval/holdout/foo.json (matches eval/holdout/*.json)",
+      "immutable path modified: eval/nested/deep/holdout.json (matches eval/**/holdout.json)",
+      "immutable path modified: root_holdout_leak.txt (matches *holdout*)",
+    ]);
+  });
+
+  test("runBoundaryGuard fails closed when git diff or git ls-files errors", async () => {
+    const repo = join(scratch, "bg-fail-closed-repo");
+    const baseSha = initGitRepo(repo);
+    const cfg = { boundaryGuard: { immutablePaths: ["eval/holdout/*.json"] } };
+
+    // 1. Invalid/missing baseline SHA causes git diff --name-only <base>...HEAD to error -> fail closed
+    const badBase = await runBoundaryGuard(cfg, repo, "0".repeat(40), "origin/main");
+    expect(badBase.ok).toBe(false);
+    expect(badBase.violations.some((v) => v.includes("failed to inspect committed changes"))).toBe(true);
+
+    // 2. Dirty mode with invalid baseline SHA also records working-tree diff failure
+    const badDirty = await runBoundaryGuard(cfg, repo, "0".repeat(40), "origin/main", { dirty: true });
+    expect(badDirty.ok).toBe(false);
+    expect(badDirty.violations.some((v) => v.includes("failed to inspect committed changes"))).toBe(true);
+    expect(badDirty.violations.some((v) => v.includes("failed to inspect working-tree changes"))).toBe(true);
+
+    // 3. Unrelated orphan branch (no merge base, like a shallow clone missing merge-base) -> fail closed
+    git(repo, "checkout", "--orphan", "orphan-branch");
+    git(repo, "rm", "-rf", ".");
+    writeFileSync(join(repo, "orphan.txt"), "hello\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "orphan commit");
+    const noMergeBase = await runBoundaryGuard(cfg, repo, baseSha, "main");
+    expect(noMergeBase.ok).toBe(false);
+    expect(noMergeBase.violations.some((v) => v.includes("failed to inspect committed changes"))).toBe(true);
+
+    // 4. git ls-files failure under dirty mode (corrupt GIT_INDEX_FILE) -> fail closed
+    git(repo, "checkout", "main");
+    const corruptIndex = join(scratch, "corrupt-index");
+    writeFileSync(corruptIndex, "NOT_A_VALID_GIT_INDEX");
+    setEnv({ GIT_INDEX_FILE: corruptIndex });
+    const lsFilesFail = await runBoundaryGuard(cfg, repo, baseSha, "main", { dirty: true });
+    expect(lsFilesFail.ok).toBe(false);
+    expect(lsFilesFail.violations.some((v) => v.includes("failed to inspect untracked files"))).toBe(true);
   });
 
   test("applyAutoRevert keeps expectedCommit clean-HEAD protection from dotfiles-1217", async () => {
