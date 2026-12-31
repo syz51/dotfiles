@@ -482,7 +482,7 @@ process.exit(1);
       writeFileSync(join(tools, tool), "#!/bin/sh\n");
       chmodSync(join(tools, tool), 0o755);
     }
-    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg, CLAUDE_FACTORY_LAUNCH_AGENTS: agents, CLAUDE_FACTORY_LAUNCHCTL: launchctl, PATH: `${tools}:/usr/bin:/bin` });
+    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg, CLAUDE_FACTORY_PLATFORM: "darwin", CLAUDE_FACTORY_LAUNCH_AGENTS: agents, CLAUDE_FACTORY_LAUNCHCTL: launchctl, PATH: `${tools}:/usr/bin:/bin` });
     // Without cargo, which only tests agent-board proposals, the run is still scheduled.
     expect(await run(["install"])).toBe(0);
     const file = join(agents, `${LABEL}.plist`);
@@ -615,6 +615,7 @@ process.exit(1);
     }
 
     setEnv({
+      CLAUDE_FACTORY_PLATFORM: "darwin",
       CLAUDE_FACTORY_LAUNCH_AGENTS: agents,
       CLAUDE_FACTORY_LAUNCHCTL: launchctl,
       PATH: `${tools}:/usr/bin:/bin`,
@@ -799,6 +800,7 @@ if (command === "propose") console.log("Nothing qualifies.");
       AGENT_FACTORY_STATE: undefined,
       CLAUDE_FACTORY_STATE: undefined,
       XDG_DATA_HOME: xdg,
+      CLAUDE_FACTORY_PLATFORM: "darwin",
       CLAUDE_FACTORY_WEEKLY_CLI: envCli,
       CLAUDE_FACTORY_LAUNCHCTL: launchctl,
     });

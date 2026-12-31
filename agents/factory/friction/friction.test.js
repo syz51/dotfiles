@@ -116,6 +116,7 @@ console.log(JSON.stringify({ task: { id: "board-feedback-" + count, board: "boar
   setEnv({
     CLAUDE_FACTORY_STATE: join(scratch, "state"), CLAUDE_FACTORY_BIN: FAKE_CLAUDE, CLAUDE_FACTORY_AGY_BIN: undefined, CLAUDE_FACTORY_BOARD: board,
     CLAUDE_FACTORY_HOST: "test-host", CLAUDE_FACTORY_SNAPSHOT_SYNC: "off",
+    CLAUDE_FACTORY_PLATFORM: "darwin",
     CLAUDE_FACTORY_LAUNCH_AGENTS: join(scratch, "LaunchAgents"), CLAUDE_FACTORY_LAUNCHCTL: launchctl,
     FAKE_CLAUDE_LOG: join(scratch, "claude.jsonl"), FAKE_BOARD_LOG: join(scratch, "board.jsonl"), FAKE_CLAUDE_MODE: "script", FAKE_CLAUDE_SCRIPT: judgeScript,
     FAKE_CLAUDE_COST: "0.01", FAKE_BOARD_FAIL: undefined, FAKE_BOARD_OLD: undefined, FAKE_BOARD_NO_REGISTER: undefined, FAKE_BOARD_TASKS: undefined, FAKE_BOARD_TASKS_FILE: undefined, FAKE_BOARD_LS_FAIL: undefined, FAKE_BOARD_NO_LIVE: undefined, FAKE_BOARD_IGNORE_OPEN: undefined,
@@ -1835,6 +1836,7 @@ process.exit(1);
       AGENT_FACTORY_STATE: undefined,
       CLAUDE_FACTORY_STATE: undefined,
       XDG_DATA_HOME: xdg,
+      CLAUDE_FACTORY_PLATFORM: "darwin",
       CLAUDE_FACTORY_LAUNCH_AGENTS: agents,
       CLAUDE_FACTORY_LAUNCHCTL: launchctl,
       PATH: `${tools}:${brewBin}:/usr/bin:/bin`,
