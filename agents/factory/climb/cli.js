@@ -341,6 +341,21 @@ function preservedPaths(config, repo) {
   return [...new Set(keep)];
 }
 
+function repoPrefixFor(repo, rootDir) {
+  if (!repo || !rootDir) return "";
+  const realRepo = existsSync(repo) ? realpathSync(repo) : repo;
+  const realRoot = existsSync(rootDir) ? realpathSync(rootDir) : rootDir;
+  const rel = relative(realRepo, realRoot).replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!rel || rel === "." || rel === ".." || rel.startsWith("../")) return "";
+  return rel;
+}
+
+function prefixRepoPath(prefix, relPath) {
+  if (!relPath) return relPath;
+  const clean = relPath.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  return prefix ? `${prefix}/${clean}` : clean;
+}
+
 function preservedPathsInHead(config, repo) {
   const keep = [];
   for (const rel of preservedPaths(config, repo)) {
@@ -1103,13 +1118,16 @@ async function roundCommand(config, values, { call = undefined } = {}) {
     const entries = jobLedger(fullPrevious);
     const settled = config.judge?.settledFixes === false ? [] : settledFixes(entries);
     const repo = await repoRoot(config.rootDir);
+    const repoPrefix = repoPrefixFor(repo, config.rootDir);
+    const repoDistillArtifactPath = config.distill?.artifactPath ? prefixRepoPath(repoPrefix, config.distill.artifactPath) : null;
+    const repoDistillManifestPath = config.distill?.manifestPath ? prefixRepoPath(repoPrefix, config.distill.manifestPath) : null;
 
     // --simplify: verify diff shrinkage (code LOC or canonicalized artifact bytes/entries) relative to
     // Champion BEFORE spending capture/judge work. Rejects whitespace-only JSON minification gaming.
     let simplifyStats = null;
     if (isSimplify) {
       const excludePaths = config.distill
-        ? [config.distill.artifactPath, config.distill.manifestPath].filter(Boolean)
+        ? [repoDistillArtifactPath, repoDistillManifestPath].filter(Boolean)
         : [];
       simplifyStats = await diffComplexityStats(repo, champion.sha, "HEAD", { excludePaths });
       if (simplifyStats.changedFiles === 0) {
@@ -1117,9 +1135,9 @@ async function roundCommand(config, values, { call = undefined } = {}) {
       }
 
       let artifactCompare = null;
-      if (config.distill?.artifactPath) {
-        const champArtBuf = gitShowBuffer(repo, champion.sha, config.distill.artifactPath);
-        const candArtBuf = gitShowBuffer(repo, "HEAD", config.distill.artifactPath);
+      if (repoDistillArtifactPath) {
+        const champArtBuf = gitShowBuffer(repo, champion.sha, repoDistillArtifactPath);
+        const candArtBuf = gitShowBuffer(repo, "HEAD", repoDistillArtifactPath);
         if (champArtBuf && candArtBuf) {
           const cmp = compareArtifactCanonical(champArtBuf, candArtBuf, config.distill.artifactPath);
           if (!cmp.ok) throw new RunError(`--simplify artifact comparison failed: ${cmp.error}`);
@@ -1306,7 +1324,7 @@ async function roundCommand(config, values, { call = undefined } = {}) {
           }
         }
         if (champCanonicalBytes === null) {
-          const champBuf = gitShowBuffer(repo, champion.sha, config.distill.artifactPath);
+          const champBuf = gitShowBuffer(repo, champion.sha, repoDistillArtifactPath);
           if (champBuf) {
             const champCanon = canonicalizeArtifactBuffer(champBuf, config.distill.artifactPath);
             if (champCanon.ok) champCanonicalBytes = champCanon.canonicalBytes;
