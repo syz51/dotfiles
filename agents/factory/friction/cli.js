@@ -6,7 +6,7 @@
 // item's fix closed it after the turn ended.
 // An hourly LaunchAgent runs it. State: friction-state.json (the cursor) and
 // friction.jsonl (judged turns and filed findings) in the factory's state folder.
-import { rmSync } from "node:fs";
+import { realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -17,16 +17,26 @@ import { BUDGET_OPTION_DEFS, createBudget, extractUsage, parseBudgetOptions } fr
 import { judge } from "../lib/claude.js";
 import { codexSessionsRoot, rolloutThreads } from "../lib/codex.js";
 import { hostId } from "../lib/host.js";
-import { agentStatus, installAgent, plistPath, plistText, storageLaunchdEnv, toolPath, uninstallAgent } from "../lib/launchd.js";
+import { agentStatus, installAgent, plistPath, plistText, schedulerPlatform, storageLaunchdEnv, toolPath, uninstallAgent } from "../lib/launchd.js";
 import { SNAPSHOT_INTERVAL_MS, storagectlBin } from "../lib/snapshots.js";
 import { acquireLock, appendJsonl, legacyStateDir, readJson, readJsonl, stateDir, statePath, stateReadPath, writeJsonAtomic } from "../lib/state.js";
+import { formatSystemdUnits, installSystemdTimer, servicePath, serviceUnitText, storageSystemdEnv, systemdTimerStatus, systemdToolPath, timerPath, timerUnitText, uninstallSystemdTimer } from "../lib/systemd.js";
 import { isAutomation, projectsRoot, sessionFiles } from "../lib/transcripts.js";
 import { loadSetups } from "../setups/cli.js";
 import { expectedFindingReason } from "./filters.js";
 import { claudeTurns, codexTurns, digest, filedFeedback, resolvedFeedback, signals } from "./turns.js";
 
+const safeRealpath = (file) => {
+  try {
+    return realpathSync(file);
+  } catch {
+    return file;
+  }
+};
+
 export const LABEL = "com.syz51.factory.friction";
-export const DEFAULT_CLI = resolve(import.meta.dir, "..", "cli.js");
+export const SYSTEMD_UNIT = "factory-friction";
+export const DEFAULT_CLI = safeRealpath(resolve(import.meta.dir, "..", "cli.js"));
 export const ACTIVITIES = ["explore", "research", "design", "plan", "build", "review", "operate", "other"];
 const HOUR = 3_600_000;
 // Judge failures after which a turn is left alone: one may be bad luck, a second is the
@@ -81,10 +91,10 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js friction <run|install|
                          stop once output tokens reach N (default 150000)
     --max-wall-ms N      stop once elapsed wall time reaches N ms (default 1200000)
     --dry-run            list the turns that would be judged; call and write nothing
-  install    Write and load the LaunchAgent (every hour)
-    --print            Print the plist instead of installing it
-  uninstall  Unload and remove the LaunchAgent
-  status     Show whether the LaunchAgent is loaded and the last run`;
+  install    Write and load the scheduled job (macOS LaunchAgent / Linux systemd --user timer, every hour)
+    --print            Print the plist or systemd unit files instead of installing them
+  uninstall  Unload and remove the LaunchAgent or systemd user timer
+  status     Show whether the LaunchAgent or systemd user timer is active and the last run`;
 
 const stateFile = () => statePath("friction-state.json");
 const stateReadFile = () => stateReadPath(["friction-state.json"]);
@@ -907,8 +917,7 @@ export async function runFriction(options, { now = Date.now(), claudeRoot, codex
     }
     let lastSnapshotAt = state.lastSnapshotAt ?? null;
     if (process.env.CLAUDE_FACTORY_SNAPSHOT_SYNC !== "off" && (!lastSnapshotAt || now - Date.parse(lastSnapshotAt) >= SNAPSHOT_INTERVAL_MS)) {
-      const hasStoragectl = process.env.CLAUDE_FACTORY_STORAGECTL
-        || (await runProcess(["/usr/bin/which", storagectlBin()], { timeout: 10_000 })).code === 0;
+      const hasStoragectl = Boolean(process.env.CLAUDE_FACTORY_STORAGECTL) || Boolean(Bun.which(storagectlBin()));
       if (hasStoragectl) {
         const snapEnv = { ...childEnv(process.env) };
         for (const name of Object.keys(process.env))
@@ -950,8 +959,75 @@ export function plist({ bun = process.execPath, cli = DEFAULT_CLI, path = proces
   return plistText({ label: LABEL, args: [bun, cli, "friction", "run"], schedule: { everySeconds: 3600 }, path, home, env, logs, logName: "friction" });
 }
 
+// Linux systemd --user service + timer units: hourly friction capture.
+export function systemdUnits({ bun = process.execPath, cli = DEFAULT_CLI, path = process.env.PATH, home = process.env.HOME || homedir(), env = storageSystemdEnv(), logs = stateDir() } = {}) {
+  return {
+    service: serviceUnitText({
+      description: "Factory friction capture",
+      args: [bun, cli, "friction", "run"],
+      path,
+      home,
+      env,
+      logs,
+      logName: "friction",
+    }),
+    timer: timerUnitText({
+      description: "Run factory friction capture every hour",
+      unit: SYSTEMD_UNIT,
+      schedule: { everySeconds: 3600 },
+      randomizedDelaySec: "2m",
+      persistent: true,
+    }),
+  };
+}
+
+async function install({ print }) {
+  const platform = schedulerPlatform();
+  if (platform === "darwin") {
+    const text = plist({ path: await toolPath({ required: ["agy-run"], optional: ["storagectl", "rclone", "board"], purpose: "friction capture" }) });
+    if (print) {
+      console.log(text);
+      return 0;
+    }
+    const code = await installAgent(LABEL, text, { logs: stateDir() });
+    if (!code) console.log(`Installed ${plistPath(LABEL)}; runs every hour. Remove with: friction uninstall`);
+    return code;
+  }
+  if (platform === "linux") {
+    const units = systemdUnits({ path: await systemdToolPath({ required: ["agy-run"], optional: ["storagectl", "rclone", "board"], purpose: "friction capture" }) });
+    if (print) {
+      console.log(formatSystemdUnits(SYSTEMD_UNIT, units));
+      return 0;
+    }
+    const code = await installSystemdTimer(SYSTEMD_UNIT, { ...units, logs: stateDir() });
+    if (!code) console.log(`Installed ${timerPath(SYSTEMD_UNIT)}; runs every hour. Remove with: friction uninstall`);
+    return code;
+  }
+  console.error(`Unsupported platform for scheduled timers: ${platform}`);
+  return 1;
+}
+
+async function uninstall() {
+  const platform = schedulerPlatform();
+  if (platform === "darwin") {
+    await uninstallAgent(LABEL);
+    console.log(`Removed ${plistPath(LABEL)}`);
+    return 0;
+  }
+  if (platform === "linux") {
+    await uninstallSystemdTimer(SYSTEMD_UNIT);
+    console.log(`Removed ${timerPath(SYSTEMD_UNIT)} and ${servicePath(SYSTEMD_UNIT)}`);
+    return 0;
+  }
+  console.error(`Unsupported platform for scheduled timers: ${platform}`);
+  return 1;
+}
+
 async function status() {
-  console.log(await agentStatus(LABEL));
+  const platform = schedulerPlatform();
+  if (platform === "darwin") console.log(await agentStatus(LABEL));
+  else if (platform === "linux") console.log(await systemdTimerStatus(SYSTEMD_UNIT));
+  else console.log(`Scheduler: unsupported platform (${platform})`);
   const state = readJson(stateReadFile(), {});
   const last = state.lastRun;
   console.log(`Host: ${hostId()}; Agent: ${frictionAgent()}${state.lastSnapshotAt ? `; Last snapshot: ${state.lastSnapshotAt}` : ""}`);
@@ -976,20 +1052,10 @@ export async function run(argv, context) {
   switch (command) {
     case "run":
       return runFriction(options, context);
-    case "install": {
-      const text = plist({ path: await toolPath({ required: ["agy-run"], optional: ["storagectl", "rclone"], purpose: "friction capture" }) });
-      if (options.print) {
-        console.log(text);
-        return 0;
-      }
-      const code = await installAgent(LABEL, text, { logs: stateDir() });
-      if (!code) console.log(`Installed ${plistPath(LABEL)}; runs every hour. Remove with: friction uninstall`);
-      return code;
-    }
+    case "install":
+      return install({ print: options.print });
     case "uninstall":
-      await uninstallAgent(LABEL);
-      console.log(`Removed ${plistPath(LABEL)}`);
-      return 0;
+      return uninstall();
     case "status":
       return status();
     default:

@@ -1,14 +1,15 @@
 // weekly: the factory loop in one run (metrics, audit, scoring, the work board, the feedback
 // loop, the review of main, proposals) with a summary report, and the LaunchAgent that runs it every week on this Mac.
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { hostId } from "../lib/host.js";
-import { agentStatus, installAgent, plistPath, plistText, storageLaunchdEnv, toolPath, uninstallAgent } from "../lib/launchd.js";
-import { publishHostSnapshot, snapshotDest, syncRemoteSnapshots } from "../lib/snapshots.js";
+import { agentStatus, installAgent, plistPath, plistText, schedulerPlatform, storageLaunchdEnv, toolPath, uninstallAgent } from "../lib/launchd.js";
+import { localSnapshotFile, publishHostSnapshot, snapshotDest, syncRemoteSnapshots } from "../lib/snapshots.js";
 import { acquireLock, readJsonl, stateDir, statePath, stateReadPath, writeJsonAtomic } from "../lib/state.js";
+import { formatSystemdUnits, installSystemdTimer, servicePath, serviceUnitText, storageSystemdEnv, systemdTimerStatus, systemdToolPath, timerPath, timerUnitText, uninstallSystemdTimer } from "../lib/systemd.js";
 const apiStateDir = (env = process.env) =>
   env.API_FIRST_STATE || join(env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "claude-api");
 import { summaryLines as boardLines } from "../board/cli.js";
@@ -18,10 +19,21 @@ import { summaryLines as reviewLines } from "../review/cli.js";
 import { detectorDimensions } from "../scoring/rubric.js";
 import { run as runScore } from "../scoring/score.js";
 
+const safeRealpath = (file) => {
+  try {
+    return realpathSync(file);
+  } catch {
+    return file;
+  }
+};
+
 // CLAUDE_FACTORY_WEEKLY_CLI replaces the factory CLI the steps run (tests use a fake).
-export const DEFAULT_CLI = resolve(import.meta.dir, "..", "cli.js");
+export const DEFAULT_CLI = safeRealpath(resolve(import.meta.dir, "..", "cli.js"));
 const cli = () => process.env.CLAUDE_FACTORY_WEEKLY_CLI || DEFAULT_CLI;
 export const LABEL = "com.syz51.factory.weekly";
+export const SNAPSHOT_LABEL = "com.syz51.factory.snapshot";
+export const SYSTEMD_WEEKLY_UNIT = "factory-weekly";
+export const SYSTEMD_SNAPSHOT_UNIT = "factory-snapshot";
 const STEP_TIMEOUT = 45 * 60 * 1000;
 // Proposals run up to three sessions of 15 minutes, each followed by its tests (a cold
 // agent-board build among them), so they get longer.
@@ -31,7 +43,7 @@ const PROPOSE_TIMEOUT = 150 * 60 * 1000;
 const REVIEW_TIMEOUT = 150 * 60 * 1000;
 const TIMEOUTS = { propose: PROPOSE_TIMEOUT, review: REVIEW_TIMEOUT };
 
-const USAGE = `Usage: bun ~/.config/agents/factory/cli.js weekly <run|snapshot|install|uninstall|status> [options]
+const USAGE = `Usage: bun ~/.config/agents/factory/cli.js weekly <run|snapshot|install|uninstall|snapshot-install|snapshot-uninstall|status> [options]
 
   run        Sync remote host snapshots, run metrics, audit, scoring, the board review,
              the feedback loop report, the review of main and proposals once and write a summary
@@ -49,10 +61,17 @@ const USAGE = `Usage: bun ~/.config/agents/factory/cli.js weekly <run|snapshot|i
     --dest DEST        storagectl destination (default sai:factory/snapshots)
     --no-upload        Write the local snapshot file only; do not run storagectl
     --out PATH         Write snapshot to PATH instead of state/snapshots/<host>.json
-  install    Write and load the LaunchAgent (Mondays 13:30 local time)
-    --print            Print the plist instead of installing it
-  uninstall  Unload and remove the LaunchAgent
-  status     Show whether the LaunchAgent is loaded and the latest summary`;
+  install    Write and load the weekly job (macOS LaunchAgent / Linux systemd --user timer, Mondays 13:30)
+    --print            Print the plist or systemd unit files instead of installing them
+  uninstall  Unload and remove the weekly LaunchAgent or systemd user timer
+  snapshot-install
+             Write and load the daily host snapshot job (macOS LaunchAgent / Linux systemd --user timer)
+    --print            Print the plist or systemd unit files instead of installing them
+    --days N           Window of session summaries in days (default 14)
+    --dest DEST        storagectl destination for host snapshots (default sai:factory/snapshots)
+  snapshot-uninstall
+             Unload and remove the host snapshot LaunchAgent or systemd user timer
+  status     Show whether the LaunchAgent or systemd user timers are active and the latest summary`;
 
 // The steps of one run: [name, argv for cli.js, how to read its result]. The board step
 // writes the snapshot the proposals read.
@@ -206,6 +225,7 @@ export function stepEnv(base = process.env) {
 }
 
 async function notify(title, message) {
+  if (process.platform !== "darwin") return;
   const quote = (text) => `"${text.replace(/["\\]/g, "\\$&")}"`;
   // The report is already written, so a failed notification is logged, not fatal.
   try {
@@ -279,16 +299,110 @@ export function plist({ bun = process.execPath, cli = DEFAULT_CLI, path = proces
   return plistText({ label: LABEL, args: [bun, cli, "weekly", "run", "--notify"], schedule: { weekday: 1, hour: 13, minute: 30 }, path, home, env, logs, logName: "weekly" });
 }
 
+// Daily LaunchAgent for host snapshot export/upload on macOS.
+export function snapshotPlist({ bun = process.execPath, cli = DEFAULT_CLI, path = process.env.PATH, home = homedir(), env = storageLaunchdEnv(), logs = stateDir(), args = ["weekly", "snapshot", "--score-sample", "0"] } = {}) {
+  return plistText({ label: SNAPSHOT_LABEL, args: [bun, cli, ...args], schedule: { hour: 4, minute: 0 }, path, home, env, logs, logName: "snapshot" });
+}
+
+// Linux systemd --user service + timer units for the weekly run (Mondays 13:30).
+export function weeklySystemdUnits({ bun = process.execPath, cli = DEFAULT_CLI, path = process.env.PATH, home = process.env.HOME || homedir(), env = storageSystemdEnv(), logs = stateDir() } = {}) {
+  return {
+    service: serviceUnitText({
+      description: "Factory weekly run",
+      args: [bun, cli, "weekly", "run"],
+      path,
+      home,
+      env,
+      logs,
+      logName: "weekly",
+    }),
+    timer: timerUnitText({
+      description: "Run factory weekly report Mondays at 13:30",
+      unit: SYSTEMD_WEEKLY_UNIT,
+      schedule: { weekday: 1, hour: 13, minute: 30 },
+      persistent: true,
+    }),
+  };
+}
+
+// Linux systemd --user service + timer units for daily host snapshot sync.
+export function snapshotSystemdUnits({ bun = process.execPath, cli = DEFAULT_CLI, path = process.env.PATH, home = process.env.HOME || homedir(), env = storageSystemdEnv(), logs = stateDir(), args = ["weekly", "snapshot", "--score-sample", "0"] } = {}) {
+  return {
+    service: serviceUnitText({
+      description: "Factory host snapshot export and upload",
+      args: [bun, cli, ...args],
+      path,
+      home,
+      env,
+      logs,
+      logName: "snapshot",
+    }),
+    timer: timerUnitText({
+      description: "Export and upload factory host snapshot daily",
+      unit: SYSTEMD_SNAPSHOT_UNIT,
+      schedule: { onCalendar: "*-*-* 04:00:00" },
+      randomizedDelaySec: "5m",
+      persistent: true,
+    }),
+  };
+}
+
 async function install({ print }) {
+  const platform = schedulerPlatform();
   // cargo only tests agent-board proposals; lab evaluates lessons; storagectl + rclone sync remote host snapshots.
-  const text = plist({ path: await toolPath({ required: ["agy-run", "git", "gh", "uv"], optional: ["cargo", "lab", "storagectl", "rclone"], purpose: "the weekly run" }) });
-  if (print) {
-    console.log(text);
-    return 0;
+  const tools = { required: ["agy-run", "git", "gh", "uv"], optional: ["cargo", "lab", "storagectl", "rclone"], purpose: "the weekly run" };
+  if (platform === "darwin") {
+    const text = plist({ path: await toolPath(tools) });
+    if (print) {
+      console.log(text);
+      return 0;
+    }
+    const code = await installAgent(LABEL, text, { logs: stateDir() });
+    if (!code) console.log(`Installed ${plistPath(LABEL)}; runs Mondays at 13:30. Remove with: weekly uninstall`);
+    return code;
   }
-  const code = await installAgent(LABEL, text, { logs: stateDir() });
-  if (!code) console.log(`Installed ${plistPath(LABEL)}; runs Mondays at 13:30. Remove with: weekly uninstall`);
-  return code;
+  if (platform === "linux") {
+    const units = weeklySystemdUnits({ path: await systemdToolPath(tools) });
+    if (print) {
+      console.log(formatSystemdUnits(SYSTEMD_WEEKLY_UNIT, units));
+      return 0;
+    }
+    const code = await installSystemdTimer(SYSTEMD_WEEKLY_UNIT, { ...units, logs: stateDir() });
+    if (!code) console.log(`Installed ${timerPath(SYSTEMD_WEEKLY_UNIT)}; runs Mondays at 13:30. Remove with: weekly uninstall`);
+    return code;
+  }
+  console.error(`Unsupported platform for scheduled timers: ${platform}`);
+  return 1;
+}
+
+async function snapshotInstall({ print, days, dest }) {
+  const platform = schedulerPlatform();
+  const args = ["weekly", "snapshot", "--score-sample", "0"];
+  if (days !== undefined && days !== 14) args.push("--days", String(days));
+  if (dest) args.push("--dest", dest);
+  const tools = { required: ["storagectl"], optional: ["rclone", "git"], purpose: "host snapshot sync" };
+  if (platform === "darwin") {
+    const text = snapshotPlist({ path: await toolPath(tools), args });
+    if (print) {
+      console.log(text);
+      return 0;
+    }
+    const code = await installAgent(SNAPSHOT_LABEL, text, { logs: stateDir() });
+    if (!code) console.log(`Installed ${plistPath(SNAPSHOT_LABEL)}; runs daily at 04:00. Remove with: weekly snapshot-uninstall`);
+    return code;
+  }
+  if (platform === "linux") {
+    const units = snapshotSystemdUnits({ path: await systemdToolPath(tools), args });
+    if (print) {
+      console.log(formatSystemdUnits(SYSTEMD_SNAPSHOT_UNIT, units));
+      return 0;
+    }
+    const code = await installSystemdTimer(SYSTEMD_SNAPSHOT_UNIT, { ...units, logs: stateDir() });
+    if (!code) console.log(`Installed ${timerPath(SYSTEMD_SNAPSHOT_UNIT)}; runs daily at 04:00. Remove with: weekly snapshot-uninstall`);
+    return code;
+  }
+  console.error(`Unsupported platform for scheduled timers: ${platform}`);
+  return 1;
 }
 
 const singleLineDetail = (error) => String(error?.message ?? error ?? "").replace(/\s+/g, " ").trim() || "unknown error";
@@ -315,18 +429,58 @@ export async function runSnapshot({ days = 14, scoreSample = 0, runScoring = tru
 }
 
 async function uninstall() {
-  await uninstallAgent(LABEL);
-  console.log(`Removed ${plistPath(LABEL)}`);
-  return 0;
+  const platform = schedulerPlatform();
+  if (platform === "darwin") {
+    await uninstallAgent(LABEL);
+    console.log(`Removed ${plistPath(LABEL)}`);
+    return 0;
+  }
+  if (platform === "linux") {
+    await uninstallSystemdTimer(SYSTEMD_WEEKLY_UNIT);
+    console.log(`Removed ${timerPath(SYSTEMD_WEEKLY_UNIT)} and ${servicePath(SYSTEMD_WEEKLY_UNIT)}`);
+    return 0;
+  }
+  console.error(`Unsupported platform for scheduled timers: ${platform}`);
+  return 1;
+}
+
+async function snapshotUninstall() {
+  const platform = schedulerPlatform();
+  if (platform === "darwin") {
+    await uninstallAgent(SNAPSHOT_LABEL);
+    console.log(`Removed ${plistPath(SNAPSHOT_LABEL)}`);
+    return 0;
+  }
+  if (platform === "linux") {
+    await uninstallSystemdTimer(SYSTEMD_SNAPSHOT_UNIT);
+    console.log(`Removed ${timerPath(SYSTEMD_SNAPSHOT_UNIT)} and ${servicePath(SYSTEMD_SNAPSHOT_UNIT)}`);
+    return 0;
+  }
+  console.error(`Unsupported platform for scheduled timers: ${platform}`);
+  return 1;
 }
 
 async function status() {
-  console.log(await agentStatus(LABEL));
+  const platform = schedulerPlatform();
+  if (platform === "darwin") {
+    console.log(await agentStatus(LABEL));
+    if (existsSync(plistPath(SNAPSHOT_LABEL))) console.log(`Snapshot ${await agentStatus(SNAPSHOT_LABEL)}`);
+  } else if (platform === "linux") {
+    console.log(`Weekly ${await systemdTimerStatus(SYSTEMD_WEEKLY_UNIT)}`);
+    console.log(`Snapshot ${await systemdTimerStatus(SYSTEMD_SNAPSHOT_UNIT)}`);
+  } else {
+    console.log(`Scheduler: unsupported platform (${platform})`);
+  }
   const last = stateReadPath(["weekly-last.json"]);
   if (existsSync(last)) {
     const run = JSON.parse(readFileSync(last, "utf8"));
     console.log(`Last run: ${run.startedAt}; summary ${run.summary}; failed steps: ${run.steps.filter(failed).map((step) => step.name).join(", ") || "none"}; needs attention: ${run.steps.filter(needsAttention).map((step) => step.name).join(", ") || "none"}`);
   } else console.log("Last run: none");
+  const snapFile = localSnapshotFile(hostId());
+  if (existsSync(snapFile)) {
+    const mtime = new Date(statSync(snapFile).mtimeMs).toISOString();
+    console.log(`Local snapshot: ${snapFile} (updated ${mtime})`);
+  }
   return 0;
 }
 
@@ -380,6 +534,10 @@ export async function run(argv) {
       return install({ print: values.print });
     case "uninstall":
       return uninstall();
+    case "snapshot-install":
+      return snapshotInstall({ print: values.print, days: Number(values.days), dest: values.dest });
+    case "snapshot-uninstall":
+      return snapshotUninstall();
     case "status":
       return status();
     default:
