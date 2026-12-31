@@ -126,6 +126,11 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
       "~/Library/Application Support/orca/orchestration.db",
     );
     expect(cockpitById.orca.retention.lsof_guard).toBe(true);
+    expect(cockpitById.orca.retention.roots).toEqual([
+      { path: "~/orca/workspaces", kind: "worktrees", idle_hours: 48 },
+      { path: "~/Library/Application Support/orca/agent-session-attachments", kind: "attachments", max_age_days: 30 },
+      { path: "~/Library/Application Support/orca/chat-scratch", kind: "scratch", max_age_days: 14 },
+    ]);
     expect(cockpitById.orca.retention.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.orca.retention.exclude).toContain(
       "~/Library/Application Support/orca/antigravity-accounts/vault",
@@ -155,6 +160,13 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(reg.source).toBe("fallback");
     expect(reg.schema_version).toBe(1);
     expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["orca"]);
+    const fallbackOrca = reg.cockpits.find((c) => c.id === "orca");
+    expect(fallbackOrca?.retention.lsof_guard).toBe(true);
+    expect(fallbackOrca?.retention.roots).toEqual([
+      { path: "~/orca/workspaces", kind: "worktrees", idle_hours: 48 },
+      { path: "~/Library/Application Support/orca/agent-session-attachments", kind: "attachments", max_age_days: 30 },
+      { path: "~/Library/Application Support/orca/chat-scratch", kind: "scratch", max_age_days: 14 },
+    ]);
     expect(secretExcludePaths(reg, { home: emptyHome, env: { HOME: emptyHome } })).toContain(
       join(emptyHome, ".local", "state", "agent-board", "secrets"),
     );

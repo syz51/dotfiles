@@ -173,7 +173,10 @@ DEFAULT_ORCA_UPDATER_CACHE = HOME / "Library" / "Caches" / "orca-updater"
 DEFAULT_ORCA_APP = Path("/Applications/Orca.app")
 DEFAULT_ORCA_UPDATER_IDLE_HOURS = 1.0
 DEFAULT_ORCA_UPDATER_ABANDONED_DAYS = 7.0
-ORCA_VERSION_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
+ORCA_VERSION_RE = re.compile(
+    r"(?:^|[^0-9A-Za-z])(\d+)\.(\d+)\.(\d+)(?:-((?:alpha|beta|rc|canary|dev|pre|preview|nightly)(?:[.-][0-9A-Za-z]+)*))?(?=$|[^0-9A-Za-z])",
+    re.IGNORECASE,
+)
 DEFAULT_BREW_PRUNE_DAYS = 14
 DEFAULT_WORKTREE_IDLE_HOURS = 48.0
 DEFAULT_DAILY_TARGET_IDLE_HOURS = 24.0
@@ -3240,14 +3243,27 @@ def sweep_sai_storage_backups(
     return swept
 
 
-def _parse_orca_version(text: str) -> Optional[tuple[int, int, int]]:
+def _parse_orca_version(text: str) -> Optional[tuple[int, int, int, int, tuple[tuple[int, object], ...]]]:
+    """Parse semver (e.g. `1.4.329` or `1.4.329-beta.1`) with prerelease ordering:
+    `1.4.329-beta.1 < 1.4.329`.
+    """
     match = ORCA_VERSION_RE.search(text)
     if not match:
         return None
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    prerelease_raw = match.group(4)
+    if not prerelease_raw:
+        return (major, minor, patch, 1, ())
+    parts: list[tuple[int, object]] = []
+    for token in re.split(r"[.-]", prerelease_raw.lower()):
+        if token.isdigit():
+            parts.append((0, int(token)))
+        else:
+            parts.append((1, token))
+    return (major, minor, patch, 0, tuple(parts))
 
 
-def _installed_orca_version(app_path: Path) -> Optional[tuple[int, int, int]]:
+def _installed_orca_version(app_path: Path) -> Optional[tuple]:
     info_plist = app_path / "Contents" / "Info.plist"
     try:
         raw = info_plist.read_bytes()
@@ -3265,8 +3281,8 @@ def _installed_orca_version(app_path: Path) -> Optional[tuple[int, int, int]]:
     return None
 
 
-def _orca_updater_cached_version(cache_dir: Path) -> Optional[tuple[int, int, int]]:
-    versions: list[tuple[int, int, int]] = []
+def _orca_updater_cached_version(cache_dir: Path) -> Optional[tuple]:
+    versions: list[tuple] = []
     info_path = cache_dir / "pending" / "update-info.json"
     try:
         raw = json.loads(info_path.read_text(encoding="utf-8"))
@@ -3287,10 +3303,11 @@ def _orca_updater_cached_version(cache_dir: Path) -> Optional[tuple[int, int, in
         except OSError:
             continue
         for item in items:
-            if item.suffix.lower() in (".zip", ".dmg", ".pkg"):
-                parsed = _parse_orca_version(item.name)
-                if parsed is not None:
-                    versions.append(parsed)
+            if item.is_symlink() or item.is_dir():
+                continue
+            parsed = _parse_orca_version(item.name)
+            if parsed is not None:
+                versions.append(parsed)
     return max(versions) if versions else None
 
 
@@ -3303,10 +3320,11 @@ def sweep_orca_updater_cache(
     Safe and fail-closed:
     - Skips when any file in the cache was modified within `orca_updater_idle_hours`
       (an update download or install may be in progress).
-    - Preserves genuinely newer pending updates (`cached_version > installed_version`)
+    - Preserves genuinely newer pending updates (`cached_version > installed_version`,
+      including prerelease vs. stable ordering and `.blockmap`/partial files in `pending/`)
       unless the entire cache has been idle for >= `orca_updater_abandoned_days`.
-    - Fails closed if `ps`/`lsof` cannot be read or any running process holds open
-      handles inside the updater cache directory.
+    - Refreshes `ps`/`lsof` across entries (using `clock`) and fails closed if `ps`/`lsof`
+      cannot be read or any running process holds open handles inside the cache.
     """
     limit = limit or Limit()
     root = config.orca_updater_cache
@@ -3338,16 +3356,26 @@ def sweep_orca_updater_cache(
     abandoned = idle_size(root, abandoned_cutoff) is not None
     if not already_installed and not abandoned:
         return []
-    processes = running_processes(run, None)
-    held_open = open_paths(run) if processes is not None else None
-    if processes is None or held_open is None:
-        return []
-    if processes.inside(root) or path_has_open_handles(root, held_open):
-        return []
     swept = []
+    processes, held_open, taken = None, None, 0.0
     for entry in entries:
         if limit.passed():
             break
+        if processes is None or held_open is None or clock() - taken > PROCESS_SNAPSHOT_SECONDS:
+            processes = running_processes(run, None)
+            held_open = open_paths(run) if processes is not None else None
+            taken = clock()
+            if processes is None or held_open is None:
+                break
+        if (
+            processes.inside(root)
+            or path_has_open_handles(root, held_open)
+            or processes.inside(entry)
+            or path_has_open_handles(entry, held_open)
+        ):
+            break
+        if idle_size(entry, recent_cutoff) is None:
+            continue
         size = tree_size(entry)
         error = None
         if not dry_run:

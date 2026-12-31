@@ -12,6 +12,7 @@ import ipaddress
 import json
 import os
 import plistlib
+import re
 import shutil
 import signal
 import socket
@@ -1296,49 +1297,58 @@ _ORCA_STAGED_PATH_PREFIXES: tuple[str, ...] = (
     "/AppTranslocation/",
 )
 
+# Match the executable path at the start of a macOS `ps` command line (handling spaces
+# inside `.app` bundle paths like `Orca Helper (Renderer).app/Contents/MacOS/Orca Helper (Renderer)`).
+_ORCA_BUNDLE_EXEC_RE = re.compile(
+    r"^(?P<exec>/(?:[^\n]*?/)?(?:Orca(?:\s+Helper(?:\s+\([^)]+\))?|\s+Menu\s+Bar)?\.app/Contents/"
+    r"(?:MacOS/Orca(?:\s+Helper(?:\s+\([^)]+\))?)?|MacOS/orca-[A-Za-z0-9_-]+"
+    r"|Frameworks/Orca\s+Helper(?:\s+\([^)]+\))?\.app/Contents/MacOS/Orca\s+Helper(?:\s+\([^)]+\))?"
+    r"|Resources/Orca\s+Menu\s+Bar\.app/Contents/MacOS/orca-menu-bar"
+    r"|Resources/(?:bin|runtime/bun-aot)/orca-[A-Za-z0-9_-]+)))(?=\s|$)"
+)
 
-def _is_orca_process_command(command: str) -> bool:
-    if "orca_host.py" in command:
-        return False
-    if "Orca.app/" in command or "Orca Menu Bar.app/" in command:
-        return True
-    return any(
-        marker in command
-        for marker in (
-            "orca-runtime",
-            "orca-sidecar",
-            "orca-menu-bar",
-            "orca-provider-exec",
-            "orcad-server.js",
-        )
-    )
+
+def _extract_orca_exec_path(command: str) -> Optional[str]:
+    """Return the Orca executable path only when `command` is launched from an Orca binary."""
+    stripped = command.strip()
+    if not stripped or "orca_host.py" in stripped:
+        return None
+    m = _ORCA_BUNDLE_EXEC_RE.match(stripped)
+    if m:
+        return m.group("exec")
+    first = stripped.split(None, 1)[0]
+    base = os.path.basename(first)
+    if base in ("orca-runtime", "orca-sidecar", "orca-menu-bar", "orca-provider-exec"):
+        return first
+    return None
 
 
 def _classify_orphan_orca_command(ppid: int, command: str) -> Optional[tuple[str, str]]:
     """Return `(role, reason)` if `command` is an orphaned or translocated Orca process.
 
-    Never flags:
+    Matches strictly on the process executable path (never positional arguments) and
+    never flags:
     - `orca_host.py` itself or `chrome_crashpad_handler`
     - Persistent terminal PTY daemon (`daemon-entry.js` / `daemon-host/macos/`)
     - Main desktop `/Applications/Orca.app/Contents/MacOS/Orca`
     - Headless `com.syz51.orca.serve` supervisor or `orcad-server.js`
     """
-    if not _is_orca_process_command(command):
+    exec_path = _extract_orca_exec_path(command)
+    if exec_path is None:
         return None
-    if "chrome_crashpad_handler" in command:
+    if "chrome_crashpad_handler" in exec_path:
         return None
-    if "daemon-entry.js" in command or "daemon-host/macos/" in command:
+    if "daemon-entry.js" in command or "daemon-host/macos/" in exec_path:
         return None
     if "serve-supervisor" in command or "orcad-server.js" in command:
         return None
 
     # Any Orca executable running out of an evictable Squirrel staging / AppTranslocation
     # temp folder is vulnerable to SIGBUS once macOS purges /var/folders/.
-    exec_head = command.split(" --", 1)[0]
-    if any(prefix in exec_head for prefix in _ORCA_STAGED_PATH_PREFIXES):
+    if any(exec_path.startswith(prefix) or prefix in exec_path for prefix in _ORCA_STAGED_PATH_PREFIXES):
         role = "app"
         for marker, candidate_role in _ORCA_ORPHAN_HELPER_MARKERS:
-            if marker in command:
+            if marker in exec_path:
                 role = candidate_role
                 break
         return (role, "staged_bundle_path")
@@ -1349,7 +1359,7 @@ def _classify_orphan_orca_command(ppid: int, command: str) -> Optional[tuple[str
     # Helper/runtime/sidecar/menu-bar/provider-exec processes should always be parented
     # by the main Orca app, orcad, or the persistent PTY daemon — never reparented to init (ppid=1).
     for marker, role in _ORCA_ORPHAN_HELPER_MARKERS:
-        if marker in command:
+        if marker in exec_path:
             return (role, "orphaned_ppid_1")
     return None
 
@@ -1425,39 +1435,56 @@ def reap_orphans(
             "remaining": found if dry_run else [],
         }
 
-    termed: set[int] = set()
+    termed_at: dict[int, float] = {}
     killed: set[int] = set()
 
-    def _send(rows: Sequence[Mapping[str, Any]], sig: int, bucket: set[int]) -> None:
+    def _send(rows: Sequence[Mapping[str, Any]], sig: int, on_sent: Callable[[int], None]) -> None:
         for row in rows:
             pid = int(row["pid"])
             try:
                 kill_fn(pid, sig)
-                bucket.add(pid)
+                on_sent(pid)
             except ProcessLookupError:
                 continue
             except PermissionError as exc:
                 raise OrcaHostError(f"permission denied signaling orphan Orca PID {pid} ({row['role']}): {exc}") from exc
 
-    _send(found, signal.SIGTERM, termed)
-    deadline = monotonic_fn() + grace_seconds
+    now_t = monotonic_fn()
+    _send(found, signal.SIGTERM, lambda pid: termed_at.setdefault(pid, now_t))
+    deadline = now_t + grace_seconds
     remaining = find_orphan_orca_processes(runner=runner, self_pid=self_pid)
     while remaining and monotonic_fn() < deadline:
+        # Any newly reparented orphan gets SIGTERM first rather than an immediate SIGKILL.
+        newly_seen = [row for row in remaining if int(row["pid"]) not in termed_at]
+        if newly_seen:
+            t_new = monotonic_fn()
+            _send(newly_seen, signal.SIGTERM, lambda pid: termed_at.setdefault(pid, t_new))
         sleep_fn(min(poll_interval, max(0.0, deadline - monotonic_fn())))
         remaining = find_orphan_orca_processes(runner=runner, self_pid=self_pid)
 
     if remaining:
-        _send(remaining, signal.SIGKILL, killed)
-        kill_deadline = monotonic_fn() + kill_wait_seconds
-        remaining = find_orphan_orca_processes(runner=runner, self_pid=self_pid)
-        while remaining and monotonic_fn() < kill_deadline:
-            sleep_fn(min(poll_interval, max(0.0, kill_deadline - monotonic_fn())))
+        # Only escalate PIDs that already received SIGTERM and survived past grace_seconds.
+        now_after = monotonic_fn()
+        un_termed = [row for row in remaining if int(row["pid"]) not in termed_at]
+        if un_termed:
+            _send(un_termed, signal.SIGTERM, lambda pid: termed_at.setdefault(pid, now_after))
+        eligible_kill = [
+            row
+            for row in remaining
+            if int(row["pid"]) in termed_at and (now_after - termed_at[int(row["pid"])]) >= grace_seconds
+        ]
+        if eligible_kill:
+            _send(eligible_kill, signal.SIGKILL, killed.add)
+            kill_deadline = monotonic_fn() + kill_wait_seconds
             remaining = find_orphan_orca_processes(runner=runner, self_pid=self_pid)
+            while remaining and monotonic_fn() < kill_deadline:
+                sleep_fn(min(poll_interval, max(0.0, kill_deadline - monotonic_fn())))
+                remaining = find_orphan_orca_processes(runner=runner, self_pid=self_pid)
 
     return {
         "dry_run": False,
         "found": found,
-        "termed": sorted(termed),
+        "termed": sorted(termed_at),
         "killed": sorted(killed),
         "remaining": remaining,
     }
@@ -1471,7 +1498,8 @@ def check_repos(
 ) -> dict[str, Any]:
     """Audit registered unhidden local Orca repos for missing paths or non-git folders."""
     resolved_bin = orca_bin or shutil.which("orca") or DEFAULT_ORCA_BIN
-    proc = runner([resolved_bin, "repo", "list", "--json"])
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE")}
+    proc = runner([resolved_bin, "repo", "list", "--environment", "local", "--json"], env=clean_env)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
         raise OrcaHostError(f"orca repo list --json failed: {detail}")
@@ -1479,9 +1507,16 @@ def check_repos(
         payload = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise OrcaHostError(f"invalid JSON from orca repo list: {exc}") from exc
-    repos = payload.get("result", {}).get("repos", [])
-    if not isinstance(repos, list):
+    if not isinstance(payload, dict):
         raise OrcaHostError("unexpected orca repo list payload shape")
+    if payload.get("ok") is not True:
+        err = payload.get("error")
+        detail = err.get("message") if isinstance(err, dict) else str(err or "ok=false")
+        raise OrcaHostError(f"orca repo list returned error: {detail}")
+    result_obj = payload.get("result")
+    if not isinstance(result_obj, dict) or not isinstance(result_obj.get("repos"), list):
+        raise OrcaHostError("unexpected orca repo list result shape")
+    repos = result_obj["repos"]
 
     issues: list[dict[str, Any]] = []
     active_local = 0
@@ -1548,7 +1583,9 @@ def check_environments(
         raw = json.loads(env_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise OrcaHostError(f"failed to read {env_file}: {exc}") from exc
-    envs = raw.get("environments", []) if isinstance(raw, dict) else []
+    envs = raw.get("environments") if isinstance(raw, dict) else []
+    if not isinstance(envs, list):
+        envs = []
 
     results: list[dict[str, Any]] = []
     unreachable: list[dict[str, Any]] = []
@@ -1559,25 +1596,35 @@ def check_environments(
         name = str(env.get("name") or "")
         ep_results: list[dict[str, Any]] = []
         any_reachable = False
-        for ep in env.get("endpoints") or []:
+        raw_eps = env.get("endpoints")
+        for ep in raw_eps if isinstance(raw_eps, list) else []:
             if not isinstance(ep, dict):
                 continue
             endpoint_url = str(ep.get("endpoint") or "")
-            parsed = urllib.parse.urlparse(endpoint_url)
-            host = parsed.hostname
-            port = parsed.port or (443 if parsed.scheme == "wss" else 80 if parsed.scheme == "ws" else None)
-            if not host or port is None:
+            try:
+                parsed = urllib.parse.urlparse(endpoint_url)
+                host = parsed.hostname
+                port = parsed.port or (443 if parsed.scheme == "wss" else 80 if parsed.scheme == "ws" else None)
+            except ValueError:
+                host = None
+                port = None
+                parsed = None
+            if not host or port is None or parsed is None or parsed.scheme not in ("ws", "wss"):
+                # Never echo raw URLs that may contain userinfo or query tokens.
+                safe_ep = f"{parsed.scheme}://<invalid>" if parsed is not None and parsed.scheme else "<invalid>"
                 entry = {
                     "id": str(ep.get("id") or ""),
-                    "endpoint": endpoint_url,
+                    "endpoint": safe_ep,
                     "reachable": False,
                     "error": "invalid_endpoint_url",
                 }
             else:
+                safe_host = f"[{host}]" if ":" in host else host
+                safe_ep = f"{parsed.scheme}://{safe_host}:{port}"
                 ok, err = tcp_probe(host, port, timeout)
                 entry = {
                     "id": str(ep.get("id") or ""),
-                    "endpoint": endpoint_url,
+                    "endpoint": safe_ep,
                     "reachable": ok,
                     "error": err,
                 }
