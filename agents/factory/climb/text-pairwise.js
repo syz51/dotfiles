@@ -164,6 +164,32 @@ function readTextPairOutput(output, { aKey, bKey }) {
   };
 }
 
+export function findFailedGuards(textCases = []) {
+  return (textCases ?? []).filter((tc) => tc.kind === "guard" && tc.hardPass === false);
+}
+
+export function buildGuardFailResult({ judge, candidateCases = [], failedGuards = [] }) {
+  return {
+    judge: judgeKey(judge),
+    guardFailed: true,
+    failedGuards: failedGuards.map((g) => ({ caseId: g.caseId, deterministicNotes: g.deterministicNotes ?? [] })),
+    pairwiseVerdict: "champion",
+    verdict: "revert",
+    orderFlip: false,
+    candidateWins: 0,
+    championWins: failedGuards.length,
+    ties: 0,
+    totalCases: candidateCases.length,
+    calls: 0,
+    cacheHits: 0,
+    durationMs: 0,
+    cases: [],
+    byKind: { bad: { candidate: 0, champion: 0, tie: 0 }, guard: { candidate: 0, champion: failedGuards.length, tie: 0 }, control: { candidate: 0, champion: 0, tie: 0 } },
+    verbosityBias: computeVerbosityBiasReport([]),
+    blindHumanExport: null,
+  };
+}
+
 export async function runTextPairwise({
   judge,
   championCases = [],
@@ -185,27 +211,9 @@ export async function runTextPairwise({
   const effectiveRetryDelayMs = retryBaseDelayMs ?? (call === callJudge ? 250 : 10);
   // 1. Hard guard protection (t3code bad/guard/control taxonomy):
   // Any kind === "guard" with hardPass === false -> immediate revert, 0 LLM calls!
-  const failedGuards = shortCircuit ? candidateCases.filter((tc) => tc.kind === "guard" && tc.hardPass === false) : [];
+  const failedGuards = shortCircuit ? findFailedGuards(candidateCases) : [];
   if (failedGuards.length > 0) {
-    return {
-      judge: judgeKey(judge),
-      guardFailed: true,
-      failedGuards: failedGuards.map((g) => ({ caseId: g.caseId, deterministicNotes: g.deterministicNotes ?? [] })),
-      pairwiseVerdict: "champion",
-      verdict: "revert",
-      orderFlip: false,
-      candidateWins: 0,
-      championWins: failedGuards.length,
-      ties: 0,
-      totalCases: candidateCases.length,
-      calls: 0,
-      cacheHits: 0,
-      durationMs: 0,
-      cases: [],
-      byKind: { bad: { candidate: 0, champion: 0, tie: 0 }, guard: { candidate: 0, champion: failedGuards.length, tie: 0 }, control: { candidate: 0, champion: 0, tie: 0 } },
-      verbosityBias: computeVerbosityBiasReport([]),
-      blindHumanExport: null,
-    };
+    return buildGuardFailResult({ judge, candidateCases, failedGuards });
   }
 
   const champById = new Map(championCases.map((tc) => [tc.caseId, tc]));
