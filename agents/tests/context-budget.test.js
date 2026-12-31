@@ -38,6 +38,11 @@ describe("globalContextBudget.json CI gate", () => {
     expect(res.violations).toEqual([]);
     expect(res.measured.geminiMdBytes).toBeLessThanOrEqual(budget.geminiMdBytes);
     expect(res.measured.skillsCatalogBytes).toBeLessThanOrEqual(budget.skillsCatalogBytes);
+    if (res.measured.boardMcpMeasured) {
+      expect(res.measured.boardMcpToolSchemaListBytes).toBeLessThanOrEqual(
+        budget.boardMcpToolSchemaListBytes,
+      );
+    }
 
     const cli = spawnSync(process.execPath, [SCRIPT, "--check"], { encoding: "utf8" });
     expect(cli.status, cli.stderr).toBe(0);
