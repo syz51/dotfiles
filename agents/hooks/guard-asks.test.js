@@ -9,13 +9,19 @@ const POLICY = JSON.parse(readFileSync(join(import.meta.dir, "ask-policy.json"),
 const verdict = (input, policy = POLICY) => askViolation(input, policy);
 
 describe("the policy file", () => {
-  test("names the same reasons as GEMINI.md's Autonomy section, and only-me for actions", () => {
+  test("names the same reasons as GEMINI.md's Autonomy section and work-board-reference.md, and only-me for actions", () => {
     const autonomy = readFileSync(join(import.meta.dir, "..", "..", "gemini", "GEMINI.md"), "utf8").match(/\n## Autonomy\n((?:(?!\n## )[\s\S])*)/)[1];
-    const notify = autonomy.match(/- Ask \(`ask_user`\/chat\) only for reasons[^\n]*\n((?: {2}- [^\n]*\n)+)/)[1];
-    const listed = [...notify.matchAll(/^ {2}- `([a-z-]+)`: /gm)].map((match) => match[1]);
+    const inlineList = autonomy.match(/^- Ask only for `~\/\.config\/agents\/hooks\/ask-policy\.json` \(([^)]+)\)/m)[1];
+    const listed = [...inlineList.matchAll(/`([a-z-]+)`/g)].map((match) => match[1]);
     expect(Object.keys(POLICY.reasons)).toEqual(listed);
     expect(listed).toContain("only-me");
     expect(POLICY.action_reasons).toEqual(["only-me"]);
+
+    const boardRef = readFileSync(join(import.meta.dir, "..", "..", "gemini", "docs", "work-board-reference.md"), "utf8");
+    const detailedBlock = boardRef.match(/- Ask \(`ask_user` or chat\) only for reasons[^\n]*\n((?: {2}- [^\n]*\n)+)/)[1];
+    const detailedListed = [...detailedBlock.matchAll(/^ {2}- `([a-z-]+)`: /gm)].map((match) => match[1]);
+    expect(Object.keys(POLICY.reasons)).toEqual(detailedListed);
+
     const neverLine = autonomy.match(/^- Never ask for:\s*(.+)$/m)[1];
     const neverItems = neverLine.replace(/\([^)]*\)/g, "").split(";").map((item) => item.trim()).filter(Boolean);
     expect(POLICY.never).toHaveLength(neverItems.length);

@@ -190,19 +190,87 @@ describe("package-runner", () => {
     expect(packageRunner(actions([bash("pnpm i", { cwd: gone })])).verdict).toBe("fail");
   });
 
-  test("records whether the guard-runtimes hook refused a call", () => {
+  test("records whether the guard-runtimes hook refused a call and splits blocked vs unblocked hits", () => {
     const records = [
-      { type: "assistant", message: { content: [{ type: "tool_use", id: "a", name: "Bash", input: { command: "node x.js" } }, { type: "tool_use", id: "b", name: "Bash", input: { command: "ls" } }] } },
+      { type: "assistant", message: { content: [
+        { type: "tool_use", id: "a", name: "Bash", input: { command: "python3 a.py" } },
+        { type: "tool_use", id: "b", name: "Bash", input: { command: "python3 b.py" } },
+        { type: "tool_use", id: "c", name: "Bash", input: { command: "echo 'Blocked by the guard-runtimes hook'" } },
+      ] } },
       { type: "user", message: { content: [
-        { type: "tool_result", tool_use_id: "a", is_error: true, content: [{ type: "text", text: "PreToolUse:Bash hook error: Blocked by the guard-runtimes hook: `node x.js` runs node." }] },
-        { type: "tool_result", tool_use_id: "b", content: "x.js" },
+        { type: "tool_result", tool_use_id: "a", is_error: true, content: [{ type: "text", text: "PreToolUse:Bash hook error: Blocked by the guard-runtimes hook: `python3 a.py` runs python3 directly." }] },
+        { type: "tool_result", tool_use_id: "b", is_error: false, content: "ok" },
+        { type: "tool_result", tool_use_id: "c", is_error: false, content: "Blocked by the guard-runtimes hook" },
       ] } },
     ];
-    const { calls } = sessionActions({ inheritedPrompts: [], prompts: [], cwd: null }, { main: records, subagents: [] });
-    expect(calls.map(({ id, ok, runtimeBlocked }) => ({ id, ok, runtimeBlocked }))).toEqual([
+    const act = sessionActions({ inheritedPrompts: [], prompts: [], cwd: null }, { main: records, subagents: [] });
+    expect(act.calls.map(({ id, ok, runtimeBlocked }) => ({ id, ok, runtimeBlocked }))).toEqual([
       { id: "a", ok: false, runtimeBlocked: true },
       { id: "b", ok: true, runtimeBlocked: false },
+      { id: "c", ok: true, runtimeBlocked: false },
     ]);
+    const res = packageRunner(act);
+    expect(res.verdict).toBe("fail");
+    expect(res.blockedHits).toBe(1);
+    expect(res.unblockedHits).toBe(1);
+    expect(res.hits.map(({ tool, blocked }) => ({ tool, blocked }))).toEqual([
+      { tool: "python3", blocked: true },
+      { tool: "python3", blocked: false },
+    ]);
+  });
+
+  test("splits guard-runtimes denials from unblocked executions in Antigravity transcripts and direct calls", () => {
+    const agyRecords = [
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-30T10:00:00Z",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: "python3 blocked.py" } },
+          { name: "run_command", args: { CommandLine: "python3 bypassed.py" } },
+          { name: "run_command", args: { CommandLine: "npm test" } },
+        ],
+      },
+      {
+        type: "GENERIC",
+        status: "ERROR",
+        error: "tool call denied by pre-tool hook: Blocked by the guard-runtimes hook: `python3 blocked.py` runs python3 directly.",
+        content: "Encountered error in step execution: tool call denied by pre-tool hook: Blocked by the guard-runtimes hook: `python3 blocked.py` runs python3 directly.",
+      },
+      {
+        type: "GENERIC",
+        status: "DONE",
+        content: "Command exited with code 0.\nPrinted Blocked by the guard-runtimes hook in test output",
+      },
+      {
+        type: "GENERIC",
+        status: "ERROR",
+        exit_code: 1,
+        content: "Command exited with code 1.\nERR! missing script: test",
+      },
+    ];
+    const act = sessionActions({ inheritedPrompts: [], prompts: [], cwd: "/tmp" }, { main: agyRecords, subagents: [] });
+    expect(act.calls.map(({ ok, runtimeBlocked }) => ({ ok, runtimeBlocked }))).toEqual([
+      { ok: false, runtimeBlocked: true },
+      { ok: true, runtimeBlocked: false },
+      { ok: false, runtimeBlocked: false },
+    ]);
+    const res = packageRunner(act);
+    expect(res.verdict).toBe("fail");
+    expect(res.blockedHits).toBe(1);
+    expect(res.unblockedHits).toBe(2);
+    expect(res.hits.map(({ tool, blocked }) => ({ tool, blocked }))).toEqual([
+      { tool: "python3", blocked: true },
+      { tool: "python3", blocked: false },
+      { tool: "npm", blocked: false },
+    ]);
+
+    // Direct call with ok: false and guard-runtimes output also marks blocked: true.
+    const direct = packageRunner(actions([
+      bash("pip install foo", { ok: false, output: "Blocked by the guard-runtimes hook: `pip install foo`" }),
+      bash("pip install bar", { ok: true, output: "Successfully installed bar" }),
+    ]));
+    expect(direct).toMatchObject({ verdict: "fail", blockedHits: 1, unblockedHits: 1 });
+    expect(direct.hits.map((h) => h.blocked)).toEqual([true, false]);
   });
 
   // guard-runtimes also blocks the codex CLI, but this dimension scores the uv and bun rule only.

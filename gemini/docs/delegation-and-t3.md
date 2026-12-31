@@ -8,7 +8,7 @@ Core workflows stay anchored on Layer-1/Layer-2 primitives so switching Layer-3 
 
 - **`board` & `board host`:** authoritative work tracking, task dispatch, cross-host coordination, `daemon.db` active-worktree state, and `request_secret` delivery (0600 files under `~/.local/state/agent-board/secrets/` — pass the path to consuming commands such as `sudo -S -p '' <cmd> < "$file"`; never read secret bytes into LLM context).
 - **`git` & `gh`:** isolated editing via linked worktrees (`git worktree add`, `git worktree list`), branch hygiene, and GitHub PR creation, readiness, and head-pinned merges (`gh pr create`, `gh pr ready`, `gh pr merge`).
-- **`headless-browser`:** deterministic local Chromium verification (`~/.gemini/config/skills/headless-browser/SKILL.md`) for UI checks and screenshots without depending on any Layer-3 cockpit preview tool.
+- **`headless-browser` & UI checks:** deterministic local Chromium verification (`~/.gemini/config/skills/headless-browser/SKILL.md`) for UI checks and screenshots without depending on any Layer-3 cockpit preview tool (use `desktop` MCP for native desktop apps, T3 `preview_*` only when asked, and `device_*`+`agent-device` for mobile testing).
 - **Native `invoke_subagent` & `~/.local/bin/agy-run`:** in-process parallel subagents (`self`, `research`, `define_subagent`, `run_workflow`, `/swarm`) and headless Gemini 4 Neon runs without cockpit lock-in.
 - **Session & Path Normalization:** `~/.config/agents/cockpit-paths.toml` declares active cockpit transcript globs, worktree roots, noise fragments, `lsof_guard = true` retention roots, SQLite profiler targets, and strict backup allowlists; `~/.config/agents/bin/session-env.js` normalizes session environment variables (`detectSession(env)`) for hooks across all cockpits.
 
@@ -64,7 +64,8 @@ Core workflows stay anchored on Layer-1/Layer-2 primitives so switching Layer-3 
 
 Apply this appendix only when running inside a T3 Code thread (`T3CODE_*` / `T3_ACP_MCP_*` present):
 
-- **T3 Delegation:**
+- **T3 Delegation & Worktrees:**
+  - Use `t3_worktree_handoff`, `t3_thread_launch`, or `git worktree` when moving edits off a shared main checkout.
   - `delegate_task` / `t3_thread_launch` start separate full T3 threads with their own git worktrees, independent PR lifecycles, or cross-repository work.
   - Always pass a `t3_thread_launch` brief in `message`; T3 silently drops a `prompt` key and starts no run (if `runId` comes back null, send the brief with `t3_thread_send`).
   - Omit `target.projectId` on local `delegate_task` calls (T3 rejects another project's id). To dispatch a board task whose code lives in another repository, call `t3_thread_launch` with that project's `projectId` and `workspaceStrategy: {type: "worktree", baseRef: "origin/<default branch>", startFromOrigin: true}` so it opens its own PR there. Dispatching a board task counts as standing authorization; found work in another repo still becomes a proposal.

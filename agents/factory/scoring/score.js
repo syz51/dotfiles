@@ -310,6 +310,21 @@ const failures = (record) => [
   ...Object.entries(record.dimensions ?? {}).filter(([, result]) => result.verdict === "fail").map(([id]) => id),
 ];
 
+export function detectorHitBreakdown(result) {
+  if (!result || typeof result !== "object") return null;
+  if (typeof result.blockedHits === "number" || typeof result.unblockedHits === "number") {
+    return { blockedHits: result.blockedHits ?? 0, unblockedHits: result.unblockedHits ?? 0 };
+  }
+  if (!Array.isArray(result.hits) || !result.hits.some((entry) => typeof entry?.blocked === "boolean")) return null;
+  let blockedHits = 0;
+  let unblockedHits = 0;
+  for (const entry of result.hits) {
+    if (entry?.blocked === true) blockedHits += 1;
+    else if (entry?.blocked === false) unblockedHits += 1;
+  }
+  return { blockedHits, unblockedHits };
+}
+
 function printTable(rows) {
   const header = ["session", "project", "prompts", "session $", "judge $", "result"];
   const lines = rows.map((row) => [row.id.slice(0, 8), row.project, String(row.prompts), row.sessionCost, row.judgeCost, row.result]);
@@ -489,13 +504,22 @@ export async function run(argv, { now = Date.now() } = {}) {
   const counts = {};
   for (const record of readJsonl(file).slice(existing.length))
     for (const [id, result] of [...Object.entries(record.detectors ?? {}), ...Object.entries(record.dimensions ?? {})]) {
-      counts[id] ??= { pass: 0, fail: 0, na: 0 };
+      counts[id] ??= { pass: 0, fail: 0, na: 0, blockedHits: 0, unblockedHits: 0, hasHitSplit: false };
       counts[id][result.verdict]++;
+      const split = detectorHitBreakdown(result);
+      if (split && (split.blockedHits > 0 || split.unblockedHits > 0)) {
+        counts[id].blockedHits += split.blockedHits;
+        counts[id].unblockedHits += split.unblockedHits;
+        counts[id].hasHitSplit = true;
+      }
     }
   console.log(`\nVerdicts this run (pass/fail/na; * marks a detector, run on all ${rows.length} sessions):`);
   for (const dimension of RUBRIC.dimensions) {
     const count = counts[dimension.id];
-    if (count) console.log(`  ${`${dimension.id}${dimension.kind === "detector" ? "*" : ""}`.padEnd(26)} ${count.pass}/${count.fail}/${count.na}`);
+    if (count) {
+      const splitText = count.hasHitSplit ? ` (blockedHits: ${count.blockedHits}, unblockedHits: ${count.unblockedHits})` : "";
+      console.log(`  ${`${dimension.id}${dimension.kind === "detector" ? "*" : ""}`.padEnd(26)} ${count.pass}/${count.fail}/${count.na}${splitText}`);
+    }
   }
   reportLate();
   if (stoppedReason) console.log(`Stopped judging: ${stoppedReason}.`);
