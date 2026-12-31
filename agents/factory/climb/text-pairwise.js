@@ -40,7 +40,21 @@ export function textPairwiseSchema() {
   };
 }
 
-export function textCheckpointKey({ judge, promptMode, briefHash, caseId, prompt, championOutput, candidateOutput, sampling }) {
+const normalizeStringList = (items) => (Array.isArray(items) ? items.map(String) : []);
+
+export function textCheckpointKey({
+  judge,
+  promptMode,
+  briefHash,
+  caseId,
+  prompt,
+  championOutput,
+  candidateOutput,
+  championDeterministicNotes,
+  candidateDeterministicNotes,
+  rubricAxes,
+  sampling,
+}) {
   return blake3Hex(
     canonicalJson({
       schema: "climb.text-checkpoint/1",
@@ -51,6 +65,9 @@ export function textCheckpointKey({ judge, promptMode, briefHash, caseId, prompt
       prompt,
       championOutput,
       candidateOutput,
+      championDeterministicNotes: normalizeStringList(championDeterministicNotes),
+      candidateDeterministicNotes: normalizeStringList(candidateDeterministicNotes),
+      rubricAxes: normalizeStringList(rubricAxes),
       sampling,
     }),
   );
@@ -233,6 +250,9 @@ export function estimateTextPairwiseCalls({
       prompt,
       championOutput: champ.output,
       candidateOutput: cand.output,
+      championDeterministicNotes: champ.deterministicNotes,
+      candidateDeterministicNotes: cand.deterministicNotes,
+      rubricAxes: config?.judge?.rubricAxes,
       sampling,
     });
     const ckFile = checkpointDir ? join(checkpointDir, `${ckKey}.json`) : null;
@@ -431,6 +451,9 @@ export async function runTextPairwise({
       prompt: pair.prompt,
       championOutput: pair.champion.output,
       candidateOutput: pair.candidate.output,
+      championDeterministicNotes: pair.champion.deterministicNotes,
+      candidateDeterministicNotes: pair.candidate.deterministicNotes,
+      rubricAxes: config?.judge?.rubricAxes,
       sampling,
     });
     const ckFile = checkpointDir ? join(checkpointDir, `${ckKey}.json`) : null;

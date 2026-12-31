@@ -50,6 +50,7 @@ import {
   estimateTextPairwiseCalls,
   exportBlindHumanReview,
   runTextPairwise,
+  textCheckpointKey,
 } from "./text-pairwise.js";
 import { runSingleEliminationBracket, runTournament } from "./tournament.js";
 
@@ -559,6 +560,193 @@ describe("text-pairwise: BLAKE3 checkpoints, bad/guard/control, 2+1 tie-breaker,
     expect(calls).toBe(callsBefore);
     expect(second.cacheHits).toBe(1);
     expect(second.pairwiseVerdict).toBe("candidate");
+  });
+
+  test("textCheckpointKey, estimateTextPairwiseCalls, and runTextPairwise invalidate cache when deterministicNotes or rubricAxes change", async () => {
+    const judge = { model: "gemini-4-neon", effort: "high" };
+    const sampling = { samples: 1, tieBreaker: false, failRateThreshold: 0.5 };
+    const baseKeyInput = {
+      judge,
+      promptMode: "behavioral-qa",
+      briefHash: "bh-notes-rubric",
+      caseId: "c1",
+      prompt: "Explain caching",
+      championOutput: "Champion response",
+      candidateOutput: "Candidate response",
+      sampling,
+    };
+
+    const emptyDefaultKey = textCheckpointKey(baseKeyInput);
+    const emptyExplicitKey = textCheckpointKey({
+      ...baseKeyInput,
+      championDeterministicNotes: [],
+      candidateDeterministicNotes: [],
+      rubricAxes: [],
+    });
+    expect(emptyDefaultKey).toBe(emptyExplicitKey);
+
+    const champNoteKey = textCheckpointKey({
+      ...baseKeyInput,
+      championDeterministicNotes: ["missing citation"],
+    });
+    const candNoteKey = textCheckpointKey({
+      ...baseKeyInput,
+      candidateDeterministicNotes: ["missing citation"],
+    });
+    const rubricKeyA = textCheckpointKey({
+      ...baseKeyInput,
+      rubricAxes: ["accuracy", "conciseness"],
+    });
+    const rubricKeyB = textCheckpointKey({
+      ...baseKeyInput,
+      rubricAxes: ["conciseness", "accuracy"],
+    });
+
+    expect(champNoteKey).not.toBe(emptyDefaultKey);
+    expect(candNoteKey).not.toBe(emptyDefaultKey);
+    expect(candNoteKey).not.toBe(champNoteKey);
+    expect(rubricKeyA).not.toBe(emptyDefaultKey);
+    expect(rubricKeyB).not.toBe(rubricKeyA);
+
+    const ckDir = join(scratch, "notes-rubric-ck");
+    const makeCfg = (rubricAxes) => ({
+      briefHash: "bh-notes-rubric",
+      briefText: "Answer accurately",
+      judge: {
+        promptMode: "behavioral-qa",
+        rubricAxes,
+        sampling,
+      },
+    });
+    const baseChamp = [
+      { caseId: "c1", kind: "bad", prompt: "Explain caching", output: "Champion response", hardPass: true, deterministicNotes: ["champ ok"] },
+    ];
+    const baseCand = [
+      { caseId: "c1", kind: "bad", prompt: "Explain caching", output: "Candidate response", hardPass: true, deterministicNotes: ["cand ok"] },
+    ];
+
+    let nextVerdict = "candidate";
+    let callCount = 0;
+    const seenPrompts = [];
+    const fakeCall = async ({ prompt, system }) => {
+      callCount++;
+      seenPrompts.push({ prompt, system });
+      const aIsCandidate = prompt.includes("--- Response A ---\nCandidate response");
+      let winner = "tie";
+      if (nextVerdict === "candidate") winner = aIsCandidate ? "A" : "B";
+      else if (nextVerdict === "champion") winner = aIsCandidate ? "B" : "A";
+      return { output: { winner, confidence: "clear", rationale: `verdict=${nextVerdict}` }, costUSD: 0 };
+    };
+
+    const cfg1 = makeCfg(["accuracy"]);
+    expect(
+      estimateTextPairwiseCalls({ judge, championCases: baseChamp, candidateCases: baseCand, config: cfg1, checkpointDir: ckDir }),
+    ).toEqual({ pairedCases: 1, uncachedCases: 1, baseSamples: 1, neededCalls: 2 });
+
+    const run1 = await runTextPairwise({
+      judge,
+      config: cfg1,
+      championCases: baseChamp,
+      candidateCases: baseCand,
+      checkpointDir: ckDir,
+      call: fakeCall,
+    });
+    expect(callCount).toBe(2);
+    expect(run1.cacheHits).toBe(0);
+    expect(run1.pairwiseVerdict).toBe("candidate");
+
+    // Identical notes + rubricAxes -> checkpoint hit (0 neededCalls, 0 LLM calls)
+    expect(
+      estimateTextPairwiseCalls({ judge, championCases: baseChamp, candidateCases: baseCand, config: cfg1, checkpointDir: ckDir }),
+    ).toEqual({ pairedCases: 1, uncachedCases: 0, baseSamples: 1, neededCalls: 0 });
+    nextVerdict = "champion";
+    const runHit = await runTextPairwise({
+      judge,
+      config: cfg1,
+      championCases: baseChamp,
+      candidateCases: baseCand,
+      checkpointDir: ckDir,
+      call: fakeCall,
+    });
+    expect(callCount).toBe(2);
+    expect(runHit.calls).toBe(0);
+    expect(runHit.cacheHits).toBe(1);
+    expect(runHit.pairwiseVerdict).toBe("candidate");
+
+    // Changing champion deterministicNotes -> checkpoint miss + re-judge
+    const changedChamp = [{ ...baseChamp[0], deterministicNotes: ["champ regression"] }];
+    expect(
+      estimateTextPairwiseCalls({ judge, championCases: changedChamp, candidateCases: baseCand, config: cfg1, checkpointDir: ckDir }),
+    ).toEqual({ pairedCases: 1, uncachedCases: 1, baseSamples: 1, neededCalls: 2 });
+    const runChampNoteMiss = await runTextPairwise({
+      judge,
+      config: cfg1,
+      championCases: changedChamp,
+      candidateCases: baseCand,
+      checkpointDir: ckDir,
+      call: fakeCall,
+    });
+    expect(callCount).toBe(4);
+    expect(runChampNoteMiss.calls).toBe(2);
+    expect(runChampNoteMiss.cacheHits).toBe(0);
+    expect(runChampNoteMiss.pairwiseVerdict).toBe("champion");
+    expect(seenPrompts.at(-1).prompt).toContain("champ regression");
+
+    // Changing candidate deterministicNotes -> checkpoint miss + re-judge
+    const changedCand = [{ ...baseCand[0], deterministicNotes: ["cand warning"] }];
+    nextVerdict = "tie";
+    expect(
+      estimateTextPairwiseCalls({ judge, championCases: baseChamp, candidateCases: changedCand, config: cfg1, checkpointDir: ckDir }),
+    ).toEqual({ pairedCases: 1, uncachedCases: 1, baseSamples: 1, neededCalls: 2 });
+    const runCandNoteMiss = await runTextPairwise({
+      judge,
+      config: cfg1,
+      championCases: baseChamp,
+      candidateCases: changedCand,
+      checkpointDir: ckDir,
+      call: fakeCall,
+    });
+    expect(callCount).toBe(6);
+    expect(runCandNoteMiss.calls).toBe(2);
+    expect(runCandNoteMiss.cacheHits).toBe(0);
+    expect(runCandNoteMiss.pairwiseVerdict).toBe("tie");
+    expect(seenPrompts.at(-1).prompt).toContain("cand warning");
+
+    // Changing judge.rubricAxes -> checkpoint miss + re-judge, then cache hit on replay
+    const cfg2 = makeCfg(["accuracy", "conciseness"]);
+    nextVerdict = "champion";
+    expect(
+      estimateTextPairwiseCalls({ judge, championCases: baseChamp, candidateCases: baseCand, config: cfg2, checkpointDir: ckDir }),
+    ).toEqual({ pairedCases: 1, uncachedCases: 1, baseSamples: 1, neededCalls: 2 });
+    const runRubricMiss = await runTextPairwise({
+      judge,
+      config: cfg2,
+      championCases: baseChamp,
+      candidateCases: baseCand,
+      checkpointDir: ckDir,
+      call: fakeCall,
+    });
+    expect(callCount).toBe(8);
+    expect(runRubricMiss.calls).toBe(2);
+    expect(runRubricMiss.cacheHits).toBe(0);
+    expect(runRubricMiss.pairwiseVerdict).toBe("champion");
+    expect(seenPrompts.at(-1).system).toContain("- conciseness");
+
+    expect(
+      estimateTextPairwiseCalls({ judge, championCases: baseChamp, candidateCases: baseCand, config: cfg2, checkpointDir: ckDir }),
+    ).toEqual({ pairedCases: 1, uncachedCases: 0, baseSamples: 1, neededCalls: 0 });
+    const runRubricHit = await runTextPairwise({
+      judge,
+      config: cfg2,
+      championCases: baseChamp,
+      candidateCases: baseCand,
+      checkpointDir: ckDir,
+      call: fakeCall,
+    });
+    expect(callCount).toBe(8);
+    expect(runRubricHit.calls).toBe(0);
+    expect(runRubricHit.cacheHits).toBe(1);
+    expect(runRubricHit.pairwiseVerdict).toBe("champion");
   });
 });
 
