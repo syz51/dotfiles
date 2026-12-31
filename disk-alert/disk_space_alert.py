@@ -169,6 +169,14 @@ DEFAULT_FNM_IDLE_HOURS = 24.0
 DEFAULT_SAI_STORAGE_DIR = HOME / "Library" / "Application Support" / "Sai Storage"
 DEFAULT_SAI_BACKUP_KEEP = 3
 DEFAULT_SAI_BACKUP_IDLE_HOURS = 24.0
+DEFAULT_ORCA_UPDATER_CACHE = HOME / "Library" / "Caches" / "orca-updater"
+DEFAULT_ORCA_APP = Path("/Applications/Orca.app")
+DEFAULT_ORCA_UPDATER_IDLE_HOURS = 1.0
+DEFAULT_ORCA_UPDATER_ABANDONED_DAYS = 7.0
+ORCA_VERSION_RE = re.compile(
+    r"(?:^|[^0-9A-Za-z])(\d+)\.(\d+)\.(\d+)(?:-((?:alpha|beta|rc|canary|dev|pre|preview|nightly)(?:[.-][0-9A-Za-z]+)*))?(?=$|[^0-9A-Za-z])",
+    re.IGNORECASE,
+)
 DEFAULT_BREW_PRUNE_DAYS = 14
 DEFAULT_WORKTREE_IDLE_HOURS = 48.0
 DEFAULT_DAILY_TARGET_IDLE_HOURS = 24.0
@@ -412,6 +420,10 @@ class Config:
     sai_storage_dir: Optional[Path] = None
     sai_backup_keep: int = DEFAULT_SAI_BACKUP_KEEP
     sai_backup_idle_hours: float = DEFAULT_SAI_BACKUP_IDLE_HOURS
+    orca_updater_cache: Optional[Path] = None
+    orca_app: Path = DEFAULT_ORCA_APP
+    orca_updater_idle_hours: float = DEFAULT_ORCA_UPDATER_IDLE_HOURS
+    orca_updater_abandoned_days: float = DEFAULT_ORCA_UPDATER_ABANDONED_DAYS
     uv_cache: Optional[Path] = None
     brew_prune_days: int = DEFAULT_BREW_PRUNE_DAYS
     worktree_idle_hours: float = DEFAULT_WORKTREE_IDLE_HOURS
@@ -3231,6 +3243,155 @@ def sweep_sai_storage_backups(
     return swept
 
 
+def _parse_orca_version(text: str) -> Optional[tuple[int, int, int, int, tuple[tuple[int, object], ...]]]:
+    """Parse semver (e.g. `1.4.329` or `1.4.329-beta.1`) with prerelease ordering:
+    `1.4.329-beta.1 < 1.4.329`.
+    """
+    match = ORCA_VERSION_RE.search(text)
+    if not match:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    prerelease_raw = match.group(4)
+    if not prerelease_raw:
+        return (major, minor, patch, 1, ())
+    parts: list[tuple[int, object]] = []
+    for token in re.split(r"[.-]", prerelease_raw.lower()):
+        if token.isdigit():
+            parts.append((0, int(token)))
+        else:
+            parts.append((1, token))
+    return (major, minor, patch, 0, tuple(parts))
+
+
+def _installed_orca_version(app_path: Path) -> Optional[tuple]:
+    info_plist = app_path / "Contents" / "Info.plist"
+    try:
+        raw = info_plist.read_bytes()
+        data = plistlib.loads(raw)
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+        value = data.get(key)
+        if isinstance(value, str):
+            parsed = _parse_orca_version(value)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _orca_updater_cached_version(cache_dir: Path) -> Optional[tuple]:
+    versions: list[tuple] = []
+    info_path = cache_dir / "pending" / "update-info.json"
+    try:
+        raw = json.loads(info_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for key in ("version", "fileName"):
+                val = raw.get(key)
+                if isinstance(val, str):
+                    parsed = _parse_orca_version(val)
+                    if parsed is not None:
+                        versions.append(parsed)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        pass
+    for directory in (cache_dir, cache_dir / "pending"):
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        try:
+            items = sorted(directory.iterdir())
+        except OSError:
+            continue
+        for item in items:
+            if item.is_symlink() or item.is_dir():
+                continue
+            parsed = _parse_orca_version(item.name)
+            if parsed is not None:
+                versions.append(parsed)
+    return max(versions) if versions else None
+
+
+def sweep_orca_updater_cache(
+    config: Config, run: Runner, now: datetime, dry_run: bool = False,
+    clock: Callable[[], float] = time.monotonic, limit: Optional[Limit] = None,
+) -> list:
+    """Remove stale Squirrel updater archives from `~/Library/Caches/orca-updater/`.
+
+    Safe and fail-closed:
+    - Skips when any file in the cache was modified within `orca_updater_idle_hours`
+      (an update download or install may be in progress).
+    - Preserves genuinely newer pending updates (`cached_version > installed_version`,
+      including prerelease vs. stable ordering and `.blockmap`/partial files in `pending/`)
+      unless the entire cache has been idle for >= `orca_updater_abandoned_days`.
+    - Refreshes `ps`/`lsof` across entries (using `clock`) and fails closed if `ps`/`lsof`
+      cannot be read or any running process holds open handles inside the cache.
+    """
+    limit = limit or Limit()
+    root = config.orca_updater_cache
+    if root is None or root.is_symlink() or not root.is_dir() or limit.passed():
+        return []
+    excludes = mandatory_secret_excludes(config)
+    if is_excluded_path(root, excludes):
+        return []
+    try:
+        entries = [
+            entry for entry in sorted(root.iterdir())
+            if not entry.is_symlink() and not is_excluded_path(entry, excludes)
+        ]
+    except OSError:
+        return []
+    if not entries:
+        return []
+    recent_cutoff = (now - timedelta(hours=config.orca_updater_idle_hours)).timestamp()
+    if idle_size(root, recent_cutoff) is None:
+        return []
+    installed_ver = _installed_orca_version(config.orca_app)
+    cached_ver = _orca_updater_cached_version(root)
+    already_installed = (
+        installed_ver is not None
+        and cached_ver is not None
+        and cached_ver <= installed_ver
+    )
+    abandoned_cutoff = (now - timedelta(days=config.orca_updater_abandoned_days)).timestamp()
+    abandoned = idle_size(root, abandoned_cutoff) is not None
+    if not already_installed and not abandoned:
+        return []
+    swept = []
+    processes, held_open, taken = None, None, 0.0
+    for entry in entries:
+        if limit.passed():
+            break
+        if processes is None or held_open is None or clock() - taken > PROCESS_SNAPSHOT_SECONDS:
+            processes = running_processes(run, None)
+            held_open = open_paths(run) if processes is not None else None
+            taken = clock()
+            if processes is None or held_open is None:
+                break
+        if (
+            processes.inside(root)
+            or path_has_open_handles(root, held_open)
+            or processes.inside(entry)
+            or path_has_open_handles(entry, held_open)
+        ):
+            break
+        if idle_size(entry, recent_cutoff) is None:
+            continue
+        size = tree_size(entry)
+        error = None
+        if not dry_run:
+            try:
+                discard([entry], trash_dir(config), limit)
+            except SweepStopped as stop:
+                swept.append(
+                    Swept(str(entry), size, str(stop) if stop.in_place else None, "orca_updater")
+                )
+                break
+            except OSError as failure:
+                error = str(failure)
+        swept.append(Swept(str(entry), size, error, "orca_updater"))
+    return swept
+
+
 def uv_cache_in_use(config: Config, uv: str, run: Runner) -> bool:
     """True when a uv process (including an outer `uv run` without `--no-cache`) holds
     an advisory lock on uv's cache `.lock` file."""
@@ -4207,6 +4368,7 @@ def run_daily(
                 ),
             ),
             ("sai_storage_backups", lambda: sweep_sai_storage_backups(config, run, now, dry_run, clock=clock, limit=limit)),
+            ("orca_updater", lambda: sweep_orca_updater_cache(config, run, now, dry_run, clock=clock, limit=limit)),
         ):
             if limit.passed():
                 break
@@ -4260,6 +4422,7 @@ def run_daily(
         "playwright": [asdict(item) for item in swept if item.kind == "playwright"],
         "fnm_multishells": [asdict(item) for item in swept if item.kind == "fnm_multishell"],
         "sai_storage_backups": [asdict(item) for item in swept if item.kind == "sai_storage_backup"],
+        "orca_updater": [asdict(item) for item in swept if item.kind == "orca_updater"],
         "branches": branches,
         "caches": caches,
         "warnings": cache_warnings,
@@ -4794,6 +4957,17 @@ def parse_args(argv: list) -> argparse.Namespace:
     daily_command.add_argument(
         "--no-sai-backup-prune", action="store_true", help="skip pruning old Sai Storage backup-* directories"
     )
+    daily_command.add_argument("--orca-updater-cache", type=Path, default=DEFAULT_ORCA_UPDATER_CACHE)
+    daily_command.add_argument("--orca-app", type=Path, default=DEFAULT_ORCA_APP)
+    daily_command.add_argument(
+        "--orca-updater-idle-hours", type=positive, default=DEFAULT_ORCA_UPDATER_IDLE_HOURS
+    )
+    daily_command.add_argument(
+        "--orca-updater-abandoned-days", type=positive, default=DEFAULT_ORCA_UPDATER_ABANDONED_DAYS
+    )
+    daily_command.add_argument(
+        "--no-orca-updater-prune", action="store_true", help="skip pruning stale Orca updater cache archives"
+    )
     daily_command.add_argument("--brew-prune-days", type=non_negative_int, default=DEFAULT_BREW_PRUNE_DAYS)
     daily_command.add_argument("--worktree-idle-hours", type=positive, default=DEFAULT_WORKTREE_IDLE_HOURS)
     daily_command.add_argument("--target-idle-hours", type=positive, default=DEFAULT_DAILY_TARGET_IDLE_HOURS)
@@ -4968,6 +5142,10 @@ def main(argv: Optional[list] = None, run: Runner = run_command, now: Optional[d
             sai_storage_dir=None if args.no_sai_backup_prune else args.sai_storage_dir,
             sai_backup_keep=args.sai_backup_keep,
             sai_backup_idle_hours=args.sai_backup_idle_hours,
+            orca_updater_cache=None if args.no_orca_updater_prune else args.orca_updater_cache,
+            orca_app=args.orca_app,
+            orca_updater_idle_hours=args.orca_updater_idle_hours,
+            orca_updater_abandoned_days=args.orca_updater_abandoned_days,
             brew_prune_days=args.brew_prune_days,
             worktree_idle_hours=args.worktree_idle_hours,
             daily_target_idle_hours=args.target_idle_hours,

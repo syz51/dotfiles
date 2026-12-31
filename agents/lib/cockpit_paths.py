@@ -148,7 +148,19 @@ def default_fallback_registry() -> dict[str, Any]:
                 "noise_path_fragments": ["Library/Application Support/orca"],
                 "retention": {
                     "lsof_guard": True,
-                    "roots": [{"path": "~/orca/workspaces", "kind": "worktrees", "idle_hours": 48}],
+                    "roots": [
+                        {"path": "~/orca/workspaces", "kind": "worktrees", "idle_hours": 48},
+                        {
+                            "path": "~/Library/Application Support/orca/agent-session-attachments",
+                            "kind": "attachments",
+                            "max_age_days": 30,
+                        },
+                        {
+                            "path": "~/Library/Application Support/orca/chat-scratch",
+                            "kind": "scratch",
+                            "max_age_days": 14,
+                        },
+                    ],
                     "exclude": list(MANDATORY_SECRET_EXCLUDES),
                 },
                 "profiler": {

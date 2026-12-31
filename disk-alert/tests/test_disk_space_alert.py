@@ -3795,7 +3795,7 @@ class BoardWorktreeSweepTest(unittest.TestCase):
         build_cache.mkdir(parents=True)
         (build_cache / "marker").write_text("keep\n")
 
-        with mock.patch.dict(os.environ, {"BOARD_HOME": str(self.board_home)}):
+        with mock.patch.dict(os.environ, {"BOARD_HOME": str(self.board_home), "HOME": str(self.root)}):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = alert.main(
@@ -3804,6 +3804,7 @@ class BoardWorktreeSweepTest(unittest.TestCase):
                      "--claude-tmp", str(self.root / "no-tmp"),
                      "--bun-cache", str(self.root / "no-bun"),
                      "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-orca-updater-prune",
                      "--no-branch-prune", "--no-board", "--no-notify"],
                     run=self.make_runner(),
                     now=self.now,
@@ -3854,7 +3855,7 @@ class BoardWorktreeSweepTest(unittest.TestCase):
         corrupt_t3_db = self.root / "corrupt-statev2.sqlite"
         corrupt_t3_db.write_text("corrupt")
 
-        with mock.patch.object(alert, "DEFAULT_T3_DB", corrupt_t3_db):
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}), mock.patch.object(alert, "DEFAULT_T3_DB", corrupt_t3_db):
             # --no-t3 skips statev2.sqlite even if present and corrupt.
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -3865,6 +3866,7 @@ class BoardWorktreeSweepTest(unittest.TestCase):
                      "--claude-tmp", str(self.root / "no-tmp"),
                      "--bun-cache", str(self.root / "no-bun"),
                      "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-orca-updater-prune",
                      "--no-branch-prune", "--no-board", "--no-notify"],
                     run=self.make_runner(),
                     now=self.now,
@@ -3890,6 +3892,7 @@ class BoardWorktreeSweepTest(unittest.TestCase):
                      "--claude-tmp", str(self.root / "no-tmp"),
                      "--bun-cache", str(self.root / "no-bun"),
                      "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-orca-updater-prune",
                      "--no-branch-prune", "--board", "board", "--osascript", "osascript"],
                     run=failing_daily_runner,
                     now=self.now,
@@ -3932,7 +3935,7 @@ class BoardWorktreeSweepTest(unittest.TestCase):
             encoding="utf-8",
         )
 
-        with mock.patch.dict(os.environ, {"BOARD_HOME": str(self.board_home)}):
+        with mock.patch.dict(os.environ, {"BOARD_HOME": str(self.board_home), "HOME": str(self.root)}):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = alert.main(
@@ -3941,6 +3944,7 @@ class BoardWorktreeSweepTest(unittest.TestCase):
                      "--claude-tmp", str(self.root / "no-tmp"),
                      "--bun-cache", str(self.root / "no-bun"),
                      "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-orca-updater-prune",
                      "--no-branch-prune", "--no-board", "--no-notify"],
                     run=self.make_runner(),
                     now=self.now,
@@ -3955,7 +3959,7 @@ class BoardWorktreeSweepTest(unittest.TestCase):
         # Corrupt statev2.sqlite must fail closed even when worktrees come only from cockpit-paths.toml.
         stale_wt2 = self.add_wt(self.t3_worktrees, "repo", "t3-stale-2")
         t3_db.write_text("not a sqlite database")
-        with mock.patch.dict(os.environ, {"BOARD_HOME": str(self.board_home)}):
+        with mock.patch.dict(os.environ, {"BOARD_HOME": str(self.board_home), "HOME": str(self.root)}):
             out2 = io.StringIO()
             with contextlib.redirect_stdout(out2):
                 code2 = alert.main(
@@ -3964,6 +3968,7 @@ class BoardWorktreeSweepTest(unittest.TestCase):
                      "--claude-tmp", str(self.root / "no-tmp"),
                      "--bun-cache", str(self.root / "no-bun"),
                      "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-orca-updater-prune",
                      "--no-branch-prune", "--no-board", "--no-notify"],
                     run=self.make_runner(),
                     now=self.now,
@@ -3985,6 +3990,7 @@ class BoardWorktreeSweepTest(unittest.TestCase):
         with mock.patch.dict(
             os.environ,
             {
+                "HOME": str(self.root),
                 "COCKPIT_PATHS_CONFIG": str(repo_registry),
                 "T3CODE_HOME": str(fake_t3_home),
                 "BOARD_HOME": str(self.board_home),
@@ -3999,6 +4005,7 @@ class BoardWorktreeSweepTest(unittest.TestCase):
                      "--claude-tmp", str(self.root / "no-tmp"),
                      "--bun-cache", str(self.root / "no-bun"),
                      "--playwright-cache", str(self.root / "no-pw"),
+                     "--no-orca-updater-prune",
                      "--no-branch-prune", "--no-board", "--no-notify"],
                     run=self.make_runner(),
                     now=self.now,
@@ -4699,10 +4706,12 @@ class SaiStorageBackupSweepTest(unittest.TestCase):
             "--fnm-multishells", str(fnm_dir),
             "--sai-storage-dir", str(self.sai_dir),
             "--sai-backup-keep", "2",
+            "--no-orca-updater-prune",
         ]
         # Disable flags skip both steps cleanly.
         out_disabled = io.StringIO()
-        with mock.patch.object(alert, "pid_is_alive", return_value=False), \
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}), \
+                mock.patch.object(alert, "pid_is_alive", return_value=False), \
                 mock.patch.object(alert, "DAILY_SEARCH_PATH", ""), \
                 contextlib.redirect_stdout(out_disabled):
             rc = alert.main(base_args + ["--no-fnm-prune", "--no-sai-backup-prune"], run=FakeRunner(), now=self.now)
@@ -4714,7 +4723,8 @@ class SaiStorageBackupSweepTest(unittest.TestCase):
 
         # Enabled daily run prunes both and records them in summary + events.jsonl.
         out_enabled = io.StringIO()
-        with mock.patch.object(alert, "pid_is_alive", return_value=False), \
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}), \
+                mock.patch.object(alert, "pid_is_alive", return_value=False), \
                 mock.patch.object(alert, "DAILY_SEARCH_PATH", ""), \
                 contextlib.redirect_stdout(out_enabled):
             rc = alert.main(base_args, run=FakeRunner(), now=self.now)
@@ -4728,6 +4738,188 @@ class SaiStorageBackupSweepTest(unittest.TestCase):
         events = [json.loads(line) for line in (self.root / "state" / "events.jsonl").read_text().splitlines()]
         self.assertIn(str(dead_link), events[-1]["removed"])
         self.assertIn(str(b1), events[-1]["removed"])
+
+
+class SweepOrcaUpdaterCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+        self.cache_dir = self.root / "orca-updater"
+        self.cache_dir.mkdir()
+        self.app_dir = self.root / "Orca.app"
+        (self.app_dir / "Contents").mkdir(parents=True)
+        # Future reference clock so freshly created files' st_ctime <= cutoff.
+        self.now = datetime.now(timezone.utc) + timedelta(days=30)
+        self.config = alert.Config(
+            state_dir=self.root / "state",
+            orca_updater_cache=self.cache_dir,
+            orca_app=self.app_dir,
+            orca_updater_idle_hours=1.0,
+            orca_updater_abandoned_days=7.0,
+        )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write_installed_version(self, version: str):
+        plist_bytes = plistlib.dumps({"CFBundleShortVersionString": version})
+        (self.app_dir / "Contents" / "Info.plist").write_bytes(plist_bytes)
+
+    def populate_cache(self, cached_version: str, *, age_hours: float = 3.0):
+        pending = self.cache_dir / "pending"
+        pending.mkdir(exist_ok=True)
+        info = pending / "update-info.json"
+        info.write_text(json.dumps({"fileName": f"Orca-{cached_version}-arm64-mac.zip"}))
+        pending_zip = pending / f"Orca-{cached_version}-arm64-mac.zip"
+        pending_zip.write_bytes(b"z" * 4096)
+        root_zip = self.cache_dir / "update.zip"
+        root_zip.write_bytes(b"u" * 4096)
+        ts = (self.now - timedelta(hours=age_hours)).timestamp()
+        for p in (info, pending_zip, pending, root_zip, self.cache_dir):
+            os.utime(p, (ts, ts))
+        return root_zip, pending
+
+    def test_sweeps_already_installed_version_and_preserves_newer_pending_update(self):
+        self.write_installed_version("1.4.329")
+        root_zip, pending = self.populate_cache("1.4.329", age_hours=3.0)
+
+        dry = alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=True)
+        self.assertEqual(len(dry), 2)
+        self.assertTrue(all(item.kind == "orca_updater" and item.error is None for item in dry))
+        self.assertTrue(root_zip.exists() and pending.is_dir())
+
+        swept = alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=False)
+        self.assertEqual(len(swept), 2)
+        self.assertFalse(root_zip.exists() or pending.exists())
+
+        # Newer pending update (<7d idle) must be preserved.
+        root_zip2, pending2 = self.populate_cache("1.4.330", age_hours=3.0)
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=False), [])
+        self.assertTrue(root_zip2.exists() and pending2.is_dir())
+
+        # Prerelease installed (1.4.329-beta.1) must preserve stable 1.4.329 update.
+        self.write_installed_version("1.4.329-beta.1")
+        alert.shutil.rmtree(pending2)
+        root_zip2.unlink()
+        root_zip_rel, pending_rel = self.populate_cache("1.4.329", age_hours=3.0)
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=False), [])
+        self.assertTrue(root_zip_rel.exists() and pending_rel.is_dir())
+
+        # Paused newer .blockmap in pending/ alongside older installed zip must preserve cache.
+        self.write_installed_version("1.4.329")
+        newer_bm = pending_rel / "Orca-1.4.330-arm64-mac.zip.blockmap"
+        newer_bm.write_bytes(b"b" * 256)
+        ts = (self.now - timedelta(hours=3)).timestamp()
+        os.utime(newer_bm, (ts, ts))
+        os.utime(pending_rel, (ts, ts))
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=False), [])
+        self.assertTrue(newer_bm.exists())
+
+        # Abandoned newer download (>=7d idle) IS swept.
+        old_ts = (self.now - timedelta(days=8)).timestamp()
+        for p in (
+            pending_rel / "update-info.json",
+            pending_rel / "Orca-1.4.329-arm64-mac.zip",
+            newer_bm,
+            pending_rel,
+            root_zip_rel,
+            self.cache_dir,
+        ):
+            os.utime(p, (old_ts, old_ts))
+        swept_old = alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=False)
+        self.assertEqual(len(swept_old), 2)
+        self.assertFalse(root_zip_rel.exists() or pending_rel.exists())
+
+    def test_refreshes_lsof_between_entries_and_stops_if_cache_becomes_busy(self):
+        self.write_installed_version("1.4.329")
+        root_zip, pending = self.populate_cache("1.4.329", age_hours=3.0)
+        ticks = iter([0.0, 100.0, 100.0])
+        lsof_calls = {"n": 0}
+
+        def dynamic_runner(args, input_text):
+            if args[0] == "lsof" and "-d" not in args:
+                lsof_calls["n"] += 1
+                if lsof_calls["n"] == 1:
+                    return subprocess.CompletedProcess(args, 0, "p1\nn/\n", "")
+                return subprocess.CompletedProcess(args, 0, f"p2\nn{root_zip}\n", "")
+            return FakeRunner()(args, input_text)
+
+        swept = alert.sweep_orca_updater_cache(
+            self.config, dynamic_runner, self.now, dry_run=False, clock=lambda: next(ticks)
+        )
+        # First entry (pending) removed; second entry (update.zip) kept because refreshed lsof saw it open.
+        self.assertEqual(len(swept), 1)
+        self.assertFalse(pending.exists())
+        self.assertTrue(root_zip.exists())
+
+    def test_python_fallback_cockpit_paths_matches_orca_retention_roots(self):
+        fb = alert._cockpit_paths.default_fallback_registry()
+        orca = next(c for c in fb["cockpits"] if c["id"] == "orca")
+        self.assertTrue(orca["retention"]["lsof_guard"])
+        self.assertEqual(
+            orca["retention"]["roots"],
+            [
+                {"path": "~/orca/workspaces", "kind": "worktrees", "idle_hours": 48},
+                {"path": "~/Library/Application Support/orca/agent-session-attachments", "kind": "attachments", "max_age_days": 30},
+                {"path": "~/Library/Application Support/orca/chat-scratch", "kind": "scratch", "max_age_days": 14},
+            ],
+        )
+
+    def test_skips_recent_activity_and_fails_closed_on_open_handles(self):
+        self.write_installed_version("1.4.329")
+        root_zip, pending = self.populate_cache("1.4.329", age_hours=0.25)
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=False), [])
+        self.assertTrue(root_zip.exists())
+
+        # Make idle > 1h, but lsof reports open file or ps/lsof fails -> fail closed.
+        ts = (self.now - timedelta(hours=3)).timestamp()
+        for p in (pending / "update-info.json", pending / "Orca-1.4.329-arm64-mac.zip", pending, root_zip, self.cache_dir):
+            os.utime(p, (ts, ts))
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, FakeRunner(ps_code=1), self.now, dry_run=False), [])
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, FakeRunner(lsof=""), self.now, dry_run=False), [])
+        busy = FakeRunner(lsof=f"p1\nn{root_zip}\n")
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, busy, self.now, dry_run=False), [])
+        self.assertTrue(root_zip.exists())
+
+    def test_daily_cli_runs_orca_updater_cleanup_and_honors_disable_flag(self):
+        self.write_installed_version("1.4.329")
+        root_zip, pending = self.populate_cache("1.4.329", age_hours=3.0)
+        empty_registry = self.root / "cockpit-paths.toml"
+        empty_registry.write_text("schema_version = 1\ncockpits = []\n[core]\nworktree_roots = []\n", encoding="utf-8")
+        base_args = [
+            "daily",
+            "--state-dir", str(self.root / "state"),
+            "--cockpit-paths", str(empty_registry),
+            "--no-board",
+            "--no-notify",
+            "--no-sweep",
+            "--no-worktree-prune",
+            "--no-branch-prune",
+            "--no-fnm-prune",
+            "--no-sai-backup-prune",
+            "--playwright-cache", str(self.root / "no-pw"),
+            "--bun-cache", str(self.root / "no-bun"),
+            "--orca-updater-cache", str(self.cache_dir),
+            "--orca-app", str(self.app_dir),
+        ]
+        out_disabled = io.StringIO()
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}), \
+                mock.patch.object(alert, "DAILY_SEARCH_PATH", ""), \
+                contextlib.redirect_stdout(out_disabled):
+            rc = alert.main(base_args + ["--no-orca-updater-prune"], run=FakeRunner(), now=self.now)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out_disabled.getvalue())["orca_updater"], [])
+        self.assertTrue(root_zip.exists())
+
+        out_enabled = io.StringIO()
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}), \
+                mock.patch.object(alert, "DAILY_SEARCH_PATH", ""), \
+                contextlib.redirect_stdout(out_enabled):
+            rc = alert.main(base_args, run=FakeRunner(), now=self.now)
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_enabled.getvalue())
+        self.assertEqual(len(parsed["orca_updater"]), 2)
+        self.assertFalse(root_zip.exists() or pending.exists())
 
 
 if __name__ == "__main__":
