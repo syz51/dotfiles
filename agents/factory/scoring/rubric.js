@@ -4,10 +4,18 @@
 // prompt changes (score.js judgeParts, or how judge() passes it), so sessions get scored
 // again: proposals count only records of the current version, and judgements from another
 // prompt are not comparable.
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
-export const REPO_ROOT = join(import.meta.dir, "..", "..", "..");
+function safeRealpath(dir) {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
+export const REPO_ROOT = join(safeRealpath(import.meta.dir), "..", "..", "..");
 export const GEMINI_INSTRUCTIONS = join(REPO_ROOT, "gemini", "GEMINI.md");
 export const GLOBAL_INSTRUCTIONS = GEMINI_INSTRUCTIONS;
 // Rules that few turns need, which the global instructions point at and sessions read on need.

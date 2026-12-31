@@ -30,15 +30,23 @@ export const snapshotDest = (env = process.env) =>
 export const storagectlBin = (env = process.env) =>
   env.CLAUDE_FACTORY_STORAGECTL || "storagectl";
 
-export function defaultStorageCatalog(env = process.env) {
+export function storageCatalogCandidates(env = process.env, { platform = process.platform } = {}) {
   const home = env.HOME || homedir();
-  return join(home, "Library", "Application Support", "Sai Storage", "storage.yml");
+  const macPath = join(home, "Library", "Application Support", "Sai Storage", "storage.yml");
+  const xdgData = env.XDG_DATA_HOME?.trim() || join(home, ".local", "share");
+  const linuxPath = join(xdgData, "sai-storage", "storage.yml");
+  return platform === "darwin" ? [macPath, linuxPath] : [linuxPath, macPath];
 }
 
-export function storagectlEnv(env = process.env) {
+export function defaultStorageCatalog(env = process.env, { platform = process.platform } = {}) {
+  const candidates = storageCatalogCandidates(env, { platform });
+  return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0];
+}
+
+export function storagectlEnv(env = process.env, opts = {}) {
   const resolved = childEnv(env);
   if (!resolved.STORAGE_CATALOG?.trim()) {
-    const candidate = defaultStorageCatalog(env);
+    const candidate = defaultStorageCatalog(env, opts);
     if (existsSync(candidate)) resolved.STORAGE_CATALOG = candidate;
     else if (resolved.STORAGE_CATALOG === undefined) delete resolved.STORAGE_CATALOG;
   }

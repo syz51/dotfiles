@@ -3,9 +3,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readJsonl, writeJsonAtomic } from "../lib/state.js";
-import { mergeRemoteScores, parseStoragectlList, remoteSnapshotsDir, SNAPSHOT_VERSION, storagectlEnv, syncRemoteSnapshots, uploadSnapshot } from "../lib/snapshots.js";
+import { defaultStorageCatalog, loadRemoteSnapshots, mergeRemoteScores, mergeSessionEntries, parseStoragectlList, remoteSnapshotsDir, SNAPSHOT_VERSION, storagectlEnv, syncRemoteSnapshots, uploadSnapshot } from "../lib/snapshots.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
-import { billingSummary, DEFAULT_CLI, failed, internal, LABEL, needsAttention, plist, run, runWeekly, stepEnv, steps } from "./cli.js";
+import { billingSummary, DEFAULT_CLI, failed, internal, LABEL, needsAttention, plist, run, runWeekly, SNAPSHOT_LABEL, snapshotPlist, snapshotSystemdUnits, stepEnv, steps, SYSTEMD_SNAPSHOT_UNIT, SYSTEMD_WEEKLY_UNIT, weeklySystemdUnits } from "./cli.js";
 
 let scratch;
 const saved = {};
@@ -482,7 +482,7 @@ process.exit(1);
       writeFileSync(join(tools, tool), "#!/bin/sh\n");
       chmodSync(join(tools, tool), 0o755);
     }
-    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg, CLAUDE_FACTORY_LAUNCH_AGENTS: agents, CLAUDE_FACTORY_LAUNCHCTL: launchctl, PATH: `${tools}:/usr/bin:/bin` });
+    setEnv({ AGENT_FACTORY_STATE: undefined, CLAUDE_FACTORY_STATE: undefined, XDG_DATA_HOME: xdg, CLAUDE_FACTORY_PLATFORM: "darwin", CLAUDE_FACTORY_LAUNCH_AGENTS: agents, CLAUDE_FACTORY_LAUNCHCTL: launchctl, PATH: tools });
     // Without cargo, which only tests agent-board proposals, the run is still scheduled.
     expect(await run(["install"])).toBe(0);
     const file = join(agents, `${LABEL}.plist`);
@@ -497,7 +497,7 @@ process.exit(1);
     mkdirSync(cargo);
     writeFileSync(join(cargo, "cargo"), "#!/bin/sh\n");
     chmodSync(join(cargo, "cargo"), 0o755);
-    setEnv({ PATH: `${tools}:${cargo}:/usr/bin:/bin` });
+    setEnv({ PATH: `${tools}:${cargo}` });
     expect(await run(["install"])).toBe(0);
     expect(readFileSync(file, "utf8")).toMatch(new RegExp(`<string>[^<]*${cargo}[^<]*</string>`));
     expect(readFileSync(log, "utf8")).toMatch(new RegExp(`bootout gui/\\d+/${LABEL}\\nbootstrap gui/\\d+ ${file.replace(/[.]/g, "\\.")}`));
@@ -505,7 +505,7 @@ process.exit(1);
     expect(existsSync(file)).toBe(false);
     // Missing agy-run fails install rather than requiring claude.
     rmSync(join(tools, "agy-run"));
-    setEnv({ PATH: `${tools}:/usr/bin:/bin` });
+    setEnv({ PATH: tools });
     await expect(run(["install"])).rejects.toThrow("agy-run is not on PATH");
   }, 20_000);
 
@@ -615,9 +615,10 @@ process.exit(1);
     }
 
     setEnv({
+      CLAUDE_FACTORY_PLATFORM: "darwin",
       CLAUDE_FACTORY_LAUNCH_AGENTS: agents,
       CLAUDE_FACTORY_LAUNCHCTL: launchctl,
-      PATH: `${tools}:/usr/bin:/bin`,
+      PATH: tools,
       STORAGE_CATALOG: "/Users/test/Library/Application Support/Sai & Storage/storage.yml",
       STORAGE_MACHINE: "air",
       STORAGE_CREDENTIAL_DIR: "/Users/test/.config/storage-creds",
@@ -799,6 +800,7 @@ if (command === "propose") console.log("Nothing qualifies.");
       AGENT_FACTORY_STATE: undefined,
       CLAUDE_FACTORY_STATE: undefined,
       XDG_DATA_HOME: xdg,
+      CLAUDE_FACTORY_PLATFORM: "darwin",
       CLAUDE_FACTORY_WEEKLY_CLI: envCli,
       CLAUDE_FACTORY_LAUNCHCTL: launchctl,
     });
@@ -822,4 +824,275 @@ if (command === "propose") console.log("Nothing qualifies.");
       expect(entry.XDG_DATA_HOME).toBe(xdg);
     }
   }, 30_000);
+});
+
+describe("Linux systemd --user timers and 3-host snapshot sync", () => {
+  test("snapshotSystemdUnits and weeklySystemdUnits format Linux systemd units with agent-factory logs and escaped values", () => {
+    const xdg = join(scratch, "xdg-systemd");
+    const snap = snapshotSystemdUnits({
+      bun: "/home/linuxuser/.local/bin/bun",
+      cli: "/home/linuxuser/Developer/dotfiles/agents/factory/cli.js",
+      path: "/home/linuxuser/.local/bin:/home/linuxuser/.cargo/bin:/home/linuxuser/.bun/bin:/usr/bin:/bin",
+      home: "/home/linuxuser",
+      env: { STORAGE_CATALOG: "/home/linuxuser/.local/share/sai-storage/storage.yml", STORAGE_MACHINE: "intel" },
+      logs: join(xdg, "agent-factory"),
+    });
+    expect(snap.service).toContain("Type=oneshot");
+    expect(snap.service).toContain('Environment="HOME=/home/linuxuser"');
+    expect(snap.service).toContain('Environment="PATH=/home/linuxuser/.local/bin:/home/linuxuser/.cargo/bin:/home/linuxuser/.bun/bin:/usr/bin:/bin"');
+    expect(snap.service).toContain('Environment="STORAGE_CATALOG=/home/linuxuser/.local/share/sai-storage/storage.yml"');
+    expect(snap.service).toContain('Environment="STORAGE_MACHINE=intel"');
+    expect(snap.service).toContain("ExecStart=/home/linuxuser/.local/bin/bun /home/linuxuser/Developer/dotfiles/agents/factory/cli.js weekly snapshot --score-sample 0");
+    expect(snap.service).toContain(`StandardOutput=append:${join(xdg, "agent-factory", "snapshot-systemd.log")}`);
+    expect(snap.service).toContain(`StandardError=append:${join(xdg, "agent-factory", "snapshot-systemd-error.log")}`);
+    expect(snap.timer).toContain("OnCalendar=*-*-* 04:00:00");
+    expect(snap.timer).toContain("Persistent=true");
+    expect(snap.timer).toContain(`Unit=${SYSTEMD_SNAPSHOT_UNIT}.service`);
+    expect(snap.timer).toContain("WantedBy=timers.target");
+
+    const weekly = weeklySystemdUnits({
+      bun: "/home/linuxuser/.local/bin/bun",
+      cli: "/home/linuxuser/Developer/dotfiles/agents/factory/cli.js",
+      path: "/home/linuxuser/.local/bin:/usr/bin",
+      home: "/home/linuxuser",
+      env: {},
+      logs: join(xdg, "agent-factory"),
+    });
+    expect(weekly.service).toContain("ExecStart=/home/linuxuser/.local/bin/bun /home/linuxuser/Developer/dotfiles/agents/factory/cli.js weekly run");
+    expect(weekly.service).not.toContain("--notify");
+    expect(weekly.timer).toContain("OnCalendar=Mon *-*-* 13:30:00");
+    expect(weekly.timer).toContain(`Unit=${SYSTEMD_WEEKLY_UNIT}.service`);
+
+    const macSnap = snapshotPlist({ bun: "/b/bun", cli: "/c/cli.js", path: "/x:/y", home: "/h", logs: "/logs" });
+    expect(macSnap).toContain(`<string>${SNAPSHOT_LABEL}</string>`);
+    expect(macSnap).toContain("<string>snapshot</string>");
+    expect(macSnap).toContain("<string>/logs/snapshot-launchd.log</string>");
+  });
+
+  test("weekly snapshot-install, install, status, and uninstall manage Linux systemd --user units with STORAGE_CATALOG and non-interactive PATH", async () => {
+    const linuxHome = join(scratch, "linux-home");
+    const xdgData = join(linuxHome, ".local", "share");
+    const systemdDir = join(linuxHome, ".config", "systemd", "user");
+    const catalog = join(xdgData, "sai-storage", "storage.yml");
+    mkdirSync(join(xdgData, "sai-storage"), { recursive: true });
+    writeFileSync(catalog, "remotes: {}\n");
+
+    const tools = join(scratch, "linux-tools");
+    mkdirSync(tools, { recursive: true });
+    for (const tool of ["storagectl", "rclone", "agy-run", "git", "gh", "uv"]) {
+      writeFileSync(join(tools, tool), "#!/bin/sh\n");
+      chmodSync(join(tools, tool), 0o755);
+    }
+    const sysLog = join(scratch, "systemctl.log");
+    const fakeSystemctl = join(scratch, "fake-systemctl");
+    writeFileSync(fakeSystemctl, `#!/bin/sh
+echo "$@" >> "${sysLog}"
+if [ "$2" = "is-active" ]; then
+  echo "active"
+  exit 0
+fi
+if [ "$2" = "is-enabled" ]; then
+  echo "enabled"
+  exit 0
+fi
+exit 0
+`);
+    chmodSync(fakeSystemctl, 0o755);
+
+    setEnv({
+      HOME: linuxHome,
+      AGENT_FACTORY_STATE: undefined,
+      CLAUDE_FACTORY_STATE: undefined,
+      XDG_DATA_HOME: xdgData,
+      CLAUDE_FACTORY_PLATFORM: "linux",
+      CLAUDE_FACTORY_SYSTEMD_DIR: systemdDir,
+      CLAUDE_FACTORY_SYSTEMCTL: fakeSystemctl,
+      STORAGE_CATALOG: undefined,
+      STORAGE_MACHINE: undefined,
+      STORAGE_CREDENTIAL_DIR: undefined,
+      PATH: tools,
+    });
+
+    // --print outputs both service and timer without writing unit files.
+    const printed = [];
+    const printSpy = spyOn(console, "log").mockImplementation((...args) => printed.push(args.join(" ")));
+    try {
+      expect(await run(["snapshot-install", "--print"])).toBe(0);
+    } finally {
+      printSpy.mockRestore();
+    }
+    expect(printed.join("\n")).toContain(`# ${SYSTEMD_SNAPSHOT_UNIT}.service`);
+    expect(printed.join("\n")).toContain(`# ${SYSTEMD_SNAPSHOT_UNIT}.timer`);
+    expect(existsSync(join(systemdDir, `${SYSTEMD_SNAPSHOT_UNIT}.timer`))).toBe(false);
+
+    // Install snapshot timer: writes unit files, sets non-interactive PATH + auto-resolved STORAGE_CATALOG.
+    expect(await run(["snapshot-install"])).toBe(0);
+    const snapServiceFile = join(systemdDir, `${SYSTEMD_SNAPSHOT_UNIT}.service`);
+    const snapTimerFile = join(systemdDir, `${SYSTEMD_SNAPSHOT_UNIT}.timer`);
+    const snapService = readFileSync(snapServiceFile, "utf8");
+    const snapTimer = readFileSync(snapTimerFile, "utf8");
+    expect(snapService).toContain(`Environment="HOME=${linuxHome}"`);
+    expect(snapService).toContain(`Environment="STORAGE_CATALOG=${catalog}"`);
+    expect(snapService).toContain(join(linuxHome, ".local", "bin"));
+    expect(snapService).toContain(join(linuxHome, ".cargo", "bin"));
+    expect(snapService).toContain(join(linuxHome, ".bun", "bin"));
+    expect(snapService).toContain("/usr/bin");
+    expect(snapService).toContain(`StandardOutput=append:${join(xdgData, "agent-factory", "snapshot-systemd.log")}`);
+    expect(snapService).toContain(`StandardError=append:${join(xdgData, "agent-factory", "snapshot-systemd-error.log")}`);
+    expect(snapService).not.toContain(join(xdgData, "claude-factory"));
+    expect(snapTimer).toContain("OnCalendar=*-*-* 04:00:00");
+    expect(snapTimer).toContain("Persistent=true");
+    expect(readFileSync(sysLog, "utf8")).toContain(`--user daemon-reload\n--user enable --now ${SYSTEMD_SNAPSHOT_UNIT}.timer`);
+
+    // Status reports both weekly and snapshot systemd timers.
+    const statusOut = [];
+    const statusSpy = spyOn(console, "log").mockImplementation((...args) => statusOut.push(args.join(" ")));
+    try {
+      expect(await run(["status"])).toBe(0);
+    } finally {
+      statusSpy.mockRestore();
+    }
+    expect(statusOut.join("\n")).toContain(`Snapshot Systemd timer: ${snapTimerFile}; active (enabled)`);
+    expect(statusOut.join("\n")).toContain("Weekly Systemd timer: not installed");
+
+    // Uninstall removes both files and reloads daemon.
+    expect(await run(["snapshot-uninstall"])).toBe(0);
+    expect(existsSync(snapServiceFile)).toBe(false);
+    expect(existsSync(snapTimerFile)).toBe(false);
+    expect(readFileSync(sysLog, "utf8")).toContain(`--user disable --now ${SYSTEMD_SNAPSHOT_UNIT}.timer`);
+
+    // Weekly install/uninstall also works on Linux.
+    expect(await run(["install"])).toBe(0);
+    expect(existsSync(join(systemdDir, `${SYSTEMD_WEEKLY_UNIT}.service`))).toBe(true);
+    expect(existsSync(join(systemdDir, `${SYSTEMD_WEEKLY_UNIT}.timer`))).toBe(true);
+    expect(await run(["uninstall"])).toBe(0);
+    expect(existsSync(join(systemdDir, `${SYSTEMD_WEEKLY_UNIT}.timer`))).toBe(false);
+
+    // Missing storagectl rejects snapshot-install.
+    rmSync(join(tools, "storagectl"));
+    await expect(run(["snapshot-install"])).rejects.toThrow("storagectl is not on PATH");
+  }, 20_000);
+
+  test("defaultStorageCatalog and storagectlEnv resolve Linux ~/.local/share/sai-storage/storage.yml and XDG_DATA_HOME", () => {
+    const linuxHome = join(scratch, "cat-linux-home");
+    const defaultLinuxCatalog = join(linuxHome, ".local", "share", "sai-storage", "storage.yml");
+    mkdirSync(join(linuxHome, ".local", "share", "sai-storage"), { recursive: true });
+    writeFileSync(defaultLinuxCatalog, "remotes: {}\n");
+
+    expect(defaultStorageCatalog({ HOME: linuxHome }, { platform: "linux" })).toBe(defaultLinuxCatalog);
+    expect(storagectlEnv({ HOME: linuxHome, PATH: "/usr/bin" }, { platform: "linux" }).STORAGE_CATALOG).toBe(defaultLinuxCatalog);
+
+    const customXdg = join(scratch, "cat-xdg-data");
+    const xdgCatalog = join(customXdg, "sai-storage", "storage.yml");
+    mkdirSync(join(customXdg, "sai-storage"), { recursive: true });
+    writeFileSync(xdgCatalog, "remotes: {}\n");
+    expect(defaultStorageCatalog({ HOME: linuxHome, XDG_DATA_HOME: customXdg }, { platform: "linux" })).toBe(xdgCatalog);
+    expect(storagectlEnv({ HOME: linuxHome, XDG_DATA_HOME: customXdg, PATH: "/usr/bin" }, { platform: "linux" }).STORAGE_CATALOG).toBe(xdgCatalog);
+  });
+
+  test("3-host syncRemoteSnapshots merges sunmacbook-air local + yizhemacbook-pro + intel-mbp with clean score deduplication", async () => {
+    const pool = join(scratch, "three-host-pool");
+    mkdirSync(pool, { recursive: true });
+    const makeSession = (host, id, costUSD) => ({
+      host,
+      id,
+      harness: "antigravity",
+      project: "dotfiles",
+      cwd: host === "intel-mbp" ? "/home/linuxuser/Developer/dotfiles" : "/Users/test/.config",
+      startedAt: "2026-12-30T10:00:00.000Z",
+      endedAt: "2026-12-30T10:15:00.000Z",
+      durationMs: 900_000,
+      automation: false,
+      origin: "agent",
+      promptCount: 1,
+      costUSD,
+      toolErrorSummary: { known: 5, errors: 0 },
+    });
+    const airSnap = {
+      version: SNAPSHOT_VERSION,
+      host: "sunmacbook-air",
+      generatedAt: "2026-12-31T10:00:00.000Z",
+      window: { since: "2026-12-17T10:00:00.000Z", until: "2026-12-31T10:00:00.000Z", days: 14 },
+      sessions: [makeSession("sunmacbook-air", "air-1", 1.2)],
+      scores: [{ sessionId: "air-1", transcriptSha: "sha-air-1", rubricVersion: 15, scoredAt: "2026-12-30T11:00:00.000Z", endedAt: "2026-12-30T10:15:00.000Z", detectors: {}, model: null, dimensions: null, error: null }],
+    };
+    const proSnap = {
+      version: SNAPSHOT_VERSION,
+      host: "yizhemacbook-pro",
+      generatedAt: "2026-12-31T10:05:00.000Z",
+      window: airSnap.window,
+      sessions: [makeSession("yizhemacbook-pro", "pro-1", 2.4)],
+      scores: [
+        { sessionId: "pro-1", transcriptSha: "sha-pro-1", rubricVersion: 15, scoredAt: "2026-12-30T11:05:00.000Z", endedAt: "2026-12-30T10:15:00.000Z", detectors: {}, model: null, dimensions: null, error: null },
+      ],
+    };
+    const intelSnap = {
+      version: SNAPSHOT_VERSION,
+      host: "intel-mbp",
+      generatedAt: "2026-12-31T10:10:00.000Z",
+      window: airSnap.window,
+      sessions: [makeSession("intel-mbp", "intel-1", 3.6), makeSession("intel-mbp", "intel-2", 0.8)],
+      scores: [
+        { sessionId: "intel-1", transcriptSha: "sha-intel-1", rubricVersion: 15, scoredAt: "2026-12-30T11:10:00.000Z", endedAt: "2026-12-30T10:15:00.000Z", detectors: {}, model: null, dimensions: null, error: null },
+        { sessionId: "intel-2", transcriptSha: "sha-intel-2", rubricVersion: 15, scoredAt: "2026-12-30T11:11:00.000Z", endedAt: "2026-12-30T10:15:00.000Z", detectors: {}, model: "gemini-4-neon", dimensions: { "scope-creep": { verdict: "pass", evidence: "ok" } }, error: null },
+      ],
+    };
+    writeJsonAtomic(join(pool, "sunmacbook-air.json"), airSnap);
+    writeJsonAtomic(join(pool, "yizhemacbook-pro.json"), proSnap);
+    writeJsonAtomic(join(pool, "intel-mbp.json"), intelSnap);
+
+    const fakeStoragectl = join(scratch, "three-host-storagectl");
+    writeFileSync(fakeStoragectl, `#!/usr/bin/env bun
+import { copyFileSync, readdirSync } from "node:fs";
+import { basename, join } from "node:path";
+const args = process.argv.slice(2);
+const pool = ${JSON.stringify(pool)};
+if (args[0] === "ls") {
+  for (const name of readdirSync(pool).sort()) console.log("2026-12-31 10:10:00  1234  " + name);
+  process.exit(0);
+}
+if (args[0] === "get") {
+  copyFileSync(join(pool, basename(args[1])), args[2]);
+  process.exit(0);
+}
+process.exit(1);
+`);
+    chmodSync(fakeStoragectl, 0o755);
+
+    const airState = join(scratch, "air-state");
+    const syncEnv = {
+      ...process.env,
+      AGENT_FACTORY_STATE: airState,
+      CLAUDE_FACTORY_HOST: "sunmacbook-air",
+      CLAUDE_FACTORY_STORAGECTL: fakeStoragectl,
+    };
+
+    const first = await syncRemoteSnapshots({ env: syncEnv });
+    expect(first).toMatchObject({
+      ok: true,
+      errors: [],
+      downloaded: ["intel-mbp", "yizhemacbook-pro"],
+      hosts: ["intel-mbp", "yizhemacbook-pro"],
+      scoresAdded: 3,
+      scoresSkipped: 0,
+    });
+
+    // Second sync deduplicates cleanly with 0 new scores added and 3 skipped.
+    const second = await syncRemoteSnapshots({ env: syncEnv });
+    expect(second).toMatchObject({
+      ok: true,
+      errors: [],
+      hosts: ["intel-mbp", "yizhemacbook-pro"],
+      scoresAdded: 0,
+      scoresSkipped: 3,
+    });
+
+    // Combining local sunmacbook-air sessions with synced remote snapshots covers all 3 hosts.
+    const remoteSnaps = loadRemoteSnapshots(remoteSnapshotsDir(airState), { localHost: "sunmacbook-air" });
+    const localEntries = [{ session: makeSession("sunmacbook-air", "air-1", 1.2), prompts: [] }];
+    const mergedSessions = mergeSessionEntries(localEntries, remoteSnaps);
+    const hostsSeen = [...new Set(mergedSessions.map((entry) => entry.session.host))].sort();
+    expect(hostsSeen).toEqual(["intel-mbp", "sunmacbook-air", "yizhemacbook-pro"]);
+    expect(mergedSessions).toHaveLength(4);
+  });
 });
