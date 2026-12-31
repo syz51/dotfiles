@@ -300,8 +300,24 @@ export async function runTournament({
 
         let scrubbedBundle = adapterRound.blindBundle;
         if (config.layer2?.zeroLeakScrubber?.enabled && scrubbedBundle) {
-          const scrubbed = scrubBlindBundle(scrubbedBundle, config.layer2.zeroLeakScrubber, { configDir });
-          scrubbedBundle = scrubbed.bundle;
+          try {
+            const scrubbed = scrubBlindBundle(scrubbedBundle, config.layer2.zeroLeakScrubber, { configDir });
+            scrubbedBundle = scrubbed.bundle;
+          } catch (err) {
+            if (!(err instanceof LeakDetectedError)) throw err;
+            return {
+              ...cand,
+              branchId,
+              ok: false,
+              verdict: "gate_fail",
+              gates: { ...gates, ok: false, failures: [...gates.failures, err.message] },
+              adapterRound,
+              resultPath,
+              primaryMetric: adapterRound.metric?.primary ?? null,
+              ...(metricEval ? { metricEval } : {}),
+              note: err.message,
+            };
+          }
         }
 
         return {

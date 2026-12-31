@@ -4657,6 +4657,359 @@ for (const shot of req.shots) {
     expect(champLeakCalls).toBe(0);
     expect(champErrs.join("\n")).toContain("zeroLeakScrubber blocked blind bundle");
   });
+
+  test("marks leaking custom visual-pairwise candidate branches as gate_fail in decision.tsv (all-leaking exits 1 with 0 LLM calls; partial-leaking lets clean sibling proceed)", async () => {
+    const repo = join(scratch, "custom-vis-branch-leak-repo");
+    setEnv({ AGENT_FACTORY_STATE: join(scratch, "custom-vis-all-leak-state"), CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(repo);
+
+    writeFileSync(
+      join(repo, "vis-adapter.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { encodePng } from ${JSON.stringify(join(import.meta.dir, "filmstrip.js"))};
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const scene = JSON.parse(readFileSync(join(req.workDir, "scene.json"), "utf8"));
+const data = new Uint8Array(8 * 8 * 4);
+for (let i = 0; i < 64; i++) { data[i*4]=scene.rgb[0]; data[i*4+1]=scene.rgb[1]; data[i*4+2]=scene.rgb[2]; data[i*4+3]=255; }
+const shot = join(req.outDir || process.env.CLIMB_OUT_DIR, "main.png");
+writeFileSync(shot, encodePng({ width: 8, height: 8, data }));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  blindBundle: {
+    kind: "visual",
+    referenceAssets: [],
+    assets: [{ id: "main", path: shot, label: scene.label }],
+    telemetry: { avg_fps: scene.fps },
+    textCases: [],
+  },
+}));
+`,
+    );
+    writeFileSync(
+      join(repo, "climb.json"),
+      JSON.stringify({
+        version: 3,
+        name: "custom-vis-branch-leak",
+        mode: "visual-pairwise",
+        baseline: "HEAD",
+        adapter: { driver: "custom", command: ["bun", "vis-adapter.js"] },
+        layer2: {
+          zeroLeakScrubber: {
+            enabled: true,
+            forbiddenPatterns: ["SECRET_VIS_BRANCH_LEAK"],
+            neutralTelemetryKeys: ["avg_fps"],
+          },
+        },
+        judge: { model: "gemini-4-neon", effort: "high" },
+        hub: { kind: "game", autoPublish: false },
+      }),
+    );
+    writeFileSync(join(repo, "scene.json"), JSON.stringify({ rgb: [20, 30, 40], fps: 55, label: "Clean Champion" }));
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "clean visual champion");
+    const baseSha = git(repo, "rev-parse", "HEAD");
+
+    for (const [branch, scene] of [
+      ["leak-a", { rgb: [80, 90, 100], fps: 60, label: "Room SECRET_VIS_BRANCH_LEAK A" }],
+      ["leak-b", { rgb: [120, 130, 140], fps: 62, label: "Room SECRET_VIS_BRANCH_LEAK B" }],
+      ["clean-c", { rgb: [170, 180, 190], fps: 65, label: "Clean Visual Sibling" }],
+    ]) {
+      git(repo, "checkout", baseSha);
+      git(repo, "checkout", "-b", branch);
+      writeFileSync(join(repo, "scene.json"), JSON.stringify(scene));
+      git(repo, "add", "scene.json");
+      git(repo, "commit", "-m", branch);
+    }
+
+    // 1. All-leaking custom visual-pairwise tournament -> exit 1, 0 LLM calls, decision.tsv records gate_fail
+    let allLeakCalls = 0;
+    const allOut = [];
+    const origLog = console.log;
+    console.log = (...a) => allOut.push(a.join(" "));
+    let allCode;
+    try {
+      allCode = await climbCliRun(
+        ["tournament", "--json", "--config", join(repo, "climb.json"), "--baseline", baseSha, "--candidates", "leak-a,leak-b", "--no-sync"],
+        {
+          call: async () => {
+            allLeakCalls++;
+            throw new Error("judge should not be called when all custom visual branches leak");
+          },
+        },
+      );
+    } finally {
+      console.log = origLog;
+    }
+
+    expect(allCode).toBe(1);
+    expect(allLeakCalls).toBe(0);
+    const allPayload = JSON.parse(allOut.join("\n"));
+    expect(allPayload.stage).toBe("gates");
+    expect(allPayload.promoted).toBe(false);
+    expect(allPayload.branches).toHaveLength(2);
+    for (const b of allPayload.branches) {
+      expect(b.ok).toBe(false);
+      expect(b.verdict).toBe("gate_fail");
+      expect(b.gates.ok).toBe(false);
+      expect(b.gates.failures.some((f) => f.includes("zeroLeakScrubber blocked blind bundle"))).toBe(true);
+      expect(b.note).toContain("zeroLeakScrubber blocked blind bundle");
+    }
+
+    const allCfg = loadConfig(join(repo, "climb.json"));
+    const allRun = findRun(allCfg);
+    const allRows = readDecisions(join(allRun.dir, "decision.tsv"));
+    for (const ref of ["leak-a", "leak-b"]) {
+      const row = allRows.find((r) => r.hypothesis === `tournament branch ${ref}`);
+      expect(row).toBeDefined();
+      expect(row.hard_gates).toBe("fail");
+      expect(row.pairwise_verdict).toBe("skipped");
+      expect(row.verdict).toBe("gate_fail");
+      expect(row.note).toContain("zeroLeakScrubber blocked blind bundle");
+    }
+
+    // 2. Partial-leaking custom visual-pairwise tournament -> leak-a marked gate_fail while clean-c proceeds vs Champion
+    setEnv({ AGENT_FACTORY_STATE: join(scratch, "custom-vis-partial-leak-state"), CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    let partialCalls = 0;
+    const seenPrompts = [];
+    const partialOut = [];
+    console.log = (...a) => partialOut.push(a.join(" "));
+    let partialCode;
+    try {
+      partialCode = await climbCliRun(
+        ["tournament", "--json", "--config", join(repo, "climb.json"), "--baseline", baseSha, "--candidates", "leak-a,clean-c", "--no-sync"],
+        {
+          call: async ({ content }) => {
+            partialCalls++;
+            seenPrompts.push(content.filter((c) => c.type === "text").map((c) => c.text).join("\n"));
+            const winner = partialCalls % 2 === 1 ? "B" : "A";
+            return {
+              output: {
+                winner,
+                confidence: "clear",
+                rationale: "cleaner framing",
+                improvements: [],
+                regressions: [],
+                jobChecks: [],
+              },
+              costUSD: 0,
+              usage: { input_tokens: 700, output_tokens: 100 },
+            };
+          },
+        },
+      );
+    } finally {
+      console.log = origLog;
+    }
+
+    expect(partialCode).toBe(0);
+    expect(partialCalls).toBe(2); // 0 bracket matches (1 survivor) + 2 passes vs-champion
+    expect(seenPrompts.join("\n")).not.toContain("SECRET_VIS_BRANCH_LEAK");
+    const partialPayload = JSON.parse(partialOut.join("\n"));
+    expect(partialPayload.promoted).toBe(true);
+    expect(partialPayload.winner?.ref).toBe("clean-c");
+    expect(partialPayload.matches).toHaveLength(0);
+    const leakedBranch = partialPayload.branches.find((b) => b.ref === "leak-a");
+    const cleanBranch = partialPayload.branches.find((b) => b.ref === "clean-c");
+    expect(leakedBranch.ok).toBe(false);
+    expect(leakedBranch.verdict).toBe("gate_fail");
+    expect(leakedBranch.gates.ok).toBe(false);
+    expect(leakedBranch.note).toContain("zeroLeakScrubber blocked blind bundle");
+    expect(cleanBranch.ok).toBe(true);
+
+    const partialRun = findRun(loadConfig(join(repo, "climb.json")));
+    const partialRows = readDecisions(join(partialRun.dir, "decision.tsv"));
+    const leakRow = partialRows.find((r) => r.hypothesis === "tournament branch leak-a");
+    const cleanRow = partialRows.find((r) => r.hypothesis === "tournament branch clean-c");
+    expect(leakRow.hard_gates).toBe("fail");
+    expect(leakRow.pairwise_verdict).toBe("skipped");
+    expect(leakRow.verdict).toBe("gate_fail");
+    expect(leakRow.note).toContain("zeroLeakScrubber blocked blind bundle");
+    expect(cleanRow.hard_gates).toBe("pass");
+    expect(cleanRow.pairwise_verdict).toBe("candidate");
+    expect(cleanRow.verdict).toBe("keep");
+  });
+
+  test("marks leaking custom text-pairwise candidate branches as gate_fail in decision.tsv (all-leaking exits 1 with 0 LLM calls; partial-leaking lets clean sibling proceed)", async () => {
+    const repo = join(scratch, "custom-text-branch-leak-repo");
+    setEnv({ AGENT_FACTORY_STATE: join(scratch, "custom-text-all-leak-state"), CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(repo);
+
+    writeFileSync(
+      join(repo, "text-adapter.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "cases.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  blindBundle: { kind: "text", referenceAssets: [], assets: [], telemetry: {}, textCases: data.cases },
+}));
+`,
+    );
+    writeFileSync(
+      join(repo, "climb.json"),
+      JSON.stringify({
+        version: 3,
+        name: "custom-text-branch-leak",
+        mode: "text-pairwise",
+        baseline: "HEAD",
+        adapter: { driver: "custom", command: ["bun", "text-adapter.js"] },
+        layer2: {
+          zeroLeakScrubber: {
+            enabled: true,
+            forbiddenPatterns: ["SECRET_TEXT_BRANCH_LEAK"],
+          },
+        },
+        judge: { model: "gemini-4-neon", effort: "high", promptMode: "behavioral-qa" },
+        hub: { kind: "eval", autoPublish: false },
+      }),
+    );
+    writeFileSync(
+      join(repo, "cases.json"),
+      JSON.stringify({
+        cases: [{ caseId: "q1", kind: "bad", prompt: "Explain", output: "Clean champion answer", hardPass: true }],
+      }),
+    );
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "clean text champion");
+    const baseSha = git(repo, "rev-parse", "HEAD");
+
+    for (const [branch, text] of [
+      ["leak-a", "Answer with SECRET_TEXT_BRANCH_LEAK alpha"],
+      ["leak-b", "Answer with SECRET_TEXT_BRANCH_LEAK beta"],
+      ["clean-c", "Clean improved answer C"],
+    ]) {
+      git(repo, "checkout", baseSha);
+      git(repo, "checkout", "-b", branch);
+      writeFileSync(
+        join(repo, "cases.json"),
+        JSON.stringify({ cases: [{ caseId: "q1", kind: "bad", prompt: "Explain", output: text, hardPass: true }] }),
+      );
+      git(repo, "add", "cases.json");
+      git(repo, "commit", "-m", branch);
+    }
+
+    // 1. All-leaking custom text-pairwise tournament -> exit 1, 0 LLM calls, decision.tsv records gate_fail
+    let allLeakCalls = 0;
+    const allOut = [];
+    const origLog = console.log;
+    console.log = (...a) => allOut.push(a.join(" "));
+    let allCode;
+    try {
+      allCode = await climbCliRun(
+        ["tournament", "--json", "--config", join(repo, "climb.json"), "--baseline", baseSha, "--candidates", "leak-a,leak-b", "--no-sync"],
+        {
+          call: async () => {
+            allLeakCalls++;
+            throw new Error("judge should not be called when all custom text branches leak");
+          },
+        },
+      );
+    } finally {
+      console.log = origLog;
+    }
+
+    expect(allCode).toBe(1);
+    expect(allLeakCalls).toBe(0);
+    const allPayload = JSON.parse(allOut.join("\n"));
+    expect(allPayload.stage).toBe("gates");
+    expect(allPayload.promoted).toBe(false);
+    expect(allPayload.branches).toHaveLength(2);
+    for (const b of allPayload.branches) {
+      expect(b.ok).toBe(false);
+      expect(b.verdict).toBe("gate_fail");
+      expect(b.gates.ok).toBe(false);
+      expect(b.gates.failures.some((f) => f.includes("zeroLeakScrubber blocked blind bundle"))).toBe(true);
+      expect(b.note).toContain("zeroLeakScrubber blocked blind bundle");
+    }
+
+    const allRun = findRun(loadConfig(join(repo, "climb.json")));
+    const allRows = readDecisions(join(allRun.dir, "decision.tsv"));
+    for (const ref of ["leak-a", "leak-b"]) {
+      const row = allRows.find((r) => r.hypothesis === `tournament branch ${ref}`);
+      expect(row).toBeDefined();
+      expect(row.hard_gates).toBe("fail");
+      expect(row.pairwise_verdict).toBe("skipped");
+      expect(row.verdict).toBe("gate_fail");
+      expect(row.note).toContain("zeroLeakScrubber blocked blind bundle");
+    }
+
+    // 2. Partial-leaking custom text-pairwise tournament -> leak-a marked gate_fail while clean-c proceeds vs Champion
+    setEnv({ AGENT_FACTORY_STATE: join(scratch, "custom-text-partial-leak-state"), CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    let partialCalls = 0;
+    const seenPrompts = [];
+    const partialOut = [];
+    console.log = (...a) => partialOut.push(a.join(" "));
+    let partialCode;
+    try {
+      partialCode = await climbCliRun(
+        ["tournament", "--json", "--config", join(repo, "climb.json"), "--baseline", baseSha, "--candidates", "leak-a,clean-c", "--no-sync"],
+        {
+          call: async ({ prompt }) => {
+            partialCalls++;
+            seenPrompts.push(prompt);
+            const [partA, partB] = prompt.split("--- Response B ---");
+            const winner = partA.includes("Clean improved answer C")
+              ? "A"
+              : partB?.includes("Clean improved answer C")
+                ? "B"
+                : "tie";
+            return {
+              output: {
+                winner,
+                confidence: "clear",
+                rationale: "more accurate response",
+                improvements: [],
+                regressions: [],
+              },
+              costUSD: 0,
+              usage: { input_tokens: 500, output_tokens: 90 },
+            };
+          },
+        },
+      );
+    } finally {
+      console.log = origLog;
+    }
+
+    expect(partialCode).toBe(0);
+    expect(partialCalls).toBe(2); // 0 bracket matches (1 survivor) + 2 passes vs-champion on 1 case
+    expect(seenPrompts.join("\n")).not.toContain("SECRET_TEXT_BRANCH_LEAK");
+    const partialPayload = JSON.parse(partialOut.join("\n"));
+    expect(partialPayload.promoted).toBe(true);
+    expect(partialPayload.winner?.ref).toBe("clean-c");
+    expect(partialPayload.matches).toHaveLength(0);
+    const leakedBranch = partialPayload.branches.find((b) => b.ref === "leak-a");
+    const cleanBranch = partialPayload.branches.find((b) => b.ref === "clean-c");
+    expect(leakedBranch.ok).toBe(false);
+    expect(leakedBranch.verdict).toBe("gate_fail");
+    expect(leakedBranch.gates.ok).toBe(false);
+    expect(leakedBranch.note).toContain("zeroLeakScrubber blocked blind bundle");
+    expect(cleanBranch.ok).toBe(true);
+
+    const partialRun = findRun(loadConfig(join(repo, "climb.json")));
+    const partialRows = readDecisions(join(partialRun.dir, "decision.tsv"));
+    const leakRow = partialRows.find((r) => r.hypothesis === "tournament branch leak-a");
+    const cleanRow = partialRows.find((r) => r.hypothesis === "tournament branch clean-c");
+    expect(leakRow.hard_gates).toBe("fail");
+    expect(leakRow.pairwise_verdict).toBe("skipped");
+    expect(leakRow.verdict).toBe("gate_fail");
+    expect(leakRow.note).toContain("zeroLeakScrubber blocked blind bundle");
+    expect(cleanRow.hard_gates).toBe("pass");
+    expect(cleanRow.pairwise_verdict).toBe("candidate");
+    expect(cleanRow.verdict).toBe("keep");
+  });
 });
 
 describe("zeroLeakScrubber deep scanning: asset.title, journey steps[].label, referenceAssets[].title, and nested telemetry", () => {
