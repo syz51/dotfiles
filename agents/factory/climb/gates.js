@@ -78,6 +78,7 @@ export function evaluateGates({
   layer0 = null,
   layer0Enabled = false,
   adapterLayer1 = null,
+  distillGate = null,
   metric = null,
   maxDefects = 0,
 }) {
@@ -144,6 +145,11 @@ export function evaluateGates({
         `Layer 1 adapter gate failed (${l1Count} defect${l1Count === 1 ? "" : "s"}, max ${maxDefects})${l1DefectList.length ? `: ${l1DefectList.slice(0, 6).join("; ")}` : ""}`,
       );
     }
+  }
+
+  if (distillGate && !distillGate.ok) {
+    hardFailures++;
+    for (const f of distillGate.failures ?? []) failures.push(f);
   }
 
   if (metric && (metric.hardGatesOk === false || (metric.failedGates?.length ?? 0) > 0)) {

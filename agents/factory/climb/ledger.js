@@ -36,6 +36,25 @@ export const CLIMB_DECISION_COLUMNS = [
   "note",
 ];
 
+// 15-column decision.tsv schema for distillation climbs (`distill` configured): adds canonical artifact byte delta.
+export const CLIMB_DISTILL_DECISION_COLUMNS = [
+  "id",
+  "hypothesis",
+  "commit",
+  "mode",
+  "hard_gates",
+  "physics_defects",
+  "job_checks_passed",
+  "primary_metric",
+  "primary_before",
+  "primary_after",
+  "primary_delta",
+  "artifact_bytes_delta",
+  "pairwise_verdict",
+  "verdict",
+  "note",
+];
+
 // Default columns for unified climb kernel (v3); `ui/ledger.js` exports UI_DECISION_COLUMNS as DECISION_COLUMNS.
 export const DECISION_COLUMNS = CLIMB_DECISION_COLUMNS;
 

@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { compareEnvFingerprints, runCustomAdapter } from "./adapter.js";
 import { repoRoot, resolveRev, runBoundaryGuard, runChecks } from "./capture.js";
 import { runSwappedPairwise } from "./council.js";
+import { evaluateDistillGates } from "./distill.js";
 import { evaluateGates } from "./gates.js";
 import { checkBudgets, effectiveUsdCaps } from "./ledger.js";
 import { evaluateMetricRound } from "./metric.js";
@@ -226,11 +227,20 @@ export async function runTournament({
           }
         }
 
+        const distillGate = config.distill
+          ? await evaluateDistillGates(config, {
+              workDir: root,
+              adapterRound,
+              verifyReproducibility: true,
+            })
+          : null;
+
         const gates = evaluateGates({
           checks,
           layer0: adapterRound.layer0,
           layer0Enabled: Boolean(config.layer0?.enabled),
           adapterLayer1: adapterRound.layer1,
+          distillGate,
           metric: adapterRound.metric,
           maxDefects: config.layer1?.maxDefects ?? 0,
         });

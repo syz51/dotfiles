@@ -88,13 +88,14 @@ export function buildClimbRequest(
   return { request, requestPath, resultPath };
 }
 
-export function resolveAdapterCommand(command, { requestPath, outDir, resultPath }) {
+export function resolveAdapterCommand(command, { requestPath, outDir, resultPath, sourceRoot = "" }) {
   const expectsResultFile = command.some((part) => part.includes("{result}"));
   const argv = command.map((part) =>
     part
       .replaceAll("{request}", requestPath)
       .replaceAll("{outDir}", outDir)
-      .replaceAll("{result}", resultPath),
+      .replaceAll("{result}", resultPath)
+      .replaceAll("{sourceRoot}", sourceRoot),
   );
   return { argv, expectsResultFile };
 }
@@ -251,6 +252,119 @@ export function validateClimbRound(raw, { outDir = process.cwd(), workDir = null
         }))
     : [];
 
+  let artifact = null;
+  if (raw.artifact !== undefined && raw.artifact !== null) {
+    if (!isPlainObject(raw.artifact)) throw new AdapterError(`${where}.artifact must be an object`);
+    const a = raw.artifact;
+    const pickNum = (val, name, { integer = false, min = -Infinity } = {}) => {
+      if (val === undefined || val === null) return null;
+      if (typeof val !== "number" || !Number.isFinite(val) || val < min || (integer && !Number.isInteger(val))) {
+        throw new AdapterError(`${where}.artifact.${name} must be ${integer ? "an integer" : "a finite number"}${min > -Infinity ? ` >= ${min}` : ""}`);
+      }
+      return val;
+    };
+    const pickStr = (val, name) => {
+      if (val === undefined || val === null) return null;
+      if (typeof val !== "string" || !val.trim()) {
+        throw new AdapterError(`${where}.artifact.${name} must be a non-empty string`);
+      }
+      return val.trim();
+    };
+
+    const rawSha = a.sha256 ?? a.artifactSha256 ?? a.artifact_sha256;
+    const rawSize = a.sizeBytes ?? a.size_bytes;
+    const rawCanonical = a.canonicalBytes ?? a.canonical_bytes;
+    const rawEntries = a.entryCount ?? a.entry_count;
+    const rawP99 = a.p99InferenceUs ?? a.p99_inference_us;
+    const rawTokens = a.runtimeLlmTokens ?? a.runtime_llm_tokens;
+    const rawLatency = a.endToEndLatencyMs ?? a.end_to_end_latency_ms;
+    const rawTools = a.toolCalls ?? a.tool_calls;
+    const rawManifest = a.manifestPath ?? a.manifest_path;
+
+    let seed = null;
+    if (a.seed !== undefined && a.seed !== null) {
+      if (typeof a.seed === "number" && Number.isInteger(a.seed)) seed = String(a.seed);
+      else if (typeof a.seed === "string" && a.seed.trim()) seed = a.seed.trim();
+      else throw new AdapterError(`${where}.artifact.seed must be an integer or non-empty string`);
+    }
+
+    const rawCostMetrics = a.costMetrics ?? a.cost_metrics;
+    let costMetrics = {};
+    if (rawCostMetrics !== undefined && rawCostMetrics !== null) {
+      if (!isPlainObject(rawCostMetrics)) throw new AdapterError(`${where}.artifact.costMetrics must be an object`);
+      for (const [k, v] of Object.entries(rawCostMetrics)) {
+        if (typeof v !== "number" || !Number.isFinite(v)) {
+          throw new AdapterError(`${where}.artifact.costMetrics.${k} must be a finite number`);
+        }
+        costMetrics[k] = v;
+      }
+    }
+
+    const rawInputs = a.inputs ?? a.sources ?? a.datasets;
+    let inputs = [];
+    if (rawInputs !== undefined && rawInputs !== null) {
+      if (!Array.isArray(rawInputs) || !rawInputs.every((item) => typeof item === "string" && item.trim())) {
+        throw new AdapterError(`${where}.artifact.inputs must be a list of non-empty strings`);
+      }
+      inputs = rawInputs.map((item) => item.trim());
+    }
+
+    const rawSf = a.simFidelity ?? a.sim_fidelity;
+    let simFidelity = null;
+    if (rawSf !== undefined && rawSf !== null) {
+      if (!isPlainObject(rawSf)) throw new AdapterError(`${where}.artifact.simFidelity must be an object`);
+      let candidates = null;
+      if (rawSf.candidates !== undefined && rawSf.candidates !== null) {
+        if (!Array.isArray(rawSf.candidates)) throw new AdapterError(`${where}.artifact.simFidelity.candidates must be a list`);
+        candidates = rawSf.candidates.map((cand, idx) => {
+          if (!isPlainObject(cand)) {
+            throw new AdapterError(`${where}.artifact.simFidelity.candidates[${idx}] must be an object`);
+          }
+          const simScore = pickNum(
+            cand.simScore ?? cand.sim_score ?? cand.simCalibScore ?? cand.sim_calib_score,
+            `simFidelity.candidates[${idx}].simScore`,
+          );
+          const holdoutScore = pickNum(
+            cand.holdoutScore ?? cand.holdout_score,
+            `simFidelity.candidates[${idx}].holdoutScore`,
+          );
+          if (simScore === null || holdoutScore === null) {
+            throw new AdapterError(`${where}.artifact.simFidelity.candidates[${idx}] requires numeric simScore and holdoutScore`);
+          }
+          return {
+            ...(typeof cand.id === "string" && cand.id.trim() ? { id: cand.id.trim() } : {}),
+            simScore,
+            holdoutScore,
+          };
+        });
+      }
+      simFidelity = {
+        simTrainScore: pickNum(rawSf.simTrainScore ?? rawSf.sim_train_score, "simFidelity.simTrainScore"),
+        simCalibScore: pickNum(rawSf.simCalibScore ?? rawSf.sim_calib_score, "simFidelity.simCalibScore"),
+        holdoutScore: pickNum(rawSf.holdoutScore ?? rawSf.holdout_score, "simFidelity.holdoutScore"),
+        distinctCases: pickNum(rawSf.distinctCases ?? rawSf.distinct_cases, "simFidelity.distinctCases", { integer: true, min: 0 }),
+        ...(candidates ? { candidates } : {}),
+      };
+    }
+
+    artifact = {
+      path: pickStr(a.path, "path"),
+      manifestPath: pickStr(rawManifest, "manifestPath"),
+      sha256: pickStr(rawSha, "sha256"),
+      sizeBytes: pickNum(rawSize, "sizeBytes", { integer: true, min: 0 }),
+      canonicalBytes: pickNum(rawCanonical, "canonicalBytes", { integer: true, min: 0 }),
+      entryCount: pickNum(rawEntries, "entryCount", { integer: true, min: 0 }),
+      seed,
+      p99InferenceUs: pickNum(rawP99, "p99InferenceUs", { min: 0 }),
+      runtimeLlmTokens: pickNum(rawTokens, "runtimeLlmTokens", { integer: true, min: 0 }),
+      endToEndLatencyMs: pickNum(rawLatency, "endToEndLatencyMs", { min: 0 }),
+      toolCalls: pickNum(rawTools, "toolCalls", { integer: true, min: 0 }),
+      costMetrics,
+      inputs,
+      simFidelity,
+    };
+  }
+
   return {
     schema: CLIMB_ROUND_SCHEMA,
     commit: typeof raw.commit === "string" ? raw.commit : "",
@@ -262,6 +376,7 @@ export function validateClimbRound(raw, { outDir = process.cwd(), workDir = null
     blindBundle,
     checkpoint,
     artifacts,
+    artifact,
   };
 }
 
@@ -286,11 +401,13 @@ export function compareEnvFingerprints(baselineFp, candidateFp) {
 }
 
 export async function runCustomAdapter(config, opts) {
-  const { request, requestPath, resultPath } = buildClimbRequest(config, opts);
+  const sourceRoot = opts.sourceRoot ?? config.rootDir;
+  const { request, requestPath, resultPath } = buildClimbRequest(config, { ...opts, sourceRoot });
   const { argv, expectsResultFile } = resolveAdapterCommand(config.adapter.command, {
     requestPath,
     outDir: opts.outDir,
     resultPath,
+    sourceRoot,
   });
   const logFile = join(opts.outDir, "adapter.log");
   const env = {
@@ -300,7 +417,7 @@ export async function runCustomAdapter(config, opts) {
     CLIMB_OUT_DIR: opts.outDir,
     CLIMB_RESULT: resultPath,
     CLIMB_ROOT: opts.workDir,
-    CLIMB_SOURCE_ROOT: opts.sourceRoot ?? config.rootDir,
+    CLIMB_SOURCE_ROOT: sourceRoot,
   };
 
   let proc;

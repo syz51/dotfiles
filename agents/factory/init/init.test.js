@@ -19,6 +19,7 @@ const ALL_PROFILES = [
   { archetype: "service-infra", profile: null, expectedConfig: "climb.metric.json", expectedWorktree: "scripts/worktree-data.sh" },
   { archetype: "agent-eval", profile: null, expectedConfig: "climb.json", expectedWorktree: "scripts/worktree-data.sh" },
   { archetype: "analytical-workbench", profile: null, expectedConfig: "climb.metric.json", expectedWorktree: "scripts/worktree-data.sh" },
+  { archetype: "sim-distill", profile: null, expectedConfig: "climb.distill.json", expectedWorktree: "scripts/worktree-data.py" },
 ];
 
 const tempDirs = [];
@@ -44,7 +45,7 @@ function assertAllActionsShaPinned(ciText) {
   }
 }
 
-describe("factory init across all 7 archetypes (10 profiles)", () => {
+describe("factory init across all 8 archetypes (11 profiles)", () => {
   test.each(ALL_PROFILES)(
     "$archetype (profile=$profile) stamps expected files, SHA-pinned CI, worktree helper, and is strictly idempotent",
     ({ archetype, profile, expectedConfig, expectedWorktree }) => {
@@ -142,6 +143,53 @@ describe("factory init across all 7 archetypes (10 profiles)", () => {
     expect(await factoryMain(["init", "research", "--dir", dir])).toBe(2);
     expect(await factoryMain(["init", "app-ui", "--profile", "quant", "--dir", dir])).toBe(2);
     expect(await factoryMain(["init", "nonexistent", "--dir", dir])).toBe(2);
+  });
+
+  test("sim-distill profile scaffolds lean (<100 LOC) adapter, storage hygiene docs, and runs `climb distill` out of the box", async () => {
+    const pyDir = makeTempDir("factory-sim-distill-py-");
+    const pyRes = initProject({ archetype: "sim-distill", dir: pyDir });
+    expect(pyRes.created).toContain("climb.distill.json");
+    expect(pyRes.created).toContain("scripts/climb_distill_adapter.py");
+    expect(pyRes.created).toContain("scripts/distill_policy.py");
+
+    const adapterPy = readFileSync(join(pyDir, "scripts/climb_distill_adapter.py"), "utf8");
+    expect(adapterPy.trim().split("\n").length).toBeLessThan(100);
+    const pySyntax = spawnSync(
+      "uv",
+      ["run", "--no-project", "python", "-B", "-m", "py_compile", join(pyDir, "scripts/climb_distill_adapter.py"), join(pyDir, "scripts/distill_policy.py")],
+      { encoding: "utf8" },
+    );
+    expect(pySyntax.status, pySyntax.stderr).toBe(0);
+
+    const cfg = loadConfig(join(pyDir, "climb.distill.json"));
+    expect(cfg.adapter.command.some((part) => part.includes("{sourceRoot}"))).toBe(true);
+    expect(cfg.distill?.verifyReproducibility).toBe(true);
+    expect(cfg.distill?.simFidelity?.maxSimHoldoutGap).toBe(0.15);
+
+    const agentsMd = readFileSync(join(pyDir, "AGENTS.md"), "utf8");
+    expect(agentsMd).toContain("< 1 MiB");
+    expect(agentsMd).toContain("> 1 MiB");
+    expect(agentsMd).toContain("storagectl");
+    expect(agentsMd).toContain("pro:");
+    expect(agentsMd).toContain("sai:");
+    expect(agentsMd).toContain("cloud:archive/");
+    expect(agentsMd).toContain("hot-path");
+    expect(agentsMd).toContain("climb.*.json");
+
+    // Dogfood `factory climb distill` directly on the freshly scaffolded python project
+    expect(await factoryMain(["climb", "distill", "--config", join(pyDir, "climb.distill.json")])).toBe(0);
+    expect(existsSync(join(pyDir, "artifacts/policy-table.json"))).toBe(true);
+    expect(existsSync(join(pyDir, "artifacts/artifact-manifest.json"))).toBe(true);
+
+    // Verify bun language variant also stays <100 LOC and executes `climb distill` cleanly
+    const bunDir = makeTempDir("factory-sim-distill-bun-");
+    const bunRes = initProject({ archetype: "sim-distill", lang: "bun", dir: bunDir });
+    expect(bunRes.created).toContain("scripts/climb_distill_adapter.ts");
+    expect(bunRes.created).toContain("scripts/distill_policy.ts");
+    const adapterTs = readFileSync(join(bunDir, "scripts/climb_distill_adapter.ts"), "utf8");
+    expect(adapterTs.trim().split("\n").length).toBeLessThan(100);
+    expect(await factoryMain(["climb", "distill", "--config", join(bunDir, "climb.distill.json")])).toBe(0);
+    expect(existsSync(join(bunDir, "artifacts/policy-table.json"))).toBe(true);
   });
 });
 

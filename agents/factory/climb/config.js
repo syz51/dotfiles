@@ -472,6 +472,7 @@ function validateV2Config(raw, file, { briefText: providedBrief, only } = {}) {
         neutralTelemetryKeys: [],
       },
     },
+    distill: null,
     serve: serveConfig,
     capture: captureConfig,
     viewports,
@@ -539,10 +540,205 @@ function parseBudgetBlock(file, raw, where, { allowRounds = false } = {}) {
   };
 }
 
+function safeRelPath(file, value, where) {
+  const p = text(file, value, where, { max: 400 });
+  const norm = p.replaceAll("\\", "/");
+  if (norm.startsWith("/") || /^[A-Za-z]:\//.test(norm)) {
+    fail(file, `${where} must be a repo-relative path (got "${p}")`);
+  }
+  const parts = norm.split("/");
+  if (parts.some((part) => part === "..")) {
+    fail(file, `${where} must not traverse above the repository root (got "${p}")`);
+  }
+  return norm.replace(/^\.\//, "");
+}
+
+function parseDistillConfig(file, rawDistill) {
+  if (rawDistill === undefined || rawDistill === null) return null;
+  if (typeof rawDistill !== "object" || Array.isArray(rawDistill)) {
+    fail(file, "distill must be a JSON object");
+  }
+  const knownDistill = new Set([
+    "command",
+    "seed",
+    "artifactPath",
+    "manifestPath",
+    "timeoutSec",
+    "verifyReproducibility",
+    "forbiddenSeeds",
+    "forbiddenPaths",
+    "maxArtifactBytes",
+    "maxInferenceUs",
+    "requireZeroRuntimeTokens",
+    "maxEndToEndLatencyMs",
+    "maxToolCalls",
+    "costGuards",
+    "simFidelity",
+    "env",
+  ]);
+  for (const key of Object.keys(rawDistill)) {
+    if (!knownDistill.has(key)) fail(file, `distill: unknown field "${key}"`);
+  }
+
+  let command = null;
+  if (rawDistill.command !== undefined && rawDistill.command !== null) {
+    const [cmd] = argvList(file, [rawDistill.command], "distill.command");
+    command = cmd;
+  }
+
+  let seed = "0";
+  if (rawDistill.seed !== undefined && rawDistill.seed !== null) {
+    if (typeof rawDistill.seed === "number" && Number.isInteger(rawDistill.seed)) {
+      seed = String(rawDistill.seed);
+    } else if (typeof rawDistill.seed === "string" && rawDistill.seed.trim() && rawDistill.seed.length <= 120) {
+      seed = rawDistill.seed.trim();
+    } else {
+      fail(file, "distill.seed must be an integer or a non-empty string of at most 120 characters");
+    }
+  }
+
+  const artifactPath = safeRelPath(file, rawDistill.artifactPath, "distill.artifactPath");
+  const manifestPath =
+    rawDistill.manifestPath === undefined || rawDistill.manifestPath === null
+      ? null
+      : safeRelPath(file, rawDistill.manifestPath, "distill.manifestPath");
+
+  const timeoutSec = number(file, rawDistill.timeoutSec, "distill.timeoutSec", { min: 1, max: 3600, fallback: 300 });
+  const verifyReproducibility = bool(file, rawDistill.verifyReproducibility, "distill.verifyReproducibility", Boolean(command));
+  if (verifyReproducibility && !command) {
+    fail(file, "distill.verifyReproducibility requires distill.command");
+  }
+
+  let forbiddenSeeds = [];
+  if (rawDistill.forbiddenSeeds !== undefined) {
+    if (!Array.isArray(rawDistill.forbiddenSeeds)) fail(file, "distill.forbiddenSeeds must be a list");
+    forbiddenSeeds = rawDistill.forbiddenSeeds.map((item, idx) => {
+      if (typeof item === "number" && Number.isInteger(item)) return String(item);
+      if (typeof item === "string" && item.trim() && item.length <= 120) return item.trim();
+      fail(file, `distill.forbiddenSeeds[${idx}] must be an integer or non-empty string`);
+    });
+  }
+
+  const forbiddenPaths = stringList(file, rawDistill.forbiddenPaths, "distill.forbiddenPaths", { maxLen: 400 });
+
+  const maxArtifactBytes = nullableNumber(file, rawDistill.maxArtifactBytes, "distill.maxArtifactBytes", {
+    min: 1,
+    max: 1_000_000_000,
+    integer: true,
+    fallback: null,
+  });
+  const maxInferenceUs = nullableNumber(file, rawDistill.maxInferenceUs, "distill.maxInferenceUs", {
+    min: 0,
+    max: 1e9,
+    fallback: null,
+  });
+  const requireZeroRuntimeTokens = bool(file, rawDistill.requireZeroRuntimeTokens, "distill.requireZeroRuntimeTokens", true);
+  const maxEndToEndLatencyMs = nullableNumber(file, rawDistill.maxEndToEndLatencyMs, "distill.maxEndToEndLatencyMs", {
+    min: 0,
+    max: 1e9,
+    fallback: null,
+  });
+  const maxToolCalls = nullableNumber(file, rawDistill.maxToolCalls, "distill.maxToolCalls", {
+    min: 0,
+    max: 1_000_000,
+    integer: true,
+    fallback: null,
+  });
+
+  const costGuards = {};
+  if (rawDistill.costGuards !== undefined && rawDistill.costGuards !== null) {
+    const rawCg = plainObject(file, rawDistill.costGuards, "distill.costGuards");
+    for (const [metricName, spec] of Object.entries(rawCg)) {
+      if (!metricName.trim()) fail(file, "distill.costGuards cannot contain an empty metric name");
+      if (typeof spec === "number" && Number.isFinite(spec)) {
+        costGuards[metricName] = { min: null, max: spec };
+        continue;
+      }
+      const obj = plainObject(file, spec, `distill.costGuards.${metricName}`);
+      for (const k of Object.keys(obj)) {
+        if (k !== "min" && k !== "max") fail(file, `distill.costGuards.${metricName}: unknown field "${k}"`);
+      }
+      const min = nullableNumber(file, obj.min, `distill.costGuards.${metricName}.min`, { min: -1e12, max: 1e12, fallback: null });
+      const max = nullableNumber(file, obj.max, `distill.costGuards.${metricName}.max`, { min: -1e12, max: 1e12, fallback: null });
+      if (min === null && max === null) {
+        fail(file, `distill.costGuards.${metricName} must specify min and/or max`);
+      }
+      if (min !== null && max !== null && min > max) {
+        fail(file, `distill.costGuards.${metricName}.min (${min}) cannot exceed max (${max})`);
+      }
+      costGuards[metricName] = { min, max };
+    }
+  }
+
+  let simFidelity = {
+    enabled: false,
+    maxSimHoldoutGap: 0.15,
+    minDistinctCases: null,
+    warnOnIdenticalTrainCalib: true,
+    failOnIdenticalTrainCalib: false,
+    minRankCorrelation: null,
+  };
+  if (rawDistill.simFidelity !== undefined && rawDistill.simFidelity !== null) {
+    const rawSf = plainObject(file, rawDistill.simFidelity, "distill.simFidelity");
+    const knownSf = new Set([
+      "enabled",
+      "maxSimHoldoutGap",
+      "minDistinctCases",
+      "warnOnIdenticalTrainCalib",
+      "failOnIdenticalTrainCalib",
+      "minRankCorrelation",
+    ]);
+    for (const k of Object.keys(rawSf)) {
+      if (!knownSf.has(k)) fail(file, `distill.simFidelity: unknown field "${k}"`);
+    }
+    simFidelity = {
+      enabled: bool(file, rawSf.enabled, "distill.simFidelity.enabled", true),
+      maxSimHoldoutGap: number(file, rawSf.maxSimHoldoutGap, "distill.simFidelity.maxSimHoldoutGap", {
+        min: 0,
+        max: 100,
+        fallback: 0.15,
+      }),
+      minDistinctCases: nullableNumber(file, rawSf.minDistinctCases, "distill.simFidelity.minDistinctCases", {
+        min: 1,
+        max: 1_000_000,
+        integer: true,
+        fallback: null,
+      }),
+      warnOnIdenticalTrainCalib: bool(file, rawSf.warnOnIdenticalTrainCalib, "distill.simFidelity.warnOnIdenticalTrainCalib", true),
+      failOnIdenticalTrainCalib: bool(file, rawSf.failOnIdenticalTrainCalib, "distill.simFidelity.failOnIdenticalTrainCalib", false),
+      minRankCorrelation: nullableNumber(file, rawSf.minRankCorrelation, "distill.simFidelity.minRankCorrelation", {
+        min: -1,
+        max: 1,
+        fallback: null,
+      }),
+    };
+  }
+
+  return {
+    command,
+    seed,
+    artifactPath,
+    manifestPath,
+    timeoutSec,
+    timeoutMs: Math.round(timeoutSec * 1000),
+    verifyReproducibility,
+    forbiddenSeeds,
+    forbiddenPaths,
+    maxArtifactBytes,
+    maxInferenceUs,
+    requireZeroRuntimeTokens,
+    maxEndToEndLatencyMs,
+    maxToolCalls,
+    costGuards,
+    simFidelity,
+    env: stringMap(file, rawDistill.env, "distill.env"),
+  };
+}
+
 function validateV3Config(raw, file, { briefText: providedBrief, only } = {}) {
   const known = new Set([
     "version", "name", "mode", "root", "baseline", "setup", "checks",
-    "boundaryGuard", "adapter", "layer0", "layer1", "layer2",
+    "boundaryGuard", "adapter", "layer0", "layer1", "layer2", "distill",
     "judge", "metric", "budgets", "budgetUsd", "plateau", "hooks", "hub",
     // Ergonomic top-level fields for playwright / native-ui v3 configs:
     "serve", "capture", "viewports", "screens", "journeys", "settleMs", "jobChecks", "brief", "product",
@@ -850,6 +1046,8 @@ function validateV3Config(raw, file, { briefText: providedBrief, only } = {}) {
     autoPublish: bool(file, rawHub.autoPublish, "hub.autoPublish", true),
   };
 
+  const distill = parseDistillConfig(file, raw.distill);
+
   const legacyDriver = adapterDriver === "native-ui" ? "native" : adapterDriver === "playwright" ? "web" : "custom";
 
   const config = {
@@ -868,6 +1066,7 @@ function validateV3Config(raw, file, { briefText: providedBrief, only } = {}) {
     layer0,
     layer1,
     layer2,
+    distill,
     serve: serveConfig,
     capture: captureConfig,
     viewports,

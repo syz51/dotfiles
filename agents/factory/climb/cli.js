@@ -18,6 +18,7 @@ import {
   CaptureError,
   commitSubject,
   diffComplexityStats,
+  gitShowBuffer,
   repoRoot,
   resolveRev,
   runBoundaryGuard,
@@ -45,6 +46,13 @@ import {
   shortTokenCount,
   sumTokenUsage,
 } from "./council.js";
+import {
+  canonicalizeArtifactBuffer,
+  compareArtifactCanonical,
+  DistillError,
+  evaluateDistillGates,
+  runDistillMaterialize,
+} from "./distill.js";
 import { evaluateGates } from "./gates.js";
 import { HubError, publishTsvRun, publishUiRun } from "./hub.js";
 import {
@@ -52,6 +60,7 @@ import {
   appendDecisionRow,
   checkBudgets,
   CLIMB_DECISION_COLUMNS,
+  CLIMB_DISTILL_DECISION_COLUMNS,
   effectiveUsdCaps,
   emptyQuotaTotals,
   jobLedger,
@@ -142,6 +151,7 @@ Exit codes: 0 pass/ok, 1 fail/regression/tie, 2 usage/setup/judge error, 3 budge
 const CLIMB_USAGE = `Usage: bun ~/.config/agents/factory/cli.js climb <subcommand> [options]
 
   capture       Run $0 capture / adapter dry-run + Layer 0/1 hard gates without judge calls.
+  distill       Run pre-commit distill.command to materialize runtime artifact + manifest cleanly.
   round         Evaluate candidate through pre-flight boundaryGuard + envFingerprint + L0/L1,
                 then metric / visual-pairwise / text-pairwise / metric+text-pairwise ->
                 decision.tsv + Champion + auto-revert.
@@ -162,6 +172,7 @@ Options
   --skip-baseline          capture: skip capturing baseline
   --only ID[,ID...]        capture: target subset without touching baseline/Champion state
   --rev REV                capture: evaluate a git rev instead of the working tree
+  --seed SEED              distill: override distill.seed for pre-commit artifact materialization
   --checks                 capture: run config.checks[] too
   -m, --hypothesis TEXT    round: hypothesis logged to decision.tsv (defaults to commit subject)
   --structural             round: mark as an unrestricted structural round
@@ -199,6 +210,7 @@ const OPTIONS = {
   "skip-baseline": { type: "boolean", default: false },
   only: { type: "string" },
   rev: { type: "string" },
+  seed: { type: "string" },
   checks: { type: "boolean", default: false },
   hypothesis: { type: "string", short: "m" },
   structural: { type: "boolean", default: false },
@@ -575,6 +587,11 @@ async function runPostRoundHook(config, run, result) {
   return { ok: proc.code === 0, code: proc.code, output: `${proc.stdout}\n${proc.stderr}`.trim().slice(-1000) };
 }
 
+function decisionColumnsFor(config) {
+  if (config.version === 2) return UI_DECISION_COLUMNS;
+  return config.distill ? CLIMB_DISTILL_DECISION_COLUMNS : CLIMB_DECISION_COLUMNS;
+}
+
 function decisionRowFor(config, result) {
   const commitCell = `${short(result.sha)}${result.dirty ? "+dirty" : ""}`;
   if (config.version === 2) {
@@ -592,6 +609,10 @@ function decisionRowFor(config, result) {
   const hardGates = result.gates?.ok ? "pass" : "fail";
   const m = result.metric ?? null;
   const pw = result.pairwise ?? null;
+  const bytesDelta =
+    typeof result.artifact_bytes_delta === "number" && Number.isFinite(result.artifact_bytes_delta)
+      ? `${result.artifact_bytes_delta >= 0 ? "+" : ""}${result.artifact_bytes_delta}`
+      : "-";
   return {
     id: result.id,
     hypothesis: result.hypothesis,
@@ -604,10 +625,41 @@ function decisionRowFor(config, result) {
     primary_before: m ? fmtMetric(m.before) : "-",
     primary_after: m ? fmtMetric(m.after) : "-",
     primary_delta: m ? `${m.delta >= 0 ? "+" : ""}${fmtMetric(m.delta)}` : "-",
+    ...(config.distill ? { artifact_bytes_delta: bytesDelta } : {}),
     pairwise_verdict: pw ? (pw.orderFlip ? "tie(flip)" : pw.pairwiseVerdict) : "-",
     verdict: result.verdict,
     note: result.note,
   };
+}
+
+function formatSimplifySummary(simplifyStats) {
+  if (!simplifyStats) return "simplify";
+  const art = simplifyStats.artifact;
+  if (art && (art.canonicalBytesDelta < 0 || (art.entryCountDelta !== null && art.entryCountDelta < 0))) {
+    const parts = [`${art.canonicalBytesDelta >= 0 ? "+" : ""}${art.canonicalBytesDelta}B canonical`];
+    if (art.entryCountDelta !== null && art.entryCountDelta < 0) parts.push(`${art.entryCountDelta} entries`);
+    return `simplify (${parts.join(", ")})`;
+  }
+  return `simplify (${simplifyStats.netLoc} LOC)`;
+}
+
+async function distillCommand(config, values) {
+  const outcome = await runDistillMaterialize(config, {
+    seedOverride: values.seed ?? null,
+  });
+  if (values.json) {
+    console.log(JSON.stringify(outcome, null, 2));
+    return 0;
+  }
+  console.log(
+    `Distilled ${outcome.artifactPath} (seed=${outcome.seed}): ${outcome.canonicalBytes}B canonical (${outcome.rawBytes}B raw), sha256=${outcome.sha256.slice(0, 12)}` +
+      (outcome.entryCount != null ? `, entries=${outcome.entryCount}` : ""),
+  );
+  if (outcome.outManifest) {
+    console.log(`Manifest: ${outcome.outManifest}${outcome.manifestSha256Matches ? " (artifact_sha256 verified)" : ""}`);
+  }
+  for (const w of outcome.warnings) console.log(`  WARN ${w}`);
+  return 0;
 }
 
 async function captureCommand(config, values) {
@@ -648,7 +700,7 @@ async function captureCommand(config, values) {
 
     if (config.adapter?.driver === "custom") {
       const outDir = versionDir(run, name);
-      const { checks, adapterRound } = await withSource(config, source, async (root) => {
+      const { checks, adapterRound, distillGate } = await withSource(config, source, async (root) => {
         const checks = values.checks ? await runChecks(config, root) : null;
         const { round } = await runCustomAdapter(config, {
           runId: run.id,
@@ -665,19 +717,30 @@ async function captureCommand(config, values) {
           checkpointDir: config.adapter.checkpoint?.enabled ? checkpointDirOf(config, run) : null,
           onlyTargets: values.only ? values.only.split(",").map((s) => s.trim()).filter(Boolean) : [],
         });
-        return { checks, adapterRound: round };
+        const distillGate = config.distill
+          ? await evaluateDistillGates(config, { workDir: root, adapterRound: round, verifyReproducibility: true })
+          : null;
+        return { checks, adapterRound: round, distillGate };
       });
       const gates = evaluateGates({
         checks,
         layer0: adapterRound.layer0,
         layer0Enabled: Boolean(config.layer0?.enabled),
         adapterLayer1: adapterRound.layer1,
+        distillGate,
         metric: adapterRound.metric,
         maxDefects: config.layer1?.maxDefects ?? 0,
       });
       console.log(`Run ${run.id} · baseline ${short(run.baseline.sha)} (${run.baseline.rev}) · mode=${config.mode}`);
       if (adapterRound.metric?.primary) {
         console.log(`Primary metric: ${adapterRound.metric.primary.name}=${adapterRound.metric.primary.value}`);
+      }
+      if (distillGate?.summary) {
+        const d = distillGate.summary;
+        console.log(
+          `Distill (${d.artifactPath}): ${d.canonicalBytes ?? "-"}B canonical · sha256=${d.sha256 ? d.sha256.slice(0, 12) : "-"} · reproducible=${d.reproducible ?? "n/a"}`,
+        );
+        for (const w of distillGate.warnings ?? []) console.log(`  WARN ${w}`);
       }
       console.log(`Gates: ${gates.ok ? "PASS" : "FAIL"} (${gates.physicsDefects} defects)`);
       for (const f of gates.failures) console.log(`  GATE ${f}`);
@@ -1041,14 +1104,50 @@ async function roundCommand(config, values, { call = undefined } = {}) {
     const settled = config.judge?.settledFixes === false ? [] : settledFixes(entries);
     const repo = await repoRoot(config.rootDir);
 
-    // --simplify: verify diff shrinkage relative to Champion BEFORE spending capture/judge work.
+    // --simplify: verify diff shrinkage (code LOC or canonicalized artifact bytes/entries) relative to
+    // Champion BEFORE spending capture/judge work. Rejects whitespace-only JSON minification gaming.
     let simplifyStats = null;
     if (isSimplify) {
-      simplifyStats = await diffComplexityStats(repo, champion.sha, "HEAD");
+      const excludePaths = config.distill
+        ? [config.distill.artifactPath, config.distill.manifestPath].filter(Boolean)
+        : [];
+      simplifyStats = await diffComplexityStats(repo, champion.sha, "HEAD", { excludePaths });
       if (simplifyStats.changedFiles === 0) {
         throw new RunError("--simplify requires a non-empty diff against Champion");
       }
-      if (simplifyStats.netLoc >= 0) {
+
+      let artifactCompare = null;
+      if (config.distill?.artifactPath) {
+        const champArtBuf = gitShowBuffer(repo, champion.sha, config.distill.artifactPath);
+        const candArtBuf = gitShowBuffer(repo, "HEAD", config.distill.artifactPath);
+        if (champArtBuf && candArtBuf) {
+          const cmp = compareArtifactCanonical(champArtBuf, candArtBuf, config.distill.artifactPath);
+          if (!cmp.ok) throw new RunError(`--simplify artifact comparison failed: ${cmp.error}`);
+          artifactCompare = cmp;
+          simplifyStats.artifact = cmp;
+        }
+      }
+
+      if (artifactCompare) {
+        if (artifactCompare.whitespaceOnlyChange && simplifyStats.codeNetLoc >= 0) {
+          throw new RunError(
+            `--simplify rejected whitespace-only artifact change on ${config.distill.artifactPath} (canonical bytes unchanged: ${artifactCompare.championCanonicalBytes}B -> ${artifactCompare.candidateCanonicalBytes}B, raw ${artifactCompare.championRawBytes}B -> ${artifactCompare.candidateRawBytes}B); prune actual rules/entries or reduce code LOC instead`,
+          );
+        }
+        const canonicalShrunk = artifactCompare.shrunk;
+        const codeShrunk = simplifyStats.codeNetLoc < 0;
+        const allowNeutral =
+          Boolean(values["allow-neutral-loc"]) &&
+          simplifyStats.codeNetLoc === 0 &&
+          artifactCompare.canonicalBytesDelta <= 0 &&
+          !artifactCompare.whitespaceOnlyChange &&
+          Boolean(values.hypothesis?.trim());
+        if (!canonicalShrunk && !codeShrunk && !allowNeutral) {
+          throw new RunError(
+            `--simplify requires canonical artifact shrinkage or code LOC reduction vs Champion (artifact canonical ${artifactCompare.championCanonicalBytes}B -> ${artifactCompare.candidateCanonicalBytes}B [${artifactCompare.canonicalBytesDelta >= 0 ? "+" : ""}${artifactCompare.canonicalBytesDelta}B], code net ${simplifyStats.codeNetLoc >= 0 ? "+" : ""}${simplifyStats.codeNetLoc} LOC); pass --allow-neutral-loc with -m "<explanation>" for neutral simplifications`,
+          );
+        }
+      } else if (simplifyStats.netLoc >= 0) {
         const allowNeutral = Boolean(values["allow-neutral-loc"]) && simplifyStats.netLoc === 0 && Boolean(values.hypothesis?.trim());
         if (!allowNeutral) {
           throw new RunError(
@@ -1091,7 +1190,7 @@ async function roundCommand(config, values, { call = undefined } = {}) {
       writeJsonAtomic(join(run.dir, "rounds", `${roundId}.json`), budgetResult);
       appendJsonl(roundsPath(run), budgetResult);
       appendDecisionRow(decisionPath(run), decisionRowFor(config, budgetResult), {
-        columns: config.version === 2 ? UI_DECISION_COLUMNS : CLIMB_DECISION_COLUMNS,
+        columns: decisionColumnsFor(config),
       });
       printRound(budgetResult, config, run, values.json, null);
       return 3;
@@ -1113,6 +1212,7 @@ async function roundCommand(config, values, { call = undefined } = {}) {
     let checks = null;
     let shots = [];
     let adapterRound = null;
+    let distillGate = null;
     let envMismatchError = null;
     let gates = null;
 
@@ -1123,7 +1223,7 @@ async function roundCommand(config, values, { call = undefined } = {}) {
       const outDir = versionDir(run, roundId);
       const outcome = await withSource(config, tree.dirty ? { root: config.rootDir } : { sha: tree.commit }, async (root) => {
         const chk = await runChecks(config, root);
-        if (!chk.ok) return { chk, round: null };
+        if (!chk.ok) return { chk, round: null, distillGate: null };
         const { round, resultPath } = await runCustomAdapter(config, {
           runId: run.id,
           roundId,
@@ -1141,11 +1241,20 @@ async function roundCommand(config, values, { call = undefined } = {}) {
           checkpointDir: ckDir,
         });
         writeJsonAtomic(resultPath, round);
-        return { chk, round };
+        const dg = config.distill
+          ? await evaluateDistillGates(config, {
+              workDir: root,
+              adapterRound: round,
+              history: fullPrevious,
+              verifyReproducibility: true,
+            })
+          : null;
+        return { chk, round, distillGate: dg };
       });
       if (!tree.dirty) await verifyCleanTree(config.rootDir, tree.commit);
       checks = outcome.chk;
       adapterRound = outcome.round;
+      distillGate = outcome.distillGate;
       shots = adapterRound?.blindBundle?.assets ?? [];
 
       if (adapterRound && config.metric?.requireEnvMatch && baselineRound?.environmentFingerprint) {
@@ -1161,6 +1270,7 @@ async function roundCommand(config, values, { call = undefined } = {}) {
         layer0: adapterRound?.layer0 ?? null,
         layer0Enabled: Boolean(config.layer0?.enabled),
         adapterLayer1: adapterRound?.layer1 ?? null,
+        distillGate,
         metric: adapterRound?.metric ?? null,
         maxDefects: config.layer1?.maxDefects ?? 0,
       });
@@ -1181,6 +1291,38 @@ async function roundCommand(config, values, { call = undefined } = {}) {
         maxDefects: config.layer1?.maxDefects ?? 0,
       });
     }
+
+    // Compute canonical artifact byte delta relative to Champion for distill runs.
+    let artifactBytesDelta = null;
+    if (config.distill?.artifactPath) {
+      if (simplifyStats?.artifact?.canonicalBytesDelta !== undefined) {
+        artifactBytesDelta = simplifyStats.artifact.canonicalBytesDelta;
+      } else if (typeof distillGate?.summary?.canonicalBytes === "number") {
+        let champCanonicalBytes = null;
+        if (champion.round !== null) {
+          const champRound = fullPrevious.find((r) => r.round === champion.round);
+          if (typeof champRound?.distill?.canonicalBytes === "number") {
+            champCanonicalBytes = champRound.distill.canonicalBytes;
+          }
+        }
+        if (champCanonicalBytes === null) {
+          const champBuf = gitShowBuffer(repo, champion.sha, config.distill.artifactPath);
+          if (champBuf) {
+            const champCanon = canonicalizeArtifactBuffer(champBuf, config.distill.artifactPath);
+            if (champCanon.ok) champCanonicalBytes = champCanon.canonicalBytes;
+          }
+        }
+        if (typeof champCanonicalBytes === "number") {
+          artifactBytesDelta = distillGate.summary.canonicalBytes - champCanonicalBytes;
+        }
+      }
+    }
+    const distillFields = config.distill
+      ? {
+          ...(distillGate?.summary ? { distill: distillGate.summary } : {}),
+          artifact_bytes_delta: artifactBytesDelta,
+        }
+      : {};
 
     let result;
     const maybeAutoRevert = async (shouldRevert) => {
@@ -1278,7 +1420,7 @@ async function roundCommand(config, values, { call = undefined } = {}) {
       const simplifyDue = evalRes.promoteChampion ? (isSimplify ? false : Boolean(config.plateau?.simplifyAfterWin)) : false;
 
       const noteParts = [];
-      if (isSimplify) noteParts.push(`simplify (${simplifyStats.netLoc} LOC)`);
+      if (isSimplify) noteParts.push(formatSimplifySummary(simplifyStats));
       if (finalPass) noteParts.push(`target ${config.metric.targetScore} met (best=${fmtMetric(stopCheck.bestPromotedScore)}, attempts=${stopCheck.attemptsLogged}/${stopCheck.minAttempts})`);
       else if (evalRes.promoteChampion) noteParts.push(`new champion vs ${championName(champion)}`);
       else if (reverted) noteParts.push(`auto-reverted to ${championName(champion)} (${short(revertSha)})`);
@@ -1547,7 +1689,7 @@ async function roundCommand(config, values, { call = undefined } = {}) {
         const { restoreCmd, reverted, revertSha, revertError } = await maybeAutoRevert(shouldRevert);
         const simplifyDue = promoteChampion ? (isSimplify ? false : Boolean(config.plateau?.simplifyAfterWin)) : false;
         const noteParts = [];
-        if (isSimplify) noteParts.push(`simplify (${simplifyStats.netLoc} LOC)`);
+        if (isSimplify) noteParts.push(formatSimplifySummary(simplifyStats));
         if (textRes?.guardFailed) noteParts.push(`guard hard-fail (${textRes.failedGuards.map((g) => g.caseId).join(", ")})`);
         else if (textRes?.guardRegressed) noteParts.push("guard regression");
         else if (promoteChampion) noteParts.push(`new champion vs ${championName(champion)}`);
@@ -1762,7 +1904,7 @@ async function roundCommand(config, values, { call = undefined } = {}) {
 
             const noteParts = [];
             if (values.structural) noteParts.push("structural");
-            if (isSimplify) noteParts.push(`simplify (${simplifyStats.netLoc} LOC)`);
+            if (isSimplify) noteParts.push(formatSimplifySummary(simplifyStats));
             if (decision.promoteChampion) noteParts.push(`new champion vs ${championName(champion)}`);
             else if (decision.verdict === "revert") {
               noteParts.push(
@@ -1810,6 +1952,10 @@ async function roundCommand(config, values, { call = undefined } = {}) {
       }
     }
 
+    if (config.distill) {
+      result = { ...result, ...distillFields };
+    }
+
     writeJsonAtomic(join(run.dir, "rounds", `${roundId}.json`), result);
     const { pairwise: pw, jobChecks: jc, settled: _, ...restSummary } = result;
     appendJsonl(roundsPath(run), {
@@ -1841,7 +1987,7 @@ async function roundCommand(config, values, { call = undefined } = {}) {
         : null,
     });
     appendDecisionRow(decisionPath(run), decisionRowFor(config, result), {
-      columns: config.version === 2 ? UI_DECISION_COLUMNS : CLIMB_DECISION_COLUMNS,
+      columns: decisionColumnsFor(config),
     });
 
     if (config.hooks?.postRound) {
@@ -1896,7 +2042,7 @@ async function tournamentCommand(config, values, { call = undefined } = {}) {
       tournamentId,
     });
 
-    const cols = config.version === 2 ? UI_DECISION_COLUMNS : CLIMB_DECISION_COLUMNS;
+    const cols = decisionColumnsFor(config);
     const isBudgetStop = outcome.stage === "budget" || Boolean(outcome.budgetExceeded);
     const eliminatedRefs = new Set(
       (outcome.matches ?? []).flatMap((m) =>
@@ -1977,6 +2123,17 @@ function printRound(result, config, run, json, pub = null) {
         ? "\nLayer 1 UX physics floor failed — 0 LLM judge calls spent. Fix the defects above and run again."
         : "\nLayer 0/1 gate failed — 0 LLM judge calls spent. Fix the defects above and run again.",
     );
+  }
+  if (result.distill) {
+    const d = result.distill;
+    const deltaStr =
+      typeof result.artifact_bytes_delta === "number"
+        ? ` (${result.artifact_bytes_delta >= 0 ? "+" : ""}${result.artifact_bytes_delta}B vs champion)`
+        : "";
+    console.log(
+      `\nDistill (${d.artifactPath}): ${d.canonicalBytes ?? "-"}B canonical${deltaStr} · sha256=${d.sha256 ? d.sha256.slice(0, 12) : "-"} · reproducible=${d.reproducible ?? "n/a"}`,
+    );
+    for (const w of d.warnings ?? []) console.log(`  WARN ${w}`);
   }
   if (result.metric) {
     const m = result.metric;
@@ -2276,6 +2433,7 @@ export async function run(argv, { alias = "climb", call = undefined } = {}) {
 
   const handlers = {
     capture: captureCommand,
+    distill: distillCommand,
     round: (cfg, vals) => roundCommand(cfg, vals, { call }),
     tournament: (cfg, vals) => tournamentCommand(cfg, vals, { call }),
     "verify-judge": (cfg, vals) => verifyJudgeCommand(cfg, vals, { call }),
@@ -2297,6 +2455,7 @@ export async function run(argv, { alias = "climb", call = undefined } = {}) {
       error instanceof ConfigError ||
       error instanceof CaptureError ||
       error instanceof AdapterError ||
+      error instanceof DistillError ||
       error instanceof RunError ||
       error instanceof UsageError ||
       error instanceof JudgeFailedError ||
