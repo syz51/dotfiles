@@ -1059,12 +1059,11 @@ async function roundCommand(config, values, { call = undefined } = {}) {
     }
 
     // Check run-level maxRounds budget before executing.
-    const preRunTotals = ledgerTotals(run);
     const roundCountBudget = checkBudgets({
-      runTotals: preRunTotals,
+      runTotals: emptyQuotaTotals(),
       roundsCount: previous.length,
-      budgets: config.budgets,
-      budgetUsd: config.budgetUsd,
+      budgets: { perRun: { maxRounds: config.budgets?.perRun?.maxRounds } },
+      budgetUsd: null,
       neededCalls: 0,
       neededUsd: 0,
     });
