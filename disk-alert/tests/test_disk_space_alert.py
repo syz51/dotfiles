@@ -4730,5 +4730,120 @@ class SaiStorageBackupSweepTest(unittest.TestCase):
         self.assertIn(str(b1), events[-1]["removed"])
 
 
+class SweepOrcaUpdaterCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+        self.cache_dir = self.root / "orca-updater"
+        self.cache_dir.mkdir()
+        self.app_dir = self.root / "Orca.app"
+        (self.app_dir / "Contents").mkdir(parents=True)
+        # Future reference clock so freshly created files' st_ctime <= cutoff.
+        self.now = datetime.now(timezone.utc) + timedelta(days=30)
+        self.config = alert.Config(
+            state_dir=self.root / "state",
+            orca_updater_cache=self.cache_dir,
+            orca_app=self.app_dir,
+            orca_updater_idle_hours=1.0,
+            orca_updater_abandoned_days=7.0,
+        )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write_installed_version(self, version: str):
+        plist_bytes = plistlib.dumps({"CFBundleShortVersionString": version})
+        (self.app_dir / "Contents" / "Info.plist").write_bytes(plist_bytes)
+
+    def populate_cache(self, cached_version: str, *, age_hours: float = 3.0):
+        pending = self.cache_dir / "pending"
+        pending.mkdir(exist_ok=True)
+        info = pending / "update-info.json"
+        info.write_text(json.dumps({"fileName": f"Orca-{cached_version}-arm64-mac.zip"}))
+        pending_zip = pending / f"Orca-{cached_version}-arm64-mac.zip"
+        pending_zip.write_bytes(b"z" * 4096)
+        root_zip = self.cache_dir / "update.zip"
+        root_zip.write_bytes(b"u" * 4096)
+        ts = (self.now - timedelta(hours=age_hours)).timestamp()
+        for p in (info, pending_zip, pending, root_zip, self.cache_dir):
+            os.utime(p, (ts, ts))
+        return root_zip, pending
+
+    def test_sweeps_already_installed_version_and_preserves_newer_pending_update(self):
+        self.write_installed_version("1.4.329")
+        root_zip, pending = self.populate_cache("1.4.329", age_hours=3.0)
+
+        dry = alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=True)
+        self.assertEqual(len(dry), 2)
+        self.assertTrue(all(item.kind == "orca_updater" and item.error is None for item in dry))
+        self.assertTrue(root_zip.exists() and pending.is_dir())
+
+        swept = alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=False)
+        self.assertEqual(len(swept), 2)
+        self.assertFalse(root_zip.exists() or pending.exists())
+
+        # Newer pending update (<7d idle) must be preserved.
+        root_zip2, pending2 = self.populate_cache("1.4.330", age_hours=3.0)
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=False), [])
+        self.assertTrue(root_zip2.exists() and pending2.is_dir())
+
+        # Abandoned newer download (>=7d idle) IS swept.
+        old_ts = (self.now - timedelta(days=8)).timestamp()
+        for p in (pending2 / "update-info.json", pending2 / "Orca-1.4.330-arm64-mac.zip", pending2, root_zip2, self.cache_dir):
+            os.utime(p, (old_ts, old_ts))
+        swept_old = alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=False)
+        self.assertEqual(len(swept_old), 2)
+        self.assertFalse(root_zip2.exists() or pending2.exists())
+
+    def test_skips_recent_activity_and_fails_closed_on_open_handles(self):
+        self.write_installed_version("1.4.329")
+        root_zip, pending = self.populate_cache("1.4.329", age_hours=0.25)
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, FakeRunner(), self.now, dry_run=False), [])
+        self.assertTrue(root_zip.exists())
+
+        # Make idle > 1h, but lsof reports open file or ps/lsof fails -> fail closed.
+        ts = (self.now - timedelta(hours=3)).timestamp()
+        for p in (pending / "update-info.json", pending / "Orca-1.4.329-arm64-mac.zip", pending, root_zip, self.cache_dir):
+            os.utime(p, (ts, ts))
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, FakeRunner(ps_code=1), self.now, dry_run=False), [])
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, FakeRunner(lsof=""), self.now, dry_run=False), [])
+        busy = FakeRunner(lsof=f"p1\nn{root_zip}\n")
+        self.assertEqual(alert.sweep_orca_updater_cache(self.config, busy, self.now, dry_run=False), [])
+        self.assertTrue(root_zip.exists())
+
+    def test_daily_cli_runs_orca_updater_cleanup_and_honors_disable_flag(self):
+        self.write_installed_version("1.4.329")
+        root_zip, pending = self.populate_cache("1.4.329", age_hours=3.0)
+        base_args = [
+            "daily",
+            "--state-dir", str(self.root / "state"),
+            "--no-board",
+            "--no-notify",
+            "--no-sweep",
+            "--no-worktree-prune",
+            "--no-branch-prune",
+            "--no-fnm-prune",
+            "--no-sai-backup-prune",
+            "--playwright-cache", str(self.root / "no-pw"),
+            "--bun-cache", str(self.root / "no-bun"),
+            "--orca-updater-cache", str(self.cache_dir),
+            "--orca-app", str(self.app_dir),
+        ]
+        out_disabled = io.StringIO()
+        with mock.patch.object(alert, "DAILY_SEARCH_PATH", ""), contextlib.redirect_stdout(out_disabled):
+            rc = alert.main(base_args + ["--no-orca-updater-prune"], run=FakeRunner(), now=self.now)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out_disabled.getvalue())["orca_updater"], [])
+        self.assertTrue(root_zip.exists())
+
+        out_enabled = io.StringIO()
+        with mock.patch.object(alert, "DAILY_SEARCH_PATH", ""), contextlib.redirect_stdout(out_enabled):
+            rc = alert.main(base_args, run=FakeRunner(), now=self.now)
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_enabled.getvalue())
+        self.assertEqual(len(parsed["orca_updater"]), 2)
+        self.assertFalse(root_zip.exists() or pending.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

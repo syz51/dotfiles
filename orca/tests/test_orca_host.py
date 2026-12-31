@@ -766,6 +766,153 @@ class TestOrcaHost(unittest.TestCase):
         finally:
             oh.check_plugin_runtime = orig_check
 
+    def test_check_and_reap_orphans_detects_ppid1_and_staged_paths_preserving_daemons(self) -> None:
+        ps_stdout = "\n".join(
+            [
+                "97814 1 /Applications/Orca.app/Contents/MacOS/Orca",
+                "97841 1 /Applications/Orca.app/Contents/Frameworks/Electron Framework.framework/Helpers/chrome_crashpad_handler --no-rate-limit",
+                "97994 1 /Users/example/Library/Application Support/orca/daemon-host/macos/terminal-host-abc/Orca Agents --max-semi-space-size=4 daemon-entry.js",
+                "40334 1 /Applications/Orca.app/Contents/Resources/runtime/bun-aot/orca-runtime orcad-server.js --port 6768",
+                "97848 97814 /Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper --type=gpu-process",
+                "37500 1 /Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper --type=renderer",
+                "37510 1 /Applications/Orca.app/Contents/Resources/runtime/bun-aot/orca-runtime --orca-internal-child plugin-host-entry",
+                "37520 1 /Applications/Orca.app/Contents/Resources/Orca Menu Bar.app/Contents/MacOS/orca-menu-bar",
+                "37530 97814 /private/var/folders/xx/yy/T/AppTranslocation/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper --type=utility",
+            ]
+        )
+
+        def fake_runner(cmd, *, env=None, timeout=30.0):
+            self.assertEqual(cmd[:2], ["ps", "-axo"])
+            return subprocess.CompletedProcess(cmd, 0, stdout=ps_stdout, stderr="")
+
+        report = oh.check_orphans(runner=fake_runner, self_pid=99999)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["orphan_count"], 4)
+        by_pid = {row["pid"]: (row["role"], row["reason"]) for row in report["orphans"]}
+        self.assertEqual(
+            by_pid,
+            {
+                37500: ("helper", "orphaned_ppid_1"),
+                37510: ("runtime", "orphaned_ppid_1"),
+                37520: ("menu-bar", "orphaned_ppid_1"),
+                37530: ("helper", "staged_bundle_path"),
+            },
+        )
+
+        # Dry-run reap sends no signals.
+        signals_sent: list[tuple[int, int]] = []
+        dry = oh.reap_orphans(
+            dry_run=True,
+            runner=fake_runner,
+            kill_fn=lambda pid, sig: signals_sent.append((pid, sig)),
+            self_pid=99999,
+        )
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(len(dry["found"]), 4)
+        self.assertEqual(signals_sent, [])
+
+        # Live reap sends SIGTERM and stops once ps reports clean.
+        calls = {"n": 0}
+
+        def clearing_runner(cmd, *, env=None, timeout=30.0):
+            calls["n"] += 1
+            out = ps_stdout if calls["n"] == 1 else "97814 1 /Applications/Orca.app/Contents/MacOS/Orca\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        reaped = oh.reap_orphans(
+            dry_run=False,
+            runner=clearing_runner,
+            kill_fn=lambda pid, sig: signals_sent.append((pid, sig)),
+            sleep_fn=lambda _s: None,
+            self_pid=99999,
+        )
+        self.assertEqual(reaped["termed"], [37500, 37510, 37520, 37530])
+        self.assertEqual(reaped["killed"], [])
+        self.assertEqual(reaped["remaining"], [])
+
+    def test_check_repos_flags_missing_and_non_git_unhidden_local_repos(self) -> None:
+        payload = {
+            "ok": True,
+            "result": {
+                "repos": [
+                    {"id": "r1", "displayName": "ok-git", "path": "/repo/ok", "kind": "git", "executionHostId": "local"},
+                    {"id": "r2", "displayName": "deleted", "path": "/repo/gone", "kind": "git"},
+                    {"id": "r3", "displayName": "broken-git", "path": "/repo/nogit", "kind": "git"},
+                    {"id": "r4", "displayName": "hidden-gone", "path": "/repo/hidden", "kind": "git", "hiddenAt": 1700000000},
+                    {"id": "r5", "displayName": "remote-repo", "path": "/remote/only", "kind": "git", "executionHostId": "env-1"},
+                ]
+            },
+        }
+        existing = {"/repo/ok", "/repo/ok/.git", "/repo/nogit"}
+
+        def fake_runner(cmd, *, env=None, timeout=30.0):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        report = oh.check_repos(
+            orca_bin="/fake/orca",
+            runner=fake_runner,
+            path_exists=lambda p: p in existing,
+        )
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["active_local_repos"], 3)
+        self.assertEqual(
+            [(i["id"], i["reason"]) for i in report["issues"]],
+            [("r2", "missing_path"), ("r3", "not_a_git_repo")],
+        )
+
+    def test_check_environments_probes_endpoints_and_never_leaks_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            data_dir = oh.orca_data_dir(home)
+            data_dir.mkdir(parents=True)
+            (data_dir / "orca-environments.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "environments": [
+                            {
+                                "id": "env-ok",
+                                "name": "peer-up",
+                                "endpoints": [
+                                    {
+                                        "id": "ep-1",
+                                        "endpoint": "ws://198.51.100.10:6768",
+                                        "deviceToken": "SUPER_SECRET_TOKEN",
+                                        "publicKeyB64": "SUPER_SECRET_KEY",
+                                    }
+                                ],
+                            },
+                            {
+                                "id": "env-stale",
+                                "name": "peer-stale",
+                                "endpoints": [
+                                    {
+                                        "id": "ep-2",
+                                        "endpoint": "ws://203.0.113.20:6768",
+                                        "deviceToken": "OTHER_SECRET",
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def fake_probe(host: str, port: int, timeout: float):
+                if host == "198.51.100.10" and port == 6768:
+                    return (True, None)
+                return (False, "timed out")
+
+            report = oh.check_environments(home=home, timeout=1.0, tcp_probe=fake_probe)
+            self.assertFalse(report["ok"])
+            self.assertEqual(len(report["environments"]), 2)
+            self.assertEqual([e["name"] for e in report["unreachable"]], ["peer-stale"])
+            serialized = json.dumps(report)
+            self.assertNotIn("SUPER_SECRET_TOKEN", serialized)
+            self.assertNotIn("SUPER_SECRET_KEY", serialized)
+            self.assertNotIn("OTHER_SECRET", serialized)
+
 
 if __name__ == "__main__":
     unittest.main()

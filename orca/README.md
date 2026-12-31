@@ -29,7 +29,19 @@ uv run --no-project --python 3.11 python -B orca/orca_host.py install-serve --bi
 
 # Clean restart (reaps any wedged orcad PIDs before bootstrapping, preserves PTY daemon)
 uv run --no-project --python 3.11 python -B orca/orca_host.py restart-serve
+
+# Detect / reap orphaned (ppid=1) or Squirrel-staged Orca child processes after auto-updates
+uv run --no-project --python 3.11 python -B orca/orca_host.py check-orphans
+uv run --no-project --python 3.11 python -B orca/orca_host.py reap-orphans --dry-run
+
+# Audit unhidden local repos for deleted paths and saved remote environments for stale IPs
+uv run --no-project --python 3.11 python -B orca/orca_host.py check-repos
+uv run --no-project --python 3.11 python -B orca/orca_host.py check-environments
 ```
+
+### Retention & Stale Updater Cleanup (`disk-alert` Daily Maintenance)
+
+`agents/cockpit-paths.toml` declares `lsof_guard = true` retention roots for Orca (`~/orca/workspaces` idle >= 48h, `~/Library/Application Support/orca/agent-session-attachments` >= 30d, `~/Library/Application Support/orca/chat-scratch` >= 14d), while keeping `agy-sessions/` transcripts preserved (`deleteAgentTranscriptsWithWorkspace = false`). `disk-alert/disk_space_alert.py daily` also runs `sweep_orca_updater_cache` to remove stale Squirrel `.zip`/`.blockmap` archives from `~/Library/Caches/orca-updater/` once the cached version is already installed (or abandoned >= 7d) and no updater handles are open.
 
 ### Retired T3 Code (`com.syz51.t3code.desktop`)
 
