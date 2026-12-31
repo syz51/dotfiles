@@ -4470,3 +4470,513 @@ for (const shot of req.shots) {
     expect(champErrs.join("\n")).toContain("zeroLeakScrubber blocked blind bundle");
   });
 });
+
+describe("zeroLeakScrubber deep scanning: asset.title, journey steps[].label, referenceAssets[].title, and nested telemetry", () => {
+  test("scrubBlindBundle detects forbidden patterns in asset.title, journey steps[].label, referenceAssets[].title, and nested telemetry keys/values with cycle protection", () => {
+    const scrubberCfg = {
+      enabled: true,
+      forbiddenPatterns: ["SECRET_TOKEN", "INTERNAL_KEY"],
+      neutralTelemetryKeys: ["frame_stats", "tags", "events", "cyclic_obj", "cyclic_arr"],
+    };
+
+    const expectLeakAt = (bundle, expectedLocation) => {
+      let caught = null;
+      try {
+        scrubBlindBundle(bundle, scrubberCfg, { configDir: scratch });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(LeakDetectedError);
+      expect(caught.violations.some((v) => v.location === expectedLocation)).toBe(true);
+    };
+
+    // 1. asset.title leak (Playwright / native-ui primary caption field)
+    expectLeakAt(
+      {
+        kind: "visual",
+        assets: [{ id: "home.desktop-light", kind: "screen", title: "Home SECRET_TOKEN", file: "/tmp/home.png" }],
+        referenceAssets: [],
+        telemetry: {},
+      },
+      "assets[home.desktop-light].title",
+    );
+
+    // 2. journey asset.steps[].label leak
+    expectLeakAt(
+      {
+        kind: "visual",
+        assets: [
+          {
+            id: "checkout.desktop-light",
+            kind: "journey",
+            title: "Checkout Flow",
+            file: "/tmp/checkout.png",
+            steps: [
+              { id: "open", label: "Open cart" },
+              { id: "pay", label: "Confirm SECRET_TOKEN" },
+            ],
+          },
+        ],
+        referenceAssets: [],
+        telemetry: {},
+      },
+      "assets[checkout.desktop-light].steps[1].label",
+    );
+
+    // 3. referenceAssets[].title leak
+    expectLeakAt(
+      {
+        kind: "visual",
+        assets: [{ id: "main", title: "Main", file: "/tmp/main.png" }],
+        referenceAssets: [{ id: "director_ref", title: "Ref SECRET_TOKEN", label: "Clean Label", file: "/tmp/ref.png" }],
+        telemetry: {},
+      },
+      "referenceAssets[director_ref].title",
+    );
+
+    // 4. nested telemetry object key leak
+    expectLeakAt(
+      {
+        kind: "visual",
+        assets: [],
+        referenceAssets: [],
+        telemetry: {
+          frame_stats: { avg_fps: 60, nested: { INTERNAL_KEY: 123 } },
+        },
+      },
+      "telemetry.frame_stats.nested.INTERNAL_KEY.key",
+    );
+
+    // 5. nested telemetry object string value leak
+    expectLeakAt(
+      {
+        kind: "visual",
+        assets: [],
+        referenceAssets: [],
+        telemetry: {
+          frame_stats: { avg_fps: 60, meta: { note: "branch=SECRET_TOKEN" } },
+        },
+      },
+      "telemetry.frame_stats.meta.note",
+    );
+
+    // 6. nested telemetry array string element leak
+    expectLeakAt(
+      {
+        kind: "visual",
+        assets: [],
+        referenceAssets: [],
+        telemetry: {
+          tags: ["clean-tag", "tag-SECRET_TOKEN"],
+        },
+      },
+      "telemetry.tags[1]",
+    );
+
+    // 7. deeply nested telemetry array-of-objects key & string value leaks
+    expectLeakAt(
+      {
+        kind: "visual",
+        assets: [],
+        referenceAssets: [],
+        telemetry: {
+          events: [{ ok: true }, { INTERNAL_KEY: "ok" }],
+        },
+      },
+      "telemetry.events[1].INTERNAL_KEY.key",
+    );
+    expectLeakAt(
+      {
+        kind: "visual",
+        assets: [],
+        referenceAssets: [],
+        telemetry: {
+          events: [{ details: ["ok", { text: "nested SECRET_TOKEN" }] }],
+        },
+      },
+      "telemetry.events[0].details[1].text",
+    );
+
+    // 8. stripped (non-whitelisted) nested telemetry keys do NOT trigger false positives,
+    //    and non-journey screen steps (action objects without label) / null entries are handled safely
+    const cleanRes = scrubBlindBundle(
+      {
+        kind: "visual",
+        assets: [
+          {
+            id: "home.desktop-light",
+            kind: "screen",
+            title: "Clean Home",
+            steps: [{ kind: "click", arg: "#btn" }, null],
+          },
+        ],
+        referenceAssets: [{ id: "ref", title: "Clean Ref", label: "Clean Ref" }],
+        telemetry: {
+          frame_stats: { avg_fps: 60, notes: ["ok", { label: "clean" }] },
+          unlisted_debug: { INTERNAL_KEY: "SECRET_TOKEN" },
+        },
+      },
+      scrubberCfg,
+      { configDir: scratch },
+    );
+    expect(cleanRes.strippedTelemetryKeys).toEqual(["unlisted_debug"]);
+    expect(cleanRes.bundle.telemetry).toEqual({
+      frame_stats: { avg_fps: 60, notes: ["ok", { label: "clean" }] },
+    });
+
+    // 9. cycle protection in nested telemetry objects & arrays (clean terminates, leaky still throws)
+    const cyclicObj = { label: "clean-cycle" };
+    cyclicObj.self = cyclicObj;
+    const cyclicArr = ["clean-item"];
+    cyclicArr.push(cyclicArr);
+    const cleanCyclic = scrubBlindBundle(
+      {
+        kind: "visual",
+        assets: [],
+        referenceAssets: [],
+        telemetry: { cyclic_obj: cyclicObj, cyclic_arr: cyclicArr },
+      },
+      scrubberCfg,
+      { configDir: scratch },
+    );
+    expect(cleanCyclic.bundle.telemetry.cyclic_obj.label).toBe("clean-cycle");
+
+    const leakyCyclicObj = { nested: {} };
+    leakyCyclicObj.nested.self = leakyCyclicObj;
+    leakyCyclicObj.nested.leaked = "cycle SECRET_TOKEN";
+    expectLeakAt(
+      {
+        kind: "visual",
+        assets: [],
+        referenceAssets: [],
+        telemetry: { cyclic_obj: leakyCyclicObj },
+      },
+      "telemetry.cyclic_obj.nested.leaked",
+    );
+  });
+
+  test("climb round and climb tournament fail closed with 0 LLM calls on title, journey step label, and nested telemetry leaks", async () => {
+    const nativeRepo = join(scratch, "deep-scrub-native-repo");
+    initGitRepo(nativeRepo);
+
+    writeFileSync(
+      join(nativeRepo, "native-capture.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { encodePng } from ${JSON.stringify(join(import.meta.dir, "filmstrip.js"))};
+const req = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const palette = JSON.parse(readFileSync(join(req.root, "palette.json"), "utf8"));
+const writePng = (out, rgb) => {
+  const data = new Uint8Array(8 * 8 * 4);
+  for (let i = 0; i < 64; i++) { data[i*4]=rgb[0]; data[i*4+1]=rgb[1]; data[i*4+2]=rgb[2]; data[i*4+3]=255; }
+  writeFileSync(out, encodePng({ width: 8, height: 8, data }));
+};
+for (const shot of req.shots) {
+  if (shot.kind === "journey") {
+    for (const step of shot.steps) writePng(step.out, palette.rgb);
+  } else {
+    writePng(shot.out, palette.rgb);
+  }
+}
+`,
+    );
+    writeFileSync(join(nativeRepo, "palette.json"), JSON.stringify({ rgb: [20, 40, 60] }));
+    git(nativeRepo, "add", ".");
+    git(nativeRepo, "commit", "-m", "native baseline");
+    const nativeBaseSha = git(nativeRepo, "rev-parse", "HEAD");
+
+    git(nativeRepo, "checkout", "-b", "cand-a");
+    writeFileSync(join(nativeRepo, "palette.json"), JSON.stringify({ rgb: [80, 100, 120] }));
+    git(nativeRepo, "add", "palette.json");
+    git(nativeRepo, "commit", "-m", "native cand a");
+
+    git(nativeRepo, "checkout", nativeBaseSha);
+    git(nativeRepo, "checkout", "-b", "cand-b");
+    writeFileSync(join(nativeRepo, "palette.json"), JSON.stringify({ rgb: [160, 130, 90] }));
+    git(nativeRepo, "add", "palette.json");
+    git(nativeRepo, "commit", "-m", "native cand b");
+
+    const writeNativeConfig = (filename, { screens = [], journeys = [], forbiddenPatterns }) => {
+      const cfgPath = join(scratch, filename);
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          version: 3,
+          name: filename.replace(/\.json$/, ""),
+          mode: "visual-pairwise",
+          root: nativeRepo,
+          baseline: "HEAD",
+          adapter: {
+            driver: "native-ui",
+            command: ["bun", "native-capture.js", "{request}"],
+          },
+          viewports: { desktop: { width: 320, height: 240 } },
+          screens,
+          journeys,
+          layer2: { zeroLeakScrubber: { enabled: true, forbiddenPatterns } },
+          judge: { model: "gemini-4-neon", effort: "high" },
+          hub: { kind: "ui", autoPublish: false },
+        }),
+      );
+      return cfgPath;
+    };
+
+    const runRoundJson = async (cfgPath, stateSubdir) => {
+      setEnv({ AGENT_FACTORY_STATE: join(scratch, stateSubdir), CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+      let calls = 0;
+      const out = [];
+      const origLog = console.log;
+      console.log = (...a) => out.push(a.join(" "));
+      let code;
+      try {
+        code = await climbCliRun(["round", "--json", "--config", cfgPath, "--baseline", nativeBaseSha, "--no-sync"], {
+          call: async () => {
+            calls++;
+            throw new Error("judge should not be called when zeroLeakScrubber blocks bundle");
+          },
+        });
+      } finally {
+        console.log = origLog;
+      }
+      return { code, calls, payload: JSON.parse(out.join("\n")) };
+    };
+
+    // 1. climb round fails closed with 0 LLM calls on asset.title leak
+    const titleLeakCfg = writeNativeConfig("native-title-leak.json", {
+      screens: [{ id: "main", title: "Main SECRET_TITLE_LEAK", views: ["desktop-light"] }],
+      forbiddenPatterns: ["SECRET_TITLE_LEAK"],
+    });
+    const titleRound = await runRoundJson(titleLeakCfg, "state-round-title");
+    expect(titleRound.code).toBe(1);
+    expect(titleRound.calls).toBe(0);
+    expect(titleRound.payload.stage).toBe("gates");
+    expect(titleRound.payload.verdict).toBe("gate_fail");
+    expect(titleRound.payload.note).toContain("assets[main.desktop-light].title");
+
+    // 2. climb round fails closed with 0 LLM calls on journey asset.steps[].label leak
+    const stepLeakCfg = writeNativeConfig("native-step-leak.json", {
+      journeys: [
+        {
+          id: "checkout",
+          title: "Checkout Flow",
+          views: ["desktop-light"],
+          steps: [
+            { id: "open", label: "Open Cart" },
+            { id: "submit", label: "Submit SECRET_STEP_LEAK" },
+          ],
+        },
+      ],
+      forbiddenPatterns: ["SECRET_STEP_LEAK"],
+    });
+    const stepRound = await runRoundJson(stepLeakCfg, "state-round-step");
+    expect(stepRound.code).toBe(1);
+    expect(stepRound.calls).toBe(0);
+    expect(stepRound.payload.stage).toBe("gates");
+    expect(stepRound.payload.verdict).toBe("gate_fail");
+    expect(stepRound.payload.note).toContain("assets[checkout.desktop-light].steps[1].label");
+
+    // 3. climb tournament (native-ui) fails closed with 0 LLM calls on title & journey step label leaks
+    //    (both candidate branch gate_fail with clean Champion AND Champion fail-closed exit 2)
+    for (const [cfgPath, expectedLoc] of [
+      [titleLeakCfg, "assets[main.desktop-light].title"],
+      [stepLeakCfg, "assets[checkout.desktop-light].steps[1].label"],
+    ]) {
+      setEnv({ AGENT_FACTORY_STATE: join(scratch, `state-tourney-${expectedLoc.replace(/[^a-z0-9]/gi, "_")}`), CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+      const loaded = loadConfig(cfgPath);
+      const tRun = await openRun(loaded, { fresh: true, baseline: nativeBaseSha });
+      const cleanPng = makeSolidPng(join(scratch, "clean-champ.png"), 20, 40, 60);
+      const cleanChampShots = [
+        { id: "main.desktop-light", targetId: "main", title: "Clean Screen", kind: "screen", view: "desktop-light", scheme: "light", width: 320, height: 240, file: cleanPng },
+      ];
+      let branchCalls = 0;
+      const branchOutcome = await runTournament({
+        config: loaded,
+        run: tRun,
+        candidates: ["cand-a", "cand-b"],
+        champion: { round: null, sha: nativeBaseSha },
+        championData: {
+          resultPath: null,
+          adapterRound: null,
+          shots: cleanChampShots,
+          referenceAssets: [],
+          telemetry: {},
+          textCases: [],
+          primaryMetric: null,
+        },
+        baseline: cleanChampShots,
+        baselineRound: null,
+        baselineResultPath: null,
+        roundJudge: loaded.judge,
+        call: async () => {
+          branchCalls++;
+          throw new Error("judge should not be called on branch leak");
+        },
+      });
+      expect(branchCalls).toBe(0);
+      expect(branchOutcome.stage).toBe("gates");
+      expect(branchOutcome.promoted).toBe(false);
+      expect(branchOutcome.branches.every((b) => !b.ok && b.verdict === "gate_fail" && b.note.includes(expectedLoc))).toBe(true);
+
+      let champCalls = 0;
+      const errs = [];
+      const origErr = console.error;
+      console.error = (...a) => errs.push(a.join(" "));
+      let champCode;
+      try {
+        champCode = await climbCliRun(
+          ["tournament", "--config", cfgPath, "--baseline", nativeBaseSha, "--candidates", "cand-a,cand-b", "--no-sync"],
+          {
+            call: async () => {
+              champCalls++;
+              throw new Error("judge should not be called on Champion leak");
+            },
+          },
+        );
+      } finally {
+        console.error = origErr;
+      }
+      expect(champCode).toBe(2);
+      expect(champCalls).toBe(0);
+      expect(errs.join("\n")).toContain(expectedLoc);
+    }
+
+    // 4. climb round & climb tournament (custom visual-pairwise) fail closed with 0 LLM calls on nested telemetry leaks
+    const customRepo = join(scratch, "deep-scrub-custom-repo");
+    initGitRepo(customRepo);
+    writeFileSync(
+      join(customRepo, "adapter.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { encodePng } from ${JSON.stringify(join(import.meta.dir, "filmstrip.js"))};
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "telemetry.json"), "utf8"));
+const png = join(req.outDir || process.env.CLIMB_OUT_DIR, "main.png");
+const px = new Uint8Array(8 * 8 * 4);
+for (let i = 0; i < 64; i++) { px[i*4]=data.rgb[0]; px[i*4+1]=data.rgb[1]; px[i*4+2]=data.rgb[2]; px[i*4+3]=255; }
+writeFileSync(png, encodePng({ width: 8, height: 8, data: px }));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  blindBundle: {
+    kind: "visual",
+    referenceAssets: [],
+    assets: [{ id: "main", path: png, label: "Main View" }],
+    telemetry: data.telemetry,
+    textCases: [],
+  },
+}));
+`,
+    );
+    writeFileSync(
+      join(customRepo, "climb.json"),
+      JSON.stringify({
+        version: 3,
+        name: "custom-nested-telemetry-scrub",
+        mode: "visual-pairwise",
+        baseline: "HEAD",
+        adapter: { driver: "custom", command: ["bun", "adapter.js"] },
+        layer2: {
+          zeroLeakScrubber: {
+            enabled: true,
+            forbiddenPatterns: ["SECRET_NESTED_TELEMETRY"],
+            neutralTelemetryKeys: ["frame_stats"],
+          },
+        },
+        judge: { model: "gemini-4-neon", effort: "high" },
+        hub: { kind: "game", autoPublish: false },
+      }),
+    );
+    writeFileSync(
+      join(customRepo, "telemetry.json"),
+      JSON.stringify({ rgb: [20, 30, 40], telemetry: { frame_stats: { avg_fps: 60, tags: ["clean"] } } }),
+    );
+    git(customRepo, "add", ".");
+    git(customRepo, "commit", "-m", "clean custom baseline");
+    const customBaseSha = git(customRepo, "rev-parse", "HEAD");
+
+    // Candidate commit adds nested telemetry object/array leak -> climb round fails closed (gate_fail, 0 LLM calls)
+    writeFileSync(
+      join(customRepo, "telemetry.json"),
+      JSON.stringify({
+        rgb: [90, 100, 110],
+        telemetry: { frame_stats: { avg_fps: 62, details: [{ note: "leak SECRET_NESTED_TELEMETRY" }] } },
+      }),
+    );
+    git(customRepo, "add", "telemetry.json");
+    git(customRepo, "commit", "-m", "leaky nested telemetry candidate");
+    const leakyNestedSha = git(customRepo, "rev-parse", "HEAD");
+
+    setEnv({ AGENT_FACTORY_STATE: join(scratch, "state-custom-round-nested"), CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    let customRoundCalls = 0;
+    const roundOut = [];
+    const origLog = console.log;
+    console.log = (...a) => roundOut.push(a.join(" "));
+    let customRoundCode;
+    try {
+      customRoundCode = await climbCliRun(
+        ["round", "--json", "--config", join(customRepo, "climb.json"), "--baseline", customBaseSha, "--no-sync"],
+        {
+          call: async () => {
+            customRoundCalls++;
+            throw new Error("judge should not be called on nested telemetry leak");
+          },
+        },
+      );
+    } finally {
+      console.log = origLog;
+    }
+    expect(customRoundCode).toBe(1);
+    expect(customRoundCalls).toBe(0);
+    const customRoundPayload = JSON.parse(roundOut.join("\n"));
+    expect(customRoundPayload.stage).toBe("gates");
+    expect(customRoundPayload.verdict).toBe("gate_fail");
+    expect(customRoundPayload.note).toContain("telemetry.frame_stats.details[0].note");
+
+    // Tournament with leaky nested telemetry in Champion fails closed with exit 2 and 0 LLM calls
+    git(customRepo, "checkout", customBaseSha);
+    git(customRepo, "checkout", "-b", "clean-a");
+    writeFileSync(
+      join(customRepo, "telemetry.json"),
+      JSON.stringify({ rgb: [120, 130, 140], telemetry: { frame_stats: { avg_fps: 61, tags: ["clean-a"] } } }),
+    );
+    git(customRepo, "add", "telemetry.json");
+    git(customRepo, "commit", "-m", "clean a");
+
+    git(customRepo, "checkout", customBaseSha);
+    git(customRepo, "checkout", "-b", "clean-b");
+    writeFileSync(
+      join(customRepo, "telemetry.json"),
+      JSON.stringify({ rgb: [150, 160, 170], telemetry: { frame_stats: { avg_fps: 63, tags: ["clean-b"] } } }),
+    );
+    git(customRepo, "add", "telemetry.json");
+    git(customRepo, "commit", "-m", "clean b");
+
+    setEnv({ AGENT_FACTORY_STATE: join(scratch, "state-custom-tourney-nested"), CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    let customTourneyCalls = 0;
+    const tourneyErrs = [];
+    const origErr = console.error;
+    console.error = (...a) => tourneyErrs.push(a.join(" "));
+    let customTourneyCode;
+    try {
+      customTourneyCode = await climbCliRun(
+        ["tournament", "--config", join(customRepo, "climb.json"), "--baseline", leakyNestedSha, "--candidates", "clean-a,clean-b", "--no-sync"],
+        {
+          call: async () => {
+            customTourneyCalls++;
+            throw new Error("judge should not be called on nested telemetry leak in Champion");
+          },
+        },
+      );
+    } finally {
+      console.error = origErr;
+    }
+    expect(customTourneyCode).toBe(2);
+    expect(customTourneyCalls).toBe(0);
+    expect(tourneyErrs.join("\n")).toContain("telemetry.frame_stats.details[0].note");
+  });
+});
