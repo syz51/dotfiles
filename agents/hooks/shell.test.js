@@ -1694,7 +1694,87 @@ test("tracks simple single-assignment literal shell variables for cd, pushd, env
   expect(makeDirs('WT=/tmp/a; print -rv WT /tmp/b; cd "$WT" && make')).toEqual([undefined]);
   expect(makeDirs('WT=/tmp/a; print -rvWT /tmp/b; cd "$WT" && make')).toEqual([undefined]);
   expect(makeDirs('WT=/tmp/a; print -f "%s" -v WT /tmp/b; cd "$WT" && make')).toEqual([undefined]);
-  expect(makeDirs('WT=/tmp/a; print -r "$WT"; cd "$WT" && make')).toEqual(["/tmp/a"]);
+  expect(makeDirs('WT=/tmp/wt; print -r "$WT"; cd "$WT" && make')).toEqual(["/tmp/wt"]);
+  expect(makeDirs('WT=/tmp/wt; printf "WT=%s\\n" "$WT"; cd "$WT" && make')).toEqual(["/tmp/wt"]);
+  expect(makeDirs('WT=/tmp/wt; [[ -d "$WT" ]] && cd "$WT" && make')).toEqual(["/tmp/wt"]);
+  expect(makeDirs('WT=/tmp/wt; trap \'rm -rf /tmp/x\' EXIT; cd "$WT" && make')).toEqual(["/tmp/wt"]);
+  expect(makeDirs('HOME=/main; WT=/tmp/wt; cd "$WT" && make')).toEqual(["/tmp/wt"]);
+  expect(makeDirs('WT=/tmp/wt; cd "$WT" < /dev/null && make')).toEqual(["/tmp/wt"]);
+  expect(makeDirs('WT=/tmp/wt; set -euo pipefail; cd "$WT" && make')).toEqual(["/tmp/wt"]);
+  expect(makeDirs('WT=/tmp/wt; set -- "$WT"; cd "$WT" && make')).toEqual(["/tmp/wt"]);
+
+  // Redirections on assignment, declaration, or compound commands leave vars unresolved
+  expect(makeDirs('WT=/tmp/wt < /nonexistent_xyz; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('export WT=/tmp/wt < /nonexistent_xyz; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('declare WT=/tmp/wt < /nonexistent_xyz; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('readonly WT=/tmp/wt < /nonexistent_xyz; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('export WT=/tmp/wt >&99; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('< /nonexistent_xyz WT=/tmp/wt; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('{ WT=/tmp/wt; } < /nonexistent_xyz; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('if true; then WT=/tmp/wt; else WT=/tmp/wt; fi < /nonexistent_xyz; cd "$WT" && make')).toEqual([undefined]);
+
+  // time / time -p / coproc with function definitions and zsh single-line brace functions isolate vars
+  expect(makeDirs('time function f { true; WT=/tmp/wt; }; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('time -p function f { true; WT=/tmp/wt; }; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('f() time { true; WT=/tmp/wt; }; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('f() time case a in *) WT=/tmp/wt;; esac; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('time function f case a in *) WT=/tmp/wt;; esac; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('coproc function f { true; WT=/tmp/wt; }; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('f() { WT=/tmp/wt }; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('{ WT=/tmp/wt } | cat; cd "$WT" && make')).toEqual([undefined]);
+
+  // zsh builtins set -A/+A, integer, float, private, typeset -L N -T, printf/print %d, strftime -s, trap DEBUG
+  expect(makeDirs('WT=/tmp/a; set -A WT /tmp/b; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; set +A WT /tmp/b; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; set -eA WT /tmp/b; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; set +eA WT /tmp/b; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; set -AWT /tmp/b; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; set -o noglob -A WT /tmp/b; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; set -A "$TARGET" /tmp/b; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; integer WT=1; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; float WT=1; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; private WT=/tmp/b; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('integer WT=/tmp/wt; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('float WT=/tmp/wt; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; typeset -L 10 -T WT wt; wt=(/tmp/b); cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; printf "%d\\n" "WT=1"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; print -f "%d\\n" "WT=1"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; strftime -s WT "%Y" 0; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; trap \'WT=/tmp/b\' DEBUG; true; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT==ls; cd "$WT" && make')).toEqual([undefined]);
+
+  // Arithmetic/indirect parameter mutations in inputs, < file, array subscripts, [[ ... ]], substring, $[], zsh (P)
+  expect(makeDirs('WT=/tmp/a; : <<< "$((WT=1))"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; : <<< "${WT::=/tmp/b}"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; : <<EOF\n$((WT=1))\nEOF\ncd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; : < "$((WT=1))"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; : < "${WT::=/tmp/b}"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; : "${a[WT=1]}"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; : "${x:WT=1}"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; : "${x:0:WT=1}"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; : "$[WT=1]"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; : $[ WT = 1 ]; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; a[WT=1]=foo; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; unset "a[WT=1]"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; [ -v "a[WT=1]" ]; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; [[ WT=1 -eq 1 ]]; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; [[ a -eq 1 && 1 -eq WT=1 ]]; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; repeat WT=1; do :; done; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; for((0;WT=1;0)); do break; done; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('X=WT; WT=/tmp/a; : ${(P)X::=/tmp/b}; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; : "${(L)WT::=/tmp/b}"; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('WT=/tmp/a; : "${WT[1]::=/tmp/b}"; cd "$WT" && make')).toEqual([undefined]);
+
+  // HOME reassignment disables tilde expansion in assignments and path resolution
+  expect(makeDirs('HOME=/main; WT=~/sub; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('HOME=/main; WT=~; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('HOME=/main; WT=sub; cd ~/$WT && make')).toEqual([undefined]);
+  expect(makeDirs('export HOME=/main; WT=~/sub; cd "$WT" && make')).toEqual([undefined]);
+  expect(makeDirs('unset HOME; WT=~/sub; cd "$WT" && make')).toEqual([undefined]);
+  expect(gitDir('HOME=/main; WT=~/sub; git -C "$WT" status')).toBeUndefined();
+  expect(gitDir('HOME=/main; WT=sub; git -C ~/$WT status')).toBeUndefined();
+  expect(makeDirs('HOME=/main; WT=sub; env -C ~/$WT make')).toEqual([undefined]);
+  expect(makeDirs('HOME=/main; WT=sub; sudo -D ~/$WT make')).toEqual([undefined]);
   expect(makeDirs('WT=/tmp/a; wait -p WT; cd "$WT" && make')).toEqual([undefined]);
   expect(makeDirs('WT=/tmp/a; : "${WT:=/tmp/b}"; cd "$WT" && make')).toEqual([undefined]);
   expect(makeDirs('WT=/tmp/a; ((WT=1)); cd "$WT" && make')).toEqual([undefined]);
