@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import ipaddress
 import json
 import plistlib
@@ -597,6 +599,172 @@ class TestOrcaHost(unittest.TestCase):
             self.assertIn("timed out", msg)
             self.assertIn("15.0s", msg)
             self.assertIn("5002(orcad)", msg)
+
+    def test_check_plugin_runtime_handles_headless_orcad_unavailable_plugin_service(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_runner(cmd, *, env=None, timeout=30.0):
+            calls.append(list(cmd))
+            if cmd[1] == "status":
+                payload = {
+                    "ok": True,
+                    "result": {
+                        "app": {"running": True, "pid": 40334, "desktopWindowStatus": "blocked"},
+                        "runtime": {
+                            "state": "ready",
+                            "reachable": True,
+                            "runtimeId": "rt-air",
+                            "appVersion": "1.4.323",
+                            "remoteUpdateSupport": {
+                                "installMode": "unsupported-headless-serve",
+                                "automatic": False,
+                            },
+                        },
+                    },
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+            if cmd[1:3] == ["plugin", "list"]:
+                err_payload = {
+                    "ok": False,
+                    "error": {
+                        "code": "runtime_error",
+                        "message": "Plugin service is not available on this runtime",
+                    },
+                }
+                return subprocess.CompletedProcess(cmd, 1, stdout=json.dumps(err_payload), stderr="")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        report = oh.check_plugin_runtime(orca_bin="/fake/orca", runner=fake_runner)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["runtime_kind"], "headless-orcad")
+        self.assertEqual(report["desktop_window_status"], "blocked")
+        self.assertEqual(report["install_mode"], "unsupported-headless-serve")
+        self.assertFalse(report["plugin_service_available"])
+        self.assertFalse(report["plugin_panel_shot_available"])
+        self.assertTrue(report["offline_cli_available"])
+        self.assertEqual(report["plugin_error_code"], "runtime_error")
+        self.assertIn("ORCA_SERVE_RUNTIME=orcad", report["reason"])
+        self.assertTrue(any("headless-browser" in step for step in report["fallback"]))
+        self.assertEqual(
+            calls,
+            [
+                ["/fake/orca", "status", "--environment", "local", "--json"],
+                ["/fake/orca", "plugin", "list", "--environment", "local", "--json"],
+            ],
+        )
+
+    def test_check_plugin_runtime_reports_desktop_available_and_panel_shot_ready(self) -> None:
+        def fake_runner(cmd, *, env=None, timeout=30.0):
+            if cmd[1] == "status":
+                payload = {
+                    "ok": True,
+                    "result": {
+                        "app": {"running": True, "pid": 9889, "desktopWindowStatus": "openable"},
+                        "runtime": {
+                            "state": "ready",
+                            "reachable": True,
+                            "runtimeId": "rt-pro",
+                            "appVersion": "1.4.328",
+                            "remoteUpdateSupport": {"installMode": "interactive", "automatic": True},
+                        },
+                    },
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+            if cmd[1:3] == ["plugin", "list"]:
+                payload = {"ok": True, "result": {"plugins": [{"pluginKey": "a.b"}, {"pluginKey": "c.d"}]}}
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        report = oh.check_plugin_runtime(orca_bin="/fake/orca", runner=fake_runner)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["runtime_kind"], "desktop")
+        self.assertTrue(report["plugin_service_available"])
+        self.assertTrue(report["plugin_panel_shot_available"])
+        self.assertEqual(report["plugin_count"], 2)
+        self.assertEqual(report["fallback"], [])
+
+    def test_check_plugin_runtime_fails_on_desktop_error_or_unreachable_runtime(self) -> None:
+        def desktop_error_runner(cmd, *, env=None, timeout=30.0):
+            if cmd[1] == "status":
+                payload = {
+                    "ok": True,
+                    "result": {
+                        "app": {"running": True, "pid": 9889, "desktopWindowStatus": "available"},
+                        "runtime": {
+                            "state": "ready",
+                            "reachable": True,
+                            "runtimeId": "rt-pro",
+                            "remoteUpdateSupport": {"installMode": "interactive"},
+                        },
+                    },
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+            if cmd[1:3] == ["plugin", "list"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout=json.dumps({"ok": False, "error": {"code": "runtime_error", "message": "boom"}}),
+                    stderr="",
+                )
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        err_report = oh.check_plugin_runtime(orca_bin="/fake/orca", runner=desktop_error_runner)
+        self.assertFalse(err_report["ok"])
+        self.assertEqual(err_report["runtime_kind"], "desktop")
+        self.assertFalse(err_report["plugin_service_available"])
+        self.assertEqual(err_report["plugin_error_message"], "boom")
+
+        def unreachable_runner(cmd, *, env=None, timeout=30.0):
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout=json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "remote_runtime_unavailable",
+                            "message": "host did not answer",
+                        },
+                    }
+                ),
+                stderr="",
+            )
+
+        down_report = oh.check_plugin_runtime(
+            orca_bin="/fake/orca", environment="desktop-peer", runner=unreachable_runner
+        )
+        self.assertFalse(down_report["ok"])
+        self.assertFalse(down_report["reachable"])
+        self.assertEqual(down_report["runtime_kind"], "unreachable")
+        self.assertEqual(down_report["error_code"], "remote_runtime_unavailable")
+        self.assertIn("host did not answer", down_report["reason"])
+
+    def test_check_plugin_runtime_cli_exit_codes_for_require_flags(self) -> None:
+        orig_check = oh.check_plugin_runtime
+        try:
+            oh.check_plugin_runtime = lambda **kwargs: {
+                "ok": True,
+                "target": "local",
+                "reachable": True,
+                "runtime_kind": "headless-orcad",
+                "desktop_window_status": "blocked",
+                "install_mode": "unsupported-headless-serve",
+                "plugin_service_available": False,
+                "plugin_panel_shot_available": False,
+                "plugin_count": None,
+                "offline_cli_available": True,
+                "offline_cli_commands": list(oh.OFFLINE_PLUGIN_CLI_COMMANDS),
+                "reason": "headless orcad",
+                "fallback": list(oh.HEADLESS_PLUGIN_FALLBACK_STEPS),
+            }
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(oh.main(["check-plugin-runtime", "--json"]), 0)
+                self.assertEqual(oh.main(["check-plugin-runtime", "--require-plugin-service"]), 1)
+                self.assertEqual(oh.main(["check-plugin-runtime", "--require-panel-shot"]), 1)
+            self.assertIn("headless-orcad", buf.getvalue())
+        finally:
+            oh.check_plugin_runtime = orig_check
 
 
 if __name__ == "__main__":

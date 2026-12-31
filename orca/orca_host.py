@@ -1013,6 +1013,269 @@ def install_serve_plist(
     }
 
 
+PLUGIN_SERVICE_UNAVAILABLE_SNIPPET = "Plugin service is not available on this runtime"
+OFFLINE_PLUGIN_CLI_COMMANDS: tuple[str, ...] = (
+    "orca plugin types .",
+    "orca plugin validate . --json",
+    "orca plugin check . --json",
+    "orca plugin inspect . --json",
+    "orca plugin test . --json",
+)
+HEADLESS_PLUGIN_FALLBACK_STEPS: tuple[str, ...] = (
+    "Run offline plugin CLI checks locally (orca plugin types/validate/check/inspect/test, or bun run verify).",
+    "Use headless-browser (Playwright/headless Chromium) for local dark/light visual UI verification.",
+    "For host-RPC plugin commands (orca plugin list/shot/open/dev load), target a reachable interactive desktop Orca host via --environment <desktop-host>.",
+)
+
+
+def _extract_orca_error(proc: subprocess.CompletedProcess[str]) -> tuple[Optional[str], str]:
+    """Parse an Orca CLI JSON error envelope when present, falling back to stderr/stdout."""
+    raw = (proc.stdout or "").strip()
+    if raw:
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                code = err.get("code") if isinstance(err.get("code"), str) else None
+                msg = err.get("message") if isinstance(err.get("message"), str) else ""
+                if msg:
+                    return code, msg
+    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+    return None, detail
+
+
+def check_plugin_runtime(
+    *,
+    home: Optional[Path] = None,
+    orca_bin: Optional[str] = None,
+    environment: str = "local",
+    probe_plugin_list: bool = True,
+    env: Optional[Mapping[str, str]] = None,
+    runner: Runner = _default_runner,
+    which: Callable[[str], Optional[str]] = shutil.which,
+) -> dict[str, Any]:
+    """Inspect whether an Orca runtime exposes PluginService and panel screenshot support.
+
+    Headless Air hosts run `com.syz51.orca.serve` with `ORCA_SERVE_RUNTIME=orcad`, where
+    `orcad-server.js` does not initialize `PluginService` and reports
+    `desktopWindowStatus = "blocked"` / `installMode = "unsupported-headless-serve"`.
+    Offline plugin CLI commands (`types`, `validate`, `check`, `inspect`, `test`) still
+    work locally, while host-RPC plugin commands (`list`, `shot`, `open`, `dev load`)
+    require an interactive desktop Orca runtime.
+    """
+    resolved_home = (home if home is not None else Path.home()).expanduser()
+    resolved_bin = orca_bin or which("orca") or DEFAULT_ORCA_BIN
+    target_env = environment.strip() or "local"
+
+    run_env = dict(os.environ if env is None else env)
+    run_env["HOME"] = str(resolved_home)
+    if target_env == "local":
+        run_env.pop("ORCA_ENVIRONMENT", None)
+        run_env.pop("ORCA_PAIRING_CODE", None)
+
+    status_cmd = [resolved_bin, "status", "--environment", target_env, "--json"]
+    try:
+        status_proc = runner(status_cmd, env=run_env, timeout=15.0)
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "ok": False,
+            "target": target_env,
+            "reachable": False,
+            "runtime_kind": "unreachable",
+            "desktop_window_status": None,
+            "install_mode": None,
+            "app_version": None,
+            "runtime_id": None,
+            "plugin_service_available": False,
+            "plugin_panel_shot_available": False,
+            "plugin_count": None,
+            "offline_cli_available": True,
+            "offline_cli_commands": list(OFFLINE_PLUGIN_CLI_COMMANDS),
+            "reason": f"orca status timed out after {exc.timeout}s",
+            "fallback": list(HEADLESS_PLUGIN_FALLBACK_STEPS),
+        }
+
+    if status_proc.returncode != 0 or not status_proc.stdout.strip():
+        err_code, err_msg = _extract_orca_error(status_proc)
+        return {
+            "ok": False,
+            "target": target_env,
+            "reachable": False,
+            "runtime_kind": "unreachable",
+            "desktop_window_status": None,
+            "install_mode": None,
+            "app_version": None,
+            "runtime_id": None,
+            "plugin_service_available": False,
+            "plugin_panel_shot_available": False,
+            "plugin_count": None,
+            "offline_cli_available": True,
+            "offline_cli_commands": list(OFFLINE_PLUGIN_CLI_COMMANDS),
+            "error_code": err_code,
+            "reason": f"orca status failed: {err_msg}",
+            "fallback": list(HEADLESS_PLUGIN_FALLBACK_STEPS),
+        }
+
+    try:
+        status_payload = json.loads(status_proc.stdout)
+    except json.JSONDecodeError as exc:
+        return {
+            "ok": False,
+            "target": target_env,
+            "reachable": False,
+            "runtime_kind": "unreachable",
+            "desktop_window_status": None,
+            "install_mode": None,
+            "app_version": None,
+            "runtime_id": None,
+            "plugin_service_available": False,
+            "plugin_panel_shot_available": False,
+            "plugin_count": None,
+            "offline_cli_available": True,
+            "offline_cli_commands": list(OFFLINE_PLUGIN_CLI_COMMANDS),
+            "reason": f"invalid JSON from orca status: {exc}",
+            "fallback": list(HEADLESS_PLUGIN_FALLBACK_STEPS),
+        }
+
+    result = status_payload.get("result") if isinstance(status_payload, dict) else None
+    app = result.get("app") if isinstance(result, dict) and isinstance(result.get("app"), dict) else {}
+    runtime = result.get("runtime") if isinstance(result, dict) and isinstance(result.get("runtime"), dict) else {}
+    remote_update = (
+        runtime.get("remoteUpdateSupport")
+        if isinstance(runtime.get("remoteUpdateSupport"), dict)
+        else {}
+    )
+    state = runtime.get("state")
+    reachable = runtime.get("reachable") is True
+    desktop_window_status = app.get("desktopWindowStatus")
+    install_mode = remote_update.get("installMode")
+    app_version = runtime.get("appVersion")
+    runtime_id = runtime.get("runtimeId")
+
+    if not (isinstance(status_payload, dict) and status_payload.get("ok") is True and state == "ready" and reachable):
+        return {
+            "ok": False,
+            "target": target_env,
+            "reachable": reachable,
+            "runtime_kind": "unready",
+            "desktop_window_status": desktop_window_status,
+            "install_mode": install_mode,
+            "app_version": app_version,
+            "runtime_id": runtime_id,
+            "plugin_service_available": False,
+            "plugin_panel_shot_available": False,
+            "plugin_count": None,
+            "offline_cli_available": True,
+            "offline_cli_commands": list(OFFLINE_PLUGIN_CLI_COMMANDS),
+            "reason": f"Orca runtime is not ready (state={state!r}, reachable={reachable!r})",
+            "fallback": list(HEADLESS_PLUGIN_FALLBACK_STEPS),
+        }
+
+    is_headless_orcad = (
+        install_mode == "unsupported-headless-serve" or desktop_window_status == "blocked"
+    )
+    runtime_kind = "headless-orcad" if is_headless_orcad else "desktop"
+    has_desktop_window = desktop_window_status in ("available", "openable")
+
+    plugin_service_available = not is_headless_orcad
+    plugin_count: Optional[int] = None
+    plugin_error_code: Optional[str] = None
+    plugin_error_message: Optional[str] = None
+    ok = True
+
+    if probe_plugin_list:
+        list_cmd = [resolved_bin, "plugin", "list", "--environment", target_env, "--json"]
+        try:
+            list_proc = runner(list_cmd, env=run_env, timeout=15.0)
+        except subprocess.TimeoutExpired as exc:
+            plugin_service_available = False
+            plugin_error_code = "timeout"
+            plugin_error_message = f"orca plugin list timed out after {exc.timeout}s"
+            ok = is_headless_orcad
+        else:
+            if list_proc.returncode == 0 and list_proc.stdout.strip():
+                try:
+                    list_payload = json.loads(list_proc.stdout)
+                except json.JSONDecodeError as exc:
+                    plugin_service_available = False
+                    plugin_error_code = "invalid_json"
+                    plugin_error_message = f"invalid JSON from orca plugin list: {exc}"
+                    ok = False
+                else:
+                    if isinstance(list_payload, dict) and list_payload.get("ok") is True:
+                        list_result = list_payload.get("result")
+                        plugins = list_result.get("plugins") if isinstance(list_result, dict) else None
+                        plugin_service_available = True
+                        plugin_count = len(plugins) if isinstance(plugins, list) else None
+                    else:
+                        plugin_service_available = False
+                        plugin_error_code, plugin_error_message = _extract_orca_error(list_proc)
+                        expected_unavailable = (
+                            is_headless_orcad
+                            and PLUGIN_SERVICE_UNAVAILABLE_SNIPPET in plugin_error_message
+                        )
+                        ok = expected_unavailable
+            else:
+                plugin_service_available = False
+                plugin_error_code, plugin_error_message = _extract_orca_error(list_proc)
+                expected_unavailable = (
+                    is_headless_orcad
+                    and PLUGIN_SERVICE_UNAVAILABLE_SNIPPET in plugin_error_message
+                )
+                ok = expected_unavailable
+
+    plugin_panel_shot_available = plugin_service_available and has_desktop_window
+
+    if plugin_service_available and plugin_panel_shot_available:
+        reason = (
+            f"Interactive desktop Orca runtime ({desktop_window_status}) supports "
+            "PluginService and panel screenshots."
+        )
+    elif plugin_service_available:
+        reason = (
+            f"PluginService responded on {runtime_kind} runtime, but desktopWindowStatus="
+            f"{desktop_window_status!r} blocks panel screenshots (`orca plugin shot`)."
+        )
+    elif is_headless_orcad:
+        reason = (
+            "Headless orcad runtime (ORCA_SERVE_RUNTIME=orcad, "
+            f"desktopWindowStatus={desktop_window_status!r}, installMode={install_mode!r}) "
+            "does not initialize PluginService; host-RPC plugin commands (list/shot/open/dev load) "
+            "return runtime_error by upstream design."
+        )
+    else:
+        reason = (
+            f"Orca plugin list failed on {runtime_kind} runtime: "
+            f"{plugin_error_message or 'unknown error'}"
+        )
+
+    report: dict[str, Any] = {
+        "ok": ok,
+        "target": target_env,
+        "reachable": True,
+        "runtime_kind": runtime_kind,
+        "desktop_window_status": desktop_window_status,
+        "install_mode": install_mode,
+        "app_version": app_version,
+        "runtime_id": runtime_id,
+        "plugin_service_available": plugin_service_available,
+        "plugin_panel_shot_available": plugin_panel_shot_available,
+        "plugin_count": plugin_count,
+        "offline_cli_available": True,
+        "offline_cli_commands": list(OFFLINE_PLUGIN_CLI_COMMANDS),
+        "reason": reason,
+        "fallback": [] if plugin_panel_shot_available else list(HEADLESS_PLUGIN_FALLBACK_STEPS),
+    }
+    if plugin_error_code is not None:
+        report["plugin_error_code"] = plugin_error_code
+    if plugin_error_message is not None:
+        report["plugin_error_message"] = plugin_error_message
+    return report
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Orca macOS host setup, plist validation, and parity guardrails.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1087,6 +1350,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_cs.add_argument("--managed-prefs", type=Path, default=MANAGED_PREFS_PATH, help="Override Managed Preferences plist")
     p_cs.add_argument("--hooks-json", type=Path, default=None, help="Override gemini/hooks.json path")
     p_cs.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_cpr = sub.add_parser(
+        "check-plugin-runtime",
+        help="Check whether the Orca runtime exposes PluginService / panel shots and print headless fallback guidance",
+    )
+    p_cpr.add_argument("--home", type=Path, default=None, help="Override HOME directory")
+    p_cpr.add_argument("--orca-bin", default=None, help="Path to orca binary")
+    p_cpr.add_argument(
+        "--environment",
+        default="local",
+        help="Orca environment selector to inspect (default: local)",
+    )
+    p_cpr.add_argument(
+        "--no-probe-plugin-list",
+        action="store_true",
+        help="Skip probing `orca plugin list --json` and classify from `orca status` only",
+    )
+    p_cpr.add_argument(
+        "--require-plugin-service",
+        action="store_true",
+        help="Exit 1 if PluginService is unavailable on the target runtime",
+    )
+    p_cpr.add_argument(
+        "--require-panel-shot",
+        action="store_true",
+        help="Exit 1 if `orca plugin shot` is unavailable on the target runtime",
+    )
+    p_cpr.add_argument("--json", action="store_true", help="Emit JSON output")
 
     return p
 
@@ -1204,6 +1495,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for v in report["violations"]:
                     print(f"  VIOLATION: {v}")
             return 0 if report["ok"] else 1
+
+        if args.cmd == "check-plugin-runtime":
+            report = check_plugin_runtime(
+                home=args.home,
+                orca_bin=args.orca_bin,
+                environment=args.environment,
+                probe_plugin_list=not args.no_probe_plugin_list,
+            )
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                status = "OK" if report["ok"] else "FAIL"
+                print(f"orca check-plugin-runtime ({report['target']}): {status} [{report['runtime_kind']}]")
+                print(
+                    f"  plugin_service_available={report['plugin_service_available']} "
+                    f"plugin_panel_shot_available={report['plugin_panel_shot_available']} "
+                    f"desktop_window_status={report['desktop_window_status']} "
+                    f"install_mode={report['install_mode']}"
+                )
+                if report.get("plugin_count") is not None:
+                    print(f"  plugin_count={report['plugin_count']}")
+                print(f"  reason: {report['reason']}")
+                if report.get("fallback"):
+                    print("  fallback:")
+                    for step in report["fallback"]:
+                        print(f"    - {step}")
+            passed = bool(report["ok"])
+            if args.require_plugin_service and not report["plugin_service_available"]:
+                passed = False
+            if args.require_panel_shot and not report["plugin_panel_shot_available"]:
+                passed = False
+            return 0 if passed else 1
 
     except OrcaHostError as exc:
         print(f"error: {exc}", file=sys.stderr)
