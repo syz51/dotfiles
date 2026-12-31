@@ -17,7 +17,8 @@ import {
   spearmanRankCorrelation,
 } from "./distill.js";
 import { CLIMB_DISTILL_DECISION_COLUMNS, readDecisions } from "./ledger.js";
-import { findRun } from "./run.js";
+import { baselineVersions, findRun, fullRounds, rounds } from "./run.js";
+import { runTournament } from "./tournament.js";
 
 let scratch;
 let savedStateDir;
@@ -969,5 +970,137 @@ writeFileSync(resPath, JSON.stringify({
     expect(rounds2[1].simplifyStats.netLoc).toBeLessThan(0);
     expect(rounds2[1].simplifyStats.codeChangedFiles).toBe(1);
     expect(rounds2[1].simplifyStats.codeNetLoc).toBe(0);
+  });
+
+  test("climb tournament and runTournament forward history for cross-round simFidelity.minRankCorrelation and preserve branch.distill summaries", async () => {
+    const repo = initRepo("e2e-tournament-distill");
+    const cfgPath = scaffoldDistillRepo(repo);
+    const cfgJson = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfgJson.name = "tournament-distill";
+    cfgJson.distill.simFidelity = {
+      enabled: true,
+      maxSimHoldoutGap: 0.15,
+      minRankCorrelation: 0.7,
+    };
+    writeFileSync(cfgPath, JSON.stringify(cfgJson, null, 2) + "\n");
+
+    const writeSpec = (spec) => {
+      writeFileSync(join(repo, "src", "policy_spec.json"), JSON.stringify(spec));
+    };
+
+    // Round 1: simCalib=0.85, holdout=0.86
+    writeSpec({ simTrain: 0.87, simCalib: 0.85, rules: [{ id: "r1", w: 0.06 }] });
+    expect(await climbRun(["distill", "--config", cfgPath])).toBe(0);
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "distill round 1");
+    expect(await climbRun(["round", "--config", cfgPath, "--no-sync", "-m", "r1"])).toBe(0);
+
+    // Round 2: simCalib=0.90, holdout=0.91 (Champion)
+    writeSpec({ simTrain: 0.92, simCalib: 0.90, rules: [{ id: "r2", w: 0.11 }] });
+    expect(await climbRun(["distill", "--config", cfgPath])).toBe(0);
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "distill round 2");
+    expect(await climbRun(["round", "--config", cfgPath, "--no-sync", "-m", "r2"])).toBe(0);
+    const champSha = git(repo, "rev-parse", "HEAD");
+
+    // Candidate branch 1 (branch-bad): simCalib=0.95, holdout=0.84 -> gap 0.11 <= 0.15,
+    // but inverted rank correlation vs history [(0.85,0.86), (0.90,0.91), (0.95,0.84)] -> rho = -0.5 < 0.7 -> gate_fail!
+    git(repo, "checkout", "-q", "-b", "branch-bad", champSha);
+    writeSpec({ simTrain: 0.96, simCalib: 0.95, rules: [{ id: "bad", w: 0.04 }] });
+    expect(await climbRun(["distill", "--config", cfgPath])).toBe(0);
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "branch-bad anti-correlated simFidelity");
+    const badArtSha = sha256(readFileSync(join(repo, "artifacts", "policy-table.json")));
+
+    // Candidate branch 2 (branch-good): simCalib=0.95, holdout=0.96 -> gap 0.01 <= 0.15,
+    // monotonic rank correlation [(0.85,0.86), (0.90,0.91), (0.95,0.96)] -> rho = 1.0 >= 0.7 -> pass & promoted!
+    git(repo, "checkout", "-q", "-b", "branch-good", champSha);
+    writeSpec({ simTrain: 0.97, simCalib: 0.95, rules: [{ id: "good", w: 0.16 }] });
+    expect(await climbRun(["distill", "--config", cfgPath])).toBe(0);
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "branch-good monotonic simFidelity");
+    const goodArtSha = sha256(readFileSync(join(repo, "artifacts", "policy-table.json")));
+
+    // Return to feat/distill at Champion before running tournament
+    git(repo, "checkout", "-q", "feat/distill");
+
+    // 1. CLI `climb tournament` forwards run history and persists distill summaries to rounds/tournament-1.json
+    const cliExit = await climbRun(["tournament", "--config", cfgPath, "--candidates", "branch-bad,branch-good"]);
+    expect(cliExit).toBe(0);
+
+    const cfg = loadConfig(cfgPath);
+    const runObj = findRun(cfg);
+    const savedTournament = JSON.parse(readFileSync(join(runObj.dir, "rounds", "tournament-1.json"), "utf8"));
+    expect(savedTournament.promoted).toBe(true);
+    expect(savedTournament.winner.ref).toBe("branch-good");
+    expect(savedTournament.branches).toHaveLength(2);
+
+    const savedBad = savedTournament.branches.find((b) => b.ref === "branch-bad");
+    const savedGood = savedTournament.branches.find((b) => b.ref === "branch-good");
+
+    expect(savedBad.ok).toBe(false);
+    expect(savedBad.verdict).toBe("gate_fail");
+    expect(savedBad.gates.failures.some((f) => f.includes("rank correlation too low"))).toBe(true);
+    expect(savedBad.distill).toBeDefined();
+    expect(savedBad.distill.sha256).toBe(badArtSha);
+    expect(savedBad.distill.canonicalBytes).toBeGreaterThan(0);
+    expect(savedBad.distill.reproducible).toBe(true);
+    expect(savedBad.distill.simFidelity.simCalibScore).toBe(0.95);
+    expect(savedBad.distill.simFidelity.holdoutScore).toBe(0.84);
+    expect(savedBad.distill.simFidelity.rankCorrelation).toBeCloseTo(-0.5, 5);
+
+    expect(savedGood.ok).toBe(true);
+    expect(savedGood.distill).toBeDefined();
+    expect(savedGood.distill.sha256).toBe(goodArtSha);
+    expect(savedGood.distill.canonicalBytes).toBeGreaterThan(0);
+    expect(savedGood.distill.reproducible).toBe(true);
+    expect(savedGood.distill.simFidelity.simCalibScore).toBe(0.95);
+    expect(savedGood.distill.simFidelity.holdoutScore).toBe(0.96);
+    expect(savedGood.distill.simFidelity.rankCorrelation).toBeCloseTo(1.0, 5);
+
+    // 2. Direct `runTournament` API also honors explicit `history` and attaches `branch.distill`
+    const prev = fullRounds(runObj, rounds(runObj));
+    const { baseline, baselineRound, baselineResultPath } = await baselineVersions(cfg, runObj);
+    const directOutcome = await runTournament({
+      config: cfg,
+      run: runObj,
+      candidates: ["branch-bad", "branch-good"],
+      champion: { round: 2, sha: champSha },
+      championData: { primaryMetric: { name: "holdout_score", value: 0.91, direction: "higher", noiseBand: 0.002 } },
+      baseline,
+      baselineRound,
+      baselineResultPath,
+      history: prev,
+      tournamentId: "tournament-direct",
+    });
+    const directBad = directOutcome.branches.find((b) => b.ref === "branch-bad");
+    const directGood = directOutcome.branches.find((b) => b.ref === "branch-good");
+    expect(directBad.ok).toBe(false);
+    expect(directBad.verdict).toBe("gate_fail");
+    expect(directBad.gates.failures.some((f) => f.includes("rank correlation too low"))).toBe(true);
+    expect(directBad.distill.sha256).toBe(badArtSha);
+    expect(directBad.distill.simFidelity.rankCorrelation).toBeCloseTo(-0.5, 5);
+    expect(directGood.ok).toBe(true);
+    expect(directGood.distill.sha256).toBe(goodArtSha);
+    expect(directGood.distill.simFidelity.rankCorrelation).toBeCloseTo(1.0, 5);
+    expect(directOutcome.promoted).toBe(true);
+    expect(directOutcome.winner.ref).toBe("branch-good");
+
+    // Control check: without history, branch-bad passes because <3 pairs exist for cross-round rank correlation,
+    // proving that history forwarding is what triggers the gate_fail rejection above.
+    const noHistoryOutcome = await runTournament({
+      config: cfg,
+      run: runObj,
+      candidates: ["branch-bad", "branch-good"],
+      champion: { round: 2, sha: champSha },
+      championData: { primaryMetric: { name: "holdout_score", value: 0.91, direction: "higher", noiseBand: 0.002 } },
+      baseline,
+      baselineRound,
+      baselineResultPath,
+      tournamentId: "tournament-no-history",
+    });
+    const noHistBad = noHistoryOutcome.branches.find((b) => b.ref === "branch-bad");
+    expect(noHistBad.ok).toBe(true);
+    expect(noHistBad.distill.simFidelity.rankCorrelation).toBeNull();
   });
 });

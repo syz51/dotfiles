@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runProcess } from "../../tests/lib/process.js";
-import { CaptureError, prepareRevision, runChecks, runSetup, stepEnv } from "./capture.js";
+import { CaptureError, prepareRevision, runChecks, runSetup, serve, stepEnv } from "./capture.js";
 import { withSource } from "./run.js";
 
 const CLI = join(import.meta.dir, "..", "cli.js");
@@ -384,6 +384,114 @@ describe("prepareRevision clean-HEAD checkout reuse", () => {
     expect(realpathSync(reusedSetup.root)).toBe(realpathSync(repo));
     expect(realpathSync(reusedCheck.root)).toBe(realpathSync(repo));
     expect(directRow.kind).toBe("setup");
+  });
+
+  test("runChecks and serve expand {sourceRoot} and propagate stepEnv across reused HEAD and /tmp-extracted revisions", async () => {
+    const { repo, git } = await initRepo("source-root-serve-check-");
+    writeFileSync(join(repo, "version.txt"), "v1\n");
+    await git(["add", "."]);
+    await git(["commit", "-m", "v1"]);
+    const baseSha = await git(["rev-parse", "HEAD"]);
+
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    writeFileSync(join(repo, "version.txt"), "v2\n");
+    writeFileSync(
+      join(repo, "scripts", "check.js"),
+      `import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+writeFileSync(process.argv[2], JSON.stringify({
+  cwd: process.cwd(),
+  version: readFileSync(join(process.cwd(), "version.txt"), "utf8").trim(),
+  argSourceRoot: process.argv[3],
+  uiSourceRoot: process.env.UI_CLIMB_SOURCE_ROOT,
+  climbSourceRoot: process.env.CLIMB_SOURCE_ROOT,
+  uiRoot: process.env.UI_CLIMB_ROOT,
+  climbRoot: process.env.CLIMB_ROOT,
+  custom: process.env.SERVE_CHECK_FLAG,
+}));
+`,
+    );
+    writeFileSync(
+      join(repo, "scripts", "serve.js"),
+      `import { readFileSync } from "node:fs";
+import { join } from "node:path";
+const port = Number(process.argv[2]);
+const argSourceRoot = process.argv[3];
+const version = readFileSync(join(process.cwd(), "version.txt"), "utf8").trim();
+Bun.serve({
+  hostname: "127.0.0.1",
+  port,
+  fetch() {
+    return Response.json({
+      cwd: process.cwd(),
+      version,
+      argSourceRoot,
+      uiSourceRoot: process.env.UI_CLIMB_SOURCE_ROOT,
+      climbSourceRoot: process.env.CLIMB_SOURCE_ROOT,
+      uiRoot: process.env.UI_CLIMB_ROOT,
+      climbRoot: process.env.CLIMB_ROOT,
+      custom: process.env.SERVE_CHECK_FLAG,
+    });
+  },
+});
+`,
+    );
+    await git(["add", "."]);
+    await git(["commit", "-m", "v2 with sourceRoot scripts"]);
+    const headSha = await git(["rev-parse", "HEAD"]);
+
+    const checkOut = join(scratch, "ui-source-root-check.json");
+    const config = {
+      rootDir: repo,
+      setup: [],
+      checks: [["bun", "{sourceRoot}/scripts/check.js", checkOut, "{sourceRoot}"]],
+      serve: {
+        command: ["bun", "{sourceRoot}/scripts/serve.js", "{port}", "{sourceRoot}"],
+        ready: "/",
+        timeoutMs: 10_000,
+      },
+      capture: { env: { SERVE_CHECK_FLAG: "yes" } },
+    };
+
+    for (const [sha, expectedReused, expectedVersion] of [
+      [baseSha, false, "v1"],
+      [headSha, true, "v2"],
+    ]) {
+      const source = await prepareRevision(config, sha);
+      try {
+        expect(source.reused).toBe(expectedReused);
+        const checkRes = await runChecks(config, source.root);
+        expect(checkRes.ok, checkRes.failed).toBe(true);
+        const checkData = JSON.parse(readFileSync(checkOut, "utf8"));
+        expect(realpathSync(checkData.cwd)).toBe(realpathSync(source.root));
+        expect(checkData.version).toBe(expectedVersion);
+        expect(checkData.argSourceRoot).toBe(repo);
+        expect(checkData.uiSourceRoot).toBe(repo);
+        expect(checkData.climbSourceRoot).toBe(repo);
+        expect(checkData.uiRoot).toBe(source.root);
+        expect(checkData.climbRoot).toBe(source.root);
+        expect(checkData.custom).toBe("yes");
+
+        const server = await serve(config, source.root, join(scratch, `serve-${expectedVersion}.log`));
+        try {
+          const res = await fetch(`${server.origin}/`);
+          expect(res.ok).toBe(true);
+          const serveData = await res.json();
+          expect(realpathSync(serveData.cwd)).toBe(realpathSync(source.root));
+          expect(serveData.version).toBe(expectedVersion);
+          expect(serveData.argSourceRoot).toBe(repo);
+          expect(serveData.uiSourceRoot).toBe(repo);
+          expect(serveData.climbSourceRoot).toBe(repo);
+          expect(serveData.uiRoot).toBe(source.root);
+          expect(serveData.climbRoot).toBe(source.root);
+          expect(serveData.custom).toBe("yes");
+        } finally {
+          await server.stop();
+        }
+      } finally {
+        source.dispose();
+      }
+    }
   });
 });
 

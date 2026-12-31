@@ -97,14 +97,20 @@ async function runSteps(commands, cwd, what, { env = childEnv(process.env), time
   return { ok: true, results };
 }
 
+function expandArgvSourceRoot(argv, sourceRoot) {
+  if (!sourceRoot) return argv;
+  return argv.map((part) => part.replaceAll("{sourceRoot}", () => sourceRoot));
+}
+
 function expandSourceRoot(commands, sourceRoot) {
   if (!sourceRoot) return commands;
-  return commands.map((argv) => argv.map((part) => part.replaceAll("{sourceRoot}", sourceRoot)));
+  return commands.map((argv) => expandArgvSourceRoot(argv, sourceRoot));
 }
 
 export const runSetup = (config, root) =>
   runSteps(expandSourceRoot(config.setup ?? [], config?.rootDir), root, "setup", { env: stepEnv(config, root) });
-export const runChecks = (config, root = config.rootDir) => runSteps(config.checks ?? [], root, "check", { env: stepEnv(config, root) });
+export const runChecks = (config, root = config.rootDir) =>
+  runSteps(expandSourceRoot(config.checks ?? [], config?.rootDir), root, "check", { env: stepEnv(config, root) });
 
 export function matchImmutablePath(changedPath, pattern) {
   const norm = String(changedPath ?? "").replaceAll("\\", "/").replace(/^\.\//, "");
@@ -330,9 +336,12 @@ const running = (pid) => {
 
 export async function serve(config, root, logFile) {
   const port = await freePort();
-  const argv = config.serve.command.map((part) => part.replaceAll("{port}", String(port)));
+  const argv = expandArgvSourceRoot(
+    config.serve.command.map((part) => part.replaceAll("{port}", String(port))),
+    config?.rootDir,
+  );
   const log = openSync(logFile, "a");
-  const child = spawn(argv[0], argv.slice(1), { cwd: root, env: childEnv(process.env), detached: true, stdio: ["ignore", log, log] });
+  const child = spawn(argv[0], argv.slice(1), { cwd: root, env: stepEnv(config, root), detached: true, stdio: ["ignore", log, log] });
   closeSync(log);
   let exit = null;
   const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve((exit = { code, signal }))));
