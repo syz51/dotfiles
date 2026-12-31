@@ -438,13 +438,46 @@ function readJsonlRecords(file) {
   return { records, malformed };
 }
 
+const LEADING_ENVELOPE_BLOCK =
+  /^(?:<(t3_code_[a-z0-9_-]*|(?:[a-z0-9_-]+_)?instructions)>[\s\S]*?<\/\1>|<RULE\[([^\]]+)\]>(?:[\s\S]*?<\/RULE\[\2\]>)?)\s*/;
+const TRAILING_OUTER_BLOCK = /^\s*<([A-Z][A-Z0-9_]*)>[\s\S]*?<\/\1>/;
+const TRAILING_INNER_BLOCK = /^\s*<(runtime_info|t3_code_[a-z0-9_-]*|[A-Z][A-Z0-9_]*)>[\s\S]*?<\/\1>/;
+
+function hasOnlyTrailingTagBlocks(text, blockPattern) {
+  let rest = text;
+  while (rest.trim().length > 0) {
+    const match = blockPattern.exec(rest);
+    if (!match) return false;
+    rest = rest.slice(match[0].length);
+  }
+  return true;
+}
+
+function unwrapTagEnvelope(text, tag, trailingPattern) {
+  const open = `<${tag}>`;
+  const close = `</${tag}>`;
+  if (!text.startsWith(open)) return null;
+  const closeIdx = text.lastIndexOf(close);
+  if (closeIdx < open.length) return null;
+  if (!hasOnlyTrailingTagBlocks(text.slice(closeIdx + close.length), trailingPattern)) return null;
+  return text.slice(open.length, closeIdx).trim();
+}
+
 export function unwrapUserRequest(text) {
   if (typeof text !== "string") return "";
-  const inner = /<user_request>\s*([\s\S]*?)\s*<\/user_request>/.exec(text);
-  if (inner) return inner[1].trim();
-  const outer = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(text);
-  if (outer) return outer[1].trim();
-  return text.trim();
+  let body = text.trim();
+  const outer = unwrapTagEnvelope(body, "USER_REQUEST", TRAILING_OUTER_BLOCK);
+  if (outer !== null) body = outer;
+
+  let candidate = body;
+  while (true) {
+    const leading = LEADING_ENVELOPE_BLOCK.exec(candidate);
+    if (!leading) break;
+    candidate = candidate.slice(leading[0].length);
+  }
+  const inner = unwrapTagEnvelope(candidate, "user_request", TRAILING_INNER_BLOCK);
+  if (inner !== null) return inner;
+  return body;
 }
 
 // Antigravity stores each tool argument value as a JSON-encoded string inside args.
