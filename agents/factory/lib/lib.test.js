@@ -1250,15 +1250,21 @@ describe("antigravity brain roots and deduplication", () => {
     // Symlinked duplicate pointing to the same physical brain dir as hash-a.
     symlinkSync(t3BrainA, t3BrainB);
 
-    const roots = antigravityBrainRoots({ HOME: fakeHome });
+    // Default registry has t3 disabled, so only ~/.gemini/antigravity-cli/brain is returned.
+    expect(antigravityBrainRoots({ HOME: fakeHome })).toEqual([acpBrain]);
+
+    // When t3 is opted in via cockpit-paths.local.toml, T3 brain roots are included without duplicates.
+    const t3Overlay = join(scratch, "t3-on.local.toml");
+    writeFileSync(t3Overlay, 'schema_version = 1\n[[cockpits]]\nid = "t3"\nenabled = true\n');
+    const roots = antigravityBrainRoots({ HOME: fakeHome, COCKPIT_PATHS_LOCAL: t3Overlay });
     expect(roots).toEqual([t3BrainA, acpBrain]);
 
     // When AGY_BRAIN_ROOT is set, only that root is returned.
-    expect(antigravityBrainRoots({ HOME: fakeHome, AGY_BRAIN_ROOT: "/custom/brain" })).toEqual(["/custom/brain"]);
+    expect(antigravityBrainRoots({ HOME: fakeHome, COCKPIT_PATHS_LOCAL: t3Overlay, AGY_BRAIN_ROOT: "/custom/brain" })).toEqual(["/custom/brain"]);
 
-    // When ~/.gemini/antigravity-cli/brain is absent, only existing T3 roots are returned.
+    // When ~/.gemini/antigravity-cli/brain is absent, only existing opted-in T3 roots are returned.
     rmSync(acpBrain, { recursive: true });
-    expect(antigravityBrainRoots({ HOME: fakeHome })).toEqual([t3BrainA]);
+    expect(antigravityBrainRoots({ HOME: fakeHome, COCKPIT_PATHS_LOCAL: t3Overlay })).toEqual([t3BrainA]);
   });
 
   test("antigravityTranscriptFiles deduplicates across roots by conversation id (keeping newest mtime) and canonical path", () => {

@@ -727,18 +727,17 @@ transcript_globs = [
       "agy-session-3333",
     ]);
 
-    // Default config resolution also stays isolated from inherited COCKPIT_PATHS_* overrides.
+    // Default config resolution also stays isolated from inherited COCKPIT_PATHS_* overrides (t3 is disabled by default).
     const fallbackRun = spawnSync(BIN, ["--limit", "10", "--json"], {
       env: isolatedEnv,
       encoding: "utf8",
     });
     expect(fallbackRun.status, fallbackRun.stderr).toBe(0);
     const fallback = JSON.parse(fallbackRun.stdout);
-    expect(fallback.count).toBe(4);
+    expect(fallback.count).toBe(3);
     expect(fallback.results.map((r) => r.session_id)).toEqual([
       "run-4444abcd",
       "orca-session-2222",
-      "t3-session-1111",
       "agy-session-3333",
     ]);
   });

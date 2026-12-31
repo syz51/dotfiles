@@ -205,6 +205,9 @@ describe("proposal rules", () => {
       [
         "schema_version = 1",
         "[[cockpits]]",
+        'id = "t3"',
+        "enabled = true",
+        "[[cockpits]]",
         'id = "herdr"',
         "enabled = false",
         'transcript_globs = ["~/.herdr/sessions/*/transcript.jsonl"]',
@@ -276,6 +279,7 @@ describe("proposal rules", () => {
         "Read(~/.config/zenodo/**)",
         "Read(~/.local/share/vps-infra/recovery/**)",
         "Read(~/.local/share/vps-infra/secrets/**)",
+        `Read(/${t3Brain}/**)`,
         `Read(/${t3Providers}/**)`,
         `Read(/${join(t3Home, "userdata", "statev2.sqlite")})`,
         `Read(/${join(t3Home, "userdata", "statev2.sqlite-wal")})`,

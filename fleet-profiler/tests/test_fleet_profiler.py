@@ -698,18 +698,20 @@ repo-a\t M config.toml;
                 "auth_sessions.secret",
                 "auth_sessions.refresh_token",
             ]
-            fallback_reg = cp.load_cockpit_paths(disable_local=True, home=root / "empty-home", env={"HOME": str(root / "empty-home")})
-            reg_pb = {b["id"]: b for b in reg["project_backups"]}
-            self.assertEqual(set(reg_pb.keys()), {"investment", "investment-state", "chess"})
-            self.assertEqual(reg_pb["chess"]["root"], "~/Developer")
-            fb_pb = {b["id"]: b for b in fallback_reg["project_backups"]}
-            self.assertEqual(set(fb_pb.keys()), {"investment", "investment-legacy-t3", "investment-state", "chess"})
-            self.assertEqual(fb_pb["chess"]["root"], "~/.t3/projects")
-            for loaded in (reg, fallback_reg):
+            for loaded in (
+                reg,
+                cp.load_cockpit_paths(disable_local=True, home=root / "empty-home", env={"HOME": str(root / "empty-home")}),
+            ):
+                self.assertEqual([c["id"] for c in cp.enabled_cockpits(loaded)], ["orca"])
                 pb_by_id = {b["id"]: b for b in loaded["project_backups"]}
+                self.assertEqual(
+                    set(pb_by_id.keys()),
+                    {"investment", "investment-state", "chess"},
+                )
                 self.assertEqual(pb_by_id["investment-state"]["root"], "~/.local/state/investment")
                 self.assertEqual(pb_by_id["investment-state"]["allowlist"], ["portfolio", "reports"])
                 self.assertFalse(pb_by_id["investment-state"]["legacy"])
+                self.assertEqual(pb_by_id["chess"]["root"], "~/Developer")
                 self.assertEqual(pb_by_id["chess"]["allowlist"], ["chess"])
                 self.assertFalse(pb_by_id["chess"]["legacy"])
                 t3_backup = next(c["backup"] for c in loaded["cockpits"] if c["id"] == "t3")

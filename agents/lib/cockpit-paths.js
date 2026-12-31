@@ -53,13 +53,6 @@ export function defaultFallbackRegistry() {
         exclude: [...MANDATORY_SECRET_EXCLUDES],
       },
       {
-        id: "investment-legacy-t3",
-        root: "~/.t3/projects/investment",
-        allowlist: ["sources", ".research"],
-        legacy: true,
-        exclude: [...MANDATORY_SECRET_EXCLUDES],
-      },
-      {
         id: "investment-state",
         root: "~/.local/state/investment",
         allowlist: ["portfolio", "reports"],
@@ -68,7 +61,7 @@ export function defaultFallbackRegistry() {
       },
       {
         id: "chess",
-        root: "~/.t3/projects",
+        root: "~/Developer",
         allowlist: ["chess"],
         legacy: false,
         exclude: [...MANDATORY_SECRET_EXCLUDES],
@@ -77,7 +70,7 @@ export function defaultFallbackRegistry() {
     cockpits: [
       {
         id: "t3",
-        enabled: true,
+        enabled: false,
         entrypoint: "t3-code",
         transcript_globs: [
           "~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl",

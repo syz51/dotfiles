@@ -35,7 +35,7 @@ uv run --no-project --python 3.11 python -B orca/orca_host.py restart-serve
 
 T3 Code was formally retired on 2026-12-31:
 
-- `com.syz51.t3code.desktop` has been unloaded and removed on `sunmacbook-air`, and `t3` is set to `enabled = false` in `agents/cockpit-paths.toml`.
+- `com.syz51.t3code.desktop` has been unloaded and removed on Air, and `t3` is set to `enabled = false` in `agents/cockpit-paths.toml`.
 - Historical threads, scrubbed `statev2.sqlite`, Antigravity transcripts, attachments, settings/logs, and stranded worktree diffs from both Macs are permanently archived at `gdrive-c:archive/t3code-retirement-2026-12-31/`.
 
 ### Clean Restarts (`ExitTimeOut`, `AbandonProcessGroup`, and `restart-serve`)
