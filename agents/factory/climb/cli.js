@@ -85,7 +85,13 @@ import {
   withSource,
 } from "./run.js";
 import { LeakDetectedError, scrubBlindBundle } from "./scrubber.js";
-import { BudgetExceededError, estimateTextPairwiseCalls, runTextPairwise } from "./text-pairwise.js";
+import {
+  BudgetExceededError,
+  buildGuardFailResult,
+  estimateTextPairwiseCalls,
+  findFailedGuards,
+  runTextPairwise,
+} from "./text-pairwise.js";
 import { runTournament, TournamentError } from "./tournament.js";
 
 const UI_USAGE = `Usage: bun ~/.config/agents/factory/cli.js ui <subcommand> [options]
@@ -1324,19 +1330,29 @@ async function roundCommand(config, values, { call = undefined } = {}) {
         });
       }
 
+      // Deterministic $0 text-guard gating before needTextJudge, scrubber, and budget checks:
+      // any kind === "guard" with hardPass === false rejects promotion at $0 even when
+      // primaryMetric improved or quota/USD budgets are already exhausted.
+      const candidateTextCases = adapterRound?.blindBundle?.textCases ?? [];
+      const failedGuards = findFailedGuards(candidateTextCases);
+      const hasFailedGuards = failedGuards.length > 0;
+
       const needTextJudge =
-        config.mode === "text-pairwise" ||
-        (metricEval &&
-          metricEval.verdict !== "revert" &&
-          (adapterRound?.blindBundle?.textCases?.length ?? 0) > 0 &&
-          (metricEval.verdict === "inconclusive" ||
-            metricEval.verdict === "tie" ||
-            Boolean(values.pairwise) ||
-            Boolean(config.judge?.alwaysPairwise)));
+        !hasFailedGuards &&
+        (config.mode === "text-pairwise" ||
+          (metricEval &&
+            metricEval.verdict !== "revert" &&
+            candidateTextCases.length > 0 &&
+            (metricEval.verdict === "inconclusive" ||
+              metricEval.verdict === "tie" ||
+              Boolean(values.pairwise) ||
+              Boolean(config.judge?.alwaysPairwise))));
 
       let cost = 0;
-      let textRes = null;
-      let stage = needTextJudge ? "judges" : "metric";
+      let textRes = hasFailedGuards
+        ? buildGuardFailResult({ judge: roundJudge, candidateCases: candidateTextCases, failedGuards })
+        : null;
+      let stage = hasFailedGuards || needTextJudge ? "judges" : "metric";
       let error = null;
       let scrubberViolation = null;
 
