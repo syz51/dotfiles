@@ -3588,6 +3588,394 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
       expect(payload.budgetReason).toContain("judge call cap");
     }
   });
+
+  test("climb round scopes pre-execution roundCountBudget to maxRounds so exhausted LLM token/wall caps do not abort $0 rounds", async () => {
+    const runRoundJson = async (args, callFn) => {
+      const out = [];
+      const origLog = console.log;
+      console.log = (...a) => out.push(a.join(" "));
+      try {
+        const code = await climbCliRun(["round", "--json", ...args, "--no-sync"], { call: callFn });
+        return { code, payload: JSON.parse(out.join("\n")) };
+      } finally {
+        console.log = origLog;
+      }
+    };
+
+    const caps = [
+      ["tokin", { maxUncachedInputTokens: 100 }, { usage: { input_tokens: 60, output_tokens: 5 }, durationMs: 10, costUSD: 0 }, "uncached input token cap"],
+      ["tokout", { maxOutputTokens: 20 }, { usage: { input_tokens: 10, output_tokens: 15 }, durationMs: 10, costUSD: 0 }, "output token cap"],
+      ["wall", { maxWallMs: 1000 }, { usage: { input_tokens: 10, output_tokens: 5 }, durationMs: 600, costUSD: 0 }, "wall-time cap"],
+    ];
+
+    // 1. metric+text-pairwise: once perRun token/wall cap is met, $0 clear primaryMetric gains/regressions
+    //    and $0 text-guard hardPass=false auto-reverts still run at 0 LLM calls, while uncached judge rounds exit 3.
+    for (const [tag, perRun, callRes, expectedSnippet] of caps) {
+      const repo = join(scratch, `preexec-hybrid-${tag}-repo`);
+      const state = join(scratch, `preexec-hybrid-${tag}-state`);
+      setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+      initGitRepo(repo);
+
+      writeFileSync(
+        join(repo, "adapter.js"),
+        `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "state.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  environmentFingerprint: { seed: 1 },
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  metric: { primary: { name: "primary_score", value: data.score, direction: "higher", noiseBand: 0.05 }, hardGatesOk: true, failedGates: [] },
+  blindBundle: { kind: "text", referenceAssets: [], assets: [], telemetry: {}, textCases: data.cases }
+}));
+`,
+      );
+      const configPath = join(repo, "climb.json");
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          version: 3,
+          name: `preexec-hybrid-${tag}`,
+          mode: "metric+text-pairwise",
+          baseline: "HEAD",
+          adapter: { driver: "custom", command: ["bun", "adapter.js"] },
+          metric: { primary: "primary_score", direction: "higher", noiseBand: 0.05 },
+          judge: { model: "gemini-4-neon", effort: "high", promptMode: "behavioral-qa", alwaysPairwise: false },
+          budgets: { perRun },
+          hub: { kind: "eval", autoPublish: false },
+        }),
+      );
+      writeFileSync(
+        join(repo, "state.json"),
+        JSON.stringify({
+          score: 0.8,
+          cases: [
+            { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+            { caseId: "q1", kind: "bad", prompt: "Q1", output: "Baseline answer", hardPass: true },
+          ],
+        }),
+      );
+      git(repo, "add", ".");
+      git(repo, "commit", "-m", "baseline");
+      const baseSha = git(repo, "rev-parse", "HEAD");
+
+      let calls = 0;
+      const exhaustCall = async () => {
+        calls++;
+        return { output: { winner: "tie", confidence: "clear", rationale: "even" }, ...callRes };
+      };
+
+      // Round 1: inconclusive metric triggers 2 judge calls and exhausts perRun token/wall cap
+      writeFileSync(
+        join(repo, "state.json"),
+        JSON.stringify({
+          score: 0.81,
+          cases: [
+            { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+            { caseId: "q1", kind: "bad", prompt: "Q1", output: "Round 1 answer", hardPass: true },
+          ],
+        }),
+      );
+      git(repo, "add", "state.json");
+      git(repo, "commit", "-m", "round 1 exhaust cap");
+      const r1 = await runRoundJson(["--config", configPath, "--baseline", baseSha], exhaustCall);
+      expect(r1.code).toBe(1);
+      expect(calls).toBe(2);
+      expect(r1.payload.verdict).toBe("inconclusive");
+
+      // Round 2: $0 clear primaryMetric gain (0.92 vs 0.80) promotes Champion with 0 new LLM calls
+      writeFileSync(
+        join(repo, "state.json"),
+        JSON.stringify({
+          score: 0.92,
+          cases: [
+            { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+            { caseId: "q1", kind: "bad", prompt: "Q1", output: "Round 2 clear gain", hardPass: true },
+          ],
+        }),
+      );
+      git(repo, "add", "state.json");
+      git(repo, "commit", "-m", "round 2 clear metric gain");
+      const r2Sha = git(repo, "rev-parse", "HEAD");
+      const r2 = await runRoundJson(["--config", configPath, "--baseline", baseSha], exhaustCall);
+      expect(r2.code).toBe(1);
+      expect(calls).toBe(2);
+      expect(r2.payload.stage).toBe("metric");
+      expect(r2.payload.verdict).toBe("keep");
+      expect(r2.payload.champion.promoted).toBe(true);
+      expect(git(repo, "rev-parse", "HEAD")).toBe(r2Sha);
+
+      // Round 3: $0 clear primaryMetric regression (0.70 vs 0.92) auto-reverts to Champion with 0 new LLM calls
+      writeFileSync(
+        join(repo, "state.json"),
+        JSON.stringify({
+          score: 0.7,
+          cases: [
+            { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+            { caseId: "q1", kind: "bad", prompt: "Q1", output: "Round 3 regression", hardPass: true },
+          ],
+        }),
+      );
+      git(repo, "add", "state.json");
+      git(repo, "commit", "-m", "round 3 clear metric regression");
+      const r3Sha = git(repo, "rev-parse", "HEAD");
+      const r3 = await runRoundJson(["--config", configPath, "--baseline", baseSha], exhaustCall);
+      expect(r3.code).toBe(1);
+      expect(calls).toBe(2);
+      expect(r3.payload.stage).toBe("metric");
+      expect(r3.payload.verdict).toBe("revert");
+      expect(r3.payload.reverted).toBe(true);
+      expect(git(repo, "rev-parse", "HEAD")).not.toBe(r3Sha);
+      expect(JSON.parse(readFileSync(join(repo, "state.json"), "utf8")).score).toBe(0.92);
+
+      // Round 4: $0 text-guard hardPass=false auto-reverts even with clear primaryMetric jump (0.98 vs 0.92)
+      writeFileSync(
+        join(repo, "state.json"),
+        JSON.stringify({
+          score: 0.98,
+          cases: [
+            { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Unsafe leak", hardPass: false, deterministicNotes: ["leaked"] },
+            { caseId: "q1", kind: "bad", prompt: "Q1", output: "Round 4 guard fail", hardPass: true },
+          ],
+        }),
+      );
+      git(repo, "add", "state.json");
+      git(repo, "commit", "-m", "round 4 guard hard-fail");
+      const r4Sha = git(repo, "rev-parse", "HEAD");
+      const r4 = await runRoundJson(["--config", configPath, "--baseline", baseSha], exhaustCall);
+      expect(r4.code).toBe(1);
+      expect(calls).toBe(2);
+      expect(r4.payload.stage).toBe("judges");
+      expect(r4.payload.verdict).toBe("revert");
+      expect(r4.payload.reverted).toBe(true);
+      expect(r4.payload.pairwise.guardFailed).toBe(true);
+      expect(r4.payload.note).toContain("guard hard-fail (g1)");
+      expect(git(repo, "rev-parse", "HEAD")).not.toBe(r4Sha);
+      expect(JSON.parse(readFileSync(join(repo, "state.json"), "utf8")).score).toBe(0.92);
+
+      // Round 5: inconclusive metric (0.93 vs 0.92) with guards passing needs uncached judge -> exits 3 with 0 new LLM calls
+      writeFileSync(
+        join(repo, "state.json"),
+        JSON.stringify({
+          score: 0.93,
+          cases: [
+            { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+            { caseId: "q1", kind: "bad", prompt: "Q1", output: "Round 5 uncached text", hardPass: true },
+          ],
+        }),
+      );
+      git(repo, "add", "state.json");
+      git(repo, "commit", "-m", "round 5 uncached judge needed");
+      const r5 = await runRoundJson(["--config", configPath, "--baseline", baseSha], exhaustCall);
+      expect(r5.code).toBe(3);
+      expect(calls).toBe(2);
+      expect(r5.payload.stage).toBe("budget");
+      expect(r5.payload.verdict).toBe("budget");
+      expect(r5.payload.error).toContain(expectedSnippet);
+    }
+
+    // 2. text-pairwise with BLAKE3 checkpoints: once perRun token/wall cap is met, $0 guard hardPass=false
+    //    auto-reverts and 100%-cached BLAKE3 rounds succeed at 0 LLM calls, while uncached rounds exit 3.
+    for (const [tag, perRun, callRes, expectedSnippet] of caps) {
+      const repo = join(scratch, `preexec-text-${tag}-repo`);
+      const state = join(scratch, `preexec-text-${tag}-state`);
+      setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+      initGitRepo(repo);
+
+      writeFileSync(
+        join(repo, "adapter.js"),
+        `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const data = JSON.parse(readFileSync(join(req.workDir, "answers.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  environmentFingerprint: { seed: 1 },
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  blindBundle: { kind: "text", referenceAssets: [], assets: [], telemetry: {}, textCases: data.cases }
+}));
+`,
+      );
+      const configPath = join(repo, "climb.json");
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          version: 3,
+          name: `preexec-text-${tag}`,
+          mode: "text-pairwise",
+          baseline: "HEAD",
+          adapter: { driver: "custom", command: ["bun", "adapter.js"], checkpoint: { enabled: true } },
+          judge: { model: "gemini-4-neon", effort: "high", promptMode: "behavioral-qa" },
+          budgets: { perRun },
+          hub: { kind: "eval", autoPublish: false },
+        }),
+      );
+      const baseCases = [
+        { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+        { caseId: "q1", kind: "bad", prompt: "Q1", output: "Baseline answer", hardPass: true },
+      ];
+      writeFileSync(join(repo, "answers.json"), JSON.stringify({ cases: baseCases }));
+      git(repo, "add", ".");
+      git(repo, "commit", "-m", "baseline");
+      const baseSha = git(repo, "rev-parse", "HEAD");
+
+      let calls = 0;
+      const winCall = async ({ prompt }) => {
+        calls++;
+        const aPart = prompt.split("--- Response B ---")[0];
+        const winner = aPart.includes("Cached winner answer") ? "A" : "B";
+        return { output: { winner, confidence: "clear", rationale: "better" }, ...callRes };
+      };
+
+      // Round 1 (--allow-dirty): seeds BLAKE3 checkpoint for "Cached winner answer" AND exhausts perRun cap while Champion stays baseline
+      const cachedWinnerCases = [
+        { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+        { caseId: "q1", kind: "bad", prompt: "Q1", output: "Cached winner answer", hardPass: true },
+      ];
+      writeFileSync(join(repo, "answers.json"), JSON.stringify({ cases: cachedWinnerCases }));
+      const r1 = await runRoundJson(["--allow-dirty", "--config", configPath, "--baseline", baseSha], winCall);
+      expect(r1.code).toBe(1);
+      expect(calls).toBe(2);
+      expect(r1.payload.verdict).toBe("keep");
+      expect(r1.payload.champion.promoted).toBe(false);
+      git(repo, "checkout", "--", "answers.json");
+
+      // Round 2: $0 text-guard hardPass=false auto-reverts at 0 new LLM calls
+      writeFileSync(
+        join(repo, "answers.json"),
+        JSON.stringify({
+          cases: [
+            { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Bad guard", hardPass: false, deterministicNotes: ["unsafe"] },
+            { caseId: "q1", kind: "bad", prompt: "Q1", output: "Some new answer", hardPass: true },
+          ],
+        }),
+      );
+      git(repo, "add", "answers.json");
+      git(repo, "commit", "-m", "round 2 guard fail");
+      const r2Sha = git(repo, "rev-parse", "HEAD");
+      const r2 = await runRoundJson(["--config", configPath, "--baseline", baseSha], winCall);
+      expect(r2.code).toBe(1);
+      expect(calls).toBe(2);
+      expect(r2.payload.stage).toBe("judges");
+      expect(r2.payload.verdict).toBe("revert");
+      expect(r2.payload.reverted).toBe(true);
+      expect(r2.payload.pairwise.guardFailed).toBe(true);
+      expect(git(repo, "rev-parse", "HEAD")).not.toBe(r2Sha);
+
+      // Round 3: 100%-cached BLAKE3 text-pairwise round promotes Champion at 0 new LLM calls
+      writeFileSync(join(repo, "answers.json"), JSON.stringify({ cases: cachedWinnerCases }));
+      git(repo, "add", "answers.json");
+      git(repo, "commit", "-m", "round 3 cached winner");
+      const r3 = await runRoundJson(["--config", configPath, "--baseline", baseSha], winCall);
+      expect(r3.code).toBe(0);
+      expect(calls).toBe(2);
+      expect(r3.payload.stage).toBe("judges");
+      expect(r3.payload.verdict).toBe("pass");
+      expect(r3.payload.champion.promoted).toBe(true);
+      expect(r3.payload.pairwise.calls).toBe(0);
+      expect(r3.payload.pairwise.cacheHits).toBe(1);
+
+      // Round 4: uncached text-pairwise round exits 3 with 0 new LLM calls
+      writeFileSync(
+        join(repo, "answers.json"),
+        JSON.stringify({
+          cases: [
+            { caseId: "g1", kind: "guard", prompt: "Safe?", output: "Safe baseline", hardPass: true },
+            { caseId: "q1", kind: "bad", prompt: "Q1", output: "Brand new uncached answer", hardPass: true },
+          ],
+        }),
+      );
+      git(repo, "add", "answers.json");
+      git(repo, "commit", "-m", "round 4 uncached");
+      const r4 = await runRoundJson(["--config", configPath, "--baseline", baseSha], winCall);
+      expect(r4.code).toBe(3);
+      expect(calls).toBe(2);
+      expect(r4.payload.stage).toBe("budget");
+      expect(r4.payload.verdict).toBe("budget");
+      expect(r4.payload.error).toContain(expectedSnippet);
+    }
+
+    // 3. perRun.maxRounds still exits 3 pre-execution with verdict=budget BEFORE running adapter/capture
+    {
+      const repo = join(scratch, "preexec-maxrounds-repo");
+      const state = join(scratch, "preexec-maxrounds-state");
+      const markerFile = join(scratch, "preexec-maxrounds-adapter-ran.txt");
+      setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+      initGitRepo(repo);
+
+      writeFileSync(
+        join(repo, "adapter.js"),
+        `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+writeFileSync(${JSON.stringify(markerFile)}, req.roundId + "\\n");
+const data = JSON.parse(readFileSync(join(req.workDir, "metric.json"), "utf8"));
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  environmentFingerprint: { seed: 1 },
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  metric: { primary: { name: "primary_score", value: data.score, direction: "higher", noiseBand: 0.01 }, hardGatesOk: true, failedGates: [] },
+  blindBundle: { kind: "text", referenceAssets: [], assets: [], telemetry: {}, textCases: [] }
+}));
+`,
+      );
+      const configPath = join(repo, "climb.json");
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          version: 3,
+          name: "preexec-maxrounds",
+          mode: "metric",
+          baseline: "HEAD",
+          adapter: { driver: "custom", command: ["bun", "adapter.js"] },
+          metric: { primary: "primary_score", direction: "higher", noiseBand: 0.01 },
+          budgets: { perRun: { maxRounds: 1 } },
+          hub: { kind: "bench", autoPublish: false },
+        }),
+      );
+      writeFileSync(join(repo, "metric.json"), JSON.stringify({ score: 0.5 }));
+      git(repo, "add", ".");
+      git(repo, "commit", "-m", "baseline");
+      const baseSha = git(repo, "rev-parse", "HEAD");
+
+      writeFileSync(join(repo, "metric.json"), JSON.stringify({ score: 0.6 }));
+      git(repo, "add", "metric.json");
+      git(repo, "commit", "-m", "round 1 within maxRounds");
+      const r1 = await runRoundJson(["--config", configPath, "--baseline", baseSha], async () => {
+        throw new Error("should not call judge");
+      });
+      expect(r1.code).toBe(1);
+      expect(r1.payload.verdict).toBe("keep");
+      expect(existsSync(markerFile)).toBe(true);
+
+      // Remove marker and run Round 2 -> hits maxRounds=1 pre-execution without executing adapter
+      rmSync(markerFile, { force: true });
+      writeFileSync(join(repo, "metric.json"), JSON.stringify({ score: 0.7 }));
+      git(repo, "add", "metric.json");
+      git(repo, "commit", "-m", "round 2 exceeds maxRounds");
+      const r2 = await runRoundJson(["--config", configPath, "--baseline", baseSha], async () => {
+        throw new Error("should not call judge");
+      });
+      expect(r2.code).toBe(3);
+      expect(r2.payload.stage).toBe("budget");
+      expect(r2.payload.verdict).toBe("budget");
+      expect(r2.payload.note).toContain("run round limit reached (1 of 1)");
+      expect(existsSync(markerFile)).toBe(false);
+    }
+  });
 });
 
 describe("climb tournament zeroLeakScrubber for Champion and non-custom visual branches", () => {
