@@ -81,6 +81,26 @@ function matchesSkipPattern(asset, skipPatterns) {
   return false;
 }
 
+function collectTelemetryFields(value, path, fields, seen) {
+  if (typeof value === "string") {
+    fields.push([path, value]);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      collectTelemetryFields(value[i], `${path}[${i}]`, fields, seen);
+    }
+    return;
+  }
+  for (const [k, v] of Object.entries(value)) {
+    fields.push([`${path}.${k}.key`, k]);
+    collectTelemetryFields(v, `${path}.${k}`, fields, seen);
+  }
+}
+
 function scanStrings(fields, patterns) {
   const violations = [];
   for (const [location, value] of fields) {
@@ -144,16 +164,27 @@ export function scrubBlindBundle(blindBundle, scrubberConfig, { configDir = proc
     const fields = [];
     for (const asset of sanitized.assets ?? []) {
       fields.push([`assets[${asset.id}].id`, asset.id]);
+      fields.push([`assets[${asset.id}].title`, asset.title]);
       fields.push([`assets[${asset.id}].label`, asset.label]);
       fields.push([`assets[${asset.id}].role`, asset.role]);
+      if (Array.isArray(asset.steps)) {
+        for (let i = 0; i < asset.steps.length; i++) {
+          fields.push([`assets[${asset.id}].steps[${i}].label`, asset.steps[i]?.label]);
+        }
+      }
     }
     for (const ref of sanitized.referenceAssets ?? []) {
       fields.push([`referenceAssets[${ref.id}].id`, ref.id]);
+      fields.push([`referenceAssets[${ref.id}].title`, ref.title]);
       fields.push([`referenceAssets[${ref.id}].label`, ref.label]);
+    }
+    const telemetrySeen = new Set();
+    if (sanitized.telemetry && typeof sanitized.telemetry === "object") {
+      telemetrySeen.add(sanitized.telemetry);
     }
     for (const [k, v] of Object.entries(sanitized.telemetry ?? {})) {
       fields.push([`telemetry.${k}.key`, k]);
-      if (typeof v === "string") fields.push([`telemetry.${k}`, v]);
+      collectTelemetryFields(v, `telemetry.${k}`, fields, telemetrySeen);
     }
     for (const tc of sanitized.textCases ?? []) {
       fields.push([`textCases[${tc.caseId}].caseId`, tc.caseId]);
