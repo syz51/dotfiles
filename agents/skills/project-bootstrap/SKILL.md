@@ -1,6 +1,6 @@
 ---
 name: project-bootstrap
-description: Bootstrap a new repository, subsystem, or evaluation/hill-climb loop with a Day-0 $0 deterministic oracle, 7-archetype (10-profile) configuration, SHA-pinned CI, worktree data helpers, and two-tier public-repo hygiene. Use before writing feature code when starting a new repo, subsystem, or climb/research loop.
+description: Bootstrap a new repository, subsystem, or evaluation/hill-climb loop with a Day-0 $0 deterministic oracle, 8-archetype (11-profile) configuration (including sim-distill), SHA-pinned CI, worktree data helpers, and two-tier public-repo hygiene. Use before writing feature code when starting a new repo, subsystem, or climb/research loop.
 ---
 
 # Project Bootstrap (Day-0 Heuristic System)
@@ -10,7 +10,7 @@ Before writing feature code for a new repository, subsystem, or evaluation/climb
 ## Day-0 Checklist
 
 1. **Define the `$0` deterministic oracle first.** Every repo must have a fast, offline, zero-LLM command (typecheck, unit/contract tests, physics/schema/invariant checker) that catches regressions before any LLM judge or manual review runs.
-2. **Choose the archetype (and `--profile` for `research`)** from the 7-archetype matrix below.
+2. **Choose the archetype (and `--profile` for `research`)** from the 8-archetype matrix below.
 3. **Run the idempotent scaffolder** to stamp only missing baseline files:
    ```sh
    bun ~/.config/agents/factory/cli.js init <archetype> \
@@ -19,14 +19,14 @@ Before writing feature code for a new repository, subsystem, or evaluation/climb
      [--worktree-data <cow|symlink|none>] [--target <name>] [--dry-run]
    ```
 4. **Wire the optimization or research harness:**
-   - Climb archetypes (`app-ui`, `game-sim`, `agent-eval`, optional metric targets): configure `climb.json` / `climb.<target>.json` (`version: 3`, quota-aware `perRound`/`perRun` uncached-token/call/wall budgets) and keep the harness strictly deterministic (outer agent edits; `climb` never spawns inner coding agents).
+   - Climb archetypes (`app-ui`, `game-sim`, `agent-eval`, `sim-distill`, optional metric targets): configure `climb.json` / `climb.<target>.json` (`version: 3`, quota-aware `perRound`/`perRun` uncached-token/call/wall budgets) and keep the harness strictly deterministic (outer agent edits; `climb` never spawns inner coding agents). Use `{sourceRoot}` in `adapter.command` so newly introduced `climb.<target>.json` adapters evaluate cleanly against pre-merge `origin/<base>`.
    - Research archetypes: use portable `research.toml` with `[lab.loop] home` **unset** (so Air, Pro, and linked worktrees all work without hardcoded paths) and Archive Model 2 (`model = 2`, `seal = "git"`, `write_indexes = false`).
 5. **Lock CI, worktree sync, board tracking, and hygiene:**
    - Keep every GitHub Actions `uses:` reference pinned to a full 40-char commit SHA with minimal `permissions: { contents: read }`.
    - Use APFS copy-on-write (`scripts/worktree-data.py`) for heavy binary/dataset repos and symlinks (`scripts/worktree-data.sh`) for text-only repos; never copy `.env*` secrets or `private/`.
    - Pass `--public` for public repositories so Tier-1 generic structural regex hygiene runs in CI while Tier-2 host-local private deny-patterns stay off public Git in `~/.local/state/agents/public-hygiene-deny.json`.
 
-## 7-Archetype Matrix (10 Profiles)
+## 8-Archetype Matrix (11 Profiles)
 
 | Archetype (`factory init`) | Default Lang | Worktree Data | Day-0 `$0` Oracle | Harness & Governance |
 | --- | --- | --- | --- | --- |
@@ -40,6 +40,14 @@ Before writing feature code for a new repository, subsystem, or evaluation/climb
 | `service-infra` | `rust` | `symlink` | Offline boundary & contract suites, host/review guards | `AGENTS.md` + SHA-pinned CI + optional `climb.metric.json` + `fleet-hub` / `setups.toml` |
 | `agent-eval` | `bun` | `symlink` | Deterministic rubric/entailment/boundary graders + context budget gate | `climb.json` (`metric+text-pairwise`, `behavioral-qa`, `VerbosityBiasReport`, `bad`/`guard`/`control`, `2+1` tie-breaker) |
 | `analytical-workbench` | `python` | `symlink` | Schema/boundary tests + deterministic scoring + shrinkage checks | `AGENTS.md` + SHA-pinned CI + `STATUS.md` + optional `climb.metric.json` |
+| `sim-distill` | `python` | `cow` | Kernel Layer-1 `$0` artifact gates (isolated two-run SHA-256 reproducibility, byte/latency/0-token/cost caps, external zero-leak, tight `simFidelity`) | `climb.distill.json` (`metric` + `distill` contract) + lean (<100 LOC) adapter + `climb distill` -> commit -> `climb round [--simplify]` |
+
+## Closed-Loop `sim-distill` Storage Hygiene & Hot-Path Guidance
+
+- **Evaluator-only `climb round`:** Materialize distilled tables pre-commit with `bun ~/.config/agents/factory/cli.js climb distill --config climb.distill.json`, commit them, then evaluate via `climb round` (which runs isolated two-run SHA-256 reproducibility verification without mutating the working tree) and compress via `climb round --simplify` (canonicalized byte/entry shrinkage; rejects whitespace-only JSON minification).
+- **`< 1 MiB` Git vs. `> 1 MiB` `storagectl`:** Commit `< 1 MiB` deterministic tables in Git in canonical compact form (sorted keys, zero volatile telemetry). Keep `> 1 MiB` binary tables out of Git via hash-pinned `artifact-manifest.json` + `storagectl` (`pro:`, `sai:`, or `cloud:archive/`).
+- **Strict artifact vs. manifest separation:** Volatile telemetry (`p99_inference_us`, `distiller_commit`, `sim_calib_score`, timestamps) MUST live strictly in `artifact-manifest.json`; `artifact_sha256` hashes ONLY canonical runtime artifact bytes.
+- **Hot-path targeting & CI ignores:** Target shared hot-path components (query routing, fusion weights, abstention gates, controllers) rather than offline-only fallbacks whenever feasible. Exclude `climb.<target>.json` and canonical compact artifacts from repo formatters/linters (and add CI `paths-ignore` where appropriate) so auto-formatters never break canonical byte hashes.
 
 ## Two-Tier Public-Repo Hygiene Split
 

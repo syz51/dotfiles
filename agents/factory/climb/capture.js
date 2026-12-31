@@ -175,27 +175,61 @@ export async function runBoundaryGuard(config, root, baselineSha, baselineRev, {
   return { ok: violations.length === 0, violations };
 }
 
+// Reads raw bytes of a file at a git revision, or returns null if absent at that rev.
+export function gitShowBuffer(repo, rev, relPath) {
+  if (!relPath) return null;
+  const gitPath = relPath.replaceAll("\\", "/").replace(/^\.\//, "");
+  const res = Bun.spawnSync(["git", "-C", repo, "show", `${rev}:${gitPath}`], {
+    cwd: repo,
+    env: process.env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (res.exitCode !== 0) return null;
+  return Buffer.from(res.stdout);
+}
+
 // Computes diff line insertions/deletions between Champion SHA and HEAD for `--simplify` verification.
-export async function diffComplexityStats(repo, baseSha, headRef = "HEAD") {
+// Optional `excludePaths` computes `codeNetLoc` excluding artifact/manifest files so whitespace-only
+// formatting changes to JSON artifacts cannot mask code growth or game LOC reduction.
+export async function diffComplexityStats(repo, baseSha, headRef = "HEAD", { excludePaths = [] } = {}) {
   const numstat = await git(repo, ["diff", "--numstat", `${baseSha}..${headRef}`]);
+  const excluded = new Set(excludePaths.filter(Boolean).map((p) => p.replaceAll("\\", "/").replace(/^\.\//, "")));
   let changedFiles = 0;
   let insertions = 0;
   let deletions = 0;
+  let codeChangedFiles = 0;
+  let codeInsertions = 0;
+  let codeDeletions = 0;
+  const changedPaths = [];
   for (const line of numstat.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const [insRaw, delRaw] = trimmed.split("\t");
+    const parts = trimmed.split("\t");
+    const [insRaw, delRaw, ...pathParts] = parts;
+    const filePath = pathParts.join("\t").replaceAll("\\", "/").replace(/^\.\//, "");
     changedFiles++;
+    if (filePath) changedPaths.push(filePath);
     const ins = insRaw === "-" ? 0 : Number(insRaw);
     const del = delRaw === "-" ? 0 : Number(delRaw);
     if (Number.isFinite(ins)) insertions += ins;
     if (Number.isFinite(del)) deletions += del;
+    if (!excluded.has(filePath)) {
+      codeChangedFiles++;
+      if (Number.isFinite(ins)) codeInsertions += ins;
+      if (Number.isFinite(del)) codeDeletions += del;
+    }
   }
   return {
     changedFiles,
     insertions,
     deletions,
     netLoc: insertions - deletions,
+    codeChangedFiles,
+    codeInsertions,
+    codeDeletions,
+    codeNetLoc: codeInsertions - codeDeletions,
+    changedPaths,
   };
 }
 

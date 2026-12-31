@@ -81,6 +81,12 @@ export const ARCHETYPES = {
     oracleSummary: "Schema/boundary validation tests + deterministic scoring + shrinkage checks",
     harnessSummary: "AGENTS.md + SHA-pinned PR CI + STATUS.md + optional climb.metric.json",
   },
+  "sim-distill": {
+    defaultLang: "python",
+    defaultWorktreeData: "cow",
+    oracleSummary: "Layer-1 $0 artifact hard gates (two-run isolated SHA-256 reproducibility, byte/latency/0-token/cost caps, external zero-leak, tight simFidelity)",
+    harnessSummary: "climb.distill.json (metric + kernel distill gates) + lean (<100 LOC) adapter + canonical artifact-manifest.json",
+  },
 };
 
 export function archetypeMeta(archetype, profile) {
@@ -169,6 +175,30 @@ function renderAgentsMd({ name, board, archetype, profile, lang, worktreeData, i
       "",
       "- Keep `scripts/check_public_hygiene.py` free of personal hostnames, domains, usernames, or private repo names (Tier-1 structural regexes only).",
       "- Local pre-push Tier-2 deny-patterns stay host-local in `~/.local/state/agents/public-hygiene-deny.json`.",
+    );
+  }
+
+  if (archetype === "sim-distill") {
+    sections.push(
+      "",
+      "## Closed-Loop Sim/Self-Play Distillation Workflow",
+      "",
+      "Keep `climb round` strictly pure / evaluator-only; materialize artifacts pre-commit via `climb distill`:",
+      "",
+      "```sh",
+      `bun ~/.config/agents/factory/cli.js climb distill --config ${configPath}`,
+      "git add artifacts/ && git commit -m \"distill: update compact policy table\"",
+      `bun ~/.config/agents/factory/cli.js climb round --config ${configPath} -m "evaluate distilled table"`,
+      `bun ~/.config/agents/factory/cli.js climb round --config ${configPath} --simplify -m "prune policy table"`,
+      "```",
+      "",
+      "## Distilled Artifact Storage Hygiene & Hot-Path Guidance",
+      "",
+      "- **Size split (`< 1 MiB` vs `> 1 MiB`):** Commit `< 1 MiB` deterministic tables directly in Git in canonical compact form (sorted keys, zero volatile telemetry). Keep `> 1 MiB` binary tables out of Git via hash-pinned `artifact-manifest.json` + `storagectl` (`pro:`, `sai:`, or `cloud:archive/`).",
+      "- **Strict artifact vs. manifest separation:** Volatile telemetry (`p99_inference_us`, `distiller_commit`, `sim_calib_score`, timestamps) MUST live strictly in `artifact-manifest.json`; `artifact_sha256` hashes ONLY canonical runtime artifact bytes.",
+      "- **Target shared hot-path components:** Distill policies for shared hot-path components (query routing, fusion weights, abstention gates, controllers) rather than offline-only fallbacks whenever feasible.",
+      "- **Zero-leak boundary guard:** Once merged to `main`, pin a frozen `boundaryGuard.scriptFromBase` in `" + configPath + "` alongside `forbiddenSeeds` and `forbiddenPaths`.",
+      "- **CI path-filter & linter ignores:** Add `climb.*.json` and canonical compact artifacts (`artifacts/*.json`, `artifacts/artifact-manifest.json`) to formatter/linter ignore files (e.g. `.prettierignore`, `biome.json`, `ruff`) and optionally `paths-ignore` for doc/harness-only tweaks so linters never reformat canonical compact JSON.",
     );
   }
 
@@ -487,6 +517,79 @@ function renderClimbConfig({ name, archetype, lang, target }) {
       plateau: {
         stalledRounds: 2,
         allowStructural: true,
+        simplifyAfterWin: true,
+        maxTournamentBranches: 4,
+      },
+      hub: { kind: "eval", autoPublish: true },
+    }, null, 2)}\n`;
+  }
+
+  if (archetype === "sim-distill") {
+    const isBun = lang === "bun";
+    const adapterCmd = isBun
+      ? ["bun", "run", "{sourceRoot}/scripts/climb_distill_adapter.ts", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"]
+      : ["uv", "run", "--no-project", "python", "-B", "{sourceRoot}/scripts/climb_distill_adapter.py", "--request", "{request}", "--out-dir", "{outDir}", "--result", "{result}"];
+    const distillCmd = isBun
+      ? ["bun", "run", "{sourceRoot}/scripts/distill_policy.ts", "--out-artifact", "{outArtifact}", "--out-manifest", "{outManifest}", "--seed", "{seed}", "--work-dir", "{workDir}"]
+      : ["uv", "run", "--no-project", "python", "-B", "{sourceRoot}/scripts/distill_policy.py", "--out-artifact", "{outArtifact}", "--out-manifest", "{outManifest}", "--seed", "{seed}", "--work-dir", "{workDir}"];
+    return `${JSON.stringify({
+      version: 3,
+      name: runName,
+      mode: "metric",
+      root: ".",
+      baseline: "origin/main",
+      setup: [],
+      checks,
+      boundaryGuard: {
+        immutablePaths: ["eval/holdout/**"],
+        scriptFromBase: null,
+      },
+      adapter: {
+        driver: "custom",
+        command: adapterCmd,
+        timeoutMs: 300000,
+        worktreeMode: "clean-head-reuse",
+        env: {},
+      },
+      distill: {
+        command: distillCmd,
+        seed: 42,
+        artifactPath: "artifacts/policy-table.json",
+        manifestPath: "artifacts/artifact-manifest.json",
+        timeoutSec: 300,
+        verifyReproducibility: true,
+        forbiddenSeeds: ["holdout", "eval", "test"],
+        forbiddenPaths: ["eval/holdout/**", "data/holdout/**"],
+        maxArtifactBytes: 1048576,
+        maxInferenceUs: 1000,
+        requireZeroRuntimeTokens: true,
+        maxEndToEndLatencyMs: 500,
+        maxToolCalls: 0,
+        simFidelity: {
+          enabled: true,
+          maxSimHoldoutGap: 0.15,
+          warnOnIdenticalTrainCalib: true,
+        },
+      },
+      layer1: {
+        physics: "adapter",
+        minFontPx: null,
+        maxDefects: 0,
+      },
+      metric: {
+        primary: "holdout_score",
+        direction: "higher",
+        minDelta: 0.005,
+        noiseBand: "adapter",
+        targetScore: null,
+        minAttempts: 2,
+        revertOnInconclusive: true,
+        requireEnvMatch: true,
+      },
+      budgets: baseBudgets(),
+      plateau: {
+        stalledRounds: 2,
+        allowStructural: false,
         simplifyAfterWin: true,
         maxTournamentBranches: 4,
       },
@@ -1031,15 +1134,272 @@ if __name__ == "__main__":
 `;
 }
 
+function renderSimDistillAdapterPy() {
+  return `#!/usr/bin/env python3
+"""Lean (<100 LOC) climb.round/1 adapter for sim-distill hot-path evaluation.
+
+The climb kernel owns SHA-256 verification, two-run isolated reproducibility,
+byte/latency/0-token/cost caps, external zero-leak checks, and simFidelity gates.
+This adapter only loads the runtime table, benchmarks hot-path inference, and scores
+the frozen holdout oracle.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import time
+from pathlib import Path
+
+
+def evaluate_policy(table: dict | None, work_dir: Path) -> tuple[float, float, float]:
+    """Replace with real hot-path inference + frozen holdout oracle evaluation."""
+    rules = table.get("rules", []) if isinstance(table, dict) else []
+    latencies_us: list[float] = []
+    t_total = time.perf_counter()
+    for _ in range(50):
+        t0 = time.perf_counter()
+        _ = len(rules)
+        latencies_us.append((time.perf_counter() - t0) * 1e6)
+    end_to_end_ms = (time.perf_counter() - t_total) * 1e3
+    latencies_us.sort()
+    p99_us = latencies_us[min(len(latencies_us) - 1, int(len(latencies_us) * 0.99))]
+    holdout_score = 0.50 if not rules else min(0.99, 0.50 + 0.10 * len(rules))
+    return holdout_score, p99_us, end_to_end_ms
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--request", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--result", required=True)
+    args = ap.parse_args()
+
+    req = json.loads(Path(args.request).read_text(encoding="utf-8"))
+    work_dir = Path(req["workDir"])
+    artifact_file = work_dir / "artifacts" / "policy-table.json"
+    manifest_file = work_dir / "artifacts" / "artifact-manifest.json"
+
+    table = json.loads(artifact_file.read_text(encoding="utf-8")) if artifact_file.exists() else None
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8")) if manifest_file.exists() else {}
+    raw_bytes = artifact_file.read_bytes() if artifact_file.exists() else b""
+    holdout_score, p99_us, end_to_end_ms = evaluate_policy(table, work_dir)
+
+    result = {
+        "schema": "climb.round/1",
+        "commit": req.get("commit", ""),
+        "dirty": bool(req.get("dirty", False)),
+        "layer0": {"ok": True, "defects": [], "metrics": {}},
+        "layer1": {"ok": True, "defects": [], "runtimeErrors": [], "physicsDefectCount": 0, "metrics": {}},
+        "metric": {
+            "primary": {"name": "holdout_score", "value": round(holdout_score, 6), "direction": "higher", "noiseBand": 0.002},
+            "secondary": {"p99_inference_us": round(p99_us, 3), "end_to_end_latency_ms": round(end_to_end_ms, 3)},
+            "hardGatesOk": True,
+            "failedGates": [],
+        },
+        "artifact": {
+            "path": "artifacts/policy-table.json",
+            "manifestPath": "artifacts/artifact-manifest.json",
+            "sha256": hashlib.sha256(raw_bytes).hexdigest() if raw_bytes else None,
+            "sizeBytes": len(raw_bytes) if raw_bytes else None,
+            "p99InferenceUs": round(p99_us, 3),
+            "runtimeLlmTokens": 0,
+            "endToEndLatencyMs": round(end_to_end_ms, 3),
+            "toolCalls": 0,
+            "simFidelity": {
+                "simTrainScore": manifest.get("sim_train_score"),
+                "simCalibScore": manifest.get("sim_calib_score"),
+                "holdoutScore": round(holdout_score, 6),
+            },
+        } if artifact_file.exists() else None,
+    }
+    Path(args.result).write_text(json.dumps(result, indent=2) + "\\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+}
+
+function renderSimDistillPolicyPy() {
+  return `#!/usr/bin/env python3
+"""Deterministic closed-loop policy distiller (writes canonical runtime artifact + separate manifest)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+from pathlib import Path
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out-artifact", required=True)
+    ap.add_argument("--out-manifest", required=True)
+    ap.add_argument("--seed", required=True)
+    ap.add_argument("--work-dir", required=True)
+    args = ap.parse_args()
+
+    # Deterministic compact runtime table: ZERO volatile telemetry (no timestamps/commits/latency).
+    table = {
+        "schema": "policy-table/1",
+        "rules": [
+            {"id": "route-default", "weight": 1.0, "threshold": 0.5},
+        ],
+    }
+    canonical_bytes = json.dumps(table, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    out_artifact = Path(args.out_artifact)
+    out_artifact.parent.mkdir(parents=True, exist_ok=True)
+    out_artifact.write_bytes(canonical_bytes)
+
+    # Volatile telemetry lives strictly in artifact-manifest.json; artifact_sha256 hashes ONLY runtime bytes.
+    manifest = {
+        "schema": "artifact-manifest/1",
+        "artifact_sha256": hashlib.sha256(canonical_bytes).hexdigest(),
+        "seed": args.seed,
+        "sim_train_score": 0.62,
+        "sim_calib_score": 0.60,
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    out_manifest = Path(args.out_manifest)
+    out_manifest.parent.mkdir(parents=True, exist_ok=True)
+    out_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+}
+
+function renderSimDistillAdapterTs() {
+  return `// Lean (<100 LOC) climb.round/1 adapter for sim-distill hot-path evaluation.
+// The climb kernel owns SHA-256, isolated reproducibility, caps, zero-leak, and simFidelity gates.
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+
+const { values } = parseArgs({
+  args: Bun.argv.slice(2),
+  options: { request: { type: "string" }, "out-dir": { type: "string" }, result: { type: "string" } },
+});
+const req = JSON.parse(readFileSync(values.request!, "utf8"));
+const workDir = String(req.workDir);
+const artifactFile = join(workDir, "artifacts", "policy-table.json");
+const manifestFile = join(workDir, "artifacts", "artifact-manifest.json");
+const hasArtifact = existsSync(artifactFile);
+const rawBytes = hasArtifact ? readFileSync(artifactFile) : null;
+const table = rawBytes ? JSON.parse(rawBytes.toString("utf8")) : null;
+const manifest = existsSync(manifestFile) ? JSON.parse(readFileSync(manifestFile, "utf8")) : {};
+
+const rules = Array.isArray(table?.rules) ? table.rules : [];
+const latenciesUs: number[] = [];
+const tTotal = performance.now();
+for (let i = 0; i < 50; i++) {
+  const t0 = performance.now();
+  void rules.length;
+  latenciesUs.push((performance.now() - t0) * 1000);
+}
+const endToEndMs = performance.now() - tTotal;
+latenciesUs.sort((a, b) => a - b);
+const p99Us = latenciesUs[Math.min(latenciesUs.length - 1, Math.floor(latenciesUs.length * 0.99))] ?? 0;
+const holdoutScore = rules.length ? Math.min(0.99, 0.5 + 0.1 * rules.length) : 0.5;
+
+const round = {
+  schema: "climb.round/1",
+  commit: req.commit ?? "",
+  dirty: Boolean(req.dirty),
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  metric: {
+    primary: { name: "holdout_score", value: Number(holdoutScore.toFixed(6)), direction: "higher", noiseBand: 0.002 },
+    secondary: { p99_inference_us: Number(p99Us.toFixed(3)), end_to_end_latency_ms: Number(endToEndMs.toFixed(3)) },
+    hardGatesOk: true,
+    failedGates: [],
+  },
+  artifact: rawBytes
+    ? {
+        path: "artifacts/policy-table.json",
+        manifestPath: "artifacts/artifact-manifest.json",
+        sha256: createHash("sha256").update(rawBytes).digest("hex"),
+        sizeBytes: rawBytes.length,
+        p99InferenceUs: Number(p99Us.toFixed(3)),
+        runtimeLlmTokens: 0,
+        endToEndLatencyMs: Number(endToEndMs.toFixed(3)),
+        toolCalls: 0,
+        simFidelity: {
+          simTrainScore: manifest.sim_train_score ?? null,
+          simCalibScore: manifest.sim_calib_score ?? null,
+          holdoutScore: Number(holdoutScore.toFixed(6)),
+        },
+      }
+    : null,
+};
+writeFileSync(values.result!, JSON.stringify(round, null, 2) + "\\n", "utf8");
+`;
+}
+
+function renderSimDistillPolicyTs() {
+  return `// Deterministic closed-loop policy distiller (canonical runtime artifact + separate manifest).
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { parseArgs } from "node:util";
+
+const { values } = parseArgs({
+  args: Bun.argv.slice(2),
+  options: {
+    "out-artifact": { type: "string" },
+    "out-manifest": { type: "string" },
+    seed: { type: "string" },
+    "work-dir": { type: "string" },
+  },
+});
+
+const canonical = (v: unknown): string =>
+  Array.isArray(v)
+    ? "[" + v.map(canonical).join(",") + "]"
+    : v && typeof v === "object"
+      ? "{" + Object.keys(v as Record<string, unknown>).sort().map((k) => JSON.stringify(k) + ":" + canonical((v as Record<string, unknown>)[k])).join(",") + "}"
+      : JSON.stringify(v);
+
+const table = {
+  schema: "policy-table/1",
+  rules: [{ id: "route-default", threshold: 0.5, weight: 1.0 }],
+};
+const bytes = Buffer.from(canonical(table), "utf8");
+mkdirSync(dirname(values["out-artifact"]!), { recursive: true });
+writeFileSync(values["out-artifact"]!, bytes);
+
+const manifest = {
+  schema: "artifact-manifest/1",
+  artifact_sha256: createHash("sha256").update(bytes).digest("hex"),
+  seed: values.seed,
+  sim_train_score: 0.62,
+  sim_calib_score: 0.60,
+  generated_at: new Date().toISOString(),
+};
+mkdirSync(dirname(values["out-manifest"]!), { recursive: true });
+writeFileSync(values["out-manifest"]!, JSON.stringify(manifest, null, 2) + "\\n", "utf8");
+`;
+}
+
 export function buildPlan({ name, board, archetype, profile, lang, worktreeData, isPublic, target }) {
   const files = [];
   const configPath = archetype === "research"
     ? "research.toml"
     : target
       ? `climb.${target}.json`
-      : (archetype === "app-ui" || archetype === "game-sim" || archetype === "agent-eval")
-        ? "climb.json"
-        : "climb.metric.json";
+      : archetype === "sim-distill"
+        ? "climb.distill.json"
+        : (archetype === "app-ui" || archetype === "game-sim" || archetype === "agent-eval")
+          ? "climb.json"
+          : "climb.metric.json";
 
   files.push({
     path: "AGENTS.md",
@@ -1117,6 +1477,30 @@ export function buildPlan({ name, board, archetype, profile, lang, worktreeData,
         content: `# Status (${name})\n\nTrack current baseline metrics, active calibration assumptions, and upcoming decision review horizons.\n`,
         executable: false,
       });
+    } else if (archetype === "sim-distill") {
+      if (lang === "bun") {
+        files.push({
+          path: "scripts/climb_distill_adapter.ts",
+          content: renderSimDistillAdapterTs(),
+          executable: false,
+        });
+        files.push({
+          path: "scripts/distill_policy.ts",
+          content: renderSimDistillPolicyTs(),
+          executable: false,
+        });
+      } else {
+        files.push({
+          path: "scripts/climb_distill_adapter.py",
+          content: renderSimDistillAdapterPy(),
+          executable: true,
+        });
+        files.push({
+          path: "scripts/distill_policy.py",
+          content: renderSimDistillPolicyPy(),
+          executable: true,
+        });
+      }
     }
   }
 
