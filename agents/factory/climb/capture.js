@@ -6,10 +6,10 @@
 // - Runs pre-flight boundaryGuard (immutablePaths + scriptFromBase from origin/<base>)
 // - Computes diff complexity stats for --simplify shrinkage verification
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { childEnv, descendants, runProcess } from "../../tests/lib/process.js";
 import { extractCommit } from "../bench/cases.js";
 import {
@@ -51,6 +51,28 @@ async function git(cwd, args) {
 
 export async function repoRoot(dir) {
   return git(dir, ["rev-parse", "--show-toplevel"]);
+}
+
+export function repoPrefixFor(repo, rootDir) {
+  if (!repo || !rootDir) return "";
+  const realRepo = existsSync(repo) ? realpathSync(repo) : repo;
+  const realRoot = existsSync(rootDir) ? realpathSync(rootDir) : rootDir;
+  const rel = relative(realRepo, realRoot).replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!rel || rel === "." || rel === ".." || rel.startsWith("../")) return "";
+  return rel;
+}
+
+export function prefixRepoPath(prefix, relPath) {
+  if (!relPath) return relPath;
+  const clean = relPath.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  return prefix ? `${prefix}/${clean}` : clean;
+}
+
+function stripRepoPrefix(prefix, repoRelPath) {
+  if (!prefix) return null;
+  const norm = String(repoRelPath ?? "").replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  const head = `${prefix}/`;
+  return norm.startsWith(head) ? norm.slice(head.length) : null;
 }
 
 export async function resolveRev(dir, rev) {
@@ -139,6 +161,7 @@ export async function runBoundaryGuard(config, root, baselineSha, baselineRev, {
     return { ok: true, violations: [] };
   }
   const repo = await repoRoot(root);
+  const prefix = repoPrefixFor(repo, root);
   const violations = [];
 
   if (guard.immutablePaths?.length) {
@@ -164,8 +187,9 @@ export async function runBoundaryGuard(config, root, baselineSha, baselineRev, {
       }
     }
     for (const filePath of [...changed].sort()) {
+      const subPath = stripRepoPrefix(prefix, filePath);
       for (const pat of guard.immutablePaths) {
-        if (matchImmutablePath(filePath, pat)) {
+        if ((subPath && matchImmutablePath(subPath, pat)) || matchImmutablePath(filePath, pat)) {
           violations.push(`immutable path modified: ${filePath} (matches ${pat})`);
           break;
         }
@@ -174,10 +198,27 @@ export async function runBoundaryGuard(config, root, baselineSha, baselineRev, {
   }
 
   if (guard.scriptFromBase) {
-    const refSpec = `${baselineSha}:${guard.scriptFromBase}`;
-    const showRes = await runProcess(["git", "-C", repo, "show", refSpec], { cwd: repo, env: process.env, timeout: 30_000 });
+    const prefixedScript = prefixRepoPath(prefix, guard.scriptFromBase);
+    const fallbackScript = prefixRepoPath("", guard.scriptFromBase);
+    const primaryShowRes = await runProcess(["git", "-C", repo, "show", `${baselineSha}:${prefixedScript}`], {
+      cwd: repo,
+      env: process.env,
+      timeout: 30_000,
+    });
+    let showRes = primaryShowRes;
+    if (showRes.code !== 0 && prefix && prefixedScript !== fallbackScript) {
+      showRes = await runProcess(["git", "-C", repo, "show", `${baselineSha}:${fallbackScript}`], {
+        cwd: repo,
+        env: process.env,
+        timeout: 30_000,
+      });
+    }
     if (showRes.code !== 0) {
-      violations.push(`scriptFromBase ${guard.scriptFromBase} not found at ${baselineRev} (${baselineSha.slice(0, 12)}): ${tail(showRes.stderr.trim())}`);
+      const checkedDetail =
+        prefix && prefixedScript !== fallbackScript ? ` (checked ${prefixedScript} and ${fallbackScript})` : "";
+      violations.push(
+        `scriptFromBase ${guard.scriptFromBase} not found at ${baselineRev} (${baselineSha.slice(0, 12)})${checkedDetail}: ${tail(primaryShowRes.stderr.trim())}`,
+      );
     } else {
       const script = showRes.stdout;
       const runRes = await runProcess(["bash", "-s"], {

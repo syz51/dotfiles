@@ -2379,6 +2379,143 @@ writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
     expect(lsFilesFail.violations.some((v) => v.includes("failed to inspect untracked files"))).toBe(true);
   });
 
+  test("runBoundaryGuard resolves monorepo subdirectory prefix for committed, dirty, and untracked immutablePaths and scriptFromBase", async () => {
+    const repo = join(scratch, "monorepo-bg");
+    initGitRepo(repo);
+
+    const appDir = join(repo, "packages", "app");
+    const siblingDir = join(repo, "packages", "app-extra");
+    const otherDir = join(repo, "packages", "other");
+    mkdirSync(join(appDir, "eval", "holdout"), { recursive: true });
+    mkdirSync(join(appDir, "docs"), { recursive: true });
+    mkdirSync(join(appDir, "src"), { recursive: true });
+    mkdirSync(join(siblingDir, "eval", "holdout"), { recursive: true });
+    mkdirSync(join(otherDir, "eval", "holdout"), { recursive: true });
+    mkdirSync(join(repo, "shared"), { recursive: true });
+    mkdirSync(join(repo, "eval"), { recursive: true });
+    mkdirSync(join(repo, "tools"), { recursive: true });
+
+    writeFileSync(join(appDir, "eval", "holdout", "baseline.json"), '{"v":1}\n');
+    writeFileSync(join(appDir, "docs", "art-brief.md"), "# Art Brief\n");
+    writeFileSync(join(appDir, "explicit-locked.txt"), "locked\n");
+    writeFileSync(join(appDir, "src", "index.js"), "export const x = 1;\n");
+    writeFileSync(join(repo, "shared", "frozen.lock"), "v1\n");
+    // Subdirectory script checks forbidden.txt in cwd (packages/app); root script always exits 0
+    // to prove <prefix>/<scriptFromBase> takes precedence over repo-root <scriptFromBase>.
+    writeFileSync(join(appDir, "eval", "guard.sh"), "#!/bin/sh\ntest ! -f forbidden.txt\n");
+    writeFileSync(join(repo, "eval", "guard.sh"), "#!/bin/sh\nexit 0\n");
+    writeFileSync(join(repo, "tools", "repo-guard.sh"), "#!/bin/sh\ntest ! -f repo-forbidden.txt\n");
+
+    const cfgFile = join(appDir, "climb.json");
+    writeFileSync(
+      cfgFile,
+      JSON.stringify(
+        {
+          version: 3,
+          name: "monorepo-app",
+          mode: "metric",
+          baseline: "main",
+          boundaryGuard: {
+            immutablePaths: [
+              "eval/holdout/**",
+              "docs/art-brief.md",
+              "shared/frozen.lock",
+              "packages/app/explicit-locked.txt",
+            ],
+            scriptFromBase: "eval/guard.sh",
+          },
+          adapter: {
+            driver: "custom",
+            command: ["true"],
+          },
+          metric: { name: "score", direction: "higher" },
+        },
+        null,
+        2,
+      ),
+    );
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "add monorepo app climb config");
+    const baseSha = git(repo, "rev-parse", "HEAD");
+    const cfg = loadConfig(cfgFile);
+
+    // 1. Clean baseline passes
+    expect(await runBoundaryGuard(cfg, cfg.rootDir, baseSha, "main")).toEqual({ ok: true, violations: [] });
+
+    // 2. Safe edits inside packages/app/src and sibling/other packages do not trigger false positives
+    writeFileSync(join(appDir, "src", "index.js"), "export const x = 2;\n");
+    writeFileSync(join(siblingDir, "eval", "holdout", "sibling.json"), "{}\n");
+    writeFileSync(join(otherDir, "eval", "holdout", "other.json"), "{}\n");
+    expect(await runBoundaryGuard(cfg, cfg.rootDir, baseSha, "main", { dirty: true })).toEqual({ ok: true, violations: [] });
+
+    // 3. Untracked file matching config.rootDir-relative immutablePaths fails in dirty mode
+    const untrackedHoldout = join(appDir, "eval", "holdout", "untracked.json");
+    writeFileSync(untrackedHoldout, '{"leak":true}\n');
+    const untrackedRes = await runBoundaryGuard(cfg, cfg.rootDir, baseSha, "main", { dirty: true });
+    expect(untrackedRes.ok).toBe(false);
+    expect(untrackedRes.violations).toEqual([
+      "immutable path modified: packages/app/eval/holdout/untracked.json (matches eval/holdout/**)",
+    ]);
+    rmSync(untrackedHoldout);
+
+    // 4. Dirty (unstaged) modification to tracked file matching config.rootDir-relative immutablePaths fails
+    writeFileSync(join(appDir, "docs", "art-brief.md"), "# Weakened Brief\n");
+    const dirtyRes = await runBoundaryGuard(cfg, cfg.rootDir, baseSha, "main", { dirty: true });
+    expect(dirtyRes.ok).toBe(false);
+    expect(dirtyRes.violations).toEqual([
+      "immutable path modified: packages/app/docs/art-brief.md (matches docs/art-brief.md)",
+    ]);
+    git(repo, "checkout", "--", "packages/app/docs/art-brief.md");
+
+    // 5. Committed edits matching config.rootDir-relative AND explicit repo-relative immutablePaths fail
+    writeFileSync(join(appDir, "eval", "holdout", "baseline.json"), '{"v":2}\n');
+    writeFileSync(join(repo, "shared", "frozen.lock"), "v2\n");
+    writeFileSync(join(appDir, "explicit-locked.txt"), "changed\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "touch immutable paths in monorepo");
+    const committedRes = await runBoundaryGuard(cfg, cfg.rootDir, baseSha, "main");
+    expect(committedRes.ok).toBe(false);
+    expect(committedRes.violations).toEqual([
+      "immutable path modified: packages/app/eval/holdout/baseline.json (matches eval/holdout/**)",
+      "immutable path modified: packages/app/explicit-locked.txt (matches packages/app/explicit-locked.txt)",
+      "immutable path modified: shared/frozen.lock (matches shared/frozen.lock)",
+    ]);
+
+    // 6. scriptFromBase resolves <baselineSha>:packages/app/eval/guard.sh (takes precedence over root eval/guard.sh)
+    git(repo, "reset", "--hard", baseSha);
+    // Candidate tries to neuter packages/app/eval/guard.sh and drops forbidden.txt in packages/app
+    writeFileSync(join(appDir, "eval", "guard.sh"), "#!/bin/sh\nexit 0\n");
+    writeFileSync(join(appDir, "forbidden.txt"), "leak\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "try bypassing subdir scriptFromBase");
+    const scriptRes = await runBoundaryGuard(
+      { ...cfg, boundaryGuard: { immutablePaths: [], scriptFromBase: "eval/guard.sh" } },
+      cfg.rootDir,
+      baseSha,
+      "main",
+    );
+    expect(scriptRes.ok).toBe(false);
+    expect(scriptRes.violations[0]).toContain("scriptFromBase eval/guard.sh exited 1");
+
+    // 7. scriptFromBase falls back to <baselineSha>:<scriptFromBase> when absent under <prefix>/
+    const fallbackOkCfg = { ...cfg, boundaryGuard: { immutablePaths: [], scriptFromBase: "tools/repo-guard.sh" } };
+    expect(await runBoundaryGuard(fallbackOkCfg, cfg.rootDir, baseSha, "main")).toEqual({ ok: true, violations: [] });
+    writeFileSync(join(appDir, "repo-forbidden.txt"), "leak\n");
+    const fallbackFail = await runBoundaryGuard(fallbackOkCfg, cfg.rootDir, baseSha, "main");
+    expect(fallbackFail.ok).toBe(false);
+    expect(fallbackFail.violations[0]).toContain("scriptFromBase tools/repo-guard.sh exited 1");
+
+    // 8. Missing scriptFromBase fails closed and reports both checked paths
+    const missingScript = await runBoundaryGuard(
+      { ...cfg, boundaryGuard: { immutablePaths: [], scriptFromBase: "eval/missing.sh" } },
+      cfg.rootDir,
+      baseSha,
+      "main",
+    );
+    expect(missingScript.ok).toBe(false);
+    expect(missingScript.violations[0]).toContain("checked packages/app/eval/missing.sh and eval/missing.sh");
+  });
+
   test("applyAutoRevert keeps expectedCommit clean-HEAD protection from dotfiles-1217", async () => {
     const repo = join(scratch, "rev-repo");
     const baseSha = initGitRepo(repo);
