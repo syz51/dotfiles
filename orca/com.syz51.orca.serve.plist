@@ -6,6 +6,7 @@
   <string>com.syz51.orca.serve</string>
   <key>ProgramArguments</key>
   <array>
+    <string>/bin/bash</string>
     <string>/Applications/Orca.app/Contents/Resources/bin/orca</string>
     <string>serve</string>
     <string>--port</string>
