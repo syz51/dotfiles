@@ -8,7 +8,7 @@ import { buildClimbRequest, compareEnvFingerprints, runCustomAdapter, validateCl
 import { blake3Hex, blake3Tag } from "./blake3.js";
 import { diffComplexityStats, matchImmutablePath, prepareRevision, runBoundaryGuard, runChecks, runSetup, serve } from "./capture.js";
 import { checkTotals, pageChecksExpression, PHYSICS_KEYS, sumPhysicsDefects } from "./checks.js";
-import { applyAutoRevert, run as climbCliRun } from "./cli.js";
+import { applyAutoRevert, run as climbCliRun, resolvePostRoundCommand, runPostRoundHook } from "./cli.js";
 import { canonicalJson, ConfigError, discoverConfigs, loadConfig, resolveDefaultConfigPath, validateConfig } from "./config.js";
 import {
   combineSwappedPasses,
@@ -6298,5 +6298,187 @@ Bun.serve({
     } finally {
       await noRootServer.stop();
     }
+  });
+});
+
+describe("runPostRoundHook {sourceRoot} expansion and failure surfacing", () => {
+  test("resolvePostRoundCommand expands {sourceRoot} safely including replacement-pattern characters", () => {
+    const cmd = ["bun", "{sourceRoot}/scripts/post-round.js", "--root", "{sourceRoot}"];
+    const expanded = resolvePostRoundCommand(cmd, { sourceRoot: "/tmp/repo-$&-dir" });
+    expect(expanded).toEqual(["bun", "/tmp/repo-$&-dir/scripts/post-round.js", "--root", "/tmp/repo-$&-dir"]);
+    expect(cmd[1]).toBe("{sourceRoot}/scripts/post-round.js");
+  });
+
+  test("runPostRoundHook expands {sourceRoot}, passes CLIMB_CONFIG & CLIMB_STALLED_ROUNDS, and logs warning on non-zero exit", async () => {
+    const repo = join(scratch, "post-round-repo");
+    const runDir = join(scratch, "post-round-run");
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    mkdirSync(join(runDir, "rounds"), { recursive: true });
+
+    const envLog = join(scratch, "post-round-env.json");
+    writeFileSync(
+      join(repo, "scripts", "hook-ok.js"),
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(envLog)}, JSON.stringify({
+  arg0: process.argv[2] ?? null,
+  runId: process.env.CLIMB_RUN_ID,
+  runDir: process.env.CLIMB_RUN_DIR,
+  roundId: process.env.CLIMB_ROUND_ID,
+  verdict: process.env.CLIMB_VERDICT,
+  roundJson: process.env.CLIMB_ROUND_JSON,
+  config: process.env.CLIMB_CONFIG,
+  stalledRounds: process.env.CLIMB_STALLED_ROUNDS,
+  sourceRoot: process.env.CLIMB_SOURCE_ROOT,
+}));
+`,
+    );
+    writeFileSync(
+      join(repo, "scripts", "hook-fail.js"),
+      `console.error("simulated hook failure detail");
+process.exit(17);
+`,
+    );
+
+    const configPath = join(repo, "climb.json");
+    const okConfig = {
+      file: configPath,
+      rootDir: repo,
+      plateau: { stalledRounds: 3 },
+      hooks: { postRound: ["bun", "{sourceRoot}/scripts/hook-ok.js", "{sourceRoot}"] },
+    };
+    const run = { id: "run-001", dir: runDir };
+    const result = { id: "round-2", verdict: "revert" };
+
+    const okWarnings = [];
+    const okRes = await runPostRoundHook(okConfig, run, result, { logger: (m) => okWarnings.push(m) });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.code).toBe(0);
+    expect(okRes.command).toEqual(["bun", join(repo, "scripts", "hook-ok.js"), repo]);
+    expect(okWarnings).toEqual([]);
+    const recorded = JSON.parse(readFileSync(envLog, "utf8"));
+    expect(recorded).toEqual({
+      arg0: repo,
+      runId: "run-001",
+      runDir,
+      roundId: "round-2",
+      verdict: "revert",
+      roundJson: join(runDir, "rounds", "round-2.json"),
+      config: configPath,
+      stalledRounds: "3",
+      sourceRoot: repo,
+    });
+
+    const failConfig = {
+      file: configPath,
+      rootDir: repo,
+      plateau: { stalledRounds: 3 },
+      hooks: { postRound: ["bun", "{sourceRoot}/scripts/hook-fail.js"] },
+    };
+    const failWarnings = [];
+    const failRes = await runPostRoundHook(failConfig, run, result, { logger: (m) => failWarnings.push(m) });
+    expect(failRes.ok).toBe(false);
+    expect(failRes.code).toBe(17);
+    expect(failRes.output).toContain("simulated hook failure detail");
+    expect(failWarnings).toHaveLength(1);
+    expect(failWarnings[0]).toContain("warning: postRound hook exited 17");
+    expect(failWarnings[0]).toContain(join(repo, "scripts", "hook-fail.js"));
+    expect(failWarnings[0]).toContain("simulated hook failure detail");
+  });
+
+  test("climb round expands {sourceRoot} in hooks.postRound and wires post-round dead-end logging end-to-end", async () => {
+    const repo = join(scratch, "e2e-post-round-repo");
+    const state = join(scratch, "e2e-post-round-state");
+    setEnv({ AGENT_FACTORY_STATE: state, CLAUDE_FACTORY_STATE: undefined, CLIMB_HUB_SYNC: "0" });
+    initGitRepo(repo);
+
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    writeFileSync(
+      join(repo, "scripts", "metric-adapter.js"),
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const req = JSON.parse(readFileSync(process.env.CLIMB_REQUEST, "utf8"));
+const score = Number(readFileSync(join(req.workDir, "score.txt"), "utf8").trim());
+writeFileSync(process.env.CLIMB_RESULT, JSON.stringify({
+  schema: "climb.round/1",
+  commit: req.commit,
+  dirty: req.dirty,
+  layer0: { ok: true, defects: [], metrics: {} },
+  layer1: { ok: true, defects: [], runtimeErrors: [], physicsDefectCount: 0, metrics: {} },
+  metric: {
+    primary: { name: "score", value: score, direction: "higher", noiseBand: 0.1 },
+    secondary: {},
+    hardGatesOk: true,
+    failedGates: [],
+  },
+}));
+`,
+    );
+    const boardLog = join(scratch, "e2e-board-calls.jsonl");
+    const fakeBoard = join(scratch, "e2e-fake-board.js");
+    writeFileSync(
+      fakeBoard,
+      `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(boardLog)}, JSON.stringify(argv) + "\\n");
+if (argv[0] === "ls") { process.stdout.write("[]\\n"); process.exit(0); }
+if (argv[0] === "add") { process.stdout.write('{"id":"e2e-demo-1"}\\n'); process.exit(0); }
+process.exit(0);
+`,
+    );
+    chmodSync(fakeBoard, 0o755);
+
+    const postRoundModule = join(import.meta.dir, "post-round.js");
+    writeFileSync(
+      join(repo, "scripts", "run-post-round.js"),
+      `#!/usr/bin/env bun
+import { run } from ${JSON.stringify(postRoundModule)};
+process.exitCode = await run(["--board", "e2e-demo", "--board-bin", ${JSON.stringify(fakeBoard)}]);
+`,
+    );
+    writeFileSync(join(repo, "score.txt"), "10\n");
+    writeFileSync(
+      join(repo, "climb.json"),
+      JSON.stringify({
+        version: 3,
+        name: "e2e-demo",
+        mode: "metric",
+        baseline: "HEAD",
+        adapter: { driver: "custom", command: ["bun", "{sourceRoot}/scripts/metric-adapter.js"] },
+        metric: { primary: "score", direction: "higher", minDelta: 0.5, noiseBand: "adapter", minAttempts: 1, revertOnInconclusive: true },
+        plateau: { stalledRounds: 2 },
+        hooks: { postRound: ["bun", "{sourceRoot}/scripts/run-post-round.js"] },
+        hub: { kind: "bench", autoPublish: false },
+      }),
+    );
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "baseline score 10");
+    const baseSha = git(repo, "rev-parse", "HEAD");
+
+    // Committed regression -> auto-reverted, postRound hook runs via expanded {sourceRoot}, writes candidate log + board calls
+    writeFileSync(join(repo, "score.txt"), "5\n");
+    git(repo, "add", "score.txt");
+    git(repo, "commit", "-m", "regressed score to 5");
+    expect(await climbCliRun(["round", "--config", join(repo, "climb.json"), "--baseline", baseSha, "--no-sync"])).toBe(1);
+
+    const cfg = loadConfig(join(repo, "climb.json"));
+    const runObj = findRun(cfg);
+    const candidateLines = readFileSync(join(runObj.dir, "closed-route-candidates.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(candidateLines).toHaveLength(1);
+    expect(candidateLines[0].verdict).toBe("revert");
+    expect(candidateLines[0].roundId).toBe("round-1");
+
+    const boardCalls = readFileSync(boardLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(boardCalls[0].slice(0, 4)).toEqual(["ls", "--board", "e2e-demo", "--open"]);
+    expect(boardCalls[1]).toContain("script:e2e-demo-post-round");
+    expect(boardCalls[1]).toContain("--register");
+    expect(boardCalls[2].slice(0, 2)).toEqual(["note", "e2e-demo-1"]);
   });
 });

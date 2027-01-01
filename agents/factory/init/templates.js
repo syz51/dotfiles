@@ -5,6 +5,7 @@
 export const RESEARCH_PROFILES = ["quant", "formal-math", "philology-ir", "owner-paced"];
 export const LANGUAGES = ["rust", "bun", "python"];
 export const WORKTREE_DATA_MODES = ["cow", "symlink", "none"];
+export const CLIMB_DEAD_END_ARCHETYPES = new Set(["app-ui", "game-sim", "sim-distill"]);
 
 // Verified 40-character commit SHAs for GitHub Actions workflows.
 export const ACTION_SHAS = {
@@ -19,13 +20,13 @@ export const ARCHETYPES = {
     defaultLang: "bun",
     defaultWorktreeData: "symlink",
     oracleSummary: "Typecheck + zero-warning lint (denyWarnings: true) + unit tests + Layer-1 UX physics floor (zero console/overflow/CLS defects)",
-    harnessSummary: "climb.json (visual-pairwise, unrestricted-ui) + ui-brief.md",
+    harnessSummary: "climb.json (visual-pairwise, unrestricted-ui) + ui-brief.md + CLOSED_ROUTES.md",
   },
   "game-sim": {
     defaultLang: "python",
     defaultWorktreeData: "cow",
     oracleSummary: "Layer-0 art fidelity + Layer-1/1B 3D/NavMesh/state-space invariants",
-    harnessSummary: "climb.json (visual-pairwise, reference-faithful, layer0, zeroLeakScrubber, hardReject)",
+    harnessSummary: "climb.json (visual-pairwise, reference-faithful, layer0, zeroLeakScrubber, hardReject) + CLOSED_ROUTES.md",
   },
   research: {
     defaultLang: "python",
@@ -85,7 +86,7 @@ export const ARCHETYPES = {
     defaultLang: "python",
     defaultWorktreeData: "cow",
     oracleSummary: "Layer-1 $0 artifact hard gates (two-run isolated SHA-256 reproducibility, byte/latency/0-token/cost caps, external zero-leak, tight simFidelity)",
-    harnessSummary: "climb.distill.json (metric + kernel distill gates) + lean (<100 LOC) adapter + canonical artifact-manifest.json",
+    harnessSummary: "climb.distill.json (metric + kernel distill gates) + lean (<100 LOC) adapter + canonical artifact-manifest.json + CLOSED_ROUTES.md",
   },
 };
 
@@ -168,6 +169,17 @@ function renderAgentsMd({ name, board, archetype, profile, lang, worktreeData, i
     "",
     zeroWarningStaticCheckNote(lang),
   ];
+
+  if (CLIMB_DEAD_END_ARCHETYPES.has(archetype)) {
+    sections.push(
+      "",
+      "## Closed Routes & Climb Dead-End Memory",
+      "",
+      "- **Check before experimenting:** Read `CLOSED_ROUTES.md` before starting an optimization or redesign; do not retry a `CLOSED` route unless its **Reopen condition** is met.",
+      `- **Record dead ends:** After any reverted \`climb round\` or failed experiment, append a dated entry to \`CLOSED_ROUTES.md\` with commit/run evidence and a concrete reopen condition (or file a \`${board}\` board task if a ruler/harness blind spot caused the failure).`,
+      `- **Optional \`postRound\` hook:** Wire \`hooks.postRound\` in \`${configPath}\` to \`["sh", "-c", "exec bun \\"$HOME/.config/agents/factory/cli.js\\" climb post-round --board ${board}"]\` (or a repo-local \`{sourceRoot}/...\` script) to append non-promoting committed rounds to \`\${CLIMB_RUN_DIR}/closed-route-candidates.jsonl\` and maintain one rolling \`${board}\` review task + deduplicated plateau \`Proposal:\` without dirtying git.`,
+    );
+  }
 
   if (worktreeData === "cow") {
     sections.push(
@@ -445,6 +457,7 @@ function renderClimbConfig({ name, archetype, lang, worktreeData, target }) {
         simplifyAfterWin: true,
         maxTournamentBranches: 4,
       },
+      hooks: { postRound: null },
       hub: { kind: "ui", autoPublish: true },
     }, null, 2)}\n`;
   }
@@ -648,6 +661,7 @@ function renderClimbConfig({ name, archetype, lang, worktreeData, target }) {
         simplifyAfterWin: true,
         maxTournamentBranches: 4,
       },
+      hooks: { postRound: null },
       hub: { kind: "eval", autoPublish: true },
     }, null, 2)}\n`;
   }
@@ -699,6 +713,43 @@ function renderClimbConfig({ name, archetype, lang, worktreeData, target }) {
     },
     hub: { kind: hubKind, autoPublish: true },
   }, null, 2)}\n`;
+}
+
+function renderClosedRoutesMd({ name, board, archetype }) {
+  const isResearch = archetype === "research";
+  const intro = isResearch
+    ? "Record ruled-out approaches and failed experiments with exact failure evidence so future runs never repeat a dead end unless its **Reopen condition** is met."
+    : "Record ruled-out optimization attempts, design ideas, and architectural paths (including reverted `climb` rounds) so future sessions never repeat a dead end unless its **Reopen condition** is met.";
+  return [
+    `# Closed Routes & Dead-End Log (\`${name}\`)`,
+    "",
+    intro,
+    "",
+    "- **Read before starting:** Check active entries here before proposing or implementing a new experiment or redesign route.",
+    "- **Write after failure/revert:** Whenever an experiment fails or a `climb round` reverts, add a dated entry below with exact commit, evidence, and reopen condition.",
+    `- **Actionable follow-ups stay on the board:** If a dead end reveals missing infrastructure or a ruler/harness blind spot, file a task on the \`${board}\` board and link its ID here.`,
+    "",
+    "## Entry Template",
+    "",
+    "```markdown",
+    "### YYYY-MM-DD — <Short route/idea title>",
+    "",
+    "- **Date:** `YYYY-MM-DD`",
+    "- **Status:** `CLOSED` | `REOPENED`",
+    "- **Commit:** `<sha>` (`Run <id>`, `round-N`)",
+    "- **What we tried:** One-sentence summary of the change.",
+    "- **Evidence:** Metric delta, gate failure, pairwise verdict, or observed defect.",
+    "- **Why it closed:** Root cause (bottleneck mismatch, ruler blind spot, visual regression, etc.).",
+    "- **Reopen condition:** Exact change in workload, harness/ruler, or constraints required before retrying.",
+    "```",
+    "",
+    "---",
+    "",
+    "## Entries",
+    "",
+    "<!-- Append dated entries below using the Entry Template above. -->",
+    "",
+  ].join("\n");
 }
 
 function renderResearchToml({ name, board, profile }) {
@@ -1510,7 +1561,7 @@ export function buildPlan({ name, board, archetype, profile, lang, worktreeData,
     if (profile === "quant" || profile === "formal-math") {
       files.push({
         path: "CLOSED_ROUTES.md",
-        content: `# Closed Routes (${name})\n\nRecord ruled-out approaches with the exact failure evidence so future runs never retry dead ends.\n`,
+        content: renderClosedRoutesMd({ name, board, archetype }),
         executable: false,
       });
     }
@@ -1520,6 +1571,13 @@ export function buildPlan({ name, board, archetype, profile, lang, worktreeData,
       content: renderClimbConfig({ name, archetype, lang, worktreeData, target }),
       executable: false,
     });
+    if (CLIMB_DEAD_END_ARCHETYPES.has(archetype)) {
+      files.push({
+        path: "CLOSED_ROUTES.md",
+        content: renderClosedRoutesMd({ name, board, archetype }),
+        executable: false,
+      });
+    }
     if (archetype === "app-ui") {
       files.push({
         path: "ui-brief.md",

@@ -251,6 +251,43 @@ describe("factory init across all 8 archetypes (11 profiles)", () => {
     expect(existsSync(join(bunDir, "artifacts/policy-table.json"))).toBe(true);
   });
 
+  test("game-sim, app-ui, and sim-distill stamp structured CLOSED_ROUTES.md and AGENTS.md dead-end contract", () => {
+    for (const archetype of ["game-sim", "app-ui", "sim-distill"]) {
+      const dir = makeTempDir(`factory-closed-routes-${archetype}-`);
+      const res = initProject({ archetype, dir, isPublic: true, board: `demo-${archetype}` });
+      expect(res.created, archetype).toContain("CLOSED_ROUTES.md");
+
+      const closedRoutes = readFileSync(join(dir, "CLOSED_ROUTES.md"), "utf8");
+      expect(closedRoutes, archetype).toContain("## Entry Template");
+      expect(closedRoutes, archetype).toContain("- **Date:**");
+      expect(closedRoutes, archetype).toContain("- **Status:**");
+      expect(closedRoutes, archetype).toContain("- **Commit:**");
+      expect(closedRoutes, archetype).toContain("- **Evidence:**");
+      expect(closedRoutes, archetype).toContain("- **Reopen condition:**");
+      expect(closedRoutes, archetype).toContain(`\`demo-${archetype}\``);
+
+      const agentsMd = readFileSync(join(dir, "AGENTS.md"), "utf8");
+      expect(agentsMd, archetype).toContain("## Closed Routes & Climb Dead-End Memory");
+      expect(agentsMd, archetype).toContain("Check before experimenting");
+      expect(agentsMd, archetype).toContain("Record dead ends");
+      expect(agentsMd, archetype).toContain("hooks.postRound");
+      expect(agentsMd, archetype).toContain("climb post-round");
+      expect(agentsMd, archetype).toContain("closed-route-candidates.jsonl");
+
+      // Config includes hooks.postRound key (null by default) and loads cleanly
+      const cfgPath = join(dir, archetype === "sim-distill" ? "climb.distill.json" : "climb.json");
+      const rawCfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+      expect(rawCfg.hooks).toEqual({ postRound: null });
+      expect(loadConfig(cfgPath).hooks.postRound).toBeNull();
+
+      // Tier-1 public hygiene stays clean on all newly stamped files
+      const hygiene = spawnSync("uv", ["run", "--no-project", "python", "-B", join(dir, "scripts/check_public_hygiene.py"), dir], {
+        encoding: "utf8",
+      });
+      expect(hygiene.status, `${archetype} hygiene: ${hygiene.stderr}`).toBe(0);
+    }
+  });
+
   test("all non-Rust custom-adapter climb templates prefix script paths with {sourceRoot}/ while Rust stays on workDir", () => {
     const gameDir = makeTempDir("factory-source-root-game-");
     initProject({ archetype: "game-sim", dir: gameDir });
