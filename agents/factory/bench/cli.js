@@ -103,7 +103,7 @@ async function runCommand(values) {
   const efforts = list(values.efforts);
   // Full IDs, so the model each session reports can be checked against the request.
   if (!models.length || models.some((model) => !FULL_MODEL_ID.test(model)))
-    throw new UsageError("--models needs full model IDs such as gemini-4-neon or claude-opus-5-5");
+    throw new UsageError("--models needs full model IDs such as gemini-4-neon");
   const badEffort = efforts.find((effort) => !EFFORTS.includes(effort));
   if (!efforts.length || badEffort) throw new UsageError(`--efforts must be from ${EFFORTS.join(", ")}`);
   const trials = number(values.trials, "--trials", { integer: true });

@@ -183,7 +183,7 @@ describe("blocks", () => {
     ["ssh host 'codex exec hi'"],
     ["bash -lc 'codex exec hi'"],
     ["Codex exec hi"],
-    // disallowed Claude models: Sonnet, or any Fable other than 5.2 (dotfiles-460)
+    // disallowed Claude models: opus, haiku, sonnet, fable (including 5.2), claude-*
     ["claude -p --model claude-sonnet-5-5 hi"],
     ["claude-api -p --model claude-sonnet-5-5 hi"],
     ["claude-api --model=sonnet hi"],
@@ -228,6 +228,24 @@ describe("blocks", () => {
     ["vpx -c 'ANTHROPIC_MODEL=sonnet claude -p hi'"],
     ["uv run python scripts/eval.py --model claude-sonnet-5-5"],
     ["bun scripts/eval.js --model=claude-fable-5-1"],
+    // opus, haiku, fable 5.2, and arbitrary claude-* models are blocked too (dotfiles-1290)
+    ["agy-run --model opus hi"],
+    ["agy-run --model=haiku hi"],
+    ["agy-run --model claude-opus-5-5 hi"],
+    ["agy-run --model claude-haiku-5-5 hi"],
+    ["agy-run --model claude-fable-5-2 hi"],
+    ["agy-run --model=fable-5.2 hi"],
+    ["agy-run --model claude-4 hi"],
+    ["agy-run --model claude-instant-1.2 hi"],
+    ["agy-run --fallback-model opus hi"],
+    ["bun scripts/eval.js --model opus"],
+    ["bun scripts/eval.js --model=haiku"],
+    ["bun scripts/eval.js --model claude-fable-5-2"],
+    ["uv run python scripts/eval.py --model=claude-4"],
+    ["ANTHROPIC_MODEL=opus bun scripts/eval.js"],
+    ["CLAUDE_MODEL=haiku bun scripts/eval.js"],
+    ["export ANTHROPIC_MODEL=claude-fable-5-2"],
+    ["export CLAUDE_MODEL=claude-4"],
   ])("%s", (command) => {
     expect(verdict(command)).toBeDefined();
   });
@@ -369,6 +387,8 @@ describe("allows", () => {
     ["agy-run -- --model claude-sonnet-5-5"],
     ["cat <<'EOF' > run.sh\nclaude -p --model claude-sonnet-5-5 hi\nEOF"],
     ["agy-run --model fabled hi"],
+    ["agy-run --model corpus hi"],
+    ["agy-run --model octopus hi"],
   ])("%s", (command) => {
     expect(verdict(command)).toBeUndefined();
   });
@@ -410,17 +430,22 @@ test("the reason names the command and the replacement", () => {
   }
   for (const command of [
     "agy-run --model claude-sonnet-5-5 hi",
+    "agy-run --model opus hi",
+    "agy-run --model haiku hi",
+    "agy-run --model claude-fable-5-2 hi",
+    "agy-run --model claude-4 hi",
     "bun scripts/eval.js --model=sonnet",
     "uv run python scripts/eval.py --model claude-fable-5-1",
     "ANTHROPIC_MODEL=claude-sonnet-5-5 bun scripts/eval.js",
     "export CLAUDE_MODEL=fable",
   ]) {
     const reason = verdict(command);
+    const guidance = reason.slice(reason.indexOf("which is a disallowed Claude model."));
     expect(reason, command).toContain("no Claude plan");
     expect(reason, command).toContain("gemini-4-neon");
-    expect(reason, command).not.toContain("claude-opus-5-5");
-    expect(reason, command).not.toContain("claude-haiku-5-5");
-    expect(reason, command).not.toContain("claude-fable-5-2");
+    expect(guidance, command).not.toContain("claude-opus-5-5");
+    expect(guidance, command).not.toContain("claude-haiku-5-5");
+    expect(guidance, command).not.toContain("claude-fable-5-2");
     expect(reason, command).toContain("correct the brief");
   }
 });
@@ -741,7 +766,12 @@ describe("hook process", () => {
       "claude -p --model claude-haiku-5-5 hi",
       "claude -p --model claude-opus-5-5 hi",
       "bun scripts/eval.js --model claude-sonnet-5-5",
+      "bun scripts/eval.js --model opus",
+      "bun scripts/eval.js --model haiku",
+      "bun scripts/eval.js --model claude-fable-5-2",
+      "bun scripts/eval.js --model claude-4",
       "ANTHROPIC_MODEL=claude-fable-5-1 bun scripts/eval.js",
+      "ANTHROPIC_MODEL=opus bun scripts/eval.js",
     ]) {
       const result = bash(command);
       expect(result.code, command).toBe(2);
@@ -1005,6 +1035,9 @@ describe("line-continued prefilter and runtime/model blocking (dotfiles-944)", (
     ["ANTHROPIC_MODEL=son\\\nnet claude -p hi"],
     ["CLAUDE_MODEL=fa\\\nble claude -p hi"],
     ["export ANTHROPIC_MODEL=son\\\nnet"],
+    ["agy-run --model op\\\nus hi"],
+    ["agy-run --model hai\\\nku hi"],
+    ["export CLAUDE_MODEL=fa\\\nble-5-2"],
     // CRLF variants where a real POSIX shell executes the banned runtime/model on the next line
     ["echo ok \\\r\npython3 -c 1"],
     ["echo ok \\\r\npy\\\nthon3 -c 1"],
@@ -1089,6 +1122,9 @@ describe("opaque xargs, bare launcher xargs, and appended version probes (dotfil
     `printf "python3\\n" | xargs sh -c 'eval "$1"' _`,
     `printf "sonnet\\n" | xargs -I{} sh -c "claude -p --model {} hi"`,
     `printf "fable\\n" | xargs -I{} sh -c "claude -p --model {} hi"`,
+    `printf "opus\\n" | xargs -I{} agy-run --model {} hi`,
+    `printf "haiku\\n" | xargs -I{} agy-run --model {} hi`,
+    `printf "claude-fable-5-2\\n" | xargs -I{} agy-run --model {} hi`,
     `printf "sonnet\\n" | xargs claude -p --model`,
     `printf "sonnet\\n" | xargs -I{} claude -p --model {} hi`,
     `printf "fable\\n" | xargs sh -c 'claude -p --model "$0" hi'`,

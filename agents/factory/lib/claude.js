@@ -1,7 +1,7 @@
-// Runs the Claude Code CLI for the factory: restricted judge calls with structured output,
-// and task sessions for benchmarks and proposals. CLAUDE_FACTORY_BIN replaces `claude`
-// (tests point it at a fake). Every call is bounded by a budget and a deadline and is
-// not saved as a session, or its transcript is deleted when the call ends, so the
+// Runs Antigravity (agy-run) for the factory: restricted judge calls with structured output,
+// and task sessions for benchmarks and proposals. CLAUDE_FACTORY_BIN overrides the runner
+// strictly for offline unit-test fakes. Every call is bounded by a budget and a deadline and
+// is not saved as a session, or its transcript is deleted when the call ends, so the
 // factory's own calls never get scored or captured.
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
@@ -15,18 +15,17 @@ import { completed, cost, parseStream, partialEvents, resultEvent, retryRefused 
 import { projectsRoot, readRecords } from "./transcripts.js";
 
 export const STRUCTURED_TOOL = "StructuredOutput";
-// By default the standalone Antigravity CLI runner (agy-run via ~/.local/bin/agy with Gemini 4 Neon).
-// Falls back to CLAUDE_FACTORY_BIN only when explicitly overridden (e.g. unit tests).
+// Always uses the standalone Antigravity CLI runner (agy-run via ~/.local/bin/agy with Gemini 4 Neon).
+// Uses CLAUDE_FACTORY_BIN only when explicitly set to a test fake.
 export const AGY_RUN = join(import.meta.dir, "..", "..", "..", "gemini", "bin", "agy-run");
 export const agyBin = () => process.env.CLAUDE_FACTORY_AGY_BIN || AGY_RUN;
-export const claudeBin = () => process.env.CLAUDE_FACTORY_BIN || "claude";
-export const useAntigravity = () =>
-  !process.env.CLAUDE_FACTORY_BIN && process.env.CLAUDE_FACTORY_PROVIDER !== "claude" && existsSync(agyBin());
-
-function agyEffortFor(model, effort) {
-  if (typeof model === "string" && /haiku/i.test(model) && (!effort || effort === "medium")) return "low";
-  return effort || "low";
-}
+export const claudeBin = () => {
+  if (!process.env.CLAUDE_FACTORY_BIN) {
+    throw new Error("Claude CLI is retired; use agy-run (or set CLAUDE_FACTORY_BIN for test fakes)");
+  }
+  return process.env.CLAUDE_FACTORY_BIN;
+};
+export const useAntigravity = () => !process.env.CLAUDE_FACTORY_BIN;
 
 const quietEnv = (overrides = {}) => childEnv(process.env, {
   CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
@@ -105,7 +104,7 @@ export async function judge({ prompt, content, system, schema, model, effort = "
         "--no-tools",
         "--no-session-persistence",
         "--model", model || "gemini-4-neon",
-        "--effort", agyEffortFor(model, effort),
+        "--effort", effort || "low",
         "--output-format", "stream-json",
         "--json-schema", JSON.stringify(schema),
         "--timeout", String(timeoutMs),
@@ -300,7 +299,7 @@ export async function runTask({
         "--cwd", cwd,
         "--no-session-persistence",
         "--model", model || "gemini-4-neon",
-        "--effort", agyEffortFor(model, effort || "high"),
+        "--effort", effort || "high",
         "--output-format", "stream-json",
         "--timeout", String(timeoutMs),
       ];

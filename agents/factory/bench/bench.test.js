@@ -387,8 +387,11 @@ describe("runs", () => {
     setEnv({ CLAUDE_FACTORY_AGY_BIN: undefined });
     expect(await cliVersion()).toContain("agy-run ");
 
-    // Explicit provider override falls back to claudeBin even when agyBin is configured.
-    setEnv({ CLAUDE_FACTORY_AGY_BIN: fakeAgy, CLAUDE_FACTORY_PROVIDER: "claude", CLAUDE_FACTORY_BIN: fakeClaude });
+    // CLAUDE_FACTORY_PROVIDER=claude is retired and ignored; agyBin stays active unless CLAUDE_FACTORY_BIN overrides it for test fakes.
+    setEnv({ CLAUDE_FACTORY_AGY_BIN: fakeAgy, CLAUDE_FACTORY_PROVIDER: "claude", CLAUDE_FACTORY_BIN: undefined });
+    expect(await cliVersion()).toBe("agy-run 2.0.0 (test)");
+
+    setEnv({ CLAUDE_FACTORY_AGY_BIN: fakeAgy, CLAUDE_FACTORY_PROVIDER: undefined, CLAUDE_FACTORY_BIN: fakeClaude });
     expect(await cliVersion()).toBe("2.1.0 (Claude Override)");
   }, BENCH_TIMEOUT);
 

@@ -76,7 +76,7 @@ async function runCommand(values) {
     throw new UsageError(error.message);
   }
   if (!configs.length) throw new UsageError("--configs names no configuration");
-  if (!FULL_MODEL_ID.test(values["judge-model"])) throw new UsageError("--judge-model needs a full model ID such as gemini-4-neon or claude-opus-5-5");
+  if (!FULL_MODEL_ID.test(values["judge-model"])) throw new UsageError("--judge-model needs a full model ID such as gemini-4-neon");
   const trials = number(values.trials, "--trials");
   const parallel = number(values.parallel, "--parallel");
   const maxTotalUsd = Number(values["max-total-usd"]);

@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { projectName } from "../../tests/lib/cleanup.js";
 import { main } from "../cli.js";
 import { AGY_TIMEOUT_EXIT_CODE } from "../../../gemini/bin/agy-run.js";
-import { AGY_RUN, ClaudeCallError, judge, runTask } from "./claude.js";
+import { AGY_RUN, ClaudeCallError, claudeBin, judge, runTask, useAntigravity } from "./claude.js";
 import { hostId, sanitizeHost } from "./host.js";
 import { fromLitellm, litellmFetchedAt, LITELLM_FILE, LITELLM_URL, MAX_AGE_MS, refreshLitellm } from "./litellm.js";
 import { normalizeUsage, priceSource, requestCost } from "./pricing.js";
@@ -843,6 +843,16 @@ describe("claude runner", () => {
     fake("exit", { FAKE_CLAUDE_EXIT: "5" });
     await expect(runTask({ prompt: "x", cwd: scratch })).rejects.toThrow("exit 5");
   }, RUNNER_TIMEOUT);
+
+  test("useAntigravity never falls back to Claude CLI via CLAUDE_FACTORY_PROVIDER or missing agyBin, and claudeBin requires CLAUDE_FACTORY_BIN", () => {
+    setEnv({ CLAUDE_FACTORY_BIN: undefined, CLAUDE_FACTORY_PROVIDER: "claude", CLAUDE_FACTORY_AGY_BIN: join(scratch, "missing-agy-run") });
+    expect(useAntigravity()).toBe(true);
+    expect(() => claudeBin()).toThrow(/Claude CLI is retired/);
+
+    setEnv({ CLAUDE_FACTORY_BIN: FAKE });
+    expect(useAntigravity()).toBe(false);
+    expect(claudeBin()).toBe(FAKE);
+  });
 
   test("under useAntigravity(), runTask forwards restrictions instead of --full-access and fails closed on unsupported ones", async () => {
     const logPath = join(scratch, "agy.jsonl");

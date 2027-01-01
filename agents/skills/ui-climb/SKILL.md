@@ -132,7 +132,6 @@ Hand over the **Champion**, never a regressed round:
 2. Generate the self-contained HTML filmstrip comparison report (deduplicates inline WebP q=82 assets once per file with PNG fallback; pass `--champions-only` to include only Baseline + Champion-promoting rounds and omit `physics_fail`/`revert` clutter and redundant step frames, or `--compact` to omit redundant raw step-frame images alongside embedded composited journey filmstrips in full multi-round reports):
    `$UI report --out <file> [--champions-only] [--compact]`
    - In Antigravity / T3 Code, render it inline with `html_preview` and `html_render` (or link the file path if it exceeds the inline limit).
-   - In Claude Code, publish it as a private Artifact (attaching the file's path if the Artifact tool is unavailable).
 3. Push the branch and open a PR held as a draft as the `full-stop` skill says, so nothing merges it before the owner answers. Include the Champion round, final `score:` line, `decision.tsv` table from `$UI status`, summary of design changes, and the report link.
 4. Send `ask_user` on the task (`Reason: design`) with a concise summary, PR URL, report link, and these options (each <= 60 characters):
    1. `Merge`

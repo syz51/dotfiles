@@ -91,7 +91,7 @@ async function runCommand(values) {
   if (!boardBin) throw new UsageError("run needs --board-bin or BOARD_BENCH_BIN");
   checkBoard(boardBin);
   const bin = runnerBin();
-  if (!FULL_MODEL_ID.test(values.model)) throw new UsageError("--model needs a full model ID such as gemini-4-neon or claude-opus-5-5");
+  if (!FULL_MODEL_ID.test(values.model)) throw new UsageError("--model needs a full model ID such as gemini-4-neon");
   const trials = positive(values.trials, "--trials");
   const parallel = positive(values.parallel, "--parallel");
   const maxInfra = positive(values["max-infra"], "--max-infra");

@@ -363,7 +363,7 @@ describe("agy-run policy builder and validator", () => {
 
     expect(() =>
       buildAgyPolicy({ cwd: work, settings: JSON.stringify({ sandbox: { enabled: true } }) }),
-    ).toThrow(/sandbox/);
+    ).toThrow('agy-run cannot enforce Claude Code "sandbox" settings; omit sandbox settings');
     expect(() =>
       buildAgyPolicy({ cwd: work, settings: JSON.stringify({ unknownKey: 1 }) }),
     ).toThrow(/Unsupported settings key/);
@@ -1517,6 +1517,7 @@ describe("agy-run CLI with fake official agy headless binary", () => {
     );
     expect(run.status).toBe(1);
     expect(run.stderr).toContain("sandbox");
+    expect(run.stderr).not.toContain("CLAUDE_FACTORY_PROVIDER=claude");
   });
 
   test("fails closed before spawning agy on --agent (4x custom-agent billing guardrail #1890)", async () => {

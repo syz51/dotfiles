@@ -12,10 +12,10 @@
 // running it, `vp node` and `vpx <script file>`, which run Node.js, and `vp dlx` and
 // Vite+'s package-management commands, which run the project's package manager (pnpm when no
 // lockfile names one). The `codex` CLI is blocked the same way: no session may start Codex
-// or its models. Commands that select a disallowed Claude model (Sonnet, or any Fable other
-// than 5.2) via `--model`/`--fallback-model` (space or `=`) or `ANTHROPIC_MODEL`/
+// or its models. Commands that select any disallowed Claude model (`opus`, `haiku`, `sonnet`,
+// `fable`, or `claude-*`) via `--model`/`--fallback-model` (space or `=`) or `ANTHROPIC_MODEL`/
 // `CLAUDE_MODEL` environment assignments (including `export`/`declare`/`typeset`) are
-// blocked too, so a stale brief cannot start paid Sonnet or old-Fable calls.
+// blocked too, so a stale brief cannot start Claude/Anthropic calls.
 // BUN_OPTIONS=--bun (set in ~/.zshenv) makes bun run and bunx use bun for tools whose
 // shebang names node. `uv run python`, `uv pip`, `bun run`, `vp check`, `vp test` and
 // words that only mention a runtime (`grep python`, `command -v node`, `ls ~/.codex`)
@@ -89,10 +89,10 @@ const GITHUB_REMOTE = /^(?:(?:https?|ssh|git|git\+ssh):\/\/)?(?:[^@/\s]+@)?(?:ss
 // The Codex and Claude CLIs, by their names or, through bunx, their npm packages.
 const CODEX = /^(?:@openai\/)?codex$/i;
 const CLAUDE_CLI = /^(?:@anthropic-ai\/claude-code|claude|claude-api|claude-experiment)$/i;
-// Disallowed Claude/Anthropic models: any claude-* model, Sonnet, or any Fable not
-// pinned to 5.2 (bare `fable` moves to newer versions). No Claude plan is active, so
-// errors direct callers to Antigravity (Gemini 4 Neon via agy-run).
-const DISALLOWED_MODEL = /(?:^|[^a-z])(?:sonnet(?=$|[^a-z])|fable(?=$|[^a-z])(?![-. ]?5[-.]2(?=$|[^a-z0-9.]|\.(?!\d))))/i;
+// Disallowed Claude/Anthropic models: any claude-* model, Opus, Haiku, Sonnet, or Fable
+// (including 5.2). No Claude plan is active, so errors direct callers to Antigravity
+// (Gemini 4 Neon via agy-run).
+const DISALLOWED_MODEL = /(?:^|[^a-z])(?:claude|opus|haiku|sonnet|fable)(?=$|[^a-z])/i;
 const MODEL_OPTIONS = new Set(["--model", "--fallback-model"]);
 const MODEL_OPTION_PREFIXES = ["--model=", "--fallback-model="];
 const MODEL_ENV = /^(?:ANTHROPIC|CLAUDE)(?:_[A-Z0-9]+)*_MODEL$/;
@@ -110,7 +110,7 @@ const versionProbe = (words) => words.length === 2 && (
 // even split by line continuations, quotes, or backslashes ("no"de, n\ode, py\<LF>thon3),
 // are not parsed. `bunx` is included and `bun` with `xargs` passes so bare `xargs bunx` /
 // `xargs bun x` invocations are inspected even when the target package is piped from stdin.
-const MENTION = /python|pip|pypy|py\.?test|node|np[mx]|pnp|yarn|corepack|bunx|vp|vite-plus|codex|claude|sonnet|fable/i;
+const MENTION = /python|pip|pypy|py\.?test|node|np[mx]|pnp|yarn|corepack|bunx|vp|vite-plus|codex|claude|opus|haiku|sonnet|fable/i;
 // Whole-token mention of a banned runtime, launcher, Codex CLI, or Claude CLI for gating
 // opaque `xargs` commands without false positives on unrelated substrings (`svps`,
 // `viewport`, `pipeline`, `node_modules`).
@@ -342,8 +342,9 @@ function disallowedModelFlag(words) {
 }
 
 /**
- * The disallowed Claude model selection `words` or `assignments` makes (Sonnet, or any Fable
- * other than 5.2), following launchers (`bunx`, `vpx`, `vp exec`, `vp env exec`, `vp dlx`).
+ * The disallowed Claude model selection `words` or `assignments` makes (opus, haiku, sonnet,
+ * fable including 5.2, or claude-*), following launchers (`bunx`, `vpx`, `vp exec`,
+ * `vp env exec`, `vp dlx`).
  */
 export function disallowedModel(words, assignments = []) {
   const assigned = disallowedModelAssignment(assignments);

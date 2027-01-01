@@ -425,14 +425,9 @@ print -r -- "fpath:${(j.:.)fpath}"
                     self.assertIn('atuin:bound comments:on', self.load(**env))
                 self.assertEqual(self.calls('atuin') - calls, 2 if live else 1)
 
-    def test_unmatched_globs_pass_through_only_in_claude_code(self):
+    def test_claudecode_env_no_longer_alters_nomatch_equals_or_aliases(self):
         self.assertIn('nomatch:on\n', self.load())
-        self.assertIn('nomatch:off\n', self.load(CLAUDECODE='1'))
-        result = self.zsh('source "$1"; print -r -- --include=*.no-such-ext',
-                          ROOT / 'interactive.zsh', CLAUDECODE='1')
-        self.assertEqual(result.stdout.splitlines()[-1], '--include=*.no-such-ext')
-
-    def test_equals_and_aliases_stay_out_of_claude_code_only(self):
+        self.assertIn('nomatch:on\n', self.load(CLAUDECODE='1'))
         script = '''alias g=git gg='git gui citool'
 source "$1"
 print -r -- "equals:$options[equals] g:${+aliases[g]} gg:${+aliases[gg]} left:${#aliases}"
@@ -442,18 +437,21 @@ eval 'g() { print -r -- helper; }; g' || print alias-blocked
         terminal = self.zsh(script, ROOT / 'interactive.zsh').stdout
         self.assertIn('equals:on g:1 gg:1 left:', terminal)
         self.assertIn('\naborted\nalias-blocked\n', terminal)
-        agent = self.zsh(script, ROOT / 'interactive.zsh', CLAUDECODE='1').stdout
-        self.assertIn('equals:off g:0 gg:0 left:0\n====\nafter\nhelper\n', agent)
+        with_claudecode = self.zsh(script, ROOT / 'interactive.zsh', CLAUDECODE='1').stdout
+        self.assertIn('equals:on g:1 gg:1 left:', with_claudecode)
+        self.assertIn('\naborted\nalias-blocked\n', with_claudecode)
 
     def test_agent_shells_skip_atuin_init(self):
         for var in (
-            'CLAUDECODE', 'ANTIGRAVITY_AGENT', 'CODEX_THREAD_ID',
+            'ANTIGRAVITY_AGENT', 'CODEX_THREAD_ID',
             'CODEX_SANDBOX', 'T3CODE_THREAD_ID',
         ):
             with self.subTest(var=var):
                 output = self.load(**{var: '1'})
                 self.assertIn('atuin: ', output)
                 self.assertEqual(self.calls('atuin'), 0)
+        self.assertIn('atuin:bound comments:on', self.load(CLAUDECODE='1'))
+        self.assertEqual(self.calls('atuin'), 1)
         self.assertIn('atuin:bound comments:on', self.load())
         self.assertEqual(self.calls('atuin'), 1)
 

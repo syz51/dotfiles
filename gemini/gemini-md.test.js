@@ -409,10 +409,12 @@ describe("gemini/GEMINI.md completeness, hygiene, and runtime alignment", () => 
     expect(boardDoc).toContain("HTTP 400 `INVALID_ARGUMENT`");
   });
 
-  test("diff-review skips global GEMINI.md/CLAUDE.md already in user rules and docs guide --quiet test output", () => {
+  test("diff-review skips global GEMINI.md already in user rules and docs guide --quiet test output", () => {
     const diffReviewSkill = read("agents/skills/diff-review/SKILL.md");
     expect(diffReviewSkill).toContain("<user_rules>");
-    expect(diffReviewSkill).toContain("do **not** re-read global `~/.gemini/config/GEMINI.md` or global");
+    expect(diffReviewSkill).toContain("do **not** re-read global `~/.gemini/config/GEMINI.md` from disk when");
+    expect(diffReviewSkill).not.toContain("global `CLAUDE.md`");
+    expect(diffReviewSkill).not.toContain("Claude Code");
     expect(diffReviewSkill).toContain("Read only repo-local instruction");
     expect(diffReviewSkill).toContain("`cargo test --quiet`");
     expect(diffReviewSkill).toContain("`uv run pytest -q`");
