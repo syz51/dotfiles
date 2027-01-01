@@ -1,9 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   activeNoiseFragments,
+  activeRetentionRoots,
   activeWorktreeRoots,
   cockpitReadDenyPaths,
   CockpitPathsError,
@@ -44,6 +46,50 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/antigravity-accounts/vault");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/orca-e2ee-keypair.json");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/agent-session-authority.key");
+    expect(reg.core.retention).toBeDefined();
+    expect(reg.core.retention.lsof_guard).toBe(true);
+    expect(reg.core.retention.roots).toEqual([
+      { path: "~/.gemini/antigravity-cli/brain", kind: "brain", max_age_days: 30 },
+    ]);
+    for (const secretPath of MANDATORY_SECRET_EXCLUDES) {
+      expect(reg.core.retention.exclude).toContain(secretPath);
+    }
+
+    const retRoots = activeRetentionRoots(reg, { home: fakeHome, env: { HOME: fakeHome } });
+    expect(retRoots.map((r) => ({ cockpit_id: r.cockpit_id, path: r.path, kind: r.kind, max_age_days: r.max_age_days, idle_hours: r.idle_hours, lsof_guard: r.lsof_guard }))).toEqual([
+      {
+        cockpit_id: "core",
+        path: join(fakeHome, ".gemini", "antigravity-cli", "brain"),
+        kind: "brain",
+        max_age_days: 30,
+        idle_hours: null,
+        lsof_guard: true,
+      },
+      {
+        cockpit_id: "orca",
+        path: join(fakeHome, "orca", "workspaces"),
+        kind: "worktrees",
+        max_age_days: null,
+        idle_hours: 48,
+        lsof_guard: true,
+      },
+      {
+        cockpit_id: "orca",
+        path: join(fakeHome, "Library", "Application Support", "orca", "agent-session-attachments"),
+        kind: "attachments",
+        max_age_days: 30,
+        idle_hours: null,
+        lsof_guard: true,
+      },
+      {
+        cockpit_id: "orca",
+        path: join(fakeHome, "Library", "Application Support", "orca", "chat-scratch"),
+        kind: "scratch",
+        max_age_days: 14,
+        idle_hours: null,
+        lsof_guard: true,
+      },
+    ]);
 
     const backupById = Object.fromEntries(reg.project_backups.map((b) => [b.id, b]));
     expect(backupById.investment).toMatchObject({
@@ -162,6 +208,20 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     const reg = loadCockpitPaths({ home: emptyHome, env: { HOME: emptyHome } });
     expect(reg.source).toBe("fallback");
     expect(reg.schema_version).toBe(1);
+    expect(reg.core.retention).toBeDefined();
+    expect(reg.core.retention.lsof_guard).toBe(true);
+    expect(reg.core.retention.roots).toEqual([
+      { path: "~/.gemini/antigravity-cli/brain", kind: "brain", max_age_days: 30 },
+    ]);
+    expect(activeRetentionRoots(reg, { home: emptyHome, env: { HOME: emptyHome } })[0]).toMatchObject({
+      cockpit_id: "core",
+      path: join(emptyHome, ".gemini", "antigravity-cli", "brain"),
+      raw_path: "~/.gemini/antigravity-cli/brain",
+      kind: "brain",
+      max_age_days: 30,
+      idle_hours: null,
+      lsof_guard: true,
+    });
     expect(enabledCockpits(reg).map((c) => c.id)).toEqual(["orca"]);
     const fallbackOrca = reg.cockpits.find((c) => c.id === "orca");
     expect(fallbackOrca?.retention.lsof_guard).toBe(true);
@@ -1023,5 +1083,209 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(loadedSafe.project_backups.find((b) => b.id === "share-siblings")?.exclude).toContain(
       "~/.local/share/shell/secrets.zsh",
     );
+  });
+
+  test("validates [core.retention] fail-closed, merges local overlays, and matches Python loader parity", () => {
+    const fakeHome = join(root, "home-core-retention");
+    const env = { HOME: fakeHome };
+
+    // 1. Fail closed when [core.retention] sets lsof_guard = false, omits it, is non-table, or overlaps secrets
+    const badCases = [
+      [
+        "false-lsof",
+        [
+          "schema_version = 1",
+          "[core]",
+          "[core.retention]",
+          "lsof_guard = false",
+          'roots = [{ path = "~/.gemini/antigravity-cli/brain", kind = "brain", max_age_days = 30 }]',
+          "cockpits = []",
+        ].join("\n"),
+        /core\.retention\.lsof_guard must be explicitly true/,
+      ],
+      [
+        "missing-lsof",
+        [
+          "schema_version = 1",
+          "[core]",
+          "[core.retention]",
+          'roots = [{ path = "~/.gemini/antigravity-cli/brain", kind = "brain", max_age_days = 30 }]',
+          "cockpits = []",
+        ].join("\n"),
+        /core\.retention\.lsof_guard must be explicitly true/,
+      ],
+      [
+        "non-table",
+        [
+          "schema_version = 1",
+          "[core]",
+          'retention = "invalid"',
+          "cockpits = []",
+        ].join("\n"),
+        /core\.retention must be a table/,
+      ],
+      [
+        "secret-overlap",
+        [
+          "schema_version = 1",
+          "[core]",
+          "[core.retention]",
+          "lsof_guard = true",
+          'roots = [{ path = "~/.local/state/agent-board/foo/../secrets", kind = "brain", max_age_days = 30 }]',
+          "cockpits = []",
+        ].join("\n"),
+        /core\.retention\.roots\[0\].*agent-board secrets/,
+      ],
+      [
+        "orca-vault-overlap",
+        [
+          "schema_version = 1",
+          "[core]",
+          "[core.retention]",
+          "lsof_guard = true",
+          'roots = [{ path = "~/Library/Application Support/orca/antigravity-accounts/vault", kind = "brain", max_age_days = 30 }]',
+          "cockpits = []",
+        ].join("\n"),
+        /core\.retention\.roots\[0\].*Orca vault\/keys/,
+      ],
+    ];
+
+    const badFiles = [];
+    for (const [slug, content, pattern] of badCases) {
+      const file = join(root, `core-ret-bad-${slug}.toml`);
+      writeFileSync(file, `${content}\n`);
+      badFiles.push({ slug, file });
+      expect(() => loadCockpitPaths({ configPath: file, localPath: null, home: fakeHome, env }), slug).toThrow(
+        pattern,
+      );
+    }
+
+    // Overlay flipping [core.retention].lsof_guard = false fails closed
+    const badOverlayLsof = join(root, "core-ret-overlay-false.toml");
+    writeFileSync(
+      badOverlayLsof,
+      ["schema_version = 1", "[core.retention]", "lsof_guard = false"].join("\n") + "\n",
+    );
+    expect(() =>
+      loadCockpitPaths({ configPath: REPO_REGISTRY, localPath: badOverlayLsof, home: fakeHome, env }),
+    ).toThrow(/core\.retention\.lsof_guard must be explicitly true/);
+
+    // Direct activeRetentionRoots call on unvalidated core.retention without lsof_guard = true fails closed
+    expect(() =>
+      activeRetentionRoots(
+        {
+          core: {
+            retention: {
+              lsof_guard: false,
+              roots: [{ path: "~/.gemini/antigravity-cli/brain", kind: "brain", max_age_days: 30 }],
+            },
+          },
+          cockpits: [],
+        },
+        { home: fakeHome, env },
+      ),
+    ).toThrow(/core retention missing mandatory lsof_guard = true/);
+
+    // 2. Host overlay overriding [core.retention].roots preserves lsof_guard = true and inherits core excludes
+    const goodOverlay = join(root, "core-ret-overlay-good.toml");
+    writeFileSync(
+      goodOverlay,
+      [
+        "schema_version = 1",
+        "[core]",
+        'exclude_paths = ["~/.config/custom-core-secret"]',
+        "[core.retention]",
+        'roots = [{ path = "~/.gemini/antigravity-cli/brain", kind = "brain", max_age_days = 14 }]',
+      ].join("\n") + "\n",
+    );
+    const mergedReg = loadCockpitPaths({ configPath: REPO_REGISTRY, localPath: goodOverlay, home: fakeHome, env });
+    expect(mergedReg.core.retention.lsof_guard).toBe(true);
+    expect(mergedReg.core.retention.roots).toEqual([
+      { path: "~/.gemini/antigravity-cli/brain", kind: "brain", max_age_days: 14 },
+    ]);
+    expect(mergedReg.core.retention.exclude).toContain("~/.config/custom-core-secret");
+    for (const secretPath of MANDATORY_SECRET_EXCLUDES) {
+      expect(mergedReg.core.retention.exclude).toContain(secretPath);
+    }
+
+    // 3. JS / Python loader parity on tracked config, fallback, overlay, and fail-closed validation
+    const jsTracked = loadCockpitPaths({ configPath: REPO_REGISTRY, localPath: null, home: fakeHome, env });
+    const emptyHome = join(root, "home-core-ret-empty");
+    const jsFallback = loadCockpitPaths({ home: emptyHome, env: { HOME: emptyHome } });
+    const pyLibDir = join(import.meta.dir, "..", "lib");
+    const pyScript = [
+      "import json, sys",
+      `sys.path.insert(0, ${JSON.stringify(pyLibDir)})`,
+      "import cockpit_paths as cp",
+      "def norm_roots(items):",
+      "    out = []",
+      "    for it in items:",
+      "        out.append({",
+      "            'cockpit_id': it['cockpit_id'],",
+      "            'path': str(it['path']),",
+      "            'raw_path': it['raw_path'],",
+      "            'kind': it['kind'],",
+      "            'idle_hours': it['idle_hours'],",
+      "            'max_age_days': it['max_age_days'],",
+      "            'lsof_guard': it['lsof_guard'],",
+      "            'exclude': [str(p) for p in it['exclude']],",
+      "        })",
+      "    return out",
+      `fake_home = ${JSON.stringify(fakeHome)}`,
+      `empty_home = ${JSON.stringify(emptyHome)}`,
+      `repo_reg = ${JSON.stringify(REPO_REGISTRY)}`,
+      `good_ov = ${JSON.stringify(goodOverlay)}`,
+      `bad_ov = ${JSON.stringify(badOverlayLsof)}`,
+      `bad_files = ${JSON.stringify(badFiles)}`,
+      "tracked = cp.load_cockpit_paths(config_path=repo_reg, disable_local=True, home=fake_home, env={'HOME': fake_home})",
+      "fallback = cp.load_cockpit_paths(disable_local=True, home=empty_home, env={'HOME': empty_home})",
+      "overlaid = cp.load_cockpit_paths(config_path=repo_reg, local_path=good_ov, home=fake_home, env={'HOME': fake_home})",
+      "rejected = []",
+      "for item in bad_files:",
+      "    try:",
+      "        cp.load_cockpit_paths(config_path=item['file'], disable_local=True, home=fake_home, env={'HOME': fake_home})",
+      "    except cp.CockpitPathsError:",
+      "        rejected.append(item['slug'])",
+      "bad_ov_rejected = False",
+      "try:",
+      "    cp.load_cockpit_paths(config_path=repo_reg, local_path=bad_ov, home=fake_home, env={'HOME': fake_home})",
+      "except cp.CockpitPathsError:",
+      "    bad_ov_rejected = True",
+      "unvalidated_rejected = False",
+      "try:",
+      "    cp.active_retention_roots({'core': {'retention': {'lsof_guard': False, 'roots': [{'path': '~/.gemini/antigravity-cli/brain'}]}}, 'cockpits': []}, home=fake_home, env={'HOME': fake_home})",
+      "except cp.CockpitPathsError:",
+      "    unvalidated_rejected = True",
+      "print(json.dumps({",
+      "    'tracked_core_retention': tracked['core']['retention'],",
+      "    'tracked_active_roots': norm_roots(cp.active_retention_roots(tracked, home=fake_home, env={'HOME': fake_home})),",
+      "    'fallback_core_retention': fallback['core']['retention'],",
+      "    'fallback_active_roots': norm_roots(cp.active_retention_roots(fallback, home=empty_home, env={'HOME': empty_home})),",
+      "    'overlaid_core_retention': overlaid['core']['retention'],",
+      "    'overlaid_active_roots': norm_roots(cp.active_retention_roots(overlaid, home=fake_home, env={'HOME': fake_home})),",
+      "    'rejected': rejected,",
+      "    'bad_ov_rejected': bad_ov_rejected,",
+      "    'unvalidated_rejected': unvalidated_rejected,",
+      "}))",
+    ].join("\n");
+
+    const pyRun = spawnSync("uv", ["run", "--offline", "--no-project", "--python", ">=3.11", "python", "-B", "-c", pyScript], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(pyRun.status, pyRun.stderr).toBe(0);
+    const pyResult = JSON.parse(pyRun.stdout);
+
+    expect(pyResult.tracked_core_retention).toEqual(jsTracked.core.retention);
+    expect(pyResult.tracked_active_roots).toEqual(activeRetentionRoots(jsTracked, { home: fakeHome, env }));
+    expect(pyResult.fallback_core_retention).toEqual(jsFallback.core.retention);
+    expect(pyResult.fallback_active_roots).toEqual(
+      activeRetentionRoots(jsFallback, { home: emptyHome, env: { HOME: emptyHome } }),
+    );
+    expect(pyResult.overlaid_core_retention).toEqual(mergedReg.core.retention);
+    expect(pyResult.overlaid_active_roots).toEqual(activeRetentionRoots(mergedReg, { home: fakeHome, env }));
+    expect(pyResult.rejected).toEqual(badFiles.map((b) => b.slug));
+    expect(pyResult.bad_ov_rejected).toBe(true);
+    expect(pyResult.unvalidated_rejected).toBe(true);
   });
 });
