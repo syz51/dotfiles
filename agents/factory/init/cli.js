@@ -1,6 +1,7 @@
 // Idempotent project scaffolder:
 //   bun ~/.config/agents/factory/cli.js init <archetype> [--profile <...>] [--public] [--dir <path>] [--dry-run]
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
@@ -30,7 +31,7 @@ Options:
   --lang <rust|bun|python> Override CI language template (default: auto-detected or archetype default)
   --worktree-data <mode>   Worktree data sync helper: cow | symlink | none
   --target <name>          Named target for climb.<target>.json (non-research archetypes)
-  --board <slug>           Board slug for AGENTS.md / research.toml (default: directory name)
+  --board <slug>           Board slug for AGENTS.md / research.toml (default: main checkout or directory name)
   --json                   Print machine-readable JSON summary
   --help, -h               Show this help`;
 
@@ -39,6 +40,51 @@ function detectLanguage(dir, fallback) {
   if (existsSync(join(dir, "package.json")) || existsSync(join(dir, "bun.lock"))) return "bun";
   if (existsSync(join(dir, "pyproject.toml")) || existsSync(join(dir, "requirements.txt"))) return "python";
   return fallback;
+}
+
+function safeRealpath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+function resolveProjectName(targetDir) {
+  const fallback = basename(targetDir) || "project";
+  if (!existsSync(targetDir)) return fallback;
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_COMMON_DIR;
+  delete env.GIT_INDEX_FILE;
+  const res = spawnSync(
+    "git",
+    ["-C", targetDir, "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"],
+    { encoding: "utf8", env },
+  );
+  if (res.status !== 0) return fallback;
+  const lines = res.stdout.trim().split(/\r?\n/);
+  if (lines.length < 3) return fallback;
+  const [topLevelRaw, gitDirRaw, commonDirRaw] = lines;
+  // Remap only when scaffolding the linked worktree root itself, not a nested subsystem dir.
+  if (safeRealpath(targetDir) !== safeRealpath(topLevelRaw)) return fallback;
+  const gitDirReal = safeRealpath(resolve(targetDir, gitDirRaw));
+  const commonDirReal = safeRealpath(resolve(targetDir, commonDirRaw));
+  if (gitDirReal === commonDirReal) return fallback;
+  if (basename(commonDirReal) === ".git") {
+    return basename(dirname(commonDirReal)) || fallback;
+  }
+  const wt = spawnSync("git", ["-C", targetDir, "worktree", "list", "--porcelain"], { encoding: "utf8", env });
+  if (wt.status === 0) {
+    const first = wt.stdout.split(/\r?\n/).find((line) => line.startsWith("worktree "));
+    if (first) {
+      const mainPath = first.slice("worktree ".length).trim();
+      const mainName = basename(mainPath).replace(/\.git$/, "");
+      if (mainName) return mainName;
+    }
+  }
+  return basename(commonDirReal).replace(/\.git$/, "") || fallback;
 }
 
 export function initProject(options) {
@@ -83,7 +129,7 @@ export function initProject(options) {
     throw new Error(`Unsupported --worktree-data "${worktreeData}". Choose one of: ${WORKTREE_DATA_MODES.join(", ")}`);
   }
 
-  const name = basename(targetDir) || "project";
+  const name = resolveProjectName(targetDir);
   const board = explicitBoard || name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "") || "project";
 
   const plan = buildPlan({ name, board, archetype, profile, lang, worktreeData, isPublic, target });

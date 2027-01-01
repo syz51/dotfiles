@@ -266,7 +266,7 @@ function renderCiYml({ lang, isPublic }) {
       "        timeout-minutes: 3",
       "        with:",
       "          bun-version: 1.4.4",
-      "      - name: Install, lint, and test",
+      "      - name: Install, lint, typecheck, test, and build",
       "        shell: bash",
       "        run: |",
       "          set -euo pipefail",
@@ -278,7 +278,17 @@ function renderCiYml({ lang, isPublic }) {
       "          else",
       "            bunx oxlint --deny-warnings .",
       "          fi",
+      "          if [ -f tsconfig.json ]; then",
+      "            if [ -x node_modules/.bin/tsc ]; then",
+      "              ./node_modules/.bin/tsc --noEmit",
+      "            else",
+      "              bunx -p typescript tsc --noEmit",
+      "            fi",
+      "          fi",
       "          bun test",
+      "          if [ -x node_modules/.bin/vp ]; then",
+      "            ./node_modules/.bin/vp build",
+      "          fi",
     );
   } else {
     steps.push(
@@ -364,7 +374,17 @@ function slugifyClimbName(raw) {
   return slug || "project";
 }
 
-function renderClimbConfig({ name, archetype, lang, target }) {
+function worktreeDataSetup(worktreeData) {
+  if (worktreeData === "cow") {
+    return [["uv", "run", "--script", "{sourceRoot}/scripts/worktree-data.py", "seed"]];
+  }
+  if (worktreeData === "symlink") {
+    return [["sh", "{sourceRoot}/scripts/worktree-data.sh", "seed"]];
+  }
+  return [];
+}
+
+function renderClimbConfig({ name, archetype, lang, worktreeData, target }) {
   const checks = defaultCheckCommands(lang, archetype);
   const runName = slugifyClimbName(target ? `${name}-${target}` : name);
 
@@ -436,7 +456,7 @@ function renderClimbConfig({ name, archetype, lang, target }) {
       mode: "visual-pairwise",
       root: ".",
       baseline: "origin/main",
-      setup: [["uv", "run", "--script", "{sourceRoot}/scripts/worktree-data.py", "seed"]],
+      setup: worktreeDataSetup(worktreeData),
       checks,
       boundaryGuard: {
         immutablePaths: ["docs/art-brief.md", "tools/leak-patterns.json"],
@@ -1017,7 +1037,7 @@ is_secret_path() {
   rel="$1"
   base=$(basename -- "$rel")
   case "$rel" in
-    private|private/*|*/private/*) return 0 ;;
+    private|private/*|*/private|*/private/*) return 0 ;;
   esac
   case "$base" in
     .env) return 0 ;;
@@ -1047,7 +1067,7 @@ pending=0
 printf '%s\\n' "$paths" | while IFS= read -r rel; do
   [ -n "$rel" ] || continue
   case "$rel" in
-    /*|*../*|*/..) echo "worktree-data: refusing unsafe path '$rel'" >&2; exit 1 ;;
+    /*|..|../*|*/..|*/../*) echo "worktree-data: refusing unsafe path '$rel'" >&2; exit 1 ;;
   esac
   if is_secret_path "$rel"; then
     echo "worktree-data: refusing secret path '$rel'" >&2
@@ -1497,7 +1517,7 @@ export function buildPlan({ name, board, archetype, profile, lang, worktreeData,
   } else {
     files.push({
       path: configPath,
-      content: renderClimbConfig({ name, archetype, lang, target }),
+      content: renderClimbConfig({ name, archetype, lang, worktreeData, target }),
       executable: false,
     });
     if (archetype === "app-ui") {
