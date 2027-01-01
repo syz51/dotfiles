@@ -51,6 +51,17 @@ def default_fallback_registry() -> dict[str, Any]:
                 ".gemini/antigravity-cli",
             ],
             "exclude_paths": list(MANDATORY_SECRET_EXCLUDES),
+            "retention": {
+                "lsof_guard": True,
+                "roots": [
+                    {
+                        "path": "~/.gemini/antigravity-cli/brain",
+                        "kind": "brain",
+                        "max_age_days": 30,
+                    },
+                ],
+                "exclude": list(MANDATORY_SECRET_EXCLUDES),
+            },
         },
         "project_backups": [
             {
@@ -382,7 +393,7 @@ def _assert_positive_number(value: Any, label: str, source: str) -> float:
 
 def _validate_retention(
     retention: Any,
-    cockpit_id: str,
+    scope: str,
     core_excludes: list[str],
     source: str,
     *,
@@ -392,30 +403,30 @@ def _validate_retention(
     if retention is None:
         return None
     if not isinstance(retention, dict):
-        raise CockpitPathsError(f"{source}: cockpits[{cockpit_id}].retention must be a table")
+        raise CockpitPathsError(f"{source}: {scope}.retention must be a table")
     if retention.get("lsof_guard") is not True:
         raise CockpitPathsError(
-            f"{source}: cockpits[{cockpit_id}].retention.lsof_guard must be explicitly true (fail-closed)"
+            f"{source}: {scope}.retention.lsof_guard must be explicitly true (fail-closed)"
         )
     exclude = _union_strings(
-        _assert_string_list(retention.get("exclude"), f"cockpits[{cockpit_id}].retention.exclude", source),
+        _assert_string_list(retention.get("exclude"), f"{scope}.retention.exclude", source),
         core_excludes,
         MANDATORY_SECRET_EXCLUDES,
     )
     raw_roots = retention.get("roots")
     if raw_roots is not None and not isinstance(raw_roots, list):
-        raise CockpitPathsError(f"{source}: cockpits[{cockpit_id}].retention.roots must be an array")
+        raise CockpitPathsError(f"{source}: {scope}.retention.roots must be an array")
     roots: list[dict[str, Any]] = []
     for idx, entry in enumerate(raw_roots or []):
         if isinstance(entry, str):
             if not entry.strip():
-                raise CockpitPathsError(f"{source}: cockpits[{cockpit_id}].retention.roots[{idx}] must be non-empty")
+                raise CockpitPathsError(f"{source}: {scope}.retention.roots[{idx}] must be non-empty")
             norm: dict[str, Any] = {"path": entry.strip(), "kind": "dir"}
         elif isinstance(entry, dict):
             path_val = entry.get("path")
             if not isinstance(path_val, str) or not path_val.strip():
                 raise CockpitPathsError(
-                    f"{source}: cockpits[{cockpit_id}].retention.roots[{idx}].path must be a non-empty string"
+                    f"{source}: {scope}.retention.roots[{idx}].path must be a non-empty string"
                 )
             kind_val = entry.get("kind")
             norm = {
@@ -424,19 +435,19 @@ def _validate_retention(
             }
             if "idle_hours" in entry:
                 norm["idle_hours"] = _assert_positive_number(
-                    entry["idle_hours"], f"cockpits[{cockpit_id}].retention.roots[{idx}].idle_hours", source
+                    entry["idle_hours"], f"{scope}.retention.roots[{idx}].idle_hours", source
                 )
             if "max_age_days" in entry:
                 norm["max_age_days"] = _assert_positive_number(
-                    entry["max_age_days"], f"cockpits[{cockpit_id}].retention.roots[{idx}].max_age_days", source
+                    entry["max_age_days"], f"{scope}.retention.roots[{idx}].max_age_days", source
                 )
         else:
             raise CockpitPathsError(
-                f"{source}: cockpits[{cockpit_id}].retention.roots[{idx}] must be a string or table"
+                f"{source}: {scope}.retention.roots[{idx}] must be a string or table"
             )
         if _overlaps_secrets(norm["path"], home=home, env=env):
             raise CockpitPathsError(
-                f"{source}: cockpits[{cockpit_id}].retention.roots[{idx}] ({norm['path']}) "
+                f"{source}: {scope}.retention.roots[{idx}] ({norm['path']}) "
                 "must not target or enclose agent-board secrets or Orca vault/keys"
             )
         roots.append(norm)
@@ -601,7 +612,7 @@ def validate_cockpit_registry(
         _assert_string_list(raw_core.get("exclude_paths"), "core.exclude_paths", source),
         MANDATORY_SECRET_EXCLUDES,
     )
-    core = {
+    core: dict[str, Any] = {
         "transcript_globs": _assert_string_list(raw_core.get("transcript_globs"), "core.transcript_globs", source),
         "worktree_roots": _assert_string_list(raw_core.get("worktree_roots"), "core.worktree_roots", source),
         "noise_path_fragments": _assert_string_list(
@@ -609,6 +620,11 @@ def validate_cockpit_registry(
         ),
         "exclude_paths": core_excludes,
     }
+    core_retention = _validate_retention(
+        raw_core.get("retention"), "core", core_excludes, source, home=home, env=env
+    )
+    if core_retention is not None:
+        core["retention"] = core_retention
 
     raw_backups = raw.get("project_backups")
     if raw_backups is not None and not isinstance(raw_backups, list):
@@ -691,7 +707,9 @@ def validate_cockpit_registry(
                 entry.get("noise_path_fragments"), f"cockpits[{cid}].noise_path_fragments", source
             ),
         }
-        retention = _validate_retention(entry.get("retention"), cid, core_excludes, source, home=home, env=env)
+        retention = _validate_retention(
+            entry.get("retention"), f"cockpits[{cid}]", core_excludes, source, home=home, env=env
+        )
         if retention is not None:
             cockpit["retention"] = retention
         profiler = _validate_profiler(entry.get("profiler"), cid, source)
@@ -754,7 +772,7 @@ def merge_cockpit_overlay(
         if not isinstance(overlay_raw["core"], dict):
             raise CockpitPathsError(f"{overlay_source}: [core] must be a table")
         base_core = merged.get("core") if isinstance(merged.get("core"), dict) else {}
-        merged["core"] = {
+        merged_core = {
             **base_core,
             **copy.deepcopy(overlay_raw["core"]),
             "exclude_paths": _union_strings(
@@ -763,6 +781,12 @@ def merge_cockpit_overlay(
                 MANDATORY_SECRET_EXCLUDES,
             ),
         }
+        if isinstance(base_core.get("retention"), dict) and isinstance(overlay_raw["core"].get("retention"), dict):
+            merged_core["retention"] = {
+                **base_core["retention"],
+                **copy.deepcopy(overlay_raw["core"]["retention"]),
+            }
+        merged["core"] = merged_core
     if "project_backups" in overlay_raw:
         if not isinstance(overlay_raw["project_backups"], list):
             raise CockpitPathsError(f"{overlay_source}: project_backups must be an array of tables")
@@ -889,30 +913,50 @@ def active_retention_roots(
     home: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> list[dict[str, Any]]:
-    """Return retention root specs for all enabled cockpits, verifying lsof_guard is True."""
+    """Return retention root specs for [core] and all enabled cockpits, verifying lsof_guard is True."""
     out: list[dict[str, Any]] = []
+    core = registry.get("core") if isinstance(registry.get("core"), dict) else {}
+    core_excludes = core.get("exclude_paths")
+    sources: list[tuple[str, Any]] = []
+    if core.get("retention") is not None:
+        sources.append(("core", core.get("retention")))
     for cockpit in enabled_cockpits(registry):
-        ret = cockpit.get("retention")
-        if not isinstance(ret, dict):
-            continue
-        if ret.get("lsof_guard") is not True:
-            raise CockpitPathsError(
-                f"cockpit {cockpit.get('id')!r} retention missing mandatory lsof_guard = true"
-            )
+        if cockpit.get("retention") is not None:
+            sources.append((cockpit["id"], cockpit.get("retention")))
+
+    for source_id, ret in sources:
+        if not isinstance(ret, dict) or ret.get("lsof_guard") is not True:
+            label = "core" if source_id == "core" else f"cockpit {source_id!r}"
+            raise CockpitPathsError(f"{label} retention missing mandatory lsof_guard = true")
         excludes = [
             expand_cockpit_path(p, home=home, env=env)
-            for p in _union_strings(ret.get("exclude"), MANDATORY_SECRET_EXCLUDES)
+            for p in _union_strings(ret.get("exclude"), core_excludes, MANDATORY_SECRET_EXCLUDES)
         ]
         for root in ret.get("roots") or []:
-            expanded = expand_cockpit_path(root["path"], home=home, env=env)
+            if isinstance(root, str):
+                raw_path = root.strip()
+                kind = "dir"
+                idle_hours = None
+                max_age_days = None
+            elif isinstance(root, dict):
+                raw_val = root.get("path")
+                raw_path = raw_val.strip() if isinstance(raw_val, str) else ""
+                kind = root.get("kind", "dir")
+                idle_hours = root.get("idle_hours")
+                max_age_days = root.get("max_age_days")
+            else:
+                continue
+            if not raw_path:
+                continue
+            expanded = expand_cockpit_path(raw_path, home=home, env=env)
             out.append(
                 {
-                    "cockpit_id": cockpit["id"],
+                    "cockpit_id": source_id,
                     "path": expanded,
-                    "raw_path": root["path"],
-                    "kind": root.get("kind", "dir"),
-                    "idle_hours": root.get("idle_hours"),
-                    "max_age_days": root.get("max_age_days"),
+                    "raw_path": raw_path,
+                    "kind": kind,
+                    "idle_hours": idle_hours,
+                    "max_age_days": max_age_days,
                     "lsof_guard": True,
                     "exclude": excludes,
                 }

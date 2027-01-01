@@ -4120,6 +4120,145 @@ class CockpitPathsRetentionTest(unittest.TestCase):
         self.assertEqual(alert.sweep_retention_roots(sec_cfg, open_lsof, self.now, dry_run=False), [])
         self.assertTrue(secret_file.exists())
 
+    def test_core_retention_sweeps_old_idle_brain_dirs_and_spares_recent_open_and_excluded(self):
+        repo_registry = Path(__file__).resolve().parents[2] / "agents" / "cockpit-paths.toml"
+        future_now = datetime.now(timezone.utc) + timedelta(days=45)
+        cli_root = self.root / ".gemini" / "antigravity-cli"
+        brain_root = cli_root / "brain"
+        brain_root.mkdir(parents=True)
+
+        # Sibling SQLite DB and Orca agy-sessions must remain untouched (non-goals).
+        summaries_db = cli_root / "conversation_summaries.db"
+        summaries_db.write_text("sqlite-placeholder\n")
+        orca_agy_transcript = (
+            self.root
+            / "Library"
+            / "Application Support"
+            / "orca"
+            / "agy-sessions"
+            / "sess-1"
+            / "brain"
+            / "conv-orca"
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        orca_agy_transcript.parent.mkdir(parents=True)
+        orca_agy_transcript.write_text('{"event":"orca"}\n')
+
+        def make_conv(name: str, age_days=None) -> tuple[Path, Path]:
+            conv_dir = brain_root / name
+            transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text(f'{{"conv":"{name}"}}\n')
+            if age_days is not None:
+                ts = (future_now - timedelta(days=age_days)).timestamp()
+                for p in (transcript, transcript.parent, transcript.parent.parent, conv_dir):
+                    os.utime(p, (ts, ts))
+            return conv_dir, transcript
+
+        # Created at wall-clock now -> 45d older than future_now (> 30d cutoff).
+        old_idle_dir, _ = make_conv("conv-old-idle")
+        old_open_dir, old_open_transcript = make_conv("conv-old-open")
+        # Modified 10d before future_now (< 30d cutoff).
+        recent_dir, _ = make_conv("conv-recent", age_days=10)
+
+        # Mandatory secret path outside brain remains untouched even when >30d old.
+        secrets_dir = self.root / ".local" / "state" / "agent-board" / "secrets"
+        secrets_dir.mkdir(parents=True)
+        secret_file = secrets_dir / "api.key"
+        secret_file.write_text("top-secret\n")
+
+        no_local = self.root / "nonexistent-local.toml"
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}, clear=False):
+            loaded = alert.load_disk_alert_cockpit_paths(repo_registry, local_path=no_local)
+            assert loaded is not None
+            core_specs = [
+                spec for spec in loaded["retention_roots"]
+                if spec.get("cockpit_id") == "core" and spec.get("kind") == "brain"
+            ]
+            self.assertEqual(len(core_specs), 1)
+            self.assertEqual(core_specs[0]["path"], brain_root)
+            self.assertEqual(core_specs[0]["max_age_days"], 30.0)
+            self.assertTrue(core_specs[0]["lsof_guard"])
+
+        config = alert.Config(
+            state_dir=self.root / "state",
+            extra_worktree_roots=loaded["worktree_roots"],
+            retention_roots=loaded["retention_roots"],
+            secret_excludes=loaded["secret_excludes"],
+        )
+
+        # 1. Fail closed when lsof cannot be read: nothing removed.
+        swept_fail = alert.sweep_retention_roots(config, FakeRunner(lsof=""), future_now, dry_run=False)
+        self.assertEqual(swept_fail, [])
+        self.assertTrue(old_idle_dir.exists())
+
+        # 2. When lsof works, prune only >30d idle brain folder; spare <30d, lsof-open, secrets, and siblings.
+        open_lsof = FakeRunner(lsof=f"p10\nn{old_open_transcript.resolve()}\n")
+        swept_ok = alert.sweep_retention_roots(config, open_lsof, future_now, dry_run=False)
+        self.assertEqual([item.path for item in swept_ok], [str(old_idle_dir)])
+        self.assertFalse(old_idle_dir.exists())
+        self.assertTrue(recent_dir.exists())
+        self.assertTrue(old_open_dir.exists())
+        self.assertTrue(secret_file.exists())
+        self.assertTrue(summaries_db.exists())
+        self.assertTrue(orca_agy_transcript.exists())
+
+        # 3. If an excluded path sits inside the retention root, sweep_retention_roots fails closed and spares it.
+        excluded_dir, _ = make_conv("conv-excluded-secret")
+        overlay = self.root / "cockpit-paths.local.toml"
+        overlay.write_text(
+            textwrap.dedent(
+                f"""
+                schema_version = 1
+                [core]
+                exclude_paths = ["{excluded_dir}"]
+                """
+            ).strip()
+            + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}, clear=False):
+            loaded_excluded = alert.load_disk_alert_cockpit_paths(repo_registry, local_path=overlay)
+            assert loaded_excluded is not None
+        excluded_cfg = alert.Config(
+            state_dir=self.root / "state",
+            extra_worktree_roots=loaded_excluded["worktree_roots"],
+            retention_roots=loaded_excluded["retention_roots"],
+            secret_excludes=loaded_excluded["secret_excludes"],
+        )
+        self.assertEqual(alert.sweep_retention_roots(excluded_cfg, open_lsof, future_now, dry_run=False), [])
+        self.assertTrue(excluded_dir.exists())
+
+        # 4. [core.retention] with lsof_guard = false fails closed at loader and sweeper boundaries.
+        bad_core_reg = self.root / "bad-core-retention.toml"
+        bad_core_reg.write_text(
+            textwrap.dedent(
+                f"""
+                schema_version = 1
+                [core]
+                [core.retention]
+                lsof_guard = false
+                roots = [{{ path = "{brain_root}", kind = "brain", max_age_days = 30 }}]
+                cockpits = []
+                """
+            ).strip()
+            + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(alert.ConfigError):
+            alert.load_disk_alert_cockpit_paths(bad_core_reg, local_path=no_local)
+
+        bad_cfg = alert.Config(
+            state_dir=self.root / "state",
+            retention_roots=(
+                {"cockpit_id": "core", "path": brain_root, "kind": "brain", "max_age_days": 30, "lsof_guard": False},
+            ),
+        )
+        with self.assertRaises(OSError):
+            alert.sweep_retention_roots(bad_cfg, open_lsof, future_now, dry_run=False)
+
 
 class BuildCacheAndKacheGcTests(unittest.TestCase):
     def setUp(self):
@@ -4854,6 +4993,11 @@ class SweepOrcaUpdaterCacheTests(unittest.TestCase):
 
     def test_python_fallback_cockpit_paths_matches_orca_retention_roots(self):
         fb = alert._cockpit_paths.default_fallback_registry()
+        self.assertTrue(fb["core"]["retention"]["lsof_guard"])
+        self.assertEqual(
+            fb["core"]["retention"]["roots"],
+            [{"path": "~/.gemini/antigravity-cli/brain", "kind": "brain", "max_age_days": 30}],
+        )
         orca = next(c for c in fb["cockpits"] if c["id"] == "orca")
         self.assertTrue(orca["retention"]["lsof_guard"])
         self.assertEqual(

@@ -44,6 +44,13 @@ export function defaultFallbackRegistry() {
         ".gemini/antigravity-cli",
       ],
       exclude_paths: [...MANDATORY_SECRET_EXCLUDES],
+      retention: {
+        lsof_guard: true,
+        roots: [
+          { path: "~/.gemini/antigravity-cli/brain", kind: "brain", max_age_days: 30 },
+        ],
+        exclude: [...MANDATORY_SECRET_EXCLUDES],
+      },
     },
     project_backups: [
       {
@@ -364,24 +371,24 @@ function unionStrings(...lists) {
   return out;
 }
 
-function validateRetention(retention, cockpitId, coreExcludes, source, pathOpts) {
+function validateRetention(retention, scope, coreExcludes, source, pathOpts) {
   if (retention === undefined) return null;
   if (!isPlainObject(retention)) {
-    throw new CockpitPathsError(`${source}: cockpits[${cockpitId}].retention must be a table`);
+    throw new CockpitPathsError(`${source}: ${scope}.retention must be a table`);
   }
   if (retention.lsof_guard !== true) {
     throw new CockpitPathsError(
-      `${source}: cockpits[${cockpitId}].retention.lsof_guard must be explicitly true (fail-closed)`,
+      `${source}: ${scope}.retention.lsof_guard must be explicitly true (fail-closed)`,
     );
   }
   const exclude = unionStrings(
-    assertStringArray(retention.exclude, `cockpits[${cockpitId}].retention.exclude`, source),
+    assertStringArray(retention.exclude, `${scope}.retention.exclude`, source),
     coreExcludes,
     MANDATORY_SECRET_EXCLUDES,
   );
   const rawRoots = retention.roots;
   if (rawRoots !== undefined && !Array.isArray(rawRoots)) {
-    throw new CockpitPathsError(`${source}: cockpits[${cockpitId}].retention.roots must be an array`);
+    throw new CockpitPathsError(`${source}: ${scope}.retention.roots must be an array`);
   }
   const roots = [];
   for (let i = 0; i < (rawRoots ?? []).length; i += 1) {
@@ -389,13 +396,13 @@ function validateRetention(retention, cockpitId, coreExcludes, source, pathOpts)
     let normalized;
     if (typeof entry === "string") {
       if (!entry.trim()) {
-        throw new CockpitPathsError(`${source}: cockpits[${cockpitId}].retention.roots[${i}] must be non-empty`);
+        throw new CockpitPathsError(`${source}: ${scope}.retention.roots[${i}] must be non-empty`);
       }
       normalized = { path: entry.trim(), kind: "dir" };
     } else if (isPlainObject(entry)) {
       if (typeof entry.path !== "string" || !entry.path.trim()) {
         throw new CockpitPathsError(
-          `${source}: cockpits[${cockpitId}].retention.roots[${i}].path must be a non-empty string`,
+          `${source}: ${scope}.retention.roots[${i}].path must be a non-empty string`,
         );
       }
       normalized = {
@@ -405,25 +412,25 @@ function validateRetention(retention, cockpitId, coreExcludes, source, pathOpts)
       if (entry.idle_hours !== undefined) {
         normalized.idle_hours = assertPositiveNumber(
           entry.idle_hours,
-          `cockpits[${cockpitId}].retention.roots[${i}].idle_hours`,
+          `${scope}.retention.roots[${i}].idle_hours`,
           source,
         );
       }
       if (entry.max_age_days !== undefined) {
         normalized.max_age_days = assertPositiveNumber(
           entry.max_age_days,
-          `cockpits[${cockpitId}].retention.roots[${i}].max_age_days`,
+          `${scope}.retention.roots[${i}].max_age_days`,
           source,
         );
       }
     } else {
       throw new CockpitPathsError(
-        `${source}: cockpits[${cockpitId}].retention.roots[${i}] must be a string or table`,
+        `${source}: ${scope}.retention.roots[${i}] must be a string or table`,
       );
     }
     if (overlapsSecrets(normalized.path, pathOpts)) {
       throw new CockpitPathsError(
-        `${source}: cockpits[${cockpitId}].retention.roots[${i}] (${normalized.path}) must not target or enclose agent-board secrets or Orca vault/keys`,
+        `${source}: ${scope}.retention.roots[${i}] (${normalized.path}) must not target or enclose agent-board secrets or Orca vault/keys`,
       );
     }
     roots.push(normalized);
@@ -607,6 +614,8 @@ export function validateCockpitRegistry(raw, { source = "cockpit-paths.toml", ho
     noise_path_fragments: assertStringArray(raw.core.noise_path_fragments, "core.noise_path_fragments", source),
     exclude_paths: coreExcludes,
   };
+  const coreRetention = validateRetention(raw.core.retention, "core", coreExcludes, source, pathOpts);
+  if (coreRetention) core.retention = coreRetention;
 
   if (raw.project_backups !== undefined && !Array.isArray(raw.project_backups)) {
     throw new CockpitPathsError(`${source}: project_backups must be an array of tables`);
@@ -700,7 +709,7 @@ export function validateCockpitRegistry(raw, { source = "cockpit-paths.toml", ho
         source,
       ),
     };
-    const retention = validateRetention(entry.retention, id, coreExcludes, source, pathOpts);
+    const retention = validateRetention(entry.retention, `cockpits[${id}]`, coreExcludes, source, pathOpts);
     if (retention) cockpit.retention = retention;
     const profiler = validateProfiler(entry.profiler, id, source);
     if (profiler) cockpit.profiler = profiler;
@@ -758,11 +767,18 @@ export function mergeCockpitOverlay(baseRaw, overlayRaw, { overlaySource = "cock
       throw new CockpitPathsError(`${overlaySource}: [core] must be a table`);
     }
     const baseCore = isPlainObject(merged.core) ? merged.core : {};
-    merged.core = {
+    const mergedCore = {
       ...baseCore,
       ...structuredClone(overlayRaw.core),
       exclude_paths: unionStrings(baseCore.exclude_paths, overlayRaw.core.exclude_paths, MANDATORY_SECRET_EXCLUDES),
     };
+    if (isPlainObject(baseCore.retention) && isPlainObject(overlayRaw.core.retention)) {
+      mergedCore.retention = {
+        ...baseCore.retention,
+        ...structuredClone(overlayRaw.core.retention),
+      };
+    }
+    merged.core = mergedCore;
   }
   if (overlayRaw.project_backups !== undefined) {
     if (!Array.isArray(overlayRaw.project_backups)) {
@@ -884,6 +900,45 @@ export function activeWorktreeRoots(registry, { home, env = process.env } = {}) 
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({ raw: item, path: expanded });
+  }
+  return out;
+}
+
+export function activeRetentionRoots(registry, { home, env = process.env } = {}) {
+  const out = [];
+  const coreExcludes = registry?.core?.exclude_paths ?? [];
+  const sources = [];
+  if (registry?.core?.retention !== undefined && registry?.core?.retention !== null) {
+    sources.push({ id: "core", retention: registry.core.retention });
+  }
+  for (const cockpit of enabledCockpits(registry)) {
+    if (cockpit?.retention !== undefined && cockpit?.retention !== null) {
+      sources.push({ id: cockpit.id, retention: cockpit.retention });
+    }
+  }
+  for (const { id, retention } of sources) {
+    if (!isPlainObject(retention) || retention.lsof_guard !== true) {
+      const label = id === "core" ? "core" : `cockpit ${JSON.stringify(id)}`;
+      throw new CockpitPathsError(`${label} retention missing mandatory lsof_guard = true`);
+    }
+    const excludes = unionStrings(retention.exclude, coreExcludes, MANDATORY_SECRET_EXCLUDES)
+      .map((p) => expandCockpitPath(p, { home, env }))
+      .filter(Boolean);
+    for (const root of retention.roots ?? []) {
+      const rawPath = typeof root === "string" ? root : root?.path;
+      const expanded = expandCockpitPath(rawPath, { home, env });
+      if (!expanded) continue;
+      out.push({
+        cockpit_id: id,
+        path: expanded,
+        raw_path: rawPath,
+        kind: (isPlainObject(root) && root.kind) || "dir",
+        idle_hours: isPlainObject(root) && root.idle_hours !== undefined ? root.idle_hours : null,
+        max_age_days: isPlainObject(root) && root.max_age_days !== undefined ? root.max_age_days : null,
+        lsof_guard: true,
+        exclude: excludes,
+      });
+    }
   }
   return out;
 }

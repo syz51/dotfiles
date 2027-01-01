@@ -33,6 +33,15 @@ exclude_paths = [
   "~/Library/Application Support/orca/agent-session-authority.key",
 ]
 
+[core.retention]
+lsof_guard = true
+roots = [
+  { path = "~/.gemini/antigravity-cli/brain", kind = "brain", max_age_days = 30 },
+]
+exclude = [
+  "~/.local/state/agent-board/secrets",
+]
+
 [[project_backups]]
 id = "investment"
 root = "~/Developer/investment"
