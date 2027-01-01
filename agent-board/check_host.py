@@ -13,12 +13,25 @@ Verifies the host tooling that headless `board watch` workers and review judges 
   5. Local Postgres 17 reachability & version verification (default `127.0.0.1:54329`) for
      DB-backed test suites on macOS and Linux workers, or an explicit opt-out via
      `--skip-postgres` on hosts that do not run Postgres tests.
+
+When invoked with `--doctor`, also runs opt-in unattended-host health probes:
+  6. Tailscale node `KeyExpiry` detection (`tailscale status --json`) so unattended hosts
+     do not silently drop off the tailnet when 180-day node keys expire.
+  7. Linux `/tmp` RAM-backed `tmpfs` detection (`/proc/mounts`) to prevent large builds or
+     agent scratch files in `/tmp` from exhausting RAM and triggering OOM kills.
+  8. `MacBookPro15,1` Linux Intel RAPL PL1 cap verification (`<= 35 W` by default) to catch
+     `thermald` power-limit drift.
+  9. Leftover `.git/objects/pack/tmp_pack_*` scan across workspace git repositories without
+     walking working trees or tripping on active `git` operations.
+  10. Long-running (24h+ by default) orphan dev server detection via `ps`.
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
+import math
 import os
 import re
 import shlex
@@ -27,6 +40,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Optional, Sequence
@@ -37,10 +51,55 @@ DEFAULT_PG_PORT = 54329
 DEFAULT_PG_USER = "kbrag"
 DEFAULT_PG_DB = "kbrag"
 DEFAULT_PG_MAJOR = 17
+DEFAULT_RAPL_MAX_PL1_WATTS = 35.0
+DEFAULT_RAPL_TARGET_PRODUCT = "MacBookPro15,1"
+DEFAULT_TMP_PACK_MIN_AGE_HOURS = 1.0
+DEFAULT_ORPHAN_MIN_AGE_HOURS = 24.0
+DEFAULT_GIT_SCAN_MAX_DEPTH = 4
+
+DEFAULT_PROC_MOUNTS_PATH = Path("/proc/mounts")
+DEFAULT_DMI_PRODUCT_PATH = Path("/sys/class/dmi/id/product_name")
+DEFAULT_RAPL_PL1_PATH = Path("/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw")
 
 SEMVER_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
 PG_VERSION_RE = re.compile(r"\b(\d+)(?:\.(\d+))?")
 OAUTH_TOKEN_LINE_RE = re.compile(r"^\s*oauth_token\s*:\s*(\S+)\s*$")
+RFC3339_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$"
+)
+PS_ETIME_RE = re.compile(r"^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$")
+MOUNT_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)?)?$")
+
+GIT_SCAN_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".cargo",
+        ".cache",
+        ".Trash",
+        ".venv",
+        "venv",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "__pycache__",
+        "Library",
+    }
+)
+
+JS_RUNTIMES = frozenset({"node", "nodejs", "bun", "deno", "tsx", "ts-node"})
+JS_PKG_MANAGERS = frozenset({"npm", "pnpm", "yarn"})
+JS_RUNNERS = frozenset({"npx", "bunx"})
+ENV_WRAPPERS = frozenset({"env", "nohup", "caffeinate", "setsid"})
+JS_RUNTIME_VALUE_FLAGS = frozenset(
+    {"-r", "--require", "--loader", "--import", "--conditions", "-C", "--cwd", "--env-file", "-e", "--eval", "-p", "--print"}
+)
+JS_PM_VALUE_FLAGS = frozenset({"--prefix", "-C", "--dir", "--filter", "--cwd"})
+JS_RUNNER_VALUE_FLAGS = frozenset({"-p", "--package"})
+UV_RUN_VALUE_FLAGS = frozenset({"-p", "--python", "--with", "--directory", "--project", "--extra", "--group"})
 
 
 @dataclass(frozen=True)
@@ -641,6 +700,795 @@ def check_postgres(
     )
 
 
+def _parse_rfc3339(value: str) -> Optional[datetime]:
+    match = RFC3339_RE.fullmatch(value.strip())
+    if not match:
+        return None
+    base, frac, tz = match.groups()
+    if frac:
+        frac = frac[:6].ljust(6, "0")
+        iso = f"{base}.{frac}{'+00:00' if tz == 'Z' else tz}"
+    else:
+        iso = f"{base}{'+00:00' if tz == 'Z' else tz}"
+    try:
+        return datetime.fromisoformat(iso).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _decode_mount_field(value: str) -> str:
+    return MOUNT_OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), value)
+
+
+def _format_bytes(size: int) -> str:
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    val = float(max(0, size))
+    for unit in units:
+        if val < 1024.0 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{size} B"
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def parse_ps_etime(value: str) -> Optional[int]:
+    match = PS_ETIME_RE.fullmatch(value.strip())
+    if not match:
+        return None
+    days_s, hours_s, mins_s, secs_s = match.groups()
+    days = int(days_s) if days_s is not None else 0
+    hours = int(hours_s) if hours_s is not None else 0
+    mins = int(mins_s)
+    secs = int(secs_s)
+    return days * 86400 + hours * 3600 + mins * 60 + secs
+
+
+def check_tailscale_key_expiry(
+    *,
+    run: Runner = default_run,
+    which: WhichFn = shutil.which,
+    now: Optional[datetime] = None,
+) -> CheckResult:
+    fix = (
+        "Disable key expiry for this machine in the Tailscale Admin Console "
+        "(https://login.tailscale.com/admin/machines -> Disable key expiry)"
+    )
+    tailscale_bin = which("tailscale")
+    if not tailscale_bin:
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=True,
+            skipped=True,
+            detail="skipped (tailscale CLI not found on PATH)",
+        )
+
+    res = run([tailscale_bin, "status", "--json"])
+    if res.returncode != 0:
+        summary = _first_nonempty_line(res.stderr, res.stdout) or f"exit {res.returncode}"
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail=f"tailscale status --json failed ({summary})",
+            fix="Ensure tailscaled is running and authenticated (`tailscale status` / `sudo tailscale up`)",
+        )
+
+    try:
+        payload = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail=f"could not parse tailscale status --json output ({exc.msg})",
+            fix="Check `tailscale status --json` output and ensure tailscaled is healthy",
+        )
+
+    if not isinstance(payload, dict):
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail="unexpected tailscale status --json payload (expected JSON object)",
+            fix="Check `tailscale status --json` output and ensure tailscaled is healthy",
+        )
+
+    backend_state = payload.get("BackendState")
+    if isinstance(backend_state, str) and backend_state and backend_state != "Running":
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail=f"Tailscale backend state is {backend_state!r} (expected 'Running')",
+            fix="Start and authenticate Tailscale (`sudo tailscale up`)",
+        )
+
+    self_info = payload.get("Self")
+    if not isinstance(self_info, dict):
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail="tailscale status --json missing Self node information",
+            fix="Check `tailscale status` and ensure this host is logged into the tailnet",
+        )
+
+    raw_expiry = self_info.get("KeyExpiry")
+    if raw_expiry is None or raw_expiry == "":
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=True,
+            detail="Tailscale key expiry disabled (never expires)",
+        )
+
+    if not isinstance(raw_expiry, str):
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail=f"Tailscale KeyExpiry is set ({raw_expiry!r}); disable key expiry for unattended hosts",
+            fix=fix,
+        )
+
+    parsed_expiry = _parse_rfc3339(raw_expiry)
+    if parsed_expiry is not None:
+        if parsed_expiry.year <= 1:
+            return CheckResult(
+                name="tailscale-key-expiry",
+                ok=True,
+                detail="Tailscale key expiry disabled (never expires)",
+            )
+        current_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        delta_seconds = (parsed_expiry - current_utc).total_seconds()
+        if delta_seconds <= 0:
+            days_ago = int(abs(delta_seconds) // 86400)
+            return CheckResult(
+                name="tailscale-key-expiry",
+                ok=False,
+                detail=(
+                    f"Tailscale node key expired on {raw_expiry} ({days_ago}d ago); "
+                    "unattended host can lose tailnet access"
+                ),
+                fix=f"Re-authenticate with `sudo tailscale up` and then {fix[0].lower()}{fix[1:]}",
+            )
+        days_left = int(delta_seconds // 86400)
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail=(
+                f"Tailscale node key expires on {raw_expiry} (in {days_left}d); "
+                "disable key expiry for unattended hosts"
+            ),
+            fix=fix,
+        )
+
+    return CheckResult(
+        name="tailscale-key-expiry",
+        ok=False,
+        detail=f"Tailscale KeyExpiry is set ({raw_expiry!r}); disable key expiry for unattended hosts",
+        fix=fix,
+    )
+
+
+def check_linux_tmp_tmpfs(
+    *,
+    platform: str = sys.platform,
+    mounts_path: Path = DEFAULT_PROC_MOUNTS_PATH,
+) -> CheckResult:
+    if not platform.startswith("linux"):
+        return CheckResult(
+            name="tmp-tmpfs",
+            ok=True,
+            skipped=True,
+            detail=f"skipped (Linux-only check; platform={platform})",
+        )
+
+    try:
+        content = mounts_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return CheckResult(
+            name="tmp-tmpfs",
+            ok=False,
+            detail=f"could not read {mounts_path} ({exc})",
+            fix="Verify /proc is mounted and inspect `findmnt /tmp`",
+        )
+
+    tmp_fstype: Optional[str] = None
+    root_fstype: Optional[str] = None
+    for line in content.splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        target = _decode_mount_field(fields[1])
+        fstype = fields[2]
+        if target == "/tmp":
+            tmp_fstype = fstype
+        elif target == "/":
+            root_fstype = fstype
+
+    effective_fstype = tmp_fstype if tmp_fstype is not None else root_fstype
+    if effective_fstype == "tmpfs":
+        return CheckResult(
+            name="tmp-tmpfs",
+            ok=False,
+            detail="/tmp is mounted as RAM-backed tmpfs (large builds/artifacts in /tmp can exhaust RAM and trigger OOM)",
+            fix="Mask systemd tmp.mount so /tmp uses root disk storage: sudo systemctl mask tmp.mount && sudo reboot",
+        )
+
+    if tmp_fstype is not None:
+        return CheckResult(
+            name="tmp-tmpfs",
+            ok=True,
+            detail=f"/tmp is disk-backed ({tmp_fstype})",
+        )
+    if root_fstype is not None:
+        return CheckResult(
+            name="tmp-tmpfs",
+            ok=True,
+            detail=f"/tmp uses root filesystem ({root_fstype}, not tmpfs)",
+        )
+    return CheckResult(
+        name="tmp-tmpfs",
+        ok=True,
+        detail="/tmp is not mounted as tmpfs",
+    )
+
+
+def check_rapl_pl1_cap(
+    *,
+    platform: str = sys.platform,
+    dmi_product_path: Path = DEFAULT_DMI_PRODUCT_PATH,
+    rapl_pl1_path: Path = DEFAULT_RAPL_PL1_PATH,
+    max_watts: float = DEFAULT_RAPL_MAX_PL1_WATTS,
+    target_product: str = DEFAULT_RAPL_TARGET_PRODUCT,
+) -> CheckResult:
+    if not platform.startswith("linux"):
+        return CheckResult(
+            name="rapl-pl1-cap",
+            ok=True,
+            skipped=True,
+            detail=f"skipped (Linux-only check; platform={platform})",
+        )
+
+    try:
+        product = dmi_product_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return CheckResult(
+            name="rapl-pl1-cap",
+            ok=True,
+            skipped=True,
+            detail=f"skipped ({dmi_product_path} unavailable)",
+        )
+
+    if product != target_product:
+        return CheckResult(
+            name="rapl-pl1-cap",
+            ok=True,
+            skipped=True,
+            detail=f"skipped (host product {product!r} != {target_product!r})",
+        )
+
+    try:
+        raw_uw = rapl_pl1_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError as exc:
+        return CheckResult(
+            name="rapl-pl1-cap",
+            ok=False,
+            detail=f"{target_product} detected but could not read {rapl_pl1_path} ({exc})",
+            fix=f"Ensure intel_rapl_msr is loaded and {rapl_pl1_path} is readable",
+        )
+
+    try:
+        uw = int(raw_uw)
+    except ValueError:
+        return CheckResult(
+            name="rapl-pl1-cap",
+            ok=False,
+            detail=f"{target_product} RAPL PL1 value in {rapl_pl1_path} is not an integer ({raw_uw!r})",
+            fix=f"Inspect {rapl_pl1_path} and verify the intel-rapl-cap / thermald configuration",
+        )
+
+    if uw <= 0:
+        return CheckResult(
+            name="rapl-pl1-cap",
+            ok=False,
+            detail=f"{target_product} RAPL PL1 value in {rapl_pl1_path} is non-positive ({uw} uW)",
+            fix=f"Inspect {rapl_pl1_path} and verify the intel-rapl-cap / thermald configuration",
+        )
+
+    max_uw = int(round(max_watts * 1_000_000))
+    watts = uw / 1_000_000.0
+    if uw > max_uw:
+        return CheckResult(
+            name="rapl-pl1-cap",
+            ok=False,
+            detail=f"{target_product} Intel RAPL PL1 is {watts:.1f} W (> {max_watts:g} W cap; thermald drift risk)",
+            fix=(
+                f"Cap PL1 to {max_watts:g} W (`echo {max_uw} | sudo tee {rapl_pl1_path}`) "
+                "and verify the persistent intel-rapl-cap / thermald configuration"
+            ),
+        )
+
+    return CheckResult(
+        name="rapl-pl1-cap",
+        ok=True,
+        detail=f"{target_product} Intel RAPL PL1 is {watts:.1f} W (<= {max_watts:g} W cap)",
+    )
+
+
+def default_git_scan_roots(home: Optional[Path] = None) -> list[Path]:
+    base = home or Path.home()
+    candidates = [
+        base / ".local" / "share" / "agent-board" / "worktrees",
+        base / ".local" / "share" / "agent-board" / "cache",
+        base / "Developer",
+        base / "Projects",
+        base / "Work",
+        base / "repos",
+        base / "workspace",
+        base / "code",
+        base / "src",
+    ]
+    return [path for path in candidates if path.is_dir()]
+
+
+def _resolve_worktree_pack_dir(git_file: Path) -> Optional[Path]:
+    try:
+        first_line = git_file.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None
+    prefix = "gitdir:"
+    if not first_line.lower().startswith(prefix):
+        return None
+    raw_gitdir = first_line[len(prefix) :].strip()
+    if not raw_gitdir:
+        return None
+    gitdir = Path(raw_gitdir)
+    if not gitdir.is_absolute():
+        gitdir = (git_file.parent / gitdir).resolve()
+    commondir_file = gitdir / "commondir"
+    if commondir_file.is_file():
+        try:
+            raw_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            raw_common = ""
+        if raw_common:
+            common_path = Path(raw_common)
+            if not common_path.is_absolute():
+                common_path = (gitdir / common_path).resolve()
+            pack_dir = common_path / "objects" / "pack"
+            if pack_dir.is_dir():
+                return pack_dir
+    pack_dir = gitdir / "objects" / "pack"
+    if pack_dir.is_dir():
+        return pack_dir
+    return None
+
+
+def _discover_git_pack_dirs(roots: Sequence[Path], max_depth: int = DEFAULT_GIT_SCAN_MAX_DEPTH) -> list[Path]:
+    pack_dirs: list[Path] = []
+    seen_pack_realpaths: set[str] = set()
+    visited_dirs: set[str] = set()
+
+    def add_pack_dir(candidate: Path) -> None:
+        if not candidate.is_dir():
+            return
+        try:
+            real = os.path.realpath(candidate)
+        except OSError:
+            return
+        if real not in seen_pack_realpaths:
+            seen_pack_realpaths.add(real)
+            pack_dirs.append(Path(real))
+
+    stack: list[tuple[Path, int]] = [(root, 0) for root in roots if root.is_dir()]
+    while stack:
+        current, depth = stack.pop()
+        try:
+            real_cur = os.path.realpath(current)
+        except OSError:
+            continue
+        if real_cur in visited_dirs:
+            continue
+        visited_dirs.add(real_cur)
+
+        git_entry = current / ".git"
+        try:
+            if git_entry.is_dir():
+                add_pack_dir(git_entry / "objects" / "pack")
+                # Never walk inside a repository's working tree.
+                continue
+            if git_entry.is_file():
+                worktree_pack = _resolve_worktree_pack_dir(git_entry)
+                if worktree_pack is not None:
+                    add_pack_dir(worktree_pack)
+                # Never walk inside a worktree's working tree.
+                continue
+            if (current / "HEAD").is_file() and (current / "objects" / "pack").is_dir():
+                add_pack_dir(current / "objects" / "pack")
+                continue
+        except OSError:
+            continue
+
+        if depth >= max_depth:
+            continue
+
+        try:
+            with os.scandir(current) as entries:
+                subdirs: list[Path] = []
+                for entry in entries:
+                    if entry.name in GIT_SCAN_SKIP_DIRS:
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            subdirs.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+        for subdir in sorted(subdirs, reverse=True):
+            stack.append((subdir, depth + 1))
+
+    return pack_dirs
+
+
+def check_git_tmp_packs(
+    *,
+    scan_roots: Optional[Sequence[Path]] = None,
+    min_age_seconds: float = DEFAULT_TMP_PACK_MIN_AGE_HOURS * 3600.0,
+    now_ts: Optional[float] = None,
+    max_depth: int = DEFAULT_GIT_SCAN_MAX_DEPTH,
+) -> CheckResult:
+    roots = list(scan_roots) if scan_roots is not None else default_git_scan_roots()
+    existing_roots = [root for root in roots if root.is_dir()]
+    if not existing_roots:
+        return CheckResult(
+            name="git-tmp-packs",
+            ok=True,
+            skipped=True,
+            detail="skipped (no git workspace roots found to scan)",
+        )
+
+    pack_dirs = _discover_git_pack_dirs(existing_roots, max_depth=max_depth)
+    current_ts = time.time() if now_ts is None else now_ts
+    leaks: list[tuple[Path, int, float]] = []
+
+    for pack_dir in pack_dirs:
+        try:
+            with os.scandir(pack_dir) as entries:
+                for entry in entries:
+                    if not entry.name.startswith("tmp_pack_"):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        # Git may rename or remove a live tmp_pack_* mid-scan.
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    age = max(0.0, current_ts - st.st_mtime)
+                    if age >= min_age_seconds:
+                        leaks.append((Path(entry.path), st.st_size, age))
+        except OSError:
+            continue
+
+    if leaks:
+        leaks.sort(key=lambda item: (-item[1], str(item[0])))
+        total_bytes = sum(size for _, size, _ in leaks)
+        sample_items = [
+            f"{path} ({_format_bytes(size)}, {_format_duration(age)} old)"
+            for path, size, age in leaks[:3]
+        ]
+        if len(leaks) > 3:
+            sample_items.append(f"+{len(leaks) - 3} more")
+        return CheckResult(
+            name="git-tmp-packs",
+            ok=False,
+            detail=(
+                f"found {len(leaks)} leftover git tmp_pack_* file(s) "
+                f"({_format_bytes(total_bytes)}) across {len(pack_dirs)} pack dir(s): "
+                + "; ".join(sample_items)
+            ),
+            fix="Verify no git fetch/gc/repack is running, then remove the stale .git/objects/pack/tmp_pack_* files",
+        )
+
+    return CheckResult(
+        name="git-tmp-packs",
+        ok=True,
+        detail=f"no leftover git tmp_pack_* files across {len(pack_dirs)} repo pack dir(s)",
+    )
+
+
+def _strip_env_wrappers(tokens: Sequence[str]) -> list[str]:
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        tok = tokens[idx]
+        base = Path(tok.lstrip("-")).name.lower()
+        if base in ENV_WRAPPERS:
+            idx += 1
+            while idx < total and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        if "=" in tok and not tok.startswith(("=", "/", ".", "-")):
+            key = tok.split("=", 1)[0]
+            if key and (key[0].isalpha() or key[0] == "_") and all(ch.isalnum() or ch == "_" for ch in key):
+                idx += 1
+                continue
+        break
+    return list(tokens[idx:])
+
+
+def _first_positional(args: Sequence[str], value_flags: frozenset[str] = frozenset()) -> Optional[tuple[int, str]]:
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            if idx + 1 < len(args):
+                return (idx + 1, args[idx + 1])
+            return None
+        if tok.startswith("-"):
+            if tok in value_flags:
+                idx += 2
+            else:
+                idx += 1
+            continue
+        return (idx, tok)
+    return None
+
+
+def _match_direct_dev_tool(tool: str, rest: Sequence[str]) -> Optional[str]:
+    pos = _first_positional(rest)
+    subcmd = pos[1].lower() if pos is not None else ""
+
+    if tool == "vite":
+        if subcmd in ("build", "optimize"):
+            return None
+        return "vite"
+    if tool == "webpack-dev-server":
+        return "webpack-dev-server"
+    if tool == "webpack":
+        return "webpack serve" if subcmd == "serve" else None
+    if tool == "next":
+        return "next dev" if subcmd == "dev" else None
+    if tool == "nuxt":
+        return "nuxt dev" if subcmd == "dev" else None
+    if tool == "astro":
+        return "astro dev" if subcmd == "dev" else None
+    if tool in ("svelte-kit", "sveltekit"):
+        return "svelte-kit dev" if subcmd == "dev" else None
+    if tool == "start-storybook":
+        return "storybook"
+    if tool == "storybook":
+        return "storybook" if subcmd in ("dev", "start") else None
+    if tool == "esbuild":
+        if any(arg == "--serve" or arg.startswith("--serve=") for arg in rest):
+            return "esbuild --serve"
+        return None
+    if tool == "parcel":
+        return None if subcmd == "build" else "parcel"
+    if tool == "wrangler":
+        return "wrangler dev" if subcmd == "dev" else None
+    if tool == "trunk":
+        return "trunk serve" if subcmd == "serve" else None
+    if tool == "hugo":
+        return "hugo server" if subcmd in ("server", "serve") else None
+    if tool == "mkdocs":
+        return "mkdocs serve" if subcmd == "serve" else None
+    if tool == "jekyll":
+        return "jekyll serve" if subcmd in ("serve", "s") else None
+    if tool == "uvicorn":
+        return "uvicorn --reload" if "--reload" in rest else None
+    if tool == "flask":
+        flask_pos = _first_positional(rest, frozenset({"-A", "--app", "-e", "--env-file"}))
+        return "flask run" if flask_pos is not None and flask_pos[1].lower() == "run" else None
+    if tool in ("live-server", "http-server"):
+        return tool
+    if tool == "react-scripts":
+        return "react-scripts start" if subcmd == "start" else None
+    if tool == "expo":
+        return "expo start" if subcmd == "start" else None
+    if tool == "remix":
+        return "remix dev" if subcmd in ("dev", "vite:dev") else None
+    return None
+
+
+def _tool_name_from_script(script_token: str) -> str:
+    name = Path(script_token).name.lower()
+    for suffix in (".mjs", ".cjs", ".js", ".ts", ".py"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _match_dev_server_tokens(raw_tokens: Sequence[str], depth: int = 0) -> Optional[str]:
+    if depth > 4:
+        return None
+    tokens = _strip_env_wrappers(raw_tokens)
+    if not tokens:
+        return None
+
+    exe = Path(tokens[0].lstrip("-")).name.lower()
+    rest = tokens[1:]
+
+    direct = _match_direct_dev_tool(exe, rest)
+    if direct is not None:
+        return direct
+
+    if exe in JS_RUNNERS:
+        pos = _first_positional(rest, JS_RUNNER_VALUE_FLAGS)
+        if pos is None:
+            return None
+        return _match_dev_server_tokens(rest[pos[0] :], depth + 1)
+
+    if exe in JS_PKG_MANAGERS:
+        pos = _first_positional(rest, JS_PM_VALUE_FLAGS)
+        if pos is None:
+            return None
+        sub = pos[1].lower()
+        tail = rest[pos[0] + 1 :]
+        if sub == "dev" and exe in ("pnpm", "yarn"):
+            return f"{exe} dev"
+        if sub == "run":
+            script_pos = _first_positional(tail, JS_PM_VALUE_FLAGS)
+            if script_pos is not None and script_pos[1].lower() == "dev":
+                return f"{exe} run dev"
+        if sub == "exec" and tail:
+            return _match_dev_server_tokens(tail, depth + 1)
+        return None
+
+    if exe in JS_RUNTIMES:
+        if exe == "bun":
+            if "--hot" in rest:
+                return "bun --hot"
+            pos = _first_positional(rest, JS_RUNTIME_VALUE_FLAGS)
+            if pos is not None:
+                first = pos[1].lower()
+                tail = rest[pos[0] + 1 :]
+                if first == "dev":
+                    return "bun dev"
+                if first == "run":
+                    script_pos = _first_positional(tail, JS_PM_VALUE_FLAGS)
+                    if script_pos is not None and script_pos[1].lower() == "dev":
+                        return "bun run dev"
+                if first == "x" and tail:
+                    return _match_dev_server_tokens(tail, depth + 1)
+        pos = _first_positional(rest, JS_RUNTIME_VALUE_FLAGS)
+        if pos is None:
+            return None
+        script_tool = _tool_name_from_script(pos[1])
+        return _match_direct_dev_tool(script_tool, rest[pos[0] + 1 :])
+
+    if exe == "uv":
+        pos = _first_positional(rest)
+        if pos is not None and pos[1].lower() == "run":
+            cmd_pos = _first_positional(rest[pos[0] + 1 :], UV_RUN_VALUE_FLAGS)
+            if cmd_pos is not None:
+                return _match_dev_server_tokens(rest[pos[0] + 1 + cmd_pos[0] :], depth + 1)
+        return None
+
+    if PYTHON_BIN_RE.fullmatch(exe):
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "-m" and idx + 1 < len(rest):
+                mod = rest[idx + 1].lower()
+                mod_rest = rest[idx + 2 :]
+                if mod == "http.server":
+                    return "python -m http.server"
+                return _match_direct_dev_tool(mod, mod_rest)
+            if tok in ("-c", "-W", "-X") and idx + 1 < len(rest):
+                if tok == "-c":
+                    return None
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            script_name = Path(tok).name.lower()
+            script_rest = rest[idx + 1 :]
+            if script_name == "manage.py" and any(arg.lower() == "runserver" for arg in script_rest):
+                return "django runserver"
+            return _match_direct_dev_tool(_tool_name_from_script(tok), script_rest)
+        return None
+
+    return None
+
+
+def match_dev_server_command(args_str: str) -> Optional[str]:
+    stripped = args_str.strip()
+    if not stripped:
+        return None
+    try:
+        tokens = shlex.split(stripped)
+    except ValueError:
+        tokens = stripped.split()
+    return _match_dev_server_tokens(tokens)
+
+
+def check_orphan_dev_servers(
+    *,
+    run: Runner = default_run,
+    which: WhichFn = shutil.which,
+    min_age_seconds: float = DEFAULT_ORPHAN_MIN_AGE_HOURS * 3600.0,
+    self_pid: Optional[int] = None,
+) -> CheckResult:
+    ps_bin = which("ps")
+    if not ps_bin:
+        return CheckResult(
+            name="orphan-dev-servers",
+            ok=True,
+            skipped=True,
+            detail="skipped (ps not found on PATH)",
+        )
+
+    res = run([ps_bin, "-eo", "pid=,ppid=,etime=,args="])
+    if res.returncode != 0:
+        summary = _first_nonempty_line(res.stderr, res.stdout) or f"exit {res.returncode}"
+        return CheckResult(
+            name="orphan-dev-servers",
+            ok=False,
+            detail=f"ps command failed ({summary})",
+            fix="Inspect long-running dev servers manually with `ps -eo pid,ppid,etime,args`",
+        )
+
+    current_pid = os.getpid() if self_pid is None else self_pid
+    orphans: list[tuple[int, int, str, str]] = []
+
+    for line in res.stdout.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue
+        pid_s, ppid_s, etime_s, args_s = parts
+        try:
+            pid = int(pid_s)
+            ppid = int(ppid_s)
+        except ValueError:
+            continue
+        if pid == current_pid or ppid == current_pid:
+            continue
+        age_seconds = parse_ps_etime(etime_s)
+        if age_seconds is None or age_seconds < min_age_seconds:
+            continue
+        label = match_dev_server_command(args_s)
+        if label is not None:
+            orphans.append((pid, age_seconds, label, args_s))
+
+    min_hours = min_age_seconds / 3600.0
+    if orphans:
+        orphans.sort(key=lambda item: (-item[1], item[0]))
+        summaries = [
+            f"pid {pid} ({label}, {_format_duration(age)})"
+            for pid, age, label, _ in orphans[:4]
+        ]
+        if len(orphans) > 4:
+            summaries.append(f"+{len(orphans) - 4} more")
+        pids_str = " ".join(str(pid) for pid, _, _, _ in orphans)
+        return CheckResult(
+            name="orphan-dev-servers",
+            ok=False,
+            detail=(
+                f"found {len(orphans)} dev server process(es) running >= {min_hours:g}h: "
+                + "; ".join(summaries)
+            ),
+            fix=f"Verify these dev servers are no longer needed and stop them: kill {pids_str}",
+        )
+
+    return CheckResult(
+        name="orphan-dev-servers",
+        ok=True,
+        detail=f"no dev server processes running >= {min_hours:g}h",
+    )
+
+
 def run_checks(
     *,
     run: Runner = default_run,
@@ -657,8 +1505,19 @@ def run_checks(
     pg_major: Optional[int] = DEFAULT_PG_MAJOR,
     platform: str = sys.platform,
     skip_postgres: bool = False,
+    doctor: bool = False,
+    mounts_path: Path = DEFAULT_PROC_MOUNTS_PATH,
+    dmi_product_path: Path = DEFAULT_DMI_PRODUCT_PATH,
+    rapl_pl1_path: Path = DEFAULT_RAPL_PL1_PATH,
+    rapl_max_watts: float = DEFAULT_RAPL_MAX_PL1_WATTS,
+    git_scan_roots: Optional[Sequence[Path]] = None,
+    tmp_pack_min_age_seconds: float = DEFAULT_TMP_PACK_MIN_AGE_HOURS * 3600.0,
+    orphan_min_age_seconds: float = DEFAULT_ORPHAN_MIN_AGE_HOURS * 3600.0,
+    now: Optional[datetime] = None,
+    now_ts: Optional[float] = None,
+    self_pid: Optional[int] = None,
 ) -> list[CheckResult]:
-    return [
+    results = [
         check_gh_auth(
             run=run,
             which=which,
@@ -681,6 +1540,31 @@ def run_checks(
             skip=skip_postgres,
         ),
     ]
+    if doctor:
+        results.extend(
+            [
+                check_tailscale_key_expiry(run=run, which=which, now=now),
+                check_linux_tmp_tmpfs(platform=platform, mounts_path=mounts_path),
+                check_rapl_pl1_cap(
+                    platform=platform,
+                    dmi_product_path=dmi_product_path,
+                    rapl_pl1_path=rapl_pl1_path,
+                    max_watts=rapl_max_watts,
+                ),
+                check_git_tmp_packs(
+                    scan_roots=git_scan_roots,
+                    min_age_seconds=tmp_pack_min_age_seconds,
+                    now_ts=now_ts,
+                ),
+                check_orphan_dev_servers(
+                    run=run,
+                    which=which,
+                    min_age_seconds=orphan_min_age_seconds,
+                    self_pid=self_pid,
+                ),
+            ]
+        )
+    return results
 
 
 def _parse_version_arg(value: str) -> tuple[int, int, int]:
@@ -711,9 +1595,29 @@ def _parse_pg_major_arg(value: str) -> int:
     return major
 
 
+def _parse_positive_float_arg(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid number {value!r}") from exc
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError(f"value must be a finite number > 0, got {value!r}")
+    return parsed
+
+
+def _parse_nonnegative_float_arg(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid number {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError(f"value must be a finite number >= 0, got {value!r}")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Verify work-board review-judge / worker host tooling (gh auth, git identity, git credential helper, cargo-deny, Postgres 17)."
+        description="Verify work-board review-judge / worker host tooling (gh auth, git identity, git credential helper, cargo-deny, Postgres 17) and optional --doctor unattended-host probes."
     )
     parser.add_argument(
         "--min-cargo-deny",
@@ -773,6 +1677,37 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Allow keyring-only gh auth without checking hosts.yml",
     )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run additional unattended-host health probes (Tailscale key expiry, Linux /tmp tmpfs, MacBookPro15,1 RAPL PL1 cap, git tmp_pack_* leaks, 24h+ orphan dev servers)",
+    )
+    parser.add_argument(
+        "--rapl-max-watts",
+        type=_parse_positive_float_arg,
+        default=DEFAULT_RAPL_MAX_PL1_WATTS,
+        help=f"Maximum allowed MacBookPro15,1 Intel RAPL PL1 cap in watts for --doctor (default: {DEFAULT_RAPL_MAX_PL1_WATTS:g})",
+    )
+    parser.add_argument(
+        "--git-scan-root",
+        dest="git_scan_roots",
+        action="append",
+        type=Path,
+        default=None,
+        help="Repeatable workspace root to scan for leftover .git/objects/pack/tmp_pack_* files under --doctor",
+    )
+    parser.add_argument(
+        "--tmp-pack-min-age-hours",
+        type=_parse_nonnegative_float_arg,
+        default=DEFAULT_TMP_PACK_MIN_AGE_HOURS,
+        help=f"Minimum age in hours before a git tmp_pack_* file is flagged as leftover under --doctor (default: {DEFAULT_TMP_PACK_MIN_AGE_HOURS:g})",
+    )
+    parser.add_argument(
+        "--orphan-min-age-hours",
+        type=_parse_positive_float_arg,
+        default=DEFAULT_ORPHAN_MIN_AGE_HOURS,
+        help=f"Minimum runtime in hours before a dev server process is flagged as orphan under --doctor (default: {DEFAULT_ORPHAN_MIN_AGE_HOURS:g})",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON summary")
     return parser
 
@@ -785,6 +1720,12 @@ def main(
     tcp_probe: TcpProbeFn = default_tcp_probe,
     credential_fill: CredentialFillFn = default_credential_fill,
     platform: str = sys.platform,
+    mounts_path: Path = DEFAULT_PROC_MOUNTS_PATH,
+    dmi_product_path: Path = DEFAULT_DMI_PRODUCT_PATH,
+    rapl_pl1_path: Path = DEFAULT_RAPL_PL1_PATH,
+    now: Optional[datetime] = None,
+    now_ts: Optional[float] = None,
+    self_pid: Optional[int] = None,
 ) -> int:
     args = build_parser().parse_args(argv)
     results = run_checks(
@@ -802,6 +1743,17 @@ def main(
         pg_major=args.pg_major or None,
         platform=platform,
         skip_postgres=args.skip_postgres,
+        doctor=args.doctor,
+        mounts_path=mounts_path,
+        dmi_product_path=dmi_product_path,
+        rapl_pl1_path=rapl_pl1_path,
+        rapl_max_watts=args.rapl_max_watts,
+        git_scan_roots=args.git_scan_roots,
+        tmp_pack_min_age_seconds=args.tmp_pack_min_age_hours * 3600.0,
+        orphan_min_age_seconds=args.orphan_min_age_hours * 3600.0,
+        now=now,
+        now_ts=now_ts,
+        self_pid=self_pid,
     )
     all_ok = all(item.ok for item in results)
 
