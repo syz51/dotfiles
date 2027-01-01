@@ -73,9 +73,10 @@ agent worktrees (>=24 hours), removes clean merged worktrees across
 `$BOARD_HOME/worktrees/` and optional `~/.t3/worktrees/` (>=48 hours idle, no open
 files, no active/recent daemon run in `daemon.db` or optional T3 thread when
 `statev2.sqlite` is present, tip reachable from a remote base ref), safely prunes
-merged local branches across managed repositories (`git branch -d` only, skipping
-current/worktree branches, default branches, and branches committed or updated within
-24 hours), drops older duplicate Playwright browser revisions (>=24 hours idle),
+merged local branches across managed repositories (`git branch -d` for
+ancestry-merged branches and `git branch -D` only for offline patch-id-verified
+squash-merged branches, skipping current/worktree branches, default branches,
+and branches committed or updated within 24 hours), drops older duplicate Playwright browser revisions (>=24 hours idle),
 prunes stale `fnm_multishells` entries (`~/.local/state/fnm_multishells/<pid>_<ts>`,
 >=24 hours idle and neither referenced in any running process environment/command,
 matching a live PID, nor created within a live shell's startup window), enforces bounded
@@ -187,6 +188,23 @@ DEFAULT_BRANCH_MIN_AGE_HOURS = 24.0
 PROTECTED_BRANCHES = frozenset(("main", "master", "fork"))
 REFLOG_TIMESTAMP = re.compile(r">\s+(\d+)\s+[+-]\d{4}(?:\t|$)")
 REFLOG_GD_TIMESTAMP = re.compile(r"@\{(\d+)\}$")
+PATCH_ID_HEX = re.compile(r"^[0-9a-f]{40,64}$")
+SQUASH_DIFF_CONFIG_FLAGS = (
+    "-c", "diff.noprefix=false",
+    "-c", "diff.mnemonicPrefix=false",
+    "-c", "diff.algorithm=myers",
+    "-c", "diff.submodule=short",
+)
+SQUASH_DIFF_FLAGS = (
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--binary",
+    "--ignore-submodules=none",
+)
+SQUASH_COMMIT_BATCH_SIZE = 50
+SQUASH_MAX_COMMITS_PER_BRANCH = 2000
 DEFAULT_OSASCRIPT = "/usr/bin/osascript"
 LAUNCH_AGENTS = HOME / "Library" / "LaunchAgents"
 COMMAND_TIMEOUT_SECONDS = 90
@@ -2750,11 +2768,180 @@ def _branch_last_touched_epoch(
     return latest
 
 
+def _is_valid_patch_id(value: str) -> bool:
+    return bool(PATCH_ID_HEX.fullmatch(value)) and any(ch != "0" for ch in value)
+
+
+def _run_git_safe(
+    run: Runner, args: list, input_text: Optional[str] = None,
+) -> Optional[subprocess.CompletedProcess]:
+    """Run a git command, returning None on UnicodeError so callers fail closed."""
+    try:
+        return run(args, input_text)
+    except UnicodeError:
+        return None
+
+
+def _squash_upstream_guard(
+    repo: Path, sha: str, up_ref: str, default_ref: str, run: Runner,
+) -> Optional[str]:
+    """Verify an existing upstream ref is neither ahead of `sha` nor diverged from `default_ref`.
+
+    Returns None when safe to proceed, or a protection reason string (fail closed).
+    """
+    if not up_ref:
+        return None
+    up_res = _run_git_safe(
+        run,
+        ["git", "-C", str(repo), "rev-parse", "--quiet", "--verify", f"{up_ref}^{{commit}}"],
+    )
+    if up_res is None:
+        return "squash_check_failed"
+    if up_res.returncode != 0:
+        # Exit 1 with empty stderr indicates a pruned (`: gone`) upstream ref.
+        if up_res.returncode == 1 and not (up_res.stderr or "").strip():
+            return None
+        return "squash_check_failed"
+    up_sha = up_res.stdout.strip()
+    if not PATCH_ID_HEX.fullmatch(up_sha):
+        return "squash_check_failed"
+    if up_sha == sha:
+        return None
+    anc_default = _run_git_safe(
+        run,
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", up_sha, default_ref],
+    )
+    if anc_default is None or anc_default.returncode not in (0, 1):
+        return "squash_check_failed"
+    if anc_default.returncode == 0:
+        return None
+    anc_tip = _run_git_safe(
+        run,
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", sha, up_sha],
+    )
+    if anc_tip is None or anc_tip.returncode not in (0, 1):
+        return "squash_check_failed"
+    return "upstream_ahead" if anc_tip.returncode == 0 else "upstream_diverged"
+
+
+def _find_squash_merge_commit(
+    repo: Path,
+    default_ref: str,
+    sha: str,
+    run: Runner,
+    limit: Limit,
+    rev_list_cache: dict[str, list[str]],
+    commit_patch_ids: dict[str, str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Return `(matched_commit, reason)` if `sha` is provably squash-merged into `default_ref`.
+
+    Uses only read-only git commands (no `commit-tree` / no dangling objects) and fails closed
+    on empty diffs, errors, timeouts, or non-UTF-8 output.
+    """
+    mb_res = _run_git_safe(run, ["git", "-C", str(repo), "merge-base", default_ref, sha])
+    if mb_res is None:
+        return None, "squash_check_failed"
+    if mb_res.returncode != 0:
+        # Exit 1 with empty stderr indicates unrelated histories (no common ancestor).
+        if mb_res.returncode == 1 and not (mb_res.stderr or "").strip():
+            return None, None
+        return None, "squash_check_failed"
+    merge_base = mb_res.stdout.strip()
+    if not PATCH_ID_HEX.fullmatch(merge_base):
+        return None, "squash_check_failed"
+    if merge_base == sha:
+        return None, "empty_diff"
+
+    diff_res = _run_git_safe(
+        run,
+        [
+            "git", "-C", str(repo), *SQUASH_DIFF_CONFIG_FLAGS,
+            "diff", *SQUASH_DIFF_FLAGS, merge_base, sha, "--",
+        ],
+    )
+    if diff_res is None or diff_res.returncode != 0:
+        return None, "squash_check_failed"
+    if not diff_res.stdout.strip():
+        return None, "empty_diff"
+
+    pid_res = _run_git_safe(
+        run,
+        ["git", "-C", str(repo), "patch-id", "--stable"],
+        diff_res.stdout,
+    )
+    if pid_res is None or pid_res.returncode != 0:
+        return None, "squash_check_failed"
+    pid_lines = [line.strip() for line in pid_res.stdout.splitlines() if line.strip()]
+    if len(pid_lines) != 1:
+        return None, "squash_check_failed"
+    branch_pid = pid_lines[0].split()[0]
+    if not _is_valid_patch_id(branch_pid):
+        return None, "squash_check_failed"
+
+    if merge_base not in rev_list_cache:
+        rev_res = _run_git_safe(
+            run,
+            ["git", "-C", str(repo), "rev-list", "--no-merges", f"{merge_base}..{default_ref}"],
+        )
+        if rev_res is None or rev_res.returncode != 0:
+            return None, "squash_check_failed"
+        revs = [line.strip() for line in rev_res.stdout.splitlines() if line.strip()]
+        if any(not PATCH_ID_HEX.fullmatch(rev) for rev in revs):
+            return None, "squash_check_failed"
+        rev_list_cache[merge_base] = revs
+    commits = rev_list_cache[merge_base]
+    if not commits:
+        return None, None
+    if len(commits) > SQUASH_MAX_COMMITS_PER_BRANCH:
+        return None, "squash_history_too_large"
+
+    for commit_sha in commits:
+        if commit_patch_ids.get(commit_sha) == branch_pid:
+            return commit_sha, None
+
+    uncached = [commit_sha for commit_sha in commits if commit_sha not in commit_patch_ids]
+    for start in range(0, len(uncached), SQUASH_COMMIT_BATCH_SIZE):
+        if limit.passed():
+            return None, None
+        chunk = uncached[start:start + SQUASH_COMMIT_BATCH_SIZE]
+        chunk_set = set(chunk)
+        log_res = _run_git_safe(
+            run,
+            [
+                "git", "-C", str(repo), *SQUASH_DIFF_CONFIG_FLAGS,
+                "log", "--stdin", "--no-walk=unsorted", "--no-merges", "--no-show-signature",
+                "--format=commit %H", "-p", *SQUASH_DIFF_FLAGS,
+            ],
+            "\n".join(chunk) + "\n",
+        )
+        if log_res is None or log_res.returncode != 0:
+            return None, "squash_check_failed"
+        chunk_pids_res = _run_git_safe(
+            run,
+            ["git", "-C", str(repo), "patch-id", "--stable"],
+            log_res.stdout,
+        )
+        if chunk_pids_res is None or chunk_pids_res.returncode != 0:
+            return None, "squash_check_failed"
+        parsed_chunk: dict[str, str] = {}
+        for line in chunk_pids_res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and _is_valid_patch_id(parts[0]) and parts[1] in chunk_set:
+                parsed_chunk[parts[1]] = parts[0]
+        for commit_sha in chunk:
+            commit_patch_ids[commit_sha] = parsed_chunk.get(commit_sha, "")
+        for commit_sha in chunk:
+            if commit_patch_ids[commit_sha] == branch_pid:
+                return commit_sha, None
+
+    return None, None
+
+
 def _prune_repo_merged_branches(
     repo: Path, common_dir: Path, cutoff: float, run: Runner,
     dry_run: bool, limit: Limit,
 ) -> dict:
-    """Safely prune merged local branches in one repository using `git branch -d` only."""
+    """Safely prune ancestry-merged (`git branch -d`) and patch-id-verified squash-merged (`git branch -D`) local branches."""
     entry: dict = {
         "repo": str(repo),
         "default_ref": None,
@@ -2874,6 +3061,114 @@ def _prune_repo_merged_branches(
         else:
             delete_errors.append(f"{branch}: {detail or f'git branch -d exit {deleted.returncode}'}")
 
+    if not limit.passed():
+        no_merged_res = _run_git_safe(
+            run,
+            [
+                "git", "-C", str(repo), "branch", "--no-color", "--no-column",
+                "--no-merged", default_ref,
+                "--format=%(HEAD)\t%(worktreepath)\t%(committerdate:unix)\t%(objectname)\t%(refname)\t%(upstream)",
+            ],
+        )
+        if no_merged_res is None or no_merged_res.returncode != 0:
+            detail = (
+                ((no_merged_res.stderr or no_merged_res.stdout).strip() or f"git branch --no-merged exit {no_merged_res.returncode}")
+                if no_merged_res is not None
+                else "git branch --no-merged decode error"
+            )
+            delete_errors.append(detail)
+        else:
+            rev_list_cache: dict[str, list[str]] = {}
+            commit_patch_ids: dict[str, str] = {}
+            for raw_line in no_merged_res.stdout.splitlines():
+                if not raw_line:
+                    continue
+                fields = raw_line.split("\t")
+                if len(fields) < 6:
+                    continue
+                head_marker, worktree_path, committer_unix, sha, refname, upstream = fields[:6]
+                if not refname.startswith("refs/heads/"):
+                    continue
+                branch = refname.removeprefix("refs/heads/")
+
+                if head_marker.strip() in ("*", "+") or worktree_path.strip() or branch in checked_out:
+                    entry["protected"].append({"branch": branch, "sha": sha, "reason": "checked_out"})
+                    continue
+                if branch in PROTECTED_BRANCHES or branch == default_branch:
+                    entry["protected"].append({"branch": branch, "sha": sha, "reason": "default_branch"})
+                    continue
+                try:
+                    commit_epoch = int(committer_unix)
+                except ValueError:
+                    entry["protected"].append({"branch": branch, "sha": sha, "reason": "unreadable_timestamp"})
+                    continue
+                touched = _branch_last_touched_epoch(repo, common_dir, branch, commit_epoch, run)
+                if touched is None:
+                    entry["protected"].append({"branch": branch, "sha": sha, "reason": "unreadable_timestamp"})
+                    continue
+                if touched > cutoff:
+                    entry["protected"].append({"branch": branch, "sha": sha, "reason": "recent"})
+                    continue
+
+                if limit.passed():
+                    break
+
+                up_reason = _squash_upstream_guard(repo, sha, upstream.strip(), default_ref, run)
+                if up_reason is not None:
+                    entry["protected"].append({"branch": branch, "sha": sha, "reason": up_reason})
+                    continue
+
+                matched_commit, squash_reason = _find_squash_merge_commit(
+                    repo, default_ref, sha, run, limit, rev_list_cache, commit_patch_ids,
+                )
+                if squash_reason is not None:
+                    entry["protected"].append({"branch": branch, "sha": sha, "reason": squash_reason})
+                    continue
+                if matched_commit is None:
+                    continue
+
+                if limit.passed():
+                    break
+
+                if dry_run:
+                    entry["deleted"].append({
+                        "branch": branch,
+                        "sha": sha,
+                        "squash_merged": True,
+                        "matched_commit": matched_commit,
+                    })
+                    continue
+
+                # Re-verify tip before deleting so a concurrent commit cannot be dropped unexpectedly.
+                current_tip = _run_git_safe(
+                    run,
+                    ["git", "-C", str(repo), "rev-parse", "--quiet", "--verify", f"refs/heads/{branch}^{{commit}}"],
+                )
+                if current_tip is None or current_tip.returncode != 0 or current_tip.stdout.strip() != sha:
+                    entry["protected"].append({"branch": branch, "sha": sha, "reason": "moved_since_check"})
+                    continue
+
+                deleted = _run_git_safe(run, ["git", "-C", str(repo), "branch", "-D", "--", branch])
+                if deleted is None:
+                    delete_errors.append(f"{branch}: git branch -D decode error")
+                    continue
+                if deleted.returncode == 0:
+                    entry["deleted"].append({
+                        "branch": branch,
+                        "sha": sha,
+                        "squash_merged": True,
+                        "matched_commit": matched_commit,
+                    })
+                    continue
+                detail = (deleted.stderr or deleted.stdout).strip()
+                lowered = detail.lower()
+                if "used by worktree" in lowered or "checked out at" in lowered:
+                    entry["protected"].append({"branch": branch, "sha": sha, "reason": "in_use_by_worktree"})
+                elif "not found" in lowered:
+                    entry["protected"].append({"branch": branch, "sha": sha, "reason": "already_deleted"})
+                else:
+                    delete_errors.append(f"{branch}: {detail or f'git branch -D exit {deleted.returncode}'}")
+
     if delete_errors:
         entry["error"] = "; ".join(delete_errors)
     return entry
@@ -2883,7 +3178,7 @@ def sweep_merged_branches(
     config: Config, run: Runner, now: datetime, dry_run: bool = False,
     limit: Optional[Limit] = None,
 ) -> tuple[list[dict], list[str]]:
-    """Safely prune merged local branches across managed repositories using `git branch -d` only."""
+    """Safely prune ancestry-merged (`git branch -d`) and verified squash-merged (`git branch -D`) local branches."""
     limit = limit or Limit()
     if not config.prune_branches or limit.passed():
         return [], []
@@ -4980,7 +5275,7 @@ def parse_args(argv: list) -> argparse.Namespace:
 
     prune_branches_command = commands.add_parser(
         "prune-branches",
-        help="safely prune merged local branches across managed repositories using git branch -d",
+        help="safely prune ancestry-merged (-d) and patch-id-verified squash-merged (-D) local branches across managed repositories",
     )
     prune_branches_command.add_argument("--dry-run", action="store_true", help="preview without deleting branches")
     prune_branches_command.add_argument("--config-repo", type=Path, default=DEFAULT_CONFIG_REPO)
