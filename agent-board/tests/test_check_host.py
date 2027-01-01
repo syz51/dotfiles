@@ -672,14 +672,36 @@ class MainCliTests(unittest.TestCase):
 
 class DoctorProbesTests(unittest.TestCase):
     def test_tailscale_key_expiry_disabled_passes(self):
-        payload = json.dumps({"BackendState": "Running", "Self": {"KeyExpiry": None}})
+        for expiry in (None, "0001-01-01T00:00:00Z"):
+            payload = json.dumps({"BackendState": "Running", "Self": {"KeyExpiry": expiry}})
+            res = check_host.check_tailscale_key_expiry(
+                run=lambda _, p=payload: check_host.CommandOutput(0, p),
+                which=lambda name: f"/usr/bin/{name}",
+                platform="linux",
+            )
+            self.assertTrue(res.ok)
+            self.assertIn("disabled", res.detail)
+
+        res_non_dict = check_host.check_tailscale_key_expiry(
+            run=lambda _: check_host.CommandOutput(0, "null"),
+            which=lambda name: f"/usr/bin/{name}",
+            platform="linux",
+        )
+        self.assertFalse(res_non_dict.ok)
+
+    def test_tailscale_key_expiry_respects_timezone_offsets(self):
+        # 2027-01-31T02:00:00+08:00 == 2027-01-30T18:00:00Z -> 29 days after 2027-01-01T00:00:00Z
+        payload = json.dumps({"BackendState": "Running", "Self": {"KeyExpiry": "2027-01-31T02:00:00+08:00"}})
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
         res = check_host.check_tailscale_key_expiry(
             run=lambda _: check_host.CommandOutput(0, payload),
             which=lambda name: f"/usr/bin/{name}",
             platform="linux",
+            now=now,
+            warn_days=30,
         )
-        self.assertTrue(res.ok)
-        self.assertIn("disabled", res.detail)
+        self.assertFalse(res.ok)
+        self.assertIn("29 days left", res.detail)
 
     def test_tailscale_key_expiry_soon_or_required_fails(self):
         payload = json.dumps({"BackendState": "Running", "Self": {"KeyExpiry": "2027-01-15T00:00:00Z"}})
@@ -718,7 +740,7 @@ class DoctorProbesTests(unittest.TestCase):
         self.assertTrue(res_mac.skipped)
 
         res_tmpfs = check_host.check_linux_tmp_mount(
-            run=lambda _: check_host.CommandOutput(0, "tmpfs\n"),
+            run=lambda _: check_host.CommandOutput(0, "btrfs\ntmpfs\n"),
             platform="linux",
         )
         self.assertFalse(res_tmpfs.ok)
@@ -744,9 +766,25 @@ class DoctorProbesTests(unittest.TestCase):
             self.assertFalse(res_bad.ok)
             self.assertIn("100.0 W", res_bad.detail)
 
-            rapl.write_text("22000000\n", encoding="utf-8")
-            res_ok = check_host.check_macbook_rapl_cap(
+            rapl.write_text("0\n", encoding="utf-8")
+            res_zero = check_host.check_macbook_rapl_cap(
                 platform="linux", dmi_product_path=dmi, rapl_pl1_path=rapl
+            )
+            self.assertFalse(res_zero.ok)
+            self.assertIn("unset", res_zero.detail)
+
+            rapl.write_text("22000000\n", encoding="utf-8")
+            enabled = Path(tmp) / "enabled"
+            enabled.write_text("0\n", encoding="utf-8")
+            res_disabled = check_host.check_macbook_rapl_cap(
+                platform="linux", dmi_product_path=dmi, rapl_pl1_path=rapl, rapl_enabled_path=enabled
+            )
+            self.assertFalse(res_disabled.ok)
+            self.assertIn("disabled", res_disabled.detail)
+
+            enabled.write_text("1\n", encoding="utf-8")
+            res_ok = check_host.check_macbook_rapl_cap(
+                platform="linux", dmi_product_path=dmi, rapl_pl1_path=rapl, rapl_enabled_path=enabled
             )
             self.assertTrue(res_ok.ok)
             self.assertIn("22.0 W", res_ok.detail)
@@ -758,28 +796,46 @@ class DoctorProbesTests(unittest.TestCase):
             self.assertTrue(res_skip.ok)
             self.assertTrue(res_skip.skipped)
 
-    def test_git_tmp_packs_flags_large_leaks(self):
+    def test_git_tmp_packs_flags_large_leaks_and_respects_age_and_bare_repos(self):
         with tempfile.TemporaryDirectory() as tmp:
             pack_dir = Path(tmp) / "repo" / ".git" / "objects" / "pack"
             pack_dir.mkdir(parents=True)
-            (pack_dir / "tmp_pack_deadbeef").write_bytes(b"x" * 2048)
+            pack = pack_dir / "tmp_pack_deadbeef"
+            pack.write_bytes(b"x" * 2048)
+            bare_pack_dir = Path(tmp) / "mirror.git" / "objects" / "pack"
+            bare_pack_dir.mkdir(parents=True)
+            (Path(tmp) / "mirror.git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            bare_pack = bare_pack_dir / "tmp_pack_cafebabe"
+            bare_pack.write_bytes(b"y" * 2048)
 
-            res_ok = check_host.check_git_tmp_packs(roots=[Path(tmp)], warn_bytes=4096)
-            self.assertTrue(res_ok.ok)
+            # Fresh packs (active fetch) are skipped.
+            now_ts = pack.stat().st_mtime + 10
+            res_fresh = check_host.check_git_tmp_packs(
+                roots=[Path(tmp)], warn_bytes=1024, min_age_secs=1800, now_ts=now_ts
+            )
+            self.assertTrue(res_fresh.ok)
 
-            res_fail = check_host.check_git_tmp_packs(roots=[Path(tmp)], warn_bytes=1024)
+            # Stale packs across both normal and bare repos are counted.
+            old_now = pack.stat().st_mtime + 3600
+            res_fail = check_host.check_git_tmp_packs(
+                roots=[Path(tmp)], warn_bytes=3000, min_age_secs=1800, now_ts=old_now
+            )
             self.assertFalse(res_fail.ok)
-            self.assertIn("1 leftover", res_fail.detail)
+            self.assertIn("2 leftover", res_fail.detail)
 
-    def test_orphan_dev_servers_detects_old_reparented_vite(self):
+    def test_orphan_dev_servers_detects_old_reparented_vite_and_skips_services(self):
         ps_out = (
             "   1    0 10-00:00:00 /sbin/systemd\n"
             " 500    1  2-01:00:00 node /home/u/app/node_modules/.bin/vite --port 5173\n"
             " 501  499  3-00:00:00 node /home/u/app/node_modules/.bin/vite --port 5174\n"
             " 502    1     00:15:00 python3 -m http.server 8000\n"
+            " 503    1  3-00:00:00 vllm serve --port 8000\n"
+            " 504    1  3-00:00:00 node /home/u/vite-dashboard/dist/server.js\n"
+            " 505    1  3-00:00:00 npm run dev\n"
         )
         res = check_host.check_orphan_dev_servers(
             run=lambda _: check_host.CommandOutput(0, ps_out),
+            is_dedicated_service=lambda pid: pid == "505",
         )
         self.assertFalse(res.ok)
         self.assertIn("1 orphan", res.detail)
@@ -787,8 +843,55 @@ class DoctorProbesTests(unittest.TestCase):
 
         res_clean = check_host.check_orphan_dev_servers(
             run=lambda _: check_host.CommandOutput(0, "1 0 10-00:00:00 /sbin/systemd\n"),
+            is_dedicated_service=lambda _: False,
         )
         self.assertTrue(res_clean.ok)
+
+    def test_main_doctor_cli_wiring(self):
+        buf = io.StringIO()
+
+        def fake_run(cmd):
+            if "gh" in cmd[0]:
+                return check_host.CommandOutput(0, "ok")
+            if cmd[0].endswith("/git") or cmd[0] == "git":
+                return check_host.CommandOutput(0, MainCliTests.VALID_GIT_CONFIG)
+            if "cargo-deny" in cmd[0]:
+                return check_host.CommandOutput(0, "cargo-deny 0.22.3")
+            if "tailscale" in cmd[0]:
+                return check_host.CommandOutput(
+                    0, json.dumps({"BackendState": "Running", "Self": {"KeyExpiry": None}})
+                )
+            if cmd[0] == "ps":
+                return check_host.CommandOutput(0, "1 0 10-00:00:00 /sbin/launchd\n")
+            return check_host.CommandOutput(0, "ok")
+
+        with contextlib.redirect_stdout(buf):
+            rc = check_host.main(
+                ["--doctor", "--json", "--no-require-gh-file-token", "--skip-postgres"],
+                run=fake_run,
+                which=lambda name: f"/usr/local/bin/{name}",
+                credential_fill=lambda _: MainCliTests.VALID_FILL,
+                platform="darwin",
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["ok"])
+        names = [c["name"] for c in payload["checks"]]
+        self.assertEqual(
+            names,
+            [
+                "gh-auth",
+                "git-identity",
+                "git-credential",
+                "cargo-deny",
+                "postgres",
+                "tailscale-key-expiry",
+                "linux-tmp-mount",
+                "macbook-rapl-cap",
+                "git-tmp-packs",
+                "orphan-dev-servers",
+            ],
+        )
 
 
 if __name__ == "__main__":

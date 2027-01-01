@@ -41,14 +41,17 @@ DEFAULT_PG_MAJOR = 17
 DEFAULT_TS_EXPIRY_WARN_DAYS = 30
 DEFAULT_RAPL_MAX_PL1_UW = 35_000_000
 DEFAULT_GIT_TMP_PACK_WARN_BYTES = 1_000_000_000
+DEFAULT_GIT_TMP_PACK_MIN_AGE_SECS = 1800
 DEFAULT_ORPHAN_MIN_AGE_SECS = 86400
 
 SEMVER_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
 PG_VERSION_RE = re.compile(r"\b(\d+)(?:\.(\d+))?")
 OAUTH_TOKEN_LINE_RE = re.compile(r"^\s*oauth_token\s*:\s*(\S+)\s*$")
 DEV_SERVER_RE = re.compile(
-    r"\b(vite(?!-plus\b)|next dev|next-server|webpack|astro dev|wrangler dev|"
-    r"(?:pnpm|npm|bun|yarn) (?:run )?dev|http\.server|serve -)(?!\S*\.log\b)"
+    r"(?:^|\s)(?:\S*/)?(?:vite|next-server|webpack)(?:\s|$)"
+    r"|(?:^|\s)(?:\S*/)?(?:next|astro|wrangler)\s+dev(?:\s|$)"
+    r"|(?:^|\s)(?:\S*/)?(?:pnpm|npm|bun|yarn)\s+(?:run\s+)?dev(?:\s|$)"
+    r"|\s-m\s+http\.server(?:\s|$)"
 )
 
 
@@ -709,6 +712,13 @@ def check_tailscale_key_expiry(
             detail="tailscale status --json returned invalid JSON",
             fix="Check tailscale daemon health: tailscale status",
         )
+    if not isinstance(payload, dict):
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail="tailscale status --json returned non-object JSON",
+            fix="Check tailscale daemon health: tailscale status",
+        )
     backend_state = payload.get("BackendState")
     if backend_state != "Running":
         return CheckResult(
@@ -717,21 +727,49 @@ def check_tailscale_key_expiry(
             detail=f"tailscale BackendState is {backend_state!r}",
             fix="Reconnect Tailscale: sudo tailscale up",
         )
-    expiry = (payload.get("Self") or {}).get("KeyExpiry")
+    self_info = payload.get("Self")
+    if self_info is not None and not isinstance(self_info, dict):
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail="tailscale status --json Self field is not an object",
+            fix="Check tailscale daemon health: tailscale status",
+        )
+    expiry = (self_info or {}).get("KeyExpiry")
     if not expiry:
         return CheckResult(
             name="tailscale-key-expiry",
             ok=True,
             detail="Tailscale node key expiry disabled",
         )
+    if not isinstance(expiry, str):
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail=f"unrecognized Tailscale KeyExpiry format: {expiry!r}",
+            fix="Inspect `tailscale status --json` and disable key expiry in Tailscale Admin Console",
+        )
     try:
-        exp_dt = datetime.strptime(str(expiry)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        iso = expiry.strip()
+        if iso.endswith("Z"):
+            iso = iso[:-1] + "+00:00"
+        exp_dt = datetime.fromisoformat(iso)
+        if exp_dt.tzinfo is None:
+            raise ValueError("missing timezone offset")
+        exp_dt = exp_dt.astimezone(timezone.utc)
     except ValueError:
         return CheckResult(
             name="tailscale-key-expiry",
             ok=False,
             detail=f"unrecognized Tailscale KeyExpiry format: {expiry!r}",
             fix="Inspect `tailscale status --json` and disable key expiry in Tailscale Admin Console",
+        )
+    # Go's zero time.Time ("0001-01-01T00:00:00Z") indicates key expiry is disabled.
+    if exp_dt.year <= 1:
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=True,
+            detail="Tailscale node key expiry disabled",
         )
     current = now or datetime.now(timezone.utc)
     days_left = (exp_dt - current).days
@@ -771,7 +809,7 @@ def check_linux_tmp_mount(
             detail=f"could not determine /tmp filesystem ({summary})",
             fix="Verify /tmp mount via `findmnt /tmp`",
         )
-    fstype = res.stdout.strip().splitlines()[0].strip()
+    fstype = res.stdout.strip().splitlines()[-1].strip()
     if fstype == "tmpfs":
         return CheckResult(
             name="linux-tmp-mount",
@@ -791,6 +829,7 @@ def check_macbook_rapl_cap(
     platform: str = sys.platform,
     dmi_product_path: Path = Path("/sys/class/dmi/id/product_name"),
     rapl_pl1_path: Path = Path("/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw"),
+    rapl_enabled_path: Optional[Path] = None,
     max_pl1_uw: int = DEFAULT_RAPL_MAX_PL1_UW,
 ) -> CheckResult:
     if not platform.startswith("linux"):
@@ -811,6 +850,19 @@ def check_macbook_rapl_cap(
             skipped=True,
             detail=f"not MacBookPro15,1 ({product or 'unknown'})",
         )
+    enabled_path = rapl_enabled_path if rapl_enabled_path is not None else (rapl_pl1_path.parent / "enabled")
+    if enabled_path.is_file():
+        try:
+            enabled_val = enabled_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            enabled_val = ""
+        if enabled_val == "0":
+            return CheckResult(
+                name="macbook-rapl-cap",
+                ok=False,
+                detail=f"MacBookPro15,1 RAPL domain is disabled ({enabled_path} == 0)",
+                fix="Run sudo ~/Developer/vps/infra/linux-omarchy/apply-omarchy-hardening-root.sh to enable RAPL and enforce 22 W PL1",
+            )
     try:
         pl1_uw = int(rapl_pl1_path.read_text(encoding="utf-8", errors="replace").strip())
     except (OSError, ValueError) as exc:
@@ -822,6 +874,13 @@ def check_macbook_rapl_cap(
         )
     pl1_w = pl1_uw / 1_000_000.0
     max_w = max_pl1_uw / 1_000_000.0
+    if pl1_uw <= 0:
+        return CheckResult(
+            name="macbook-rapl-cap",
+            ok=False,
+            detail=f"MacBookPro15,1 RAPL PL1 is unset ({pl1_w:.1f} W)",
+            fix="Run sudo ~/Developer/vps/infra/linux-omarchy/apply-omarchy-hardening-root.sh to mask thermald and enforce 22 W PL1",
+        )
     if pl1_uw > max_pl1_uw:
         return CheckResult(
             name="macbook-rapl-cap",
@@ -840,6 +899,8 @@ def check_git_tmp_packs(
     *,
     roots: Optional[Sequence[Path]] = None,
     warn_bytes: int = DEFAULT_GIT_TMP_PACK_WARN_BYTES,
+    min_age_secs: int = DEFAULT_GIT_TMP_PACK_MIN_AGE_SECS,
+    now_ts: Optional[float] = None,
 ) -> CheckResult:
     home = Path.home()
     scan_roots = list(roots) if roots is not None else [
@@ -847,30 +908,45 @@ def check_git_tmp_packs(
         home / "Code",
         home / ".local" / "share" / "agent-board" / "worktrees",
     ]
+    current_ts = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
     count = 0
     total_bytes = 0
     seen_inodes: set[tuple[int, int]] = set()
     for base in scan_roots:
         if not base.is_dir():
             continue
-        for dirpath, dirs, _ in os.walk(base):
+        for dirpath, dirs, files in os.walk(base):
             rel_parts = Path(dirpath).relative_to(base).parts
             depth = len(rel_parts)
+            pack_dir: Optional[Path] = None
             if ".git" in dirs:
                 pack_dir = Path(dirpath) / ".git" / "objects" / "pack"
+                dirs[:] = []
+            elif ".git" in files:
+                # Linked git worktree: its pack dir lives in the parent repo's .git.
+                dirs[:] = []
+                continue
+            elif "HEAD" in files and "objects" in dirs:
+                # Bare repository (*.git).
+                pack_dir = Path(dirpath) / "objects" / "pack"
+                dirs[:] = []
+
+            if pack_dir is not None:
                 if pack_dir.is_dir():
                     for pack in pack_dir.glob("tmp_pack_*"):
                         try:
                             st = pack.stat()
                         except OSError:
                             continue
+                        if min_age_secs > 0 and (current_ts - st.st_mtime) < min_age_secs:
+                            continue
                         key = (st.st_dev, st.st_ino)
                         if key not in seen_inodes:
                             seen_inodes.add(key)
                             count += 1
                             total_bytes += st.st_size
-                dirs[:] = []
                 continue
+
             if depth >= 3:
                 dirs[:] = []
             else:
@@ -892,19 +968,32 @@ def check_git_tmp_packs(
     return CheckResult(name="git-tmp-packs", ok=True, detail=detail)
 
 
+def _is_dedicated_systemd_service(pid: str, *, proc_root: Path = Path("/proc")) -> bool:
+    """Return True when pid runs inside its own systemd .service unit (e.g. `systemd-run --user`)."""
+    try:
+        cgroup = (proc_root / pid / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    if not cgroup:
+        return False
+    unit = cgroup.splitlines()[-1].rsplit("/", 1)[-1]
+    return unit.endswith(".service") and unit not in ("agent-board-watch.service", "t3code.service")
+
+
 def check_orphan_dev_servers(
     *,
     run: Runner = default_run,
     min_age_secs: int = DEFAULT_ORPHAN_MIN_AGE_SECS,
+    is_dedicated_service: Callable[[str], bool] = _is_dedicated_systemd_service,
 ) -> CheckResult:
-    res = run(["ps", "-eo", "pid=,ppid=,etime=,args="])
+    res = run(["ps", "-eww", "-o", "pid=,ppid=,etime=,args="])
     if res.returncode != 0:
         summary = _first_nonempty_line(res.stderr, res.stdout) or f"exit {res.returncode}"
         return CheckResult(
             name="orphan-dev-servers",
             ok=False,
             detail=f"could not inspect process list ({summary})",
-            fix="Verify `ps -eo pid=,ppid=,etime=,args=` works on this host",
+            fix="Verify `ps -eww -o pid=,ppid=,etime=,args=` works on this host",
         )
     procs: dict[str, tuple[str, str, str, str]] = {}
     for line in res.stdout.splitlines():
@@ -923,6 +1012,8 @@ def check_orphan_dev_servers(
         if re.match(r"(\S*/)?(tmux|SCREEN) ", args):
             continue
         if ppid != "1" and ppid not in daemon_pids:
+            continue
+        if is_dedicated_service(pid):
             continue
         age = _parse_ps_etime(etime)
         if age is not None and age > min_age_secs:
