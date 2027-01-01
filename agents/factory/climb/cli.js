@@ -19,6 +19,8 @@ import {
   commitSubject,
   diffComplexityStats,
   gitShowBuffer,
+  prefixRepoPath,
+  repoPrefixFor,
   repoRoot,
   resolveRev,
   runBoundaryGuard,
@@ -339,21 +341,6 @@ function preservedPaths(config, repo) {
     if (rel && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\")) keep.push(rel);
   }
   return [...new Set(keep)];
-}
-
-function repoPrefixFor(repo, rootDir) {
-  if (!repo || !rootDir) return "";
-  const realRepo = existsSync(repo) ? realpathSync(repo) : repo;
-  const realRoot = existsSync(rootDir) ? realpathSync(rootDir) : rootDir;
-  const rel = relative(realRepo, realRoot).replaceAll("\\", "/").replace(/\/+$/, "");
-  if (!rel || rel === "." || rel === ".." || rel.startsWith("../")) return "";
-  return rel;
-}
-
-function prefixRepoPath(prefix, relPath) {
-  if (!relPath) return relPath;
-  const clean = relPath.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
-  return prefix ? `${prefix}/${clean}` : clean;
 }
 
 function preservedPathsInHead(config, repo) {
