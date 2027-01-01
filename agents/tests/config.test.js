@@ -744,6 +744,10 @@ describe("work stages", () => {
     expect(meta.description).toMatch(/^Shape any non-trivial work, whether investigation, research, design, planning, implementation or verification, into stages with clear exit evidence, board records and agent roles\. Also use to review feedback to improve this skill\.$/);
     const rows = body.split("\n").filter((line) => /^\| [A-Z]\w+ \|/.test(line) && !line.startsWith("| Stage")).map((line) => line.split("|")[1].trim());
     expect(rows).toEqual(STAGES);
+    const planRow = body.split("\n").find((line) => line.startsWith("| Plan |"));
+    expect(planRow).toBeDefined();
+    expect(planRow).toMatch(/size `m`\/`l` or scope-creep-prone tasks include a `Non-goals:` boundary/);
+    expect(planRow).toMatch(/adjacent files, refactors, or behaviors the worker must leave untouched/);
     expect(body).toMatch(/A small fix may go straight to build/);
     expect(body).toContain("a bug's reproduction failed before the fix and passes after it");
     expect(body).toMatch(/recording why in a `decision` note/);
@@ -809,6 +813,12 @@ describe("in-repo skills", () => {
     expect(body).toMatch(/read a file as the commit has it: `git show <commit>:<path>`/);
     expect(body).toMatch(/raised limit, cap, budget or threshold, a widened allowlist, or\s+a deleted or relaxed assertion is a weakened guarantee/);
     expect(body).toMatch(/report it as\s+a finding unless the PR body[\s\S]*has a `Loosens:` line for it/);
+    const cleanupSection = body.slice(body.indexOf("7. **Cleanup.**"), body.indexOf("## 3. Report"));
+    expect(cleanupSection).toMatch(/legacy pattern mimicry/);
+    expect(cleanupSection).toMatch(/deprecated or superseded\s+pattern alongside a newer canonical helper/);
+    expect(cleanupSection).toMatch(/use `conventions` or `simplification`/);
+    expect(cleanupSection).toMatch(/canonical exemplar/);
+    expect(cleanupSection).toMatch(/`\$0` lint\s+ratchet such as `clippy\.toml` `disallowed-methods` or `oxlint` `no-restricted-\*`/);
     expect(body).toMatch(/keep at most 10/);
     expect(body).toMatch(/Reply with only a JSON array, `\[\]` when nothing remains/);
     for (const field of ["file", "line", "category", "summary", "failure_scenario"]) expect(body).toContain(`"${field}":`);
