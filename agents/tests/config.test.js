@@ -802,6 +802,8 @@ describe("in-repo skills", () => {
     expect(body).toContain("oxlint --deny-warnings .");
     expect(body).toContain("ruff check .");
     expect(body).toContain("--exit-non-zero-on-fix");
+    expect(body).toContain("`app-ui`, `game-sim`, `agent-eval`, and `sim-distill`");
+    expect(body).toContain("`2+1` tie-breaker) + `CLOSED_ROUTES.md`");
   });
 
   test("diff-review skill keeps its checkout-path support, loosened-guarantee check, and JSON findings shape", () => {
@@ -931,6 +933,16 @@ describe("full stop and ui-climb", () => {
     expect(climb).toContain("${XDG_DATA_HOME:-~/.local/share}/agent-factory/ui/<name>/runs/<id>/");
     expect(climb).toContain("${XDG_DATA_HOME:-~/.local/share}/agent-factory/hub/");
     expect(climb).not.toContain("${XDG_DATA_HOME:-~/.local/share}/claude-factory/");
+  });
+
+  test("the ui-climb skill Phase 2 documents CLOSED_ROUTES.md and optional hooks.postRound wiring", () => {
+    const climb = read("agents/skills/ui-climb/SKILL.md");
+    const phase2 = climb.slice(climb.indexOf("## Phase 2"), climb.indexOf("## Phase 3"));
+    expect(phase2).toContain("CLOSED_ROUTES.md");
+    expect(phase2).toContain("Reopen condition");
+    expect(phase2).toContain("hooks.postRound");
+    expect(phase2).toContain("climb post-round");
+    expect(phase2).toContain("closed-route-candidates.jsonl");
   });
 });
 
