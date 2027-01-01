@@ -1,6 +1,6 @@
 ---
 name: diff-review
-description: Review one git diff for defects and return typed findings as JSON. Preloaded on the `reviewer` agent and usable directly in Antigravity or Claude Code to review any pushed or merged change. The target is a range such as `origin/main...<SHA>`, optionally with a checkout path `<path> <range>` for another repository or worktree.
+description: Review one git diff for defects and return typed findings as JSON. Preloaded on the `reviewer` agent and usable directly in Antigravity to review any pushed or merged change. The target is a range such as `origin/main...<SHA>`, optionally with a checkout path `<path> <range>` for another repository or worktree.
 argument-hint: "[<path>] <base>...<commit>"
 ---
 
@@ -62,11 +62,10 @@ can name. Keep a candidate you only half believe; drop one with no nameable fail
 4. **Security and data.** Check input that crosses a trust boundary, secrets in code or
    logs, widened permissions, and destructive commands that lost a check.
 5. **Rules.** Use the global rules already present in your prompt (`<user_rules>` / system
-   instructions) — do **not** re-read global `~/.gemini/config/GEMINI.md` or global
-   `CLAUDE.md` from disk when they are already in context. Read only repo-local instruction
-   files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`) at the repository root and in parent folders
-   of a changed file. Report a breach only when you can quote the rule and the line that
-   breaks it.
+   instructions) — do **not** re-read global `~/.gemini/config/GEMINI.md` from disk when
+   it is already in context. Read only repo-local instruction files (`AGENTS.md`,
+   `CLAUDE.md`, `GEMINI.md`) at the repository root and in parent folders of a changed
+   file. Report a breach only when you can quote the rule and the line that breaks it.
 6. **Tests and documents.** Find behavior the diff changes while its tests or documents
    still describe the old behavior, and new risky logic that no test reaches.
 7. **Cleanup.** Find code the diff adds that repeats an existing helper, that is dead or

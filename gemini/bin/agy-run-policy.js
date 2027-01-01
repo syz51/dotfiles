@@ -329,7 +329,7 @@ function parseSettings(settingsObj, { allowLifecycleHooks = false } = {}) {
   for (const key of Object.keys(settingsObj)) {
     if (key === "sandbox") {
       throw new Error(
-        'agy-run cannot enforce Claude Code "sandbox" settings; set CLAUDE_FACTORY_PROVIDER=claude or omit sandbox settings',
+        'agy-run cannot enforce Claude Code "sandbox" settings; omit sandbox settings',
       );
     }
     if (!allowedTop.has(key)) {

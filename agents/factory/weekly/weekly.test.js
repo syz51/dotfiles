@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { readJsonl, writeJsonAtomic } from "../lib/state.js";
 import { defaultStorageCatalog, loadRemoteSnapshots, mergeRemoteScores, mergeSessionEntries, parseStoragectlList, remoteSnapshotsDir, SNAPSHOT_VERSION, storagectlEnv, syncRemoteSnapshots, uploadSnapshot } from "../lib/snapshots.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
-import { billingSummary, DEFAULT_CLI, failed, internal, LABEL, needsAttention, plist, run, runWeekly, SNAPSHOT_LABEL, snapshotPlist, snapshotSystemdUnits, stepEnv, steps, SYSTEMD_SNAPSHOT_UNIT, SYSTEMD_WEEKLY_UNIT, weeklySystemdUnits } from "./cli.js";
+import { DEFAULT_CLI, failed, internal, LABEL, needsAttention, plist, run, runWeekly, SNAPSHOT_LABEL, snapshotPlist, snapshotSystemdUnits, stepEnv, steps, SYSTEMD_SNAPSHOT_UNIT, SYSTEMD_WEEKLY_UNIT, weeklySystemdUnits } from "./cli.js";
 
 let scratch;
 const saved = {};
@@ -72,7 +72,6 @@ beforeEach(() => {
     CLAUDE_FACTORY_SNAPSHOT_SYNC: "off",
     CLAUDE_FACTORY_HOST: "host-air",
     FAKE_LOG: join(scratch, "log.jsonl"),
-    API_FIRST_STATE: join(scratch, "api-state"),
   });
 });
 afterEach(() => {
@@ -190,46 +189,18 @@ describe("runWeekly", () => {
     expect(summary).toContain("- Failed: git log agents/skills");
   }, WEEKLY_TIMEOUT);
 
-  test("the summary reports the week's billing, or why it could not", async () => {
-    const decisions = join(scratch, "api-state", "decisions.jsonl");
-    mkdirSync(join(scratch, "api-state"), { recursive: true });
-    const now = new Date().toISOString();
-    writeFileSync(decisions, [
-      { at: now, mode: "api", reason: "ok" },
-      { at: now, mode: "refused", reason: "exhausted: a Claude Code run was refused (billing_error): low" },
-      { at: now, mode: "subscription", reason: "exhausted: HTTP 400: credit" },
-      { at: now, mode: "passthrough", reason: "caller set ANTHROPIC_API_KEY" },
-    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-    await runWeekly({ pr: false });
-    let summary = readFileSync(JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8")).summary, "utf8");
-    expect(summary).toContain("## Billing (last 7 days)");
-    expect(summary).toContain("1 started on the API, 1 on the subscription");
-    expect(summary).toContain(`- Refusals of API runs recorded: 1; the latest ${now}: exhausted: a Claude Code run was refused (billing_error): low.`);
-    expect(summary).toContain("exhausted: HTTP 400: credit. Top up API credit that Claude Code can spend to move back.");
-    // Credit would not help a refusal for another reason.
-    writeFileSync(decisions, `${JSON.stringify({ at: now, mode: "subscription", reason: "refused: HTTP 400: This organization has been disabled." })}\n`);
-    await runWeekly({ pr: false });
-    summary = readFileSync(JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8")).summary, "utf8");
-    expect(summary).toContain("refused: HTTP 400: This organization has been disabled.\n");
-    expect(summary).not.toContain("Top up");
-    // A refused key needs replacing; an entry without a reason still renders.
-    writeFileSync(decisions, [
-      { at: now, mode: "refused" },
-      { at: now, mode: "subscription", reason: "invalid: HTTP 401: invalid x-api-key." },
-    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-    await runWeekly({ pr: false });
-    summary = readFileSync(JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8")).summary, "utf8");
-    expect(summary).toContain(`the latest ${now}: no reason.`);
-    expect(summary).toContain("invalid: HTTP 401: invalid x-api-key. Replace the API key to move back.");
-    writeFileSync(decisions, `${JSON.stringify({ at: now, mode: "subscription" })}\n`);
-    await runWeekly({ pr: false });
-    summary = readFileSync(JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8")).summary, "utf8");
-    expect(summary).toContain(`- Latest fallback ${now}: no reason.\n`);
-    writeFileSync(decisions, '{"at":"x","mode":"api"}\n{damaged\n');
+  test("the summary omits retired claude-api billing even when legacy decisions.jsonl exists", async () => {
+    const apiState = join(scratch, "api-state");
+    mkdirSync(apiState, { recursive: true });
+    writeFileSync(join(apiState, "decisions.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), mode: "api", reason: "ok" })}\n`);
+    setEnv({ API_FIRST_STATE: apiState });
     expect(await runWeekly({ pr: false })).toBe(0);
-    summary = readFileSync(JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8")).summary, "utf8");
-    expect(summary).toMatch(/- Unavailable: .*decisions\.jsonl:2: malformed/);
-  }, 45_000);
+    const last = JSON.parse(readFileSync(join(scratch, "state", "weekly-last.json"), "utf8"));
+    const summary = readFileSync(last.summary, "utf8");
+    expect(summary).not.toContain("## Billing (last 7 days)");
+    expect(summary).not.toContain("claude-api");
+    expect(last.billing).toBeUndefined();
+  }, WEEKLY_TIMEOUT);
 
   test("unaccepted audit findings mark the run as needing attention and log a stderr summary", async () => {
     const errors = [];
@@ -339,24 +310,6 @@ describe("runWeekly", () => {
     writeFileSync(lock, "999999999");
     expect(await runWeekly({ pr: false })).toBe(0);
   }, WEEKLY_TIMEOUT);
-});
-
-describe("billing", () => {
-  test("counts the week's API and subscription calls and refused runs, and names the latest of each", () => {
-    const path = join(scratch, "decisions.jsonl");
-    expect(billingSummary(path, 0)).toBeNull();
-    const at = (day) => `2026-11-0${day}T10:00:00.000Z`;
-    writeFileSync(path, [
-      { at: at(1), mode: "subscription", reason: "too old" },
-      { at: at(3), mode: "api", reason: "ok" },
-      { at: at(4), mode: "subscription", reason: "exhausted: HTTP 400" },
-      { at: at(5), mode: "api", reason: "ok" },
-      { at: at(6), mode: "refused", reason: "exhausted: a run was refused" },
-    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-    const summary = billingSummary(path, Date.parse(at(2)));
-    expect([summary.api, summary.subscription, summary.lastFallback.reason]).toEqual([2, 1, "exhausted: HTTP 400"]);
-    expect([summary.refused, summary.lastRefusal.reason]).toEqual([1, "exhausted: a run was refused"]);
-  });
 });
 
 describe("LaunchAgent", () => {

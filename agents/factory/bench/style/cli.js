@@ -79,7 +79,7 @@ async function runCommand(values) {
   const variants = list(values.variants);
   if (!variants.length || variants.some((variant) => !VARIANTS.includes(variant))) throw new UsageError(`--variants must be from ${VARIANTS.join(", ")}`);
   for (const flag of ["model", "judge-model"])
-    if (!FULL_MODEL_ID.test(values[flag])) throw new UsageError(`--${flag} needs a full model ID such as gemini-4-neon or claude-opus-5-5`);
+    if (!FULL_MODEL_ID.test(values[flag])) throw new UsageError(`--${flag} needs a full model ID such as gemini-4-neon`);
   const trials = number(values.trials, "--trials");
   const parallel = number(values.parallel, "--parallel");
   const maxTotalUsd = Number(values["max-total-usd"]);

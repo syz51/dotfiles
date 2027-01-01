@@ -846,7 +846,6 @@ EXCLUDED_PREFIXES = (
     ".tmp/",
     ".research/lab/",
     ".research/agentprof/",
-    ".claude/",
 )
 EXCLUDED_PARTS = {"__pycache__", ".venv", "node_modules", ".ipynb_checkpoints", ".git"}
 EXCLUDED_NAMES = {".DS_Store", "lock"}

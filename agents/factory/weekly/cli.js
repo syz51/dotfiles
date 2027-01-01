@@ -8,10 +8,8 @@ import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { hostId } from "../lib/host.js";
 import { agentStatus, installAgent, plistPath, plistText, schedulerPlatform, storageLaunchdEnv, toolPath, uninstallAgent } from "../lib/launchd.js";
 import { localSnapshotFile, publishHostSnapshot, snapshotDest, syncRemoteSnapshots } from "../lib/snapshots.js";
-import { acquireLock, readJsonl, stateDir, statePath, stateReadPath, writeJsonAtomic } from "../lib/state.js";
+import { acquireLock, stateDir, statePath, stateReadPath, writeJsonAtomic } from "../lib/state.js";
 import { formatSystemdUnits, installSystemdTimer, servicePath, serviceUnitText, storageSystemdEnv, systemdTimerStatus, systemdToolPath, timerPath, timerUnitText, uninstallSystemdTimer } from "../lib/systemd.js";
-const apiStateDir = (env = process.env) =>
-  env.API_FIRST_STATE || join(env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "claude-api");
 import { summaryLines as boardLines } from "../board/cli.js";
 import { summaryLines as evolveLines } from "../evolve/cli.js";
 import { dotfilesSkills, skillCommits, weeklySkillLines, weeklySkillReport } from "../metrics/skills.js";
@@ -146,36 +144,12 @@ export const needsAttention = (step) => step.name === "audit" && step.code === 1
 export const failed = (step) => step.error !== undefined || step.code === null || (step.code !== 0 && !needsAttention(step));
 const stepStatus = (step) => (failed(step) ? "FAILED" : needsAttention(step) ? "ATTENTION" : "ok");
 
-// Which billing the API-first wrapper chose for the week's print-mode calls (its
-// decisions.jsonl), and the API runs the API refused, so a fallback to the subscription is
-// seen.
-export function billingSummary(path, since) {
-  if (!existsSync(path)) return null;
-  const recent = readJsonl(path).filter((entry) => Date.parse(entry.at) >= since);
-  const of = (mode) => recent.filter((entry) => entry.mode === mode);
-  const [fallbacks, refusals] = [of("subscription"), of("refused")];
-  return { api: of("api").length, subscription: fallbacks.length, refused: refusals.length, lastFallback: fallbacks.at(-1) ?? null, lastRefusal: refusals.at(-1) ?? null };
-}
-
 function renderSummary(run) {
   const lines = [`# Factory weekly run, ${run.startedAt.slice(0, 10)}`, "", `Started ${run.startedAt}, finished ${run.finishedAt}.`, ""];
   if (run.sync && (run.sync.hosts.length || run.sync.scoresAdded || run.sync.errors.length)) {
     lines.push("## Multi-host sync", "");
     lines.push(`- Remote snapshots (${run.sync.dest}): ${run.sync.hosts.length ? run.sync.hosts.join(", ") : "none"} (${run.sync.downloaded.length} downloaded this run); merged ${run.sync.scoresAdded} new score records (${run.sync.scoresSkipped} already present).`);
     for (const error of run.sync.errors) lines.push(`- Sync warning: ${error}`);
-    lines.push("");
-  }
-  if (run.billingError) lines.push("## Billing (last 7 days)", "", `- Unavailable: ${run.billingError}`, "");
-  else if (run.billing) {
-    const { api, subscription, refused, lastFallback, lastRefusal } = run.billing;
-    lines.push("## Billing (last 7 days)", "", `- Print-mode calls through claude-api: ${api} started on the API, ${subscription} on the subscription.`);
-    // Runs the API refused together are recorded once.
-    if (lastRefusal) lines.push(`- Refusals of API runs recorded: ${refused}; the latest ${lastRefusal.at}: ${String(lastRefusal.reason ?? "no reason").replace(/\.$/, "")}.`);
-    if (lastFallback) {
-      const reason = String(lastFallback.reason ?? "no reason").replace(/\.$/, "");
-      const advice = { exhausted: " Top up API credit that Claude Code can spend to move back.", invalid: " Replace the API key to move back." }[reason.split(/[ :]/)[0]] ?? "";
-      lines.push(`- Latest fallback ${lastFallback.at}: ${reason}.${advice}`);
-    }
     lines.push("");
   }
   for (const step of run.steps) {
@@ -263,12 +237,6 @@ export async function runWeekly({ pr = true, scoreUsd, sample, dest, sync = true
     run.finishedAt = new Date().toISOString();
     const untilMs = Date.parse(run.startedAt);
     const sinceMs = untilMs - 7 * 86_400_000;
-    // Optional: a damaged billing log must not cost the report.
-    try {
-      run.billing = billingSummary(join(apiStateDir(env), "decisions.jsonl"), sinceMs);
-    } catch (error) {
-      run.billingError = error.message;
-    }
     // Per-skill summary for dotfiles-owned skills: reuses metrics' transcript loads and
     // evolve's feedback records, plus git commits touching agents/skills in the window.
     try {

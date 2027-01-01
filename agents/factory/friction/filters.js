@@ -35,7 +35,7 @@ const GUARD_RUNTIMES_REMOTE_PYTHON = /\bruns (?:python|pip|pypy|ipython|pytest|p
 const GUARD_RUNTIMES_VENV_TRUNCATED = /Blocked by the guard-runtimes hook:\s*`[^`]*\/bin\/python(?:\d+(?:\.\d+)*)?(?:\s|`|$)/i;
 const GUARD_RUNTIMES_PYTHON_FIRST_SENTENCE = /Blocked by the guard-runtimes hook:\s*`[^`]+`\s+runs (?:python|pip|pypy|ipython|pytest|py\.test)(?:\d+(?:\.\d+)*)?(?: directly| through [^\n.]+)\.(?:\s|$)/i;
 const GUARD_RUNTIMES_CODEX = /The user has no Codex subscription, so never start the Codex CLI or a gpt-\* model\./;
-const GUARD_RUNTIMES_MODEL = /which is a disallowed Claude model\. Only Opus, Haiku /;
+const GUARD_RUNTIMES_MODEL = /which is a disallowed Claude model\. The user has no Claude plan\b|The user has no Claude plan, so never start the Claude CLI or call Anthropic models\./;
 const GUARD_RUNTIMES_JS_PM = /\bruns (?:npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack)(?: through [^\n.]+)?\.\s*Use `bun` or `bunx` instead/i;
 const NON_ALLOWLISTED_RUNTIME_CONTEXT = /\b(?:heredoc|quoted prose|comment|false positive|falsely|node-repos|vp\s+(?:check|test|run))\b|<<|\b(?:rg|grep|echo|printf)\s+[^\n]*\bpython|\b--body\b/i;
 

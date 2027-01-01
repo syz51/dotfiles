@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
 import { audit, auditPaths, commandSegments, commandWords, frontMatter, hookTestFinding, hostPostureFindings } from "./audit.js";
-import { readProfile, UNATTENDED } from "./sandbox.js";
 
 const CLI = join(import.meta.dir, "..", "cli.js");
 // Shaped like a real token so a leak would be obvious; never valid anywhere.
@@ -517,9 +516,23 @@ describe("audit internals", () => {
     });
   }, 60_000);
 
-  test("settings equal to the unattended profile pass the audit's sandbox checks", async () => {
-    const profile = readProfile(UNATTENDED);
-    write(join(config, "settings.json"), { ...profile, permissions: { ...profile.permissions, defaultMode: "bypassPermissions" }, disableClaudeAiConnectors: true });
+  test("strict sandbox settings pass the audit's sandbox checks", async () => {
+    write(join(config, "settings.json"), {
+      sandbox: {
+        enabled: true,
+        failIfUnavailable: true,
+        allowUnsandboxedCommands: false,
+        excludedCommands: [],
+        network: { allowedDomains: [], strictAllowlist: true, allowLocalBinding: false, allowAllUnixSockets: false },
+        filesystem: { allowWrite: [], denyRead: ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude.json"] },
+      },
+      permissions: {
+        defaultMode: "bypassPermissions",
+        blockWritesOutsideWorkingDirectories: true,
+        deny: ["WebFetch", "WebSearch"],
+      },
+      disableClaudeAiConnectors: true,
+    });
     const findings = await audit({ paths: { home, configDir: config, claudeJson: join(scratch, "none.json") }, env: env() });
     const flagged = findings.filter((item) => item.severity !== "info" && /^(sandbox|permissions)\./.test(item.id)).map((item) => `${item.severity} ${item.id}`);
     expect(flagged).toEqual(["medium permissions.default-bypass"]);

@@ -343,11 +343,15 @@ describe("shared hooks and timeouts", () => {
     expect(preBoard.hooks.some((h) => h.command.includes("agents/hooks/board-hook.sh"))).toBe(true);
   });
 
-  test("codex/AGENTS.md contains no retired ~/.claude/ paths, private hostnames, or broken ~/.config/ refs", () => {
+  test("codex/AGENTS.md contains no retired ~/.claude/ paths, stale Claude-only policy, private hostnames, or broken ~/.config/ refs", () => {
     const codexMd = read("codex/AGENTS.md");
     expect(codexMd).not.toContain("~/.claude/");
     expect(codexMd).not.toContain("claude/CLAUDE.md");
     expect(codexMd).not.toContain("claude/reference/");
+    expect(codexMd).not.toContain("Use Claude models only");
+    expect(codexMd).not.toContain("Never run a Claude model on the MacBook Pro");
+    expect(codexMd).toContain("Use Gemini 4 Neon via Antigravity (`~/.local/bin/agy-run`) only");
+    expect(codexMd).toContain("no Codex subscription or Claude plan");
     expect(codexMd).not.toContain("/Users/");
     expect(codexMd).not.toMatch(/\.ts\.net\b/);
     for (const [, rel] of codexMd.matchAll(/~\/\.config\/([A-Za-z0-9._/-]+)/g)) {
@@ -355,6 +359,11 @@ describe("shared hooks and timeouts", () => {
       if (rel === "agent-desktop" || rel.startsWith("agent-desktop/")) continue;
       expect(existsSync(join(REPO, rel)), `~/.config/${rel}`).toBe(true);
     }
+  });
+
+  test("dead Claude audit sandbox profile files are retired", () => {
+    expect(existsSync(join(REPO, "agents/factory/audit/sandbox.js"))).toBe(false);
+    expect(existsSync(join(REPO, "agents/factory/audit/sandbox-unattended.json"))).toBe(false);
   });
 
   test("agents/hooks/open-items.json is enabled and every exempt pattern is a valid regex", () => {
@@ -753,6 +762,7 @@ describe("work stages", () => {
     expect(body).toMatch(/recording why in a `decision` note/);
     expect(body).toMatch(/`review` for Verify/);
     expect(body).toMatch(/take precedence over this skill/);
+    expect(body).not.toContain("CLAUDE.md");
     expect(body).toMatch(/One track stays with one agent through every stage it needs/);
     expect(body).toContain('map `explorer` to a read-only `self` (`Workspace: "inherit"`)');
     expect(body).toMatch(/Subagents put their findings, decisions, open questions and work found outside their track in their report; the parent records them on the board\. Read-only work in its own thread, such as a review or an investigation, records them itself\./);
@@ -800,6 +810,8 @@ describe("in-repo skills", () => {
     expect(meta.name).toBe("diff-review");
     expect(meta["argument-hint"]).toBe("[<path>] <base>...<commit>");
     expect(meta.description).toContain("optionally with a checkout path `<path> <range>` for another repository or worktree");
+    expect(meta.description).not.toContain("Claude Code");
+    expect(body).not.toContain("global `CLAUDE.md`");
     expect(tracked("agents/skills/diff-review/SKILL.md")).toBe(true);
     expect(body).toMatch(/When the prompt also gives a checkout path \(`<path>`\), run every\s+`git` command in that checkout with `git -C <path>`/);
     expect(body).toContain("`git -C <path> diff <target>`");
@@ -882,7 +894,8 @@ describe("full stop and ui-climb", () => {
     expect(climb).toContain("unrestricted design evolution");
     expect(climb).not.toContain("Load `frontend-ui`");
     expect(climb).not.toContain("select:Artifact");
-    expect(climb).toContain("publish it as a private Artifact");
+    expect(climb).not.toContain("In Claude Code");
+    expect(climb).not.toContain("publish it as a private Artifact");
   });
 
   test("the ui-climb skill uses Gemini 4 Neon (high), logs decision.tsv, auto-reverts regressions, and supports --structural", () => {
@@ -1554,20 +1567,27 @@ describe("CI gitleaks history scan", () => {
   });
 });
 
-// Disallowed Claude model scan across active agent tooling (Opus/Haiku/Fable 5.2 historically
-// allowed; pricing keeps historical rows; guard-runtimes names disallowed models to block them).
+// Disallowed Claude model scan across active agent tooling (no Claude plan is active;
+// pricing.js keeps historical rows; PLAN.md and bench/board/README.md keep historical logs;
+// guard-runtimes.js names disallowed models to block them).
 describe("models", () => {
-  const exempt = /(?:^|\/)node_modules\/|\.test\.js$|\/testing\/|\/bench\/cases\/|factory\/lib\/pricing\.js$|factory\/PLAN\.md$|hooks\/guard-runtimes\.js$/;
-  const disallowed = /\b(?:claude-)?sonnet\b|\bfable\b(?![- ]?5[-.]2\b)/i;
+  const exempt = /(?:^|\/)node_modules\/|\.test\.js$|\/testing\/|\/bench\/cases\/|factory\/lib\/pricing\.js$|factory\/PLAN\.md$|factory\/bench\/board\/README\.md$|hooks\/guard-runtimes\.js$/;
+  const disallowed = /\b(?:claude-(?!(?:factory|code|bench|api|directory|ai-connectors|task-master|compatible|md)\b)[a-z0-9._-]+|(?:claude-)?(?:opus|haiku|sonnet|fable))\b/i;
 
-  test("the rule allows Opus, Haiku and Fable 5.2 but not Sonnet or another Fable", () => {
-    for (const name of ["claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2", "Fable 5.2"])
-      expect(disallowed.test(name)).toBe(false);
-    for (const name of ["claude-sonnet-5-5", "sonnet", "claude-fable-5-1", "Fable 5.1", "claude-fable-5", "fable-6", "fable", "fable-15-2", "fable-5-20"])
-      expect(disallowed.test(name)).toBe(true);
+  test("the rule blocks all Claude models (opus, haiku, sonnet, fable including 5.2, claude-*)", () => {
+    for (const name of ["gemini-4-neon", "gemini-2.5-pro", "fabled", "corpus", "claude-factory", "claude-code"])
+      expect(disallowed.test(name), name).toBe(false);
+    for (const name of [
+      "claude-opus-5-5", "opus", "claude-haiku-5-5", "haiku",
+      "claude-sonnet-5-5", "sonnet",
+      "claude-fable-5-2", "Fable 5.2", "claude-fable-5-1", "Fable 5.1",
+      "claude-fable-5", "fable-6", "fable", "fable-15-2", "fable-5-20",
+      "claude-3-5-sonnet-20241022", "claude-4", "claude-instant-1.2", "claude-next",
+    ])
+      expect(disallowed.test(name), name).toBe(true);
   });
 
-  test("no default, skill, hook, or factory file selects Sonnet or another Fable", () => {
+  test("no default, skill, hook, or factory file selects a Claude model", () => {
     const glob = new Bun.Glob("agents/{factory,skills,bin,hooks}/**/*.{js,md,json,toml}");
     const offenders = [...glob.scanSync({ cwd: REPO })].filter((path) =>
       !exempt.test(path) && disallowed.test(read(path)));
