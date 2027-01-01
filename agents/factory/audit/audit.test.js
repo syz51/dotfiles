@@ -721,4 +721,69 @@ describe("host posture checks", () => {
       });
     }
   });
+
+  test("validates custom paths.cockpitPathsToml outside paths.home/.config", () => {
+    const validToml = [
+      "schema_version = 1",
+      "[core]",
+      "exclude_paths = [",
+      '  "~/.local/state/agent-board/secrets",',
+      '  "~/.local/share/agent-board/token",',
+      '  "~/.config/gh/hosts.yml",',
+      '  "~/.local/share/shell/secrets.zsh",',
+      '  "~/Library/Application Support/orca/antigravity-accounts/vault",',
+      '  "~/Library/Application Support/orca/orca-e2ee-keypair.json",',
+      '  "~/Library/Application Support/orca/agent-session-authority.key",',
+      "]",
+      "[[cockpits]]",
+      'id = "t3"',
+      "enabled = true",
+    ].join("\n");
+
+    // Valid custom cockpitPathsToml succeeds even when default home/.config/agents/cockpit-paths.toml is absent.
+    const hostHome = join(scratch, "custom-cockpit-host");
+    writeHealthyHost(hostHome);
+    rmSync(join(hostHome, ".config", "agents", "cockpit-paths.toml"));
+    const customValid = write(join(scratch, "external", "cockpit-paths.toml"), validToml);
+    const okFindings = hostPostureFindings({
+      paths: { home: hostHome, cockpitPathsToml: customValid, hostChecks: true },
+      env: { HOME: hostHome },
+    });
+    const okFound = Object.fromEntries(okFindings.map((f) => [f.id, f]));
+    expect(okFound["posture.cockpit-paths.ok"]).toMatchObject({
+      severity: "info",
+      title: "cockpit-paths.toml valid (7 core exclude_paths)",
+    });
+    expect(okFound["posture.cockpit-paths.invalid"]).toBeUndefined();
+
+    // Schema-invalid custom cockpitPathsToml fails loadCockpitPaths even when default home/.config file is valid.
+    write(join(hostHome, ".config", "agents", "cockpit-paths.toml"), validToml);
+    const customBadSchema = write(
+      join(scratch, "external", "cockpit-paths-bad-schema.toml"),
+      validToml.replace("schema_version = 1", "schema_version = 99"),
+    );
+    const badSchemaFindings = hostPostureFindings({
+      paths: { home: hostHome, cockpitPathsToml: customBadSchema, hostChecks: true },
+      env: { HOME: hostHome },
+    });
+    const badSchemaFound = Object.fromEntries(badSchemaFindings.map((f) => [f.id, f]));
+    expect(badSchemaFound["posture.cockpit-paths.ok"]).toBeUndefined();
+    expect(badSchemaFound["posture.cockpit-paths.invalid"]).toMatchObject({
+      severity: "medium",
+      title: expect.stringContaining("failed validation"),
+    });
+
+    // Syntax-invalid custom cockpitPathsToml also fails posture check.
+    const customBrokenToml = write(join(scratch, "external", "cockpit-paths-broken.toml"), "schema_version = [\n");
+    const brokenFindings = hostPostureFindings({
+      paths: { home: hostHome, cockpitPathsToml: customBrokenToml, hostChecks: true },
+      env: { HOME: hostHome },
+    });
+    const brokenFound = Object.fromEntries(brokenFindings.map((f) => [f.id, f]));
+    expect(brokenFound["posture.cockpit-paths.ok"]).toBeUndefined();
+    expect(brokenFound["posture.cockpit-paths.invalid"]).toMatchObject({
+      severity: "medium",
+      title: expect.stringContaining("failed validation"),
+    });
+  });
 });
