@@ -29,6 +29,15 @@ const RESEARCH_FACTORY_TOOLS = new Set([
 ]);
 const FLEET_HUB_TOOLS = new Set(["fleet-hub", "blood"]);
 const LOCAL_CHECKER_TOOLS = new Set(["oxlint", "eslint", "clippy", "ruff", "ast-grep", "hook", "shell", "file", "checker"]);
+const CODE_PATTERN_LINTERS = new Set(["clippy", "oxlint", "eslint", "ruff", "ast-grep"]);
+const CODE_PATTERN_CHECKERS = new Set([...CODE_PATTERN_LINTERS, "checker"]);
+const SESSION_HOOK_CHECKERS = new Set(["detector", "hook", "shell"]);
+const CODE_PATTERN_TARGET_RE = /\b(?:clippy(?:\.toml)?|oxlint|eslint|ruff|ast-grep|disallowed-(?:methods|types)|no-restricted-(?:imports|syntax)|count-ratchet|ratchet|linter|lint)\b/i;
+const EXPLICIT_SESSION_HOOK_TARGET_RE = /(?:^|[\s/])agents\/hooks\b|\b(?:pre-tool|post-tool|session[- ]hook)\b|\$0\s+hook\b/i;
+const GENERIC_HOOK_TARGET_RE = /\bhook\b/i;
+const NON_CODE_TOOL_TARGET_RE = /\b(?:lab\s+check\s+rule|fleet-hub\s+blood\s+rule)\b/i;
+const SWEEP_DISABLE_VALUES = new Set(["false", "none", "off", "no", "skip"]);
+const SWEEP_ENABLE_KEYWORDS = new Set(["true", "yes", "required", "on", "auto"]);
 const DETERMINISTIC_TOOLS = new Set([...RESEARCH_FACTORY_TOOLS, ...FLEET_HUB_TOOLS, ...LOCAL_CHECKER_TOOLS]);
 export const COMPILE_INTENT = /(?:\b(?:compile|stage\s*3|deterministic\s+(?:hook|check|checker|code|rule)|retire\s+prose)\b|(?:^|[^\w$])\$0\b(?!\.\d))/i;
 export const REGRESSION_INTENT = /\b(?:regress(?:ion|ed)|verdict:\s*worse|guard[- ]hardening|investigat(?:e|ion))\b/i;
@@ -232,9 +241,11 @@ export function resolveOwningBoard(lesson, { defaultBoard = DEFAULT_BOARD, board
 
   let targetHint = explicitTarget;
   if (!targetHint) {
-    if (board === "research-factory" || RESEARCH_FACTORY_TOOLS.has(tool)) targetHint = "lab check rule";
+    const linter = CODE_PATTERN_LINTERS.has(tool) ? tool : (CODE_PATTERN_LINTERS.has(predicate) ? predicate : null);
+    if (linter) targetHint = `${linter} / local checker`;
+    else if (board === "research-factory" || RESEARCH_FACTORY_TOOLS.has(tool)) targetHint = "lab check rule";
     else if (board === "fleet-hub" || FLEET_HUB_TOOLS.has(tool) || predicate === "blood") targetHint = "fleet-hub Blood rule";
-    else if (["oxlint", "eslint", "clippy", "ruff", "ast-grep"].includes(tool)) targetHint = `${tool} / local checker`;
+    else if (tool === "checker" || predicate === "checker") targetHint = "$0 deterministic checker";
     else if (board === "dotfiles" || tool === "factory" || predicate === "hook" || predicate === "shell") targetHint = "agents/hooks/ $0 hook";
     else targetHint = "$0 deterministic checker";
   }
@@ -581,6 +592,73 @@ export function buildRegressionTask(candidate) {
 const pct = (value) => (typeof value === "number" ? `${(value * 100).toFixed(1)}%` : "n/a");
 
 /**
+ * Determines whether a Stage 3 compilation candidate targets a code-pattern checker
+ * that requires a legacy-exemplar sweep or monotonic count-ratchet step, honoring
+ * optional `compile.sweep` frontmatter overrides.
+ */
+export function resolveLegacySweep(candidate) {
+  const lesson = candidate?.lesson ?? {};
+  const compileObj = lesson?.compile && typeof lesson.compile === "object" && !Array.isArray(lesson.compile)
+    ? lesson.compile
+    : null;
+  const explicit = compileObj?.sweep;
+
+  if (explicit === false) {
+    return { required: false, mode: "none", hint: null, reason: "disabled in compile.sweep" };
+  }
+  if (explicit === true) {
+    return { required: true, mode: "migrate-or-ratchet", hint: null, reason: "enabled in compile.sweep" };
+  }
+  if (typeof explicit === "string") {
+    const trimmed = explicit.trim();
+    if (trimmed) {
+      const lower = trimmed.toLowerCase();
+      if (SWEEP_DISABLE_VALUES.has(lower)) {
+        return { required: false, mode: "none", hint: null, reason: "disabled in compile.sweep" };
+      }
+      if (SWEEP_ENABLE_KEYWORDS.has(lower)) {
+        return { required: true, mode: "migrate-or-ratchet", hint: null, reason: "enabled in compile.sweep" };
+      }
+      if (lower === "migrate") {
+        return { required: true, mode: "migrate", hint: null, reason: "configured in compile.sweep" };
+      }
+      if (lower === "ratchet" || lower === "count-ratchet") {
+        return { required: true, mode: "ratchet", hint: null, reason: "configured in compile.sweep" };
+      }
+      return { required: true, mode: "custom", hint: trimmed, reason: "configured in compile.sweep" };
+    }
+  }
+
+  const tool = typeof lesson?.metric?.tool === "string" ? lesson.metric.tool.trim().toLowerCase() : "";
+  const explicitPredicate = (typeof compileObj?.predicate === "string" ? compileObj.predicate : typeof lesson?.predicate === "string" ? lesson.predicate : "").trim().toLowerCase();
+  const predicate = typeof candidate?.predicate === "string" ? candidate.predicate.trim().toLowerCase() : explicitPredicate;
+  const targetHint = typeof candidate?.targetHint === "string" ? candidate.targetHint.trim() : "";
+
+  if (EXPLICIT_SESSION_HOOK_TARGET_RE.test(targetHint)) {
+    return { required: false, mode: "none", hint: null, reason: `session/hook target (${targetHint})` };
+  }
+  if (CODE_PATTERN_TARGET_RE.test(targetHint)) {
+    return { required: true, mode: "migrate-or-ratchet", hint: null, reason: `target matches code-pattern checker (${targetHint})` };
+  }
+  if (GENERIC_HOOK_TARGET_RE.test(targetHint)) {
+    return { required: false, mode: "none", hint: null, reason: `session/hook target (${targetHint})` };
+  }
+  if (CODE_PATTERN_CHECKERS.has(tool) || CODE_PATTERN_CHECKERS.has(explicitPredicate)) {
+    return { required: true, mode: "migrate-or-ratchet", hint: null, reason: `code-pattern checker (${CODE_PATTERN_CHECKERS.has(tool) ? tool : explicitPredicate})` };
+  }
+  if (NON_CODE_TOOL_TARGET_RE.test(targetHint) || RESEARCH_FACTORY_TOOLS.has(tool) || FLEET_HUB_TOOLS.has(tool) || explicitPredicate === "blood") {
+    return { required: false, mode: "none", hint: null, reason: `non-code-pattern target (${tool || explicitPredicate || targetHint})` };
+  }
+  if (SESSION_HOOK_CHECKERS.has(tool) || SESSION_HOOK_CHECKERS.has(explicitPredicate) || SESSION_HOOK_CHECKERS.has(predicate)) {
+    return { required: false, mode: "none", hint: null, reason: `session/hook predicate (${explicitPredicate || predicate || tool})` };
+  }
+  if (CODE_PATTERN_CHECKERS.has(predicate)) {
+    return { required: true, mode: "migrate-or-ratchet", hint: null, reason: `code-pattern predicate (${predicate})` };
+  }
+  return { required: false, mode: "none", hint: null, reason: `non-code-pattern target (${predicate || tool || "unknown"})` };
+}
+
+/**
  * Builds the title, body, acceptance checks, priority, and size for a Stage 3
  * compilation board task. Never includes raw private transcript quotes.
  */
@@ -588,6 +666,7 @@ export function buildCompilationTask(candidate) {
   const { lesson, lessonId, metric, predicate, board, targetHint, triggers, postAdoptionFailures, evaluation, priority } = candidate;
   const label = lesson.title || lesson.metric?.rule || lessonId;
   const title = clip(`Compile ${label} into $0 deterministic check`, 72);
+  const sweep = resolveLegacySweep(candidate);
 
   const evidenceLines = [];
   if (evaluation) {
@@ -603,12 +682,29 @@ export function buildCompilationTask(candidate) {
     evidenceLines.push(`- Lesson status: \`verified\``);
   }
 
-  const bodyLines = [
+  const sweepDetail = sweep.hint
+    ? ` Scope: ${clip(sweep.hint, 240).replace(/\.+$/, "")}.`
+    : (sweep.mode === "migrate"
+      ? " Preferred mode: migrate existing legacy occurrences directly."
+      : (sweep.mode === "ratchet" ? " Preferred mode: monotonic count-ratchet." : ""));
+
+  const requiredSteps = sweep.required
+    ? [
+      `1. Implement and unit-test a \`$0\` deterministic check (\`${targetHint}\`) enforcing this rule (prefer native deny rules where available, e.g. \`clippy.toml\` \`disallowed-methods\`/\`disallowed-types\` or \`oxlint\` \`no-restricted-imports\`/\`no-restricted-syntax\`).`,
+      `2. Sweep legacy exemplars in \`${board}\` so future agents do not imitate old patterns: migrate existing occurrences to the canonical pattern, or pin a monotonic count-ratchet (\`legacy_count <= baseline\`, ratcheted to \`0\` and deleted once gone) alongside the native \`$0\` deny rule.${sweepDetail}`,
+      `3. Compress or retire the superseded prose rule (and update \`lessons/${lesson.file ?? `${lessonId}.md`}\` status) in the **same PR**, ensuring \`globalContextBudget.json\` stays within cap.`,
+    ]
+    : [
+      `1. Implement and unit-test a \`$0\` deterministic check (\`${targetHint}\`) enforcing this rule.`,
+      `2. Compress or retire the superseded prose rule (and update \`lessons/${lesson.file ?? `${lessonId}.md`}\` status) in the **same PR**, ensuring \`globalContextBudget.json\` stays within cap.`,
+    ];
+
+  const renderMain = (ruleText) => [
     `Stage 3 Escalation & Compression Ladder compilation task for rule/lesson \`${lessonId}\`.`,
     "",
     "## Rule & Lesson",
     `- Lesson: \`${lessonId}\`${lesson.file ? ` (\`lessons/${lesson.file}\`)` : ""}`,
-    ...(lesson.rule ? [`- Prose rule: ${lesson.rule}`] : []),
+    ...(ruleText ? [`- Prose rule: ${ruleText}`] : []),
     ...(metric ? [`- Metric: \`${metric}\` (predicate: \`${predicate}\`)`] : [`- Predicate: \`${predicate}\``]),
     `- Owning board / target: \`${board}\` (\`${targetHint}\`)`,
     `- Trigger: ${triggers.join(" + ")}`,
@@ -617,20 +713,37 @@ export function buildCompilationTask(candidate) {
     ...(evidenceLines.length ? evidenceLines : ["- Qualified via Stage 2 verification"]),
     "",
     "## Required Changes (same PR)",
-    `1. Implement and unit-test a \`$0\` deterministic check (\`${targetHint}\`) enforcing this rule.`,
-    `2. Compress or retire the superseded prose rule (and update \`lessons/${lesson.file ?? `${lessonId}.md`}\` status) in the **same PR**, ensuring \`globalContextBudget.json\` stays within cap.`,
-    "",
+    ...requiredSteps,
+  ].join("\n");
+
+  const metadataBlock = [
     "## Metadata",
     `Compile-Key: ${compileKey(lessonId)}`,
     `Lesson-ID: ${lessonId}`,
     ...(metric ? [`Metric: ${metric}`] : []),
     "Filed-By: factory evolve --evaluate",
-  ];
-  const rawBody = bodyLines.join("\n");
-  const body = rawBody.length > 4000 ? `${rawBody.slice(0, 3999)}…` : rawBody;
+  ].join("\n");
+
+  let mainBody = renderMain(lesson.rule);
+  let fullBody = `${mainBody}\n\n${metadataBlock}`;
+  if (fullBody.length > 4000 && typeof lesson.rule === "string" && lesson.rule.length > 200) {
+    const excess = fullBody.length - 4000;
+    const targetRuleLen = Math.max(200, lesson.rule.length - excess);
+    mainBody = renderMain(clip(lesson.rule, targetRuleLen));
+    fullBody = `${mainBody}\n\n${metadataBlock}`;
+  }
+  let body = fullBody;
+  if (fullBody.length > 4000) {
+    const suffix = `\n\n${metadataBlock}`;
+    const maxMain = Math.max(0, 4000 - suffix.length - 1);
+    body = maxMain > 0 ? `${mainBody.slice(0, maxMain)}…${suffix}` : `${fullBody.slice(0, 3999)}…`;
+  }
 
   const accept = [
     `Implemented and unit-tested $0 deterministic check (${targetHint}) for ${lessonId}${metric ? ` (${metric})` : ""}`,
+    ...(sweep.required
+      ? [`Migrated legacy exemplars in ${board} to the canonical pattern or pinned a monotonic count-ratchet (legacy_count <= baseline, ratcheted to 0 and removed once clean)`]
+      : []),
     `Superseded prose rule compressed or retired in the same PR with lesson ${lessonId} updated`,
     "globalContextBudget.json check passes (for dotfiles context changes) and owning repo test suite exits 0",
   ].join("\n");

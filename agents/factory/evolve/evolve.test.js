@@ -31,6 +31,7 @@ import {
   REGRESSION_INTENT,
   regressionKey,
   regressionSummaryLines,
+  resolveLegacySweep,
   resolveOwningBoard,
   selectCompilationCandidates,
   selectRegressionCandidates,
@@ -806,7 +807,9 @@ console.log(JSON.stringify({ schema: "rf.evaluation/2", lesson: "r007-regressed"
     expect(opt(adds[0], "--body")).toContain("same PR");
     expect(opt(adds[0], "--body")).toContain("globalContextBudget.json");
     expect(opt(adds[0], "--body")).not.toContain("git push --force origin feat"); // never leaks private session hits
+    expect(opt(adds[0], "--body")).not.toContain("Sweep legacy exemplars"); // pure session hook target
     expect(opt(adds[0], "--accept")).toContain("Superseded prose rule compressed or retired in the same PR");
+    expect(opt(adds[0], "--accept")).not.toContain("legacy_count <= baseline");
     expect(opt(adds[1], "--board")).toBe("research-factory");
     expect(opt(adds[1], "--priority")).toBe("p3");
     expect(opt(adds[1], "--body")).toContain("lab check rule");
@@ -1569,11 +1572,190 @@ Body text.
     expect(candidates).toHaveLength(1);
     const spec = buildCompilationTask(candidates[0]);
     expect(spec.title.length).toBeLessThanOrEqual(72);
+    expect(spec.body.length).toBeLessThanOrEqual(4000);
     expect(spec.body).toContain("Compile-Key: stage3-compile:l002-runtime-uv-bun");
     expect(spec.body).toContain("globalContextBudget.json");
+    expect(spec.body).not.toContain("Sweep legacy exemplars");
+    expect(spec.body).not.toContain("legacy_count <= baseline");
     expect(spec.accept).toContain("same PR");
+    expect(spec.accept).not.toContain("legacy_count <= baseline");
     expect(compilationSummaryLines({ dryRun: false, maxTasks: 3, eligible: 1, filed: [], duplicates: [], capped: [] }))
       .toEqual(["Stage 3 compilation candidates: 1 eligible (0 filed, 0 duplicate, 0 capped; limit 3)"]);
+  });
+
+  test("buildCompilationTask requires legacy-exemplar sweep or count-ratchet for code-pattern targets and omits it for pure session hooks", () => {
+    const codeTools = [
+      { tool: "clippy", rule: "disallowed-methods", board: "agent-board" },
+      { tool: "oxlint", rule: "no-restricted-imports", board: "t3code" },
+      { tool: "eslint", rule: "no-restricted-syntax", board: "t3code" },
+      { tool: "ruff", rule: "banned-api", board: "investment" },
+      { tool: "ast-grep", rule: "no-raw-sql", board: "t3code" },
+      { tool: "checker", rule: "no-legacy-client", board: "dotfiles" },
+    ];
+
+    for (const { tool, rule, board } of codeTools) {
+      const { candidates } = selectCompilationCandidates({
+        lessons: [{
+          id: `c-${tool}`,
+          file: `c-${tool}.md`,
+          title: `Ban legacy ${tool} pattern`,
+          status: "verified",
+          board,
+          rule: `Prefer canonical API over legacy ${tool} pattern.`,
+          metric: { tool, rule },
+        }],
+      });
+      expect(candidates, tool).toHaveLength(1);
+      expect(resolveLegacySweep(candidates[0]).required, tool).toBe(true);
+      const spec = buildCompilationTask(candidates[0]);
+      expect(spec.body.length, tool).toBeLessThanOrEqual(4000);
+      expect(spec.body, tool).toContain("clippy.toml");
+      expect(spec.body, tool).toContain("oxlint");
+      expect(spec.body, tool).toContain(`Sweep legacy exemplars in \`${board}\``);
+      expect(spec.body, tool).toContain("legacy_count <= baseline");
+      expect(spec.body, tool).toContain("3. Compress or retire the superseded prose rule");
+      expect(spec.body, tool).toContain(`Compile-Key: stage3-compile:c-${tool}`);
+      expect(spec.body, tool).toContain(`Lesson-ID: c-${tool}`);
+      expect(spec.body, tool).toContain(`Metric: ${tool}:${rule}`);
+      expect(spec.accept, tool).toContain(`Migrated legacy exemplars in ${board} to the canonical pattern or pinned a monotonic count-ratchet (legacy_count <= baseline, ratcheted to 0 and removed once clean)`);
+      // Dedup metadata and regression separation remain intact.
+      expect(findExistingCompilationTask([{ id: `${board}-1`, status: "open", title: spec.title, body: spec.body }], candidates[0])?.id).toBe(`${board}-1`);
+      expect(findExistingRegressionTask([{ id: `${board}-1`, status: "open", title: spec.title, body: spec.body }], candidates[0])).toBeNull();
+    }
+
+    // Pure session/hook targets (including explicit agents/hooks target and hook/shell predicates) omit the sweep step.
+    const hookLessons = [
+      { id: "h-detector", status: "verified", metric: { tool: "factory", rule: "force-push" } },
+      { id: "h-explicit-hook", status: "verified", compile: { board: "dotfiles", target: "agents/hooks/guard-shell.js" }, metric: { tool: "factory", rule: "shell-file-edit" } },
+      { id: "h-lint-named-hook", status: "verified", compile: { board: "dotfiles", target: "agents/hooks/guard-lint-flags.js" }, metric: { tool: "factory", rule: "package-runner" } },
+      { id: "h-predicate-hook", status: "verified", compile: { board: "dotfiles", predicate: "hook", target: "guard-custom.js" } },
+      { id: "h-predicate-shell", status: "verified", compile: { board: "dotfiles", predicate: "shell", target: "pre-tool-check.sh" } },
+      { id: "h-lab", status: "verified", metric: { tool: "lab", rule: "missing-citation" } },
+      { id: "h-blood", status: "verified", metric: { tool: "fleet-hub", rule: "stale-heartbeat" } },
+    ];
+    for (const lesson of hookLessons) {
+      const { candidates } = selectCompilationCandidates({ lessons: [lesson] });
+      expect(candidates, lesson.id).toHaveLength(1);
+      expect(resolveLegacySweep(candidates[0]).required, lesson.id).toBe(false);
+      const spec = buildCompilationTask(candidates[0]);
+      expect(spec.body, lesson.id).not.toContain("Sweep legacy exemplars");
+      expect(spec.body, lesson.id).not.toContain("legacy_count <= baseline");
+      expect(spec.body, lesson.id).toContain("2. Compress or retire the superseded prose rule");
+      expect(spec.accept, lesson.id).not.toContain("legacy_count <= baseline");
+    }
+
+    // Explicit code-pattern target on a factory metric (e.g. clippy.toml or custom script) enables sweep.
+    const customTargetLesson = parseLessonFrontmatter(`---
+id: c-explicit-clippy
+title: Disallow blocking std::fs in async paths
+status: verified
+rule: Use async filesystem helpers instead of blocking std::fs calls.
+compile:
+  board: agent-board
+  target: clippy.toml disallowed-methods
+  sweep: "migrate blocking std::fs calls under crates/board/src/daemon/"
+metric:
+  tool: factory
+  rule: package-runner
+---
+`, { file: "c-explicit-clippy.md" });
+    expect(customTargetLesson.compile.sweep).toBe("migrate blocking std::fs calls under crates/board/src/daemon/");
+    const customCand = selectCompilationCandidates({ lessons: [customTargetLesson] }).candidates[0];
+    expect(resolveLegacySweep(customCand)).toMatchObject({
+      required: true,
+      mode: "custom",
+      hint: "migrate blocking std::fs calls under crates/board/src/daemon/",
+    });
+    const customSpec = buildCompilationTask(customCand);
+    expect(customSpec.body).toContain("Scope: migrate blocking std::fs calls under crates/board/src/daemon/.");
+    expect(customSpec.accept).toContain("legacy_count <= baseline");
+
+    // Frontmatter compile.sweep overrides: true opts in a session hook; false opts out an oxlint rule; ratchet/migrate modes work.
+    const optInHook = parseLessonFrontmatter(`---
+id: h-opt-in
+status: verified
+rule: Migrate old config entries.
+compile:
+  sweep: true
+metric:
+  tool: factory
+  rule: package-runner
+---
+`, { file: "h-opt-in.md" });
+    const optInCand = selectCompilationCandidates({ lessons: [optInHook] }).candidates[0];
+    expect(resolveLegacySweep(optInCand).required).toBe(true);
+    expect(buildCompilationTask(optInCand).body).toContain("Sweep legacy exemplars");
+
+    const optOutLint = parseLessonFrontmatter(`---
+id: c-opt-out
+status: verified
+board: t3code
+rule: New rule with no legacy exemplars.
+compile:
+  sweep: false
+metric:
+  tool: oxlint
+  rule: no-new-pattern
+---
+`, { file: "c-opt-out.md" });
+    const optOutCand = selectCompilationCandidates({ lessons: [optOutLint] }).candidates[0];
+    expect(resolveLegacySweep(optOutCand).required).toBe(false);
+    expect(buildCompilationTask(optOutCand).body).not.toContain("Sweep legacy exemplars");
+    expect(buildCompilationTask(optOutCand).accept).not.toContain("legacy_count <= baseline");
+
+    const ratchetMode = selectCompilationCandidates({
+      lessons: [{
+        id: "c-ratchet",
+        status: "verified",
+        board: "t3code",
+        compile: { sweep: "ratchet" },
+        metric: { tool: "oxlint", rule: "no-raw-sql" },
+      }],
+    }).candidates[0];
+    expect(resolveLegacySweep(ratchetMode)).toMatchObject({ required: true, mode: "ratchet" });
+    expect(buildCompilationTask(ratchetMode).body).toContain("Preferred mode: monotonic count-ratchet.");
+
+    const migrateMode = selectCompilationCandidates({
+      lessons: [{
+        id: "c-migrate",
+        status: "verified",
+        board: "t3code",
+        compile: { target: "scripts/check-legacy-sql.ts", sweep: "migrate" },
+      }],
+    }).candidates[0];
+    expect(resolveLegacySweep(migrateMode)).toMatchObject({ required: true, mode: "migrate" });
+    expect(buildCompilationTask(migrateMode).body).toContain("Preferred mode: migrate existing legacy occurrences directly.");
+
+    const scriptChecker = selectCompilationCandidates({
+      lessons: [{
+        id: "c-script-checker",
+        status: "verified",
+        board: "t3code",
+        compile: { target: "scripts/check-legacy-sql.ts" },
+      }],
+    }).candidates[0];
+    expect(resolveLegacySweep(scriptChecker).required).toBe(true);
+    expect(buildCompilationTask(scriptChecker).body).toContain("Sweep legacy exemplars in `t3code`");
+
+    // Oversized prose rule still stays <= 4,000 chars while preserving sweep instructions AND dedup metadata.
+    const hugeLesson = {
+      id: "c-huge-body",
+      file: "c-huge-body.md",
+      title: "Huge code rule",
+      status: "verified",
+      board: "t3code",
+      rule: "Legacy pattern guidance. ".repeat(200),
+      metric: { tool: "oxlint", rule: "no-restricted-syntax" },
+    };
+    const hugeCand = selectCompilationCandidates({ lessons: [hugeLesson] }).candidates[0];
+    const hugeSpec = buildCompilationTask(hugeCand);
+    expect(hugeSpec.body.length).toBeLessThanOrEqual(4000);
+    expect(hugeSpec.body).toContain("Sweep legacy exemplars in `t3code`");
+    expect(hugeSpec.body).toContain("legacy_count <= baseline");
+    expect(hugeSpec.body).toContain("Compile-Key: stage3-compile:c-huge-body");
+    expect(hugeSpec.body).toContain("Lesson-ID: c-huge-body");
+    expect(hugeSpec.body).toContain("Metric: oxlint:no-restricted-syntax");
+    expect(findExistingCompilationTask([{ id: "t3code-99", status: "open", title: hugeSpec.title, body: hugeSpec.body }], hugeCand)?.id).toBe("t3code-99");
   });
 
   test("regression helpers keep compile and regression keys disjoint and summarize blocked-only vs unblocked hits", () => {
