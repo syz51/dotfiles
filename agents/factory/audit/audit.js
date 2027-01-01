@@ -614,7 +614,10 @@ const REQUIRED_EXCLUDE_SUFFIXES = [
   "agent-board/secrets",
   "agent-board/token",
   "gh/hosts.yml",
+  "shell/secrets.zsh",
   "orca/antigravity-accounts/vault",
+  "orca/orca-e2ee-keypair.json",
+  "orca/agent-session-authority.key",
 ];
 
 function extractPlistEnvPath(plistXml) {

@@ -20,6 +20,7 @@ MANDATORY_SECRET_EXCLUDES: tuple[str, ...] = (
     "~/.local/state/agent-board/secrets",
     "~/.local/share/agent-board/token",
     "~/.config/gh/hosts.yml",
+    "~/.local/share/shell/secrets.zsh",
     "~/Library/Application Support/orca/antigravity-accounts/vault",
     "~/Library/Application Support/orca/orca-e2ee-keypair.json",
     "~/Library/Application Support/orca/agent-session-authority.key",
@@ -268,6 +269,7 @@ def _mandatory_secret_dirs(
         resolved_home / ".local" / "state" / "agent-board" / "secrets",
         resolved_home / ".local" / "share" / "agent-board" / "token",
         resolved_home / ".config" / "gh" / "hosts.yml",
+        resolved_home / ".local" / "share" / "shell" / "secrets.zsh",
         resolved_home / "Library" / "Application Support" / "orca" / "antigravity-accounts" / "vault",
         resolved_home / "Library" / "Application Support" / "orca" / "orca-e2ee-keypair.json",
         resolved_home / "Library" / "Application Support" / "orca" / "agent-session-authority.key",
@@ -285,6 +287,9 @@ def _mandatory_secret_dirs(
     xdg_config = (effective_env.get("XDG_CONFIG_HOME") or "").strip()
     if xdg_config:
         dirs.append(expand_cockpit_path(xdg_config, home=resolved_home, env=effective_env) / "gh" / "hosts.yml")
+    xdg_data = (effective_env.get("XDG_DATA_HOME") or "").strip()
+    if xdg_data:
+        dirs.append(expand_cockpit_path(xdg_data, home=resolved_home, env=effective_env) / "shell" / "secrets.zsh")
     return dirs
 
 
@@ -300,6 +305,7 @@ def secret_exclude_paths(
         *MANDATORY_SECRET_EXCLUDES,
         str(resolved_home / ".local" / "share" / "agent-board" / "token"),
         str(resolved_home / ".config" / "gh" / "hosts.yml"),
+        str(resolved_home / ".local" / "share" / "shell" / "secrets.zsh"),
     ]
     xdg_state = (effective_env.get("XDG_STATE_HOME") or "").strip()
     if xdg_state:
@@ -314,6 +320,9 @@ def secret_exclude_paths(
     xdg_config = (effective_env.get("XDG_CONFIG_HOME") or "").strip()
     if xdg_config:
         raw.append(str(expand_cockpit_path(xdg_config, home=resolved_home, env=effective_env) / "gh" / "hosts.yml"))
+    xdg_data = (effective_env.get("XDG_DATA_HOME") or "").strip()
+    if xdg_data:
+        raw.append(str(expand_cockpit_path(xdg_data, home=resolved_home, env=effective_env) / "shell" / "secrets.zsh"))
     if isinstance(registry, dict):
         core = registry.get("core")
         if isinstance(core, dict) and isinstance(core.get("exclude_paths"), list):

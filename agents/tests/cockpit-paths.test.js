@@ -40,6 +40,7 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(reg.core.exclude_paths).toContain("~/.local/state/agent-board/secrets");
     expect(reg.core.exclude_paths).toContain("~/.local/share/agent-board/token");
     expect(reg.core.exclude_paths).toContain("~/.config/gh/hosts.yml");
+    expect(reg.core.exclude_paths).toContain("~/.local/share/shell/secrets.zsh");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/antigravity-accounts/vault");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/orca-e2ee-keypair.json");
     expect(reg.core.exclude_paths).toContain("~/Library/Application Support/orca/agent-session-authority.key");
@@ -68,9 +69,11 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     expect(cockpitById.t3.retention.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.t3.retention.exclude).toContain("~/.local/share/agent-board/token");
     expect(cockpitById.t3.retention.exclude).toContain("~/.config/gh/hosts.yml");
+    expect(cockpitById.t3.retention.exclude).toContain("~/.local/share/shell/secrets.zsh");
     expect(cockpitById.t3.backup.exclude).toContain("~/.local/state/agent-board/secrets");
     expect(cockpitById.t3.backup.exclude).toContain("~/.local/share/agent-board/token");
     expect(cockpitById.t3.backup.exclude).toContain("~/.config/gh/hosts.yml");
+    expect(cockpitById.t3.backup.exclude).toContain("~/.local/share/shell/secrets.zsh");
     expect(cockpitById.t3.backup.settings_allowlist.length).toBeGreaterThan(0);
     expect(cockpitById.t3.backup.settings_allowlist).toEqual([
       "~/.t3/userdata/settings.json",
@@ -917,6 +920,108 @@ describe("agents/cockpit-paths.toml schema and parser", () => {
     });
     expect(loadedSafe.project_backups.find((b) => b.id === "config-siblings")?.exclude).toContain(
       "~/.config/gh/hosts.yml",
+    );
+  });
+
+  test("protects default ~/.local/share/shell/secrets.zsh and $XDG_DATA_HOME/shell/secrets.zsh without blocking sibling ~/.local/share files", () => {
+    const fakeHome = join(root, "home-shell-secrets");
+    const defaultDataDir = join(fakeHome, ".local", "share");
+    const defaultShellDir = join(defaultDataDir, "shell");
+    const defaultSecrets = join(defaultShellDir, "secrets.zsh");
+    const customXdgAbs = join(root, "custom-xdg-data-abs");
+    const customXdgAbsSecrets = join(customXdgAbs, "shell", "secrets.zsh");
+    const customXdgTildeDir = join(fakeHome, "alt-xdg-data");
+    const customXdgTildeSecrets = join(customXdgTildeDir, "shell", "secrets.zsh");
+
+    mkdirSync(defaultShellDir, { recursive: true });
+    mkdirSync(join(defaultDataDir, "other"), { recursive: true });
+    mkdirSync(join(customXdgAbs, "shell"), { recursive: true });
+    mkdirSync(join(customXdgTildeDir, "shell"), { recursive: true });
+    writeFileSync(defaultSecrets, "export RIOT_KEY='default-secret'\n", { mode: 0o600 });
+    writeFileSync(customXdgAbsSecrets, "export RIOT_KEY='abs-secret'\n", { mode: 0o600 });
+    writeFileSync(customXdgTildeSecrets, "export RIOT_KEY='tilde-secret'\n", { mode: 0o600 });
+
+    expect(MANDATORY_SECRET_EXCLUDES).toContain("~/.local/share/shell/secrets.zsh");
+
+    const absEnv = { HOME: fakeHome, XDG_DATA_HOME: customXdgAbs };
+    const absSecrets = secretExcludePaths(null, { home: fakeHome, env: absEnv });
+    expect(absSecrets).toContain(defaultSecrets);
+    expect(absSecrets).toContain(customXdgAbsSecrets);
+    expect(absSecrets).not.toContain(defaultDataDir);
+    expect(absSecrets).not.toContain(defaultShellDir);
+    expect(absSecrets).not.toContain(customXdgAbs);
+    expect(absSecrets).not.toContain(join(customXdgAbs, "shell"));
+
+    const tildeEnv = { HOME: fakeHome, XDG_DATA_HOME: "~/alt-xdg-data" };
+    const tildeSecrets = secretExcludePaths(null, { home: fakeHome, env: tildeEnv });
+    expect(tildeSecrets).toContain(defaultSecrets);
+    expect(tildeSecrets).toContain(customXdgTildeSecrets);
+    expect(tildeSecrets).not.toContain(customXdgTildeDir);
+    expect(tildeSecrets).not.toContain(join(customXdgTildeDir, "shell"));
+
+    const denies = cockpitReadDenyPaths(null, {
+      home: fakeHome,
+      env: { ...absEnv, COCKPIT_PATHS_CONFIG: REPO_REGISTRY },
+    });
+    expect(denies.files).toEqual(expect.arrayContaining([defaultSecrets, customXdgAbsSecrets]));
+    expect(denies.dirs).not.toContain(defaultDataDir);
+    expect(denies.dirs).not.toContain(defaultShellDir);
+    expect(denies.dirs).not.toContain(customXdgAbs);
+    expect(denies.dirs).not.toContain(join(customXdgAbs, "shell"));
+
+    // Validation fails closed when retention targets/encloses default or custom shell/secrets.zsh
+    for (const [slug, badPath, env] of [
+      ["default-secrets", "~/.local/share/shell/secrets.zsh", { HOME: fakeHome }],
+      ["default-secrets-dotdot", "~/.local/share/shell/sub/../secrets.zsh", { HOME: fakeHome }],
+      ["default-shell-dir", "~/.local/share/shell", { HOME: fakeHome }],
+      ["default-share-dir", "~/.local/share", { HOME: fakeHome }],
+      ["custom-xdg-secrets", `${customXdgAbs}/shell/secrets.zsh`, absEnv],
+      ["custom-xdg-shell-dir", `${customXdgAbs}/shell`, absEnv],
+      ["custom-xdg-dir", customXdgAbs, absEnv],
+      ["tilde-xdg-secrets", "~/alt-xdg-data/shell/secrets.zsh", tildeEnv],
+    ]) {
+      const badRetention = join(root, `shell-secrets-ret-${slug}.toml`);
+      writeFileSync(
+        badRetention,
+        [
+          "schema_version = 1",
+          "[[cockpits]]",
+          'id = "orca"',
+          "[cockpits.retention]",
+          "lsof_guard = true",
+          `roots = [{ path = "${badPath}", kind = "dir" }]`,
+        ].join("\n"),
+      );
+      expect(
+        () => loadCockpitPaths({ configPath: REPO_REGISTRY, localPath: badRetention, home: fakeHome, env }),
+        `retention ${slug}`,
+      ).toThrow(/agent-board secrets/);
+    }
+
+    // Sibling ~/.local/share entries and non-secret shell files remain allowed in project_backups
+    const safeShellOverlay = join(root, "shell-safe-siblings.toml");
+    writeFileSync(
+      safeShellOverlay,
+      [
+        "schema_version = 1",
+        "[[project_backups]]",
+        'id = "share-siblings"',
+        `root = "${defaultDataDir}"`,
+        'allowlist = ["other", "shell/profile.zsh", "shell/secrets.zsh.bak"]',
+        "[[project_backups]]",
+        'id = "custom-xdg-data-siblings"',
+        `root = "${customXdgAbs}"`,
+        'allowlist = ["other", "shell/profile.zsh", "shell/secrets.zsh.bak"]',
+      ].join("\n"),
+    );
+    const loadedSafe = loadCockpitPaths({
+      configPath: REPO_REGISTRY,
+      localPath: safeShellOverlay,
+      home: fakeHome,
+      env: absEnv,
+    });
+    expect(loadedSafe.project_backups.find((b) => b.id === "share-siblings")?.exclude).toContain(
+      "~/.local/share/shell/secrets.zsh",
     );
   });
 });

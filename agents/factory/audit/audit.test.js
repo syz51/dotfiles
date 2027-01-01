@@ -564,7 +564,10 @@ describe("host posture checks", () => {
       '  "~/.local/state/agent-board/secrets",',
       '  "~/.local/share/agent-board/token",',
       '  "~/.config/gh/hosts.yml",',
+      '  "~/.local/share/shell/secrets.zsh",',
       '  "~/Library/Application Support/orca/antigravity-accounts/vault",',
+      '  "~/Library/Application Support/orca/orca-e2ee-keypair.json",',
+      '  "~/Library/Application Support/orca/agent-session-authority.key",',
       "]",
       "[[cockpits]]",
       'id = "t3"',
@@ -611,7 +614,7 @@ describe("host posture checks", () => {
     expect(code).toBe(0);
     expect(found["posture.agy-run-policy.ok"]).toMatchObject({ severity: "info" });
     expect(found["posture.setups-toml.ok"]).toMatchObject({ severity: "info", title: expect.stringMatching(/^setups\.toml valid \(\d+ setups\)$/) });
-    expect(found["posture.cockpit-paths.ok"]).toMatchObject({ severity: "info", title: "cockpit-paths.toml valid (4 core exclude_paths)" });
+    expect(found["posture.cockpit-paths.ok"]).toMatchObject({ severity: "info", title: "cockpit-paths.toml valid (7 core exclude_paths)" });
     expect(found["posture.orca-hooks.ok"]).toMatchObject({ severity: "info", title: "Orca managed status hooks disabled across 2 profiles" });
     expect(found["posture.factory-weekly-launchagent.ok"]).toMatchObject({ severity: "info" });
     expect(found["posture.factory-friction-launchagent.ok"]).toMatchObject({ severity: "info" });
@@ -683,5 +686,39 @@ describe("host posture checks", () => {
       severity: "medium",
       title: expect.stringContaining("claude-factory/friction-launchd.log"),
     });
+  });
+
+  test("fails cockpit-paths posture check when shell/secrets.zsh or Orca key excludes are removed", () => {
+    const allExcludes = [
+      ["agent-board/secrets", "~/.local/state/agent-board/secrets"],
+      ["agent-board/token", "~/.local/share/agent-board/token"],
+      ["gh/hosts.yml", "~/.config/gh/hosts.yml"],
+      ["shell/secrets.zsh", "~/.local/share/shell/secrets.zsh"],
+      ["orca/antigravity-accounts/vault", "~/Library/Application Support/orca/antigravity-accounts/vault"],
+      ["orca/orca-e2ee-keypair.json", "~/Library/Application Support/orca/orca-e2ee-keypair.json"],
+      ["orca/agent-session-authority.key", "~/Library/Application Support/orca/agent-session-authority.key"],
+    ];
+    for (const [omittedSuffix] of allExcludes) {
+      const hostHome = join(scratch, `missing-exclude-${omittedSuffix.replace(/[^a-z0-9]+/gi, "-")}`);
+      writeHealthyHost(hostHome);
+      const remaining = allExcludes.filter(([suffix]) => suffix !== omittedSuffix).map(([, path]) => `  "${path}",`);
+      write(join(hostHome, ".config", "agents", "cockpit-paths.toml"), [
+        "schema_version = 1",
+        "[core]",
+        "exclude_paths = [",
+        ...remaining,
+        "]",
+        "[[cockpits]]",
+        'id = "t3"',
+        "enabled = true",
+      ].join("\n"));
+      const findings = hostPostureFindings({ paths: { home: hostHome, hostChecks: true } });
+      const found = Object.fromEntries(findings.map((f) => [f.id, f]));
+      expect(found["posture.cockpit-paths.ok"], omittedSuffix).toBeUndefined();
+      expect(found["posture.cockpit-paths.exclude-paths"], omittedSuffix).toMatchObject({
+        severity: "high",
+        title: expect.stringContaining(omittedSuffix),
+      });
+    }
   });
 });

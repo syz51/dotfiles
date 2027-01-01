@@ -833,14 +833,18 @@ export async function runAgyPrompt({
     const customXdgConfigHome = env.XDG_CONFIG_HOME?.trim()
       ? resolve(callerBase, expandHome(env.XDG_CONFIG_HOME.trim(), home))
       : null;
+    const customXdgDataHome = env.XDG_DATA_HOME?.trim()
+      ? resolve(callerBase, expandHome(env.XDG_DATA_HOME.trim(), home))
+      : null;
     const cockpitDenyEnv =
-      customT3Home || customBoardHome || customGhConfigDir || customXdgConfigHome
+      customT3Home || customBoardHome || customGhConfigDir || customXdgConfigHome || customXdgDataHome
       ? {
           ...env,
           ...(customT3Home ? { T3CODE_HOME: customT3Home } : {}),
           ...(customBoardHome ? { BOARD_HOME: customBoardHome } : {}),
           ...(customGhConfigDir ? { GH_CONFIG_DIR: customGhConfigDir } : {}),
           ...(customXdgConfigHome ? { XDG_CONFIG_HOME: customXdgConfigHome } : {}),
+          ...(customXdgDataHome ? { XDG_DATA_HOME: customXdgDataHome } : {}),
         }
       : env;
     const cockpitDenies = cockpitReadDenyPaths(null, { home, env: cockpitDenyEnv });
@@ -866,6 +870,8 @@ export async function runAgyPrompt({
         join(home, ".config", "kb-rag-agent"),
         join(home, ".config", "rclone", "colab-drive.conf"),
         join(home, ".config", "zenodo"),
+        join(home, ".local", "share", "shell", "secrets.zsh"),
+        ...(customXdgDataHome ? [join(customXdgDataHome, "shell", "secrets.zsh")] : []),
         join(home, ".local", "share", "vps-infra", "recovery"),
         join(home, ".local", "share", "vps-infra", "secrets"),
         join(home, ".local", "state", "agent-board", "secrets"),
@@ -1508,14 +1514,18 @@ export async function runAgyStreamSession({
     const customXdgConfigHome = env.XDG_CONFIG_HOME?.trim()
       ? resolve(callerBase, expandHome(env.XDG_CONFIG_HOME.trim(), home))
       : null;
+    const customXdgDataHome = env.XDG_DATA_HOME?.trim()
+      ? resolve(callerBase, expandHome(env.XDG_DATA_HOME.trim(), home))
+      : null;
     const cockpitDenyEnv =
-      customT3Home || customBoardHome || customGhConfigDir || customXdgConfigHome
+      customT3Home || customBoardHome || customGhConfigDir || customXdgConfigHome || customXdgDataHome
         ? {
             ...env,
             ...(customT3Home ? { T3CODE_HOME: customT3Home } : {}),
             ...(customBoardHome ? { BOARD_HOME: customBoardHome } : {}),
             ...(customGhConfigDir ? { GH_CONFIG_DIR: customGhConfigDir } : {}),
             ...(customXdgConfigHome ? { XDG_CONFIG_HOME: customXdgConfigHome } : {}),
+            ...(customXdgDataHome ? { XDG_DATA_HOME: customXdgDataHome } : {}),
           }
         : env;
     const cockpitDenies = cockpitReadDenyPaths(null, { home, env: cockpitDenyEnv });
@@ -1550,6 +1560,8 @@ export async function runAgyStreamSession({
         join(home, ".config", "kb-rag-agent"),
         join(home, ".config", "rclone", "colab-drive.conf"),
         join(home, ".config", "zenodo"),
+        join(home, ".local", "share", "shell", "secrets.zsh"),
+        ...(customXdgDataHome ? [join(customXdgDataHome, "shell", "secrets.zsh")] : []),
         join(home, ".local", "share", "vps-infra", "recovery"),
         join(home, ".local", "share", "vps-infra", "secrets"),
         join(home, ".local", "state", "agent-board", "secrets"),

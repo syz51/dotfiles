@@ -333,6 +333,112 @@ describe("guard-file-reads", () => {
     expect(findFileReadViolation({ toolName: "read_file", filePath: tildeXdgSibling, cwd: root }, tildeOpts)).toBeUndefined();
   });
 
+  test("denies read_file/Read on ~/.local/share/shell/secrets.zsh and $XDG_DATA_HOME/shell/secrets.zsh (direct, tilde, relative, .., symlinks) while allowing sibling ~/.local/share files", () => {
+    const defaultDataDir = join(home, ".local", "share");
+    const defaultShellDir = join(defaultDataDir, "shell");
+    const defaultSecrets = join(defaultShellDir, "secrets.zsh");
+    const defaultProfile = join(defaultShellDir, "profile.zsh");
+    const defaultSecretsBak = join(defaultShellDir, "secrets.zsh.bak");
+    const siblingShareFile = join(defaultDataDir, "other", "notes.txt");
+    const linkToDefaultSecrets = join(root, "link-default-shell-secrets.zsh");
+    const linkToDefaultShellDir = join(root, "link-default-shell-dir");
+
+    const customXdgDataDir = join(root, "custom-xdg-data");
+    const customXdgShellDir = join(customXdgDataDir, "shell");
+    const customXdgSecrets = join(customXdgShellDir, "secrets.zsh");
+    const customXdgProfile = join(customXdgShellDir, "profile.zsh");
+    const customXdgSibling = join(customXdgDataDir, "other", "notes.txt");
+    const linkToCustomXdgSecrets = join(root, "link-custom-xdg-shell-secrets.zsh");
+    const linkToCustomXdgShellDir = join(root, "link-custom-xdg-shell-dir");
+
+    const tildeXdgDataDir = join(home, "tilde-xdg-data");
+    const tildeXdgSecrets = join(tildeXdgDataDir, "shell", "secrets.zsh");
+    const tildeXdgSibling = join(tildeXdgDataDir, "shell", "profile.zsh");
+
+    mkdirSync(defaultShellDir, { recursive: true });
+    mkdirSync(join(defaultDataDir, "other"), { recursive: true });
+    mkdirSync(customXdgShellDir, { recursive: true });
+    mkdirSync(join(customXdgDataDir, "other"), { recursive: true });
+    mkdirSync(join(tildeXdgDataDir, "shell"), { recursive: true });
+
+    writeFileSync(defaultSecrets, "export RIOT_KEY='default-secret'\n", { mode: 0o600 });
+    writeFileSync(defaultProfile, "# shell profile\n");
+    writeFileSync(defaultSecretsBak, "# backup note\n");
+    writeFileSync(siblingShareFile, "ok\n");
+    symlinkSync(defaultSecrets, linkToDefaultSecrets);
+    symlinkSync(defaultShellDir, linkToDefaultShellDir);
+
+    writeFileSync(customXdgSecrets, "export RIOT_KEY='custom-xdg-secret'\n", { mode: 0o600 });
+    writeFileSync(customXdgProfile, "# custom profile\n");
+    writeFileSync(customXdgSibling, "ok\n");
+    symlinkSync(customXdgSecrets, linkToCustomXdgSecrets);
+    symlinkSync(customXdgShellDir, linkToCustomXdgShellDir);
+
+    writeFileSync(tildeXdgSecrets, "export RIOT_KEY='tilde-xdg-secret'\n", { mode: 0o600 });
+    writeFileSync(tildeXdgSibling, "# tilde profile\n");
+
+    const defaultOpts = { home, env: { HOME: home } };
+    for (const [toolName, filePath, cwd] of [
+      ["read_file", defaultSecrets, root],
+      ["Read", "~/.local/share/shell/secrets.zsh", root],
+      ["Read", "./secrets.zsh", defaultShellDir],
+      ["view_file", "../shell/secrets.zsh", join(defaultDataDir, "other")],
+      ["read_file", linkToDefaultSecrets, root],
+      ["Read", join(linkToDefaultShellDir, "secrets.zsh"), root],
+    ]) {
+      const reason = findFileReadViolation({ toolName, filePath, cwd }, defaultOpts);
+      expect(reason, `${toolName} ${filePath}`).toBeDefined();
+      expect(reason).toContain(defaultSecrets);
+      expect(reason).toContain("matches protected secret path");
+      expect(reason).toContain("shell secrets.zsh");
+    }
+    expect(findFileReadViolation({ toolName: "read_file", filePath: defaultProfile, cwd: root }, defaultOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "Read", filePath: defaultSecretsBak, cwd: root }, defaultOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: siblingShareFile, cwd: root }, defaultOpts)).toBeUndefined();
+
+    // Absolute XDG_DATA_HOME denies its shell/secrets.zsh AND default ~/.local/share/shell/secrets.zsh
+    const customOpts = {
+      home,
+      env: { HOME: home, XDG_DATA_HOME: customXdgDataDir },
+    };
+    for (const [toolName, filePath, cwd, expectedReal] of [
+      ["read_file", customXdgSecrets, root, customXdgSecrets],
+      ["Read", "./secrets.zsh", customXdgShellDir, customXdgSecrets],
+      ["view_file", "../shell/secrets.zsh", join(customXdgDataDir, "other"), customXdgSecrets],
+      ["read_file", linkToCustomXdgSecrets, root, customXdgSecrets],
+      ["Read", join(linkToCustomXdgShellDir, "secrets.zsh"), root, customXdgSecrets],
+      ["read_file", defaultSecrets, root, defaultSecrets],
+      ["Read", "~/.local/share/shell/secrets.zsh", root, defaultSecrets],
+      ["read_file", linkToDefaultSecrets, root, defaultSecrets],
+    ]) {
+      const reason = findFileReadViolation({ toolName, filePath, cwd }, customOpts);
+      expect(reason, `custom XDG_DATA_HOME ${toolName} ${filePath}`).toBeDefined();
+      expect(reason).toContain(expectedReal);
+      expect(reason).toContain("matches protected secret path");
+    }
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customXdgProfile, cwd: root }, customOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customXdgSibling, cwd: root }, customOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: siblingShareFile, cwd: root }, customOpts)).toBeUndefined();
+
+    // Relative XDG_DATA_HOME resolves against cwd
+    const relOpts = {
+      home,
+      env: { HOME: home, XDG_DATA_HOME: "custom-xdg-data" },
+    };
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customXdgSecrets, cwd: root }, relOpts)).toContain(customXdgSecrets);
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customXdgProfile, cwd: root }, relOpts)).toBeUndefined();
+    expect(findFileReadViolation({ toolName: "read_file", filePath: customXdgSibling, cwd: root }, relOpts)).toBeUndefined();
+
+    // Tilde-prefixed XDG_DATA_HOME
+    const tildeOpts = {
+      home,
+      env: { HOME: home, XDG_DATA_HOME: "~/tilde-xdg-data" },
+    };
+    expect(findFileReadViolation({ toolName: "read_file", filePath: tildeXdgSecrets, cwd: root }, tildeOpts)).toContain(tildeXdgSecrets);
+    expect(findFileReadViolation({ toolName: "read_file", filePath: defaultSecrets, cwd: root }, tildeOpts)).toContain(defaultSecrets);
+    expect(findFileReadViolation({ toolName: "read_file", filePath: tildeXdgSibling, cwd: root }, tildeOpts)).toBeUndefined();
+  });
+
   test("CLI fails closed with exit 2 on empty, invalid, or non-object stdin JSON and thrown errors (dotfiles-1218)", () => {
     const script = join(import.meta.dir, "guard-file-reads.js");
     const runCli = (input, env = { ...process.env, HOME: home }) =>
