@@ -18,7 +18,7 @@ export const ARCHETYPES = {
   "app-ui": {
     defaultLang: "bun",
     defaultWorktreeData: "symlink",
-    oracleSummary: "Typecheck + unit tests + Layer-1 UX physics floor (zero console/overflow/CLS defects)",
+    oracleSummary: "Typecheck + zero-warning lint (denyWarnings: true) + unit tests + Layer-1 UX physics floor (zero console/overflow/CLS defects)",
     harnessSummary: "climb.json (visual-pairwise, unrestricted-ui) + ui-brief.md",
   },
   "game-sim": {
@@ -66,19 +66,19 @@ export const ARCHETYPES = {
   "service-infra": {
     defaultLang: "rust",
     defaultWorktreeData: "symlink",
-    oracleSummary: "Offline boundary/contract test suites and host/review guards",
+    oracleSummary: "Format, lint (-D warnings), offline boundary/contract test suites, and host/review guards",
     harnessSummary: "AGENTS.md + SHA-pinned PR CI + optional climb.metric.json",
   },
   "agent-eval": {
     defaultLang: "bun",
     defaultWorktreeData: "symlink",
-    oracleSummary: "Deterministic rubric/entailment/boundary graders + context budget gate",
+    oracleSummary: "Zero-warning lint (denyWarnings: true) + deterministic rubric/entailment/boundary graders + context budget gate",
     harnessSummary: "climb.json (metric+text-pairwise, behavioral-qa, VerbosityBiasReport, bad/guard/control)",
   },
   "analytical-workbench": {
     defaultLang: "python",
     defaultWorktreeData: "symlink",
-    oracleSummary: "Schema/boundary validation tests + deterministic scoring + shrinkage checks",
+    oracleSummary: "Zero-warning lint (ruff check .) + schema/boundary validation tests + deterministic scoring + shrinkage checks",
     harnessSummary: "AGENTS.md + SHA-pinned PR CI + STATUS.md + optional climb.metric.json",
   },
   "sim-distill": {
@@ -98,21 +98,36 @@ export function archetypeMeta(archetype, profile) {
   return entry;
 }
 
-function defaultCheckCommand(lang) {
-  if (lang === "rust") return ["cargo", "test", "--workspace", "--quiet"];
-  if (lang === "bun") return ["bun", "test"];
-  return ["uv", "run", "--no-project", "--with", "pytest", "python", "-B", "-m", "pytest", "-q"];
+function defaultCheckCommands(lang, archetype) {
+  if (lang === "rust") {
+    return [
+      ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+      ["cargo", "test", "--workspace", "--quiet"],
+    ];
+  }
+  if (lang === "bun") {
+    return [
+      archetype === "app-ui" ? ["vp", "check", "--deny-warnings"] : ["bunx", "oxlint", "--deny-warnings", "."],
+      ["bun", "test"],
+    ];
+  }
+  return [
+    ["uv", "run", "--no-project", "--with", "ruff", "ruff", "check", "."],
+    ["uv", "run", "--no-project", "--with", "pytest", "python", "-B", "-m", "pytest", "-q"],
+  ];
 }
 
-function defaultVerifyLines(lang, isPublic) {
+function defaultVerifyLines(lang, isPublic, archetype) {
   const lines = [];
   if (lang === "rust") {
     lines.push("cargo fmt --all -- --check");
     lines.push("cargo clippy --workspace --all-targets -- -D warnings");
     lines.push("cargo test --workspace --quiet");
   } else if (lang === "bun") {
+    lines.push(archetype === "app-ui" ? "vp check --deny-warnings" : "bunx oxlint --deny-warnings .");
     lines.push("bun test");
   } else {
+    lines.push("uv run --no-project --with ruff ruff check .");
     lines.push("uv run --no-project --with pytest python -B -m pytest -q");
   }
   if (isPublic) {
@@ -121,10 +136,20 @@ function defaultVerifyLines(lang, isPublic) {
   return lines;
 }
 
+function zeroWarningStaticCheckNote(lang) {
+  if (lang === "rust") {
+    return "- **Zero-warning static checks (allow or block):** Every lint is off or error-only (`cargo clippy --workspace --all-targets -- -D warnings`); never leave non-fatal warnings.";
+  }
+  if (lang === "bun") {
+    return "- **Zero-warning static checks (allow or block):** Every lint rule is `\"error\"` or `\"off\"`, never `\"warn\"`; fail closed via `lint: { options: { denyWarnings: true } }` in `vite.config.ts` and `vp check --deny-warnings` (or `oxlint --deny-warnings .`).";
+  }
+  return "- **Zero-warning static checks (allow or block):** Keep `ruff check .` error-only (never `--exit-zero`; pass `--exit-non-zero-on-fix` whenever `--fix` is used).";
+}
+
 function renderAgentsMd({ name, board, archetype, profile, lang, worktreeData, isPublic, configPath }) {
   const meta = archetypeMeta(archetype, profile);
   const label = profile ? `${archetype} (${profile})` : archetype;
-  const verifyLines = defaultVerifyLines(lang, isPublic);
+  const verifyLines = defaultVerifyLines(lang, isPublic, archetype);
   const sections = [
     `# ${name}`,
     "",
@@ -140,6 +165,8 @@ function renderAgentsMd({ name, board, archetype, profile, lang, worktreeData, i
     "```sh",
     ...verifyLines,
     "```",
+    "",
+    zeroWarningStaticCheckNote(lang),
   ];
 
   if (worktreeData === "cow") {
@@ -239,11 +266,18 @@ function renderCiYml({ lang, isPublic }) {
       "        timeout-minutes: 3",
       "        with:",
       "          bun-version: 1.4.4",
-      "      - name: Install and test",
+      "      - name: Install, lint, and test",
       "        shell: bash",
       "        run: |",
       "          set -euo pipefail",
       "          if [ -f bun.lock ]; then bun install --frozen-lockfile; fi",
+      "          if [ -x node_modules/.bin/vp ]; then",
+      "            ./node_modules/.bin/vp check --deny-warnings",
+      "          elif [ -x node_modules/.bin/oxlint ]; then",
+      "            ./node_modules/.bin/oxlint --deny-warnings .",
+      "          else",
+      "            bunx oxlint --deny-warnings .",
+      "          fi",
       "          bun test",
     );
   } else {
@@ -252,10 +286,11 @@ function renderCiYml({ lang, isPublic }) {
       "        with:",
       "          version: 0.13.5",
       "          enable-cache: false",
-      "      - name: Run offline tests",
+      "      - name: Lint and run offline tests",
       "        shell: bash",
       "        run: |",
       "          set -euo pipefail",
+      "          uv run --no-project --with ruff ruff check .",
       "          uv run --no-project --with pytest python -B -m pytest -q",
     );
   }
@@ -330,7 +365,7 @@ function slugifyClimbName(raw) {
 }
 
 function renderClimbConfig({ name, archetype, lang, target }) {
-  const checks = [defaultCheckCommand(lang)];
+  const checks = defaultCheckCommands(lang, archetype);
   const runName = slugifyClimbName(target ? `${name}-${target}` : name);
 
   if (archetype === "app-ui") {
@@ -730,12 +765,20 @@ function renderResearchToml({ name, board, profile }) {
       'name = "archive"',
       'run = ["lab", "archive", "check", "--format", "jsonl"]',
       "",
+      "[[lab.checks]]",
+      'name = "lint"',
+      'run = ["uv", "run", "--no-project", "--with", "ruff", "ruff", "check", "."]',
+      "",
     );
   } else if (profile === "quant") {
     lines.push(
       "[[lab.checks]]",
       'name = "archive"',
       'run = ["lab", "archive", "check", "--format", "jsonl"]',
+      "",
+      "[[lab.checks]]",
+      'name = "lint"',
+      'run = ["uv", "run", "--no-project", "--with", "ruff", "ruff", "check", "."]',
       "",
       "[[lab.checks]]",
       'name = "quant-oracle"',
@@ -747,6 +790,10 @@ function renderResearchToml({ name, board, profile }) {
       "[[lab.checks]]",
       'name = "archive"',
       'run = ["lab", "archive", "check", "--format", "jsonl"]',
+      "",
+      "[[lab.checks]]",
+      'name = "lint"',
+      'run = ["uv", "run", "--no-project", "--with", "ruff", "ruff", "check", "."]',
       "",
       "[[lab.checks]]",
       'name = "formal-oracle"',
@@ -1263,7 +1310,7 @@ def main() -> int:
         "seed": args.seed,
         "sim_train_score": 0.62,
         "sim_calib_score": 0.60,
-        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "generated_at": dt.datetime.now(dt.UTC).isoformat(),
     }
     out_manifest = Path(args.out_manifest)
     out_manifest.parent.mkdir(parents=True, exist_ok=True)

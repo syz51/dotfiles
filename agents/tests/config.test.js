@@ -779,6 +779,17 @@ describe("in-repo skills", () => {
     expect(read("agents/skills/headless-browser/scripts/browse.ts")).toMatch(/case 'dir': opts\.dir = resolve\(next\(\)\)/);
   });
 
+  test("project-bootstrap Day-0 checklist requires zero-warning allow-or-block static checks", () => {
+    const { body } = frontmatter("agents/skills/project-bootstrap/SKILL.md");
+    expect(body).toContain("Zero-warning static checks (allow or block)");
+    expect(body).toContain("cargo clippy --workspace --all-targets -- -D warnings");
+    expect(body).toContain("denyWarnings: true");
+    expect(body).toContain("vp check --deny-warnings");
+    expect(body).toContain("oxlint --deny-warnings .");
+    expect(body).toContain("ruff check .");
+    expect(body).toContain("--exit-non-zero-on-fix");
+  });
+
   test("diff-review skill keeps its checkout-path support, loosened-guarantee check, and JSON findings shape", () => {
     const { meta, body } = frontmatter("agents/skills/diff-review/SKILL.md");
     expect(Object.keys(meta).sort()).toEqual(["argument-hint", "description", "name"]);
