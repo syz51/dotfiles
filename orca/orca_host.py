@@ -23,7 +23,7 @@ import tempfile
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 LABEL = "com.syz51.orca.serve"
@@ -118,6 +118,15 @@ def local_cli_path(home: Optional[Path] = None) -> Path:
     return base / ".local" / "bin" / "orca"
 
 
+def _is_app_bundle_path(path: str) -> bool:
+    """Return True when `path` points inside a macOS `.app` bundle."""
+    cleaned = path.strip()
+    if not cleaned:
+        return False
+    parts = PurePosixPath(cleaned).parts
+    return any(len(part) > 4 and part.lower().endswith(".app") for part in parts[:-1])
+
+
 def _is_app_bundle_bash_script(orca_bin: str) -> Optional[Path]:
     """Return resolved path when `orca_bin` is a bash shebang script inside a `.app` bundle."""
     try:
@@ -125,7 +134,7 @@ def _is_app_bundle_bash_script(orca_bin: str) -> Optional[Path]:
         if not candidate.exists() or not candidate.is_file():
             return None
         resolved = candidate.resolve()
-        if ".app/" not in resolved.as_posix():
+        if not _is_app_bundle_path(resolved.as_posix()):
             return None
         with resolved.open("rb") as fh:
             lines = fh.read(64).splitlines()
@@ -135,6 +144,25 @@ def _is_app_bundle_bash_script(orca_bin: str) -> Optional[Path]:
     if first_line.startswith(b"#!") and b"bash" in first_line:
         return resolved
     return None
+
+
+def _serve_program_arguments(orca_bin: str, *args: str) -> list[str]:
+    """Build LaunchAgent ProgramArguments without direct `.app` shebang `execve`.
+
+    Portable across Linux CI and macOS: any `*.app/...` path is invoked through
+    `/bin/bash` without requiring `/Applications/Orca.app` to exist locally.
+    Local symlinks that resolve to a `.app` bash script are also unwrapped
+    through `/bin/bash`, while non-`.app` wrapper paths stay direct.
+    """
+    cleaned = orca_bin.strip()
+    if not cleaned:
+        raise OrcaHostError("orca_bin must be non-empty")
+    if _is_app_bundle_path(cleaned):
+        return ["/bin/bash", cleaned, *args]
+    resolved_script = _is_app_bundle_bash_script(cleaned)
+    if resolved_script is not None:
+        return ["/bin/bash", str(resolved_script), *args]
+    return [cleaned, *args]
 
 
 def orca_cli_argv(
@@ -255,6 +283,18 @@ def check_serve_plist_invariants(plist_obj: Mapping[str, Any], *, allow_placehol
         errors.append("ProgramArguments must be a list of strings")
         args = []
     else:
+        if not args or not args[0].strip():
+            errors.append("ProgramArguments must start with a non-empty executable path")
+        elif _is_app_bundle_path(args[0]):
+            errors.append(
+                f"ProgramArguments[0] must not execute an .app bundle path directly ({args[0]!r}); "
+                "invoke .app scripts via '/bin/bash' or use a non-.app wrapper path "
+                "(avoids macOS kTCCServiceSystemPolicyAppBundles stalls)"
+            )
+        elif PurePosixPath(args[0]).name == "bash" and (
+            len(args) < 2 or not args[1].strip() or args[1] == "serve" or args[1].startswith("-")
+        ):
+            errors.append("ProgramArguments starting with bash must specify the orca script path before 'serve'")
         if "serve" not in args:
             errors.append("ProgramArguments must include 'serve'")
         if "--refuse-public" not in args:
@@ -351,8 +391,8 @@ def render_serve_plist(
         raise OrcaHostError(f"template {template_path} failed invariant checks: {'; '.join(template_errors)}")
 
     rendered: dict[str, Any] = dict(template_obj)
-    rendered["ProgramArguments"] = [
-        orca_bin.strip(),
+    rendered["ProgramArguments"] = _serve_program_arguments(
+        orca_bin,
         "serve",
         "--port",
         str(int(port)),
@@ -362,7 +402,7 @@ def render_serve_plist(
         checked_pairing,
         "--refuse-public",
         "--supervise",
-    ]
+    )
     env_vars = dict(template_obj.get("EnvironmentVariables") or {})
     for key, val in list(env_vars.items()):
         if isinstance(val, str):

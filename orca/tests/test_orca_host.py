@@ -65,10 +65,49 @@ class TestOrcaHost(unittest.TestCase):
         raw = oh.TEMPLATE_PATH.read_bytes()
         parsed = oh.validate_plist_bytes(raw, require_macos_tools=(sys.platform == "darwin"))
         self.assertEqual(oh.check_serve_plist_invariants(parsed, allow_placeholders=True), [])
+        self.assertEqual(parsed["ProgramArguments"][:3], ["/bin/bash", oh.DEFAULT_ORCA_BIN, "serve"])
         self.assertNotIn("--grant-desktop-control", parsed["ProgramArguments"])
         self.assertEqual(parsed["EnvironmentVariables"]["ORCA_SERVE_RUNTIME"], "orcad")
         self.assertGreaterEqual(parsed["ExitTimeOut"], oh.MIN_EXIT_TIMEOUT_SECONDS)
         self.assertIs(parsed["AbandonProcessGroup"], False)
+
+    def test_plist_invariants_reject_direct_app_bundle_exec_and_accept_bash_or_wrapper(self) -> None:
+        base = oh.validate_plist_bytes(oh.TEMPLATE_PATH.read_bytes(), require_macos_tools=False)
+        tail = base["ProgramArguments"][2:]  # ["serve", "--port", ...]
+
+        for direct_app_path in (
+            oh.DEFAULT_ORCA_BIN,
+            "/Users/example/Applications/Orca Canary.app/Contents/Resources/bin/orca",
+            "/Applications/Orca.APP/Contents/Resources/bin/orca",
+        ):
+            with self.subTest(direct_app_path=direct_app_path):
+                direct = dict(base, ProgramArguments=[direct_app_path, *tail])
+                errs = oh.check_serve_plist_invariants(direct, allow_placeholders=True)
+                self.assertTrue(
+                    any("ProgramArguments[0]" in e and ".app" in e for e in errs),
+                    msg=errs,
+                )
+
+        # Malformed bash invocation without target script path is rejected.
+        bad_bash = dict(base, ProgramArguments=["/bin/bash", *tail])
+        errs_bash = oh.check_serve_plist_invariants(bad_bash, allow_placeholders=True)
+        self.assertTrue(any("bash" in e for e in errs_bash), msg=errs_bash)
+
+        # Empty ProgramArguments is rejected.
+        empty_args = dict(base, ProgramArguments=[])
+        errs_empty = oh.check_serve_plist_invariants(empty_args, allow_placeholders=True)
+        self.assertTrue(any("non-empty executable" in e for e in errs_empty), msg=errs_empty)
+
+        # /bin/bash + .app script and non-.app wrapper paths are accepted.
+        for valid_argv in (
+            ["/bin/bash", oh.DEFAULT_ORCA_BIN, *tail],
+            ["/bin/bash", "/Users/example/Applications/Orca Canary.app/Contents/Resources/bin/orca", *tail],
+            ["/Users/example/.local/bin/orca", *tail],
+            ["/Users/example/.config/orca/bin/orca", *tail],
+        ):
+            with self.subTest(valid_argv=valid_argv[:2]):
+                candidate = dict(base, ProgramArguments=valid_argv)
+                self.assertEqual(oh.check_serve_plist_invariants(candidate, allow_placeholders=True), [])
 
     def test_plist_invariants_reject_missing_or_short_exit_timeout_and_abandon_pg(self) -> None:
         base = oh.validate_plist_bytes(oh.TEMPLATE_PATH.read_bytes(), require_macos_tools=False)
@@ -112,6 +151,7 @@ class TestOrcaHost(unittest.TestCase):
                     rendered = oh.render_serve_plist(bind=valid_bind, port=6768, home=fake_home)
                     parsed = oh.validate_plist_bytes(rendered, require_macos_tools=(sys.platform == "darwin"))
                     self.assertEqual(oh.check_serve_plist_invariants(parsed, allow_placeholders=False), [])
+                    self.assertEqual(parsed["ProgramArguments"][:3], ["/bin/bash", oh.DEFAULT_ORCA_BIN, "serve"])
                     self.assertEqual(parsed["EnvironmentVariables"]["HOME"], str(fake_home))
                     self.assertEqual(parsed["EnvironmentVariables"]["ORCA_SERVE_RUNTIME"], "orcad")
                     self.assertIn(valid_bind, parsed["ProgramArguments"])
@@ -133,6 +173,45 @@ class TestOrcaHost(unittest.TestCase):
             with self.subTest(bad_bind=bad_bind):
                 with self.assertRaises(oh.OrcaHostError):
                     oh.render_serve_plist(bind=bad_bind)
+
+    def test_render_serve_plist_wraps_app_paths_and_preserves_non_app_wrappers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_home = root / "home"
+
+            # Nonexistent custom .app path is still wrapped via /bin/bash (portable across Linux CI & macOS).
+            custom_app_bin = "/Users/example/Applications/Orca Canary.app/Contents/Resources/bin/orca"
+            parsed_app = oh.validate_plist_bytes(
+                oh.render_serve_plist(bind="127.0.0.1", home=fake_home, orca_bin=custom_app_bin),
+                require_macos_tools=False,
+            )
+            self.assertEqual(parsed_app["ProgramArguments"][:3], ["/bin/bash", custom_app_bin, "serve"])
+            self.assertEqual(oh.check_serve_plist_invariants(parsed_app, allow_placeholders=False), [])
+
+            # Non-.app symlink resolving to a .app bash script is unwrapped via /bin/bash.
+            app_script = root / "Orca.app" / "Contents" / "Resources" / "bin" / "orca"
+            app_script.parent.mkdir(parents=True)
+            app_script.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            app_script.chmod(0o755)
+            legacy_link = root / "legacy-orca"
+            legacy_link.symlink_to(app_script)
+            parsed_legacy = oh.validate_plist_bytes(
+                oh.render_serve_plist(bind="127.0.0.1", home=fake_home, orca_bin=str(legacy_link)),
+                require_macos_tools=False,
+            )
+            self.assertEqual(parsed_legacy["ProgramArguments"][:3], ["/bin/bash", str(app_script.resolve()), "serve"])
+
+            # Non-.app wrapper paths (including symlink to orca/bin/orca) remain direct.
+            wrapper_link = root / "wrapper-orca"
+            wrapper_link.symlink_to(oh.DEFAULT_CLI_WRAPPER_PATH)
+            for wrapper in (str(wrapper_link), "/Users/example/.local/bin/orca"):
+                with self.subTest(wrapper=wrapper):
+                    parsed_wrapper = oh.validate_plist_bytes(
+                        oh.render_serve_plist(bind="127.0.0.1", home=fake_home, orca_bin=wrapper),
+                        require_macos_tools=False,
+                    )
+                    self.assertEqual(parsed_wrapper["ProgramArguments"][:2], [wrapper, "serve"])
+                    self.assertEqual(oh.check_serve_plist_invariants(parsed_wrapper, allow_placeholders=False), [])
 
     def test_install_serve_writes_atomically_and_leaves_t3_plist_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
