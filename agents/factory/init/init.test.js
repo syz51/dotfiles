@@ -125,13 +125,65 @@ describe("factory init across all 8 archetypes (11 profiles)", () => {
     expect(cfg.judge.verbosityBiasCheck).toBe(true);
   });
 
-  test("CI templates across rust, bun, and python are all SHA-pinned", () => {
-    for (const lang of ["rust", "bun", "python"]) {
+  test("CI templates across rust, bun, and python are all SHA-pinned and enforce zero-warning static checks", () => {
+    const expectedByLang = {
+      rust: {
+        ci: ["cargo clippy --workspace --all-targets -- -D warnings"],
+        agents: ["Zero-warning static checks (allow or block)", "cargo clippy --workspace --all-targets -- -D warnings"],
+        climbCheck: ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+      },
+      bun: {
+        ci: ["./node_modules/.bin/vp check --deny-warnings", "oxlint --deny-warnings ."],
+        agents: ["Zero-warning static checks (allow or block)", "denyWarnings: true", "never `\"warn\"`"],
+        climbCheck: ["bunx", "oxlint", "--deny-warnings", "."],
+      },
+      python: {
+        ci: ["uv run --no-project --with ruff ruff check ."],
+        agents: ["Zero-warning static checks (allow or block)", "ruff check .", "--exit-non-zero-on-fix"],
+        climbCheck: ["uv", "run", "--no-project", "--with", "ruff", "ruff", "check", "."],
+      },
+    };
+    for (const [lang, expected] of Object.entries(expectedByLang)) {
       const dir = makeTempDir();
       initProject({ archetype: "cli-library-plugin", lang, dir });
       const ci = readFileSync(join(dir, ".github/workflows/ci.yml"), "utf8");
+      const agents = readFileSync(join(dir, "AGENTS.md"), "utf8");
+      const climb = loadConfig(join(dir, "climb.metric.json"));
       assertAllActionsShaPinned(ci);
+      for (const snippet of expected.ci) expect(ci, `${lang} CI`).toContain(snippet);
+      for (const snippet of expected.agents) expect(agents, `${lang} AGENTS.md`).toContain(snippet);
+      expect(climb.checks, `${lang} climb.metric.json checks`).toContainEqual(expected.climbCheck);
     }
+
+    // app-ui defaults to vp check --deny-warnings in AGENTS.md and climb.json checks
+    const appDir = makeTempDir();
+    initProject({ archetype: "app-ui", dir: appDir });
+    const appAgents = readFileSync(join(appDir, "AGENTS.md"), "utf8");
+    const appClimb = loadConfig(join(appDir, "climb.json"));
+    expect(appAgents).toContain("vp check --deny-warnings");
+    expect(appAgents).toContain("denyWarnings: true");
+    expect(appClimb.checks).toContainEqual(["vp", "check", "--deny-warnings"]);
+
+    // Python research profiles wire ruff check . into [[lab.checks]]
+    for (const profile of ["quant", "formal-math", "philology-ir"]) {
+      const resDir = makeTempDir();
+      initProject({ archetype: "research", profile, dir: resDir });
+      const toml = Bun.TOML.parse(readFileSync(join(resDir, "research.toml"), "utf8"));
+      expect(toml.lab?.checks, `research:${profile} lab.checks`).toContainEqual({
+        name: "lint",
+        run: ["uv", "run", "--no-project", "--with", "ruff", "ruff", "check", "."],
+      });
+    }
+
+    // Scaffolded Python scripts pass ruff check with zero errors/warnings when ruff is installed
+    const ruffBin = Bun.which("ruff");
+    if (ruffBin) {
+      const pyDir = makeTempDir("factory-init-ruff-");
+      initProject({ archetype: "sim-distill", dir: pyDir, isPublic: true });
+      const ruffRes = spawnSync(ruffBin, ["check", pyDir], { encoding: "utf8" });
+      expect(ruffRes.status, ruffRes.stdout || ruffRes.stderr).toBe(0);
+    }
+
     for (const ref of Object.values(ACTION_SHAS)) {
       expect(ref).toMatch(/@[0-9a-f]{40}\b/);
     }

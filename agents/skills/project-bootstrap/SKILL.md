@@ -9,7 +9,11 @@ Before writing feature code for a new repository, subsystem, or evaluation/climb
 
 ## Day-0 Checklist
 
-1. **Define the `$0` deterministic oracle first.** Every repo must have a fast, offline, zero-LLM command (typecheck, unit/contract tests, physics/schema/invariant checker) that catches regressions before any LLM judge or manual review runs.
+1. **Define the `$0` deterministic oracle first.** Every repo must have a fast, offline, zero-LLM command (typecheck, zero-warning static checks, unit/contract tests, physics/schema/invariant checker) that catches regressions before any LLM judge or manual review runs.
+   - **Zero-warning static checks (allow or block):** Every enabled lint/static rule must either be off (`allow`) or fail closed as an error (`block`); never leave `warn`-level or non-fatal lint rules that decay into ignored noise:
+     - **Rust:** `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
+     - **JS/TS (`vite-plus` / `oxlint`):** configure `lint: { options: { denyWarnings: true } }` in `vite.config.ts` (rules `"error"` or `"off"`, never `"warn"`) and run `vp check --deny-warnings` (or `oxlint --deny-warnings .`).
+     - **Python (`ruff`):** run error-only `ruff check .` (never `--exit-zero`; pass `--exit-non-zero-on-fix` whenever `--fix` is used).
 2. **Choose the archetype (and `--profile` for `research`)** from the 8-archetype matrix below.
 3. **Run the idempotent scaffolder** to stamp only missing baseline files:
    ```sh
@@ -30,16 +34,16 @@ Before writing feature code for a new repository, subsystem, or evaluation/climb
 
 | Archetype (`factory init`) | Default Lang | Worktree Data | Day-0 `$0` Oracle | Harness & Governance |
 | --- | --- | --- | --- | --- |
-| `app-ui` | `bun` | `symlink` | Typecheck + unit tests + Layer-1 UX physics (`minFontPx`, zero console/overflow/CLS defects) | `climb.json` (`visual-pairwise`, `unrestricted-ui`) + `ui-brief.md` |
+| `app-ui` | `bun` | `symlink` | Typecheck + zero-warning lint (`denyWarnings: true`) + unit tests + Layer-1 UX physics (`minFontPx`, zero console/overflow/CLS defects) | `climb.json` (`visual-pairwise`, `unrestricted-ui`) + `ui-brief.md` |
 | `game-sim` | `python` | `cow` | Layer-0 art fidelity + Layer-1/1B 3D/NavMesh/state-space invariants | `climb.json` (`visual-pairwise`, `reference-faithful`, `layer0`, `zeroLeakScrubber`, `hardReject`) + `docs/art-brief.md` + `tools/leak-patterns.json` |
 | `research --profile quant` | `python` | `cow` | Plane-1 0-LLM incumbents, PIT data checksums, pre-review & leak replay | Non-climb: portable `research.toml` (Archive Model 2, `home` unset) + `CLOSED_ROUTES.md` + `lessons/` |
 | `research --profile formal-math` | `python` | `symlink` | Workflow checker, Lean axiom/anti-vacuity audit, ball-arithmetic red-team | Non-climb: portable `research.toml` (Archive Model 2, `home` unset) + `CLOSED_ROUTES.md` + `lessons/` |
 | `research --profile philology-ir` | `python` | `cow` | `papers`, `claimcheck --measure`, `prov`, `ireval`, domain checkers | Portable `research.toml` (Archive Model 2, `home` unset) + `lessons/` + optional `climb.metric.json` |
 | `research --profile owner-paced` | `bun` | `symlink` | Domain tests + `lab check` | Minimal `research.toml` with `governance.mode = "owner-paced"` (`no_autonomous_proposals = true`) |
 | `cli-library-plugin` | `rust` | `symlink` | `fmt`, `clippy -D warnings`, `test`, proptests, public hygiene (if `--public`) | `AGENTS.md` + SHA-pinned CI + optional `climb.metric.json` + `setups.toml` if fleet-shared |
-| `service-infra` | `rust` | `symlink` | Offline boundary & contract suites, host/review guards | `AGENTS.md` + SHA-pinned CI + optional `climb.metric.json` + `fleet-hub` / `setups.toml` |
-| `agent-eval` | `bun` | `symlink` | Deterministic rubric/entailment/boundary graders + context budget gate | `climb.json` (`metric+text-pairwise`, `behavioral-qa`, `VerbosityBiasReport`, `bad`/`guard`/`control`, `2+1` tie-breaker) |
-| `analytical-workbench` | `python` | `symlink` | Schema/boundary tests + deterministic scoring + shrinkage checks | `AGENTS.md` + SHA-pinned CI + `STATUS.md` + optional `climb.metric.json` |
+| `service-infra` | `rust` | `symlink` | `fmt`, `clippy -D warnings`, offline boundary & contract suites, host/review guards | `AGENTS.md` + SHA-pinned CI + optional `climb.metric.json` + `fleet-hub` / `setups.toml` |
+| `agent-eval` | `bun` | `symlink` | Zero-warning lint (`denyWarnings: true`) + deterministic rubric/entailment/boundary graders + context budget gate | `climb.json` (`metric+text-pairwise`, `behavioral-qa`, `VerbosityBiasReport`, `bad`/`guard`/`control`, `2+1` tie-breaker) |
+| `analytical-workbench` | `python` | `symlink` | Zero-warning lint (`ruff check .`) + schema/boundary tests + deterministic scoring + shrinkage checks | `AGENTS.md` + SHA-pinned CI + `STATUS.md` + optional `climb.metric.json` |
 | `sim-distill` | `python` | `cow` | Kernel Layer-1 `$0` artifact gates (isolated two-run SHA-256 reproducibility, byte/latency/0-token/cost caps, external zero-leak, tight `simFidelity`) | `climb.distill.json` (`metric` + `distill` contract) + lean (<100 LOC) adapter + `climb distill` -> commit -> `climb round [--simplify]` |
 
 ## Closed-Loop `sim-distill` Storage Hygiene & Hot-Path Guidance
