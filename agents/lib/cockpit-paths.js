@@ -10,6 +10,7 @@ export const MANDATORY_SECRET_EXCLUDES = Object.freeze([
   "~/.local/state/agent-board/secrets",
   "~/.local/share/agent-board/token",
   "~/.config/gh/hosts.yml",
+  "~/.local/share/shell/secrets.zsh",
   "~/Library/Application Support/orca/antigravity-accounts/vault",
   "~/Library/Application Support/orca/orca-e2ee-keypair.json",
   "~/Library/Application Support/orca/agent-session-authority.key",
@@ -248,6 +249,7 @@ export function secretExcludePaths(registry = null, { home, env = process.env } 
     ...MANDATORY_SECRET_EXCLUDES,
     join(resolvedHome, ".local", "share", "agent-board", "token"),
     join(resolvedHome, ".config", "gh", "hosts.yml"),
+    join(resolvedHome, ".local", "share", "shell", "secrets.zsh"),
   ];
   if (typeof env?.XDG_STATE_HOME === "string" && env.XDG_STATE_HOME.trim()) {
     const xdgState = expandCockpitPath(env.XDG_STATE_HOME.trim(), { home: resolvedHome, env });
@@ -264,6 +266,10 @@ export function secretExcludePaths(registry = null, { home, env = process.env } 
   if (typeof env?.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.trim()) {
     const xdgConfigHome = expandCockpitPath(env.XDG_CONFIG_HOME.trim(), { home: resolvedHome, env });
     if (xdgConfigHome) raw.push(join(xdgConfigHome, "gh", "hosts.yml"));
+  }
+  if (typeof env?.XDG_DATA_HOME === "string" && env.XDG_DATA_HOME.trim()) {
+    const xdgDataHome = expandCockpitPath(env.XDG_DATA_HOME.trim(), { home: resolvedHome, env });
+    if (xdgDataHome) raw.push(join(xdgDataHome, "shell", "secrets.zsh"));
   }
   if (Array.isArray(registry?.core?.exclude_paths)) {
     raw.push(...registry.core.exclude_paths);
@@ -287,6 +293,7 @@ function mandatorySecretDirs({ home, env = process.env } = {}) {
     stripTrailingSlashes(join(resolvedHome, ".local", "state", "agent-board", "secrets")),
     stripTrailingSlashes(join(resolvedHome, ".local", "share", "agent-board", "token")),
     stripTrailingSlashes(join(resolvedHome, ".config", "gh", "hosts.yml")),
+    stripTrailingSlashes(join(resolvedHome, ".local", "share", "shell", "secrets.zsh")),
     stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "antigravity-accounts", "vault")),
     stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "orca-e2ee-keypair.json")),
     stripTrailingSlashes(join(resolvedHome, "Library", "Application Support", "orca", "agent-session-authority.key")),
@@ -306,6 +313,10 @@ function mandatorySecretDirs({ home, env = process.env } = {}) {
   if (typeof env?.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.trim()) {
     const xdgConfigHome = expandCockpitPath(env.XDG_CONFIG_HOME.trim(), { home: resolvedHome, env });
     if (xdgConfigHome) dirs.push(stripTrailingSlashes(join(xdgConfigHome, "gh", "hosts.yml")));
+  }
+  if (typeof env?.XDG_DATA_HOME === "string" && env.XDG_DATA_HOME.trim()) {
+    const xdgDataHome = expandCockpitPath(env.XDG_DATA_HOME.trim(), { home: resolvedHome, env });
+    if (xdgDataHome) dirs.push(stripTrailingSlashes(join(xdgDataHome, "shell", "secrets.zsh")));
   }
   return dirs;
 }
@@ -1062,7 +1073,7 @@ function staticRootFromGlob(expandedPath, resolvedHome) {
  * directories (`~/Library/Application Support/orca` and `~/.orca`), and all
  * `secretExcludePaths()` entries (mandatory secret excludes, `$XDG_STATE_HOME/agent-board/secrets`,
  * `$BOARD_HOME/token`, `$GH_CONFIG_DIR/hosts.yml`, `$XDG_CONFIG_HOME/gh/hosts.yml`,
- * and merged `[core].exclude_paths`).
+ * `$XDG_DATA_HOME/shell/secrets.zsh`, and merged `[core].exclude_paths`).
  *
  * Returns `{ dirs, files }` with deduplicated absolute paths so callers can emit
  * directory globs (`/**`) for `dirs` and exact file rules for `files`.

@@ -2995,6 +2995,150 @@ describe("agy-run cockpit read-deny paths", () => {
       { path: defaultHosts, decision: "deny" },
     ]);
   });
+
+  test("internalDenyPaths denies default ~/.local/share/shell/secrets.zsh and relative/tilde XDG_DATA_HOME/shell/secrets.zsh (direct, tilde, .., and symlink) while allowing sibling ~/.local/share files", () => {
+    const home = createTestHome("shell-secrets-deny-home");
+    const work = join(scratch, "shell-secrets-work");
+    const defaultDataDir = join(home, ".local", "share");
+    const defaultShellDir = join(defaultDataDir, "shell");
+    const defaultSecrets = join(defaultShellDir, "secrets.zsh");
+    const defaultProfile = join(defaultShellDir, "profile.zsh");
+    const defaultSecretsBak = join(defaultShellDir, "secrets.zsh.bak");
+    const siblingShareFile = join(defaultDataDir, "other", "notes.txt");
+
+    const relXdgDataDir = join(work, "rel-xdg-data");
+    const relXdgSecrets = join(relXdgDataDir, "shell", "secrets.zsh");
+    const relXdgProfile = join(relXdgDataDir, "shell", "profile.zsh");
+    const relXdgOther = join(relXdgDataDir, "other", "notes.txt");
+
+    const linkToDefaultSecrets = join(work, "link-default-shell-secrets.zsh");
+    const linkToRelXdgSecrets = join(work, "link-rel-xdg-shell-secrets.zsh");
+
+    mkdirSync(defaultShellDir, { recursive: true });
+    mkdirSync(join(defaultDataDir, "other"), { recursive: true });
+    mkdirSync(join(relXdgDataDir, "shell"), { recursive: true });
+    mkdirSync(join(relXdgDataDir, "other"), { recursive: true });
+    writeFileSync(defaultSecrets, "export RIOT_KEY='default-secret'\n", { mode: 0o600 });
+    writeFileSync(defaultProfile, "# profile\n");
+    writeFileSync(defaultSecretsBak, "# backup\n");
+    writeFileSync(siblingShareFile, "ok\n");
+    writeFileSync(relXdgSecrets, "export RIOT_KEY='rel-xdg-secret'\n", { mode: 0o600 });
+    writeFileSync(relXdgProfile, "# rel profile\n");
+    writeFileSync(relXdgOther, "ok\n");
+    symlinkSync(defaultSecrets, linkToDefaultSecrets);
+    symlinkSync(relXdgSecrets, linkToRelXdgSecrets);
+
+    const deniedFiles = [
+      defaultSecrets,
+      "~/.local/share/shell/secrets.zsh",
+      relXdgSecrets,
+      "rel-xdg-data/other/../shell/secrets.zsh",
+      linkToDefaultSecrets,
+      linkToRelXdgSecrets,
+    ];
+    const allowedFiles = [
+      defaultProfile,
+      defaultSecretsBak,
+      siblingShareFile,
+      relXdgProfile,
+      relXdgOther,
+    ];
+
+    const { bin, logFile } = createFakeAgyCli({
+      hookChecks: [
+        ...allowedFiles.map((p) => ({ cwd: work, toolCall: { name: "read_file", args: { Path: p } } })),
+        ...deniedFiles.map((p) => ({ cwd: work, toolCall: { name: "read_file", args: { Path: p } } })),
+        ...deniedFiles.map((p) => ({ cwd: work, toolCall: { name: "view_file", args: { AbsolutePath: p } } })),
+        { cwd: work, toolCall: { name: "edit_file", args: { Path: relXdgSecrets, Target: "a", Replacement: "b" } } },
+        { cwd: work, toolCall: { name: "write_file", args: { Path: defaultSecrets, Content: "x" } } },
+      ],
+      reply: "done",
+    });
+
+    const childEnv = {
+      ...process.env,
+      HOME: home,
+      XDG_DATA_HOME: "rel-xdg-data",
+      AGY_RUN_BIN: bin,
+    };
+    delete childEnv.COCKPIT_PATHS_LOCAL;
+    delete childEnv.COCKPIT_PATHS_CONFIG;
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--tools", "Read,Edit,Write,Bash",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect shell secrets deny",
+        encoding: "utf8",
+        env: childEnv,
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const log = JSON.parse(readFileSync(logFile, "utf8"));
+    const results = log.hookResults.map((r) => ({ tool: r.tool, path: r.path, decision: r.output?.decision }));
+    expect(results).toEqual([
+      ...allowedFiles.map((p) => ({ tool: "read_file", path: p, decision: "allow" })),
+      ...deniedFiles.map((p) => ({ tool: "read_file", path: p, decision: "deny" })),
+      ...deniedFiles.map((p) => ({ tool: "view_file", path: p, decision: "deny" })),
+      { tool: "edit_file", path: relXdgSecrets, decision: "deny" },
+      { tool: "write_file", path: defaultSecrets, decision: "deny" },
+    ]);
+
+    // Also verify tilde-prefixed XDG_DATA_HOME
+    const tildeXdgDir = join(home, "custom-tilde-xdg-data");
+    const tildeXdgSecrets = join(tildeXdgDir, "shell", "secrets.zsh");
+    const tildeXdgOther = join(tildeXdgDir, "other", "notes.txt");
+    mkdirSync(join(tildeXdgDir, "shell"), { recursive: true });
+    mkdirSync(join(tildeXdgDir, "other"), { recursive: true });
+    writeFileSync(tildeXdgSecrets, "export RIOT_KEY='tilde-xdg-secret'\n", { mode: 0o600 });
+    writeFileSync(tildeXdgOther, "ok\n");
+
+    const tildeMock = createFakeAgyCli({
+      hookChecks: [
+        { cwd: work, toolCall: { name: "read_file", args: { Path: tildeXdgOther } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: tildeXdgSecrets } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: "~/custom-tilde-xdg-data/shell/secrets.zsh" } } },
+        { cwd: work, toolCall: { name: "read_file", args: { Path: defaultSecrets } } },
+      ],
+      reply: "done",
+    });
+    const tildeEnv = {
+      ...childEnv,
+      XDG_DATA_HOME: "~/custom-tilde-xdg-data",
+      AGY_RUN_BIN: tildeMock.bin,
+    };
+    const tildeRun = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--permission-mode", "acceptEdits",
+        "--tools", "Read",
+        "--strict-mcp-config",
+        "--output-format", "stream-json",
+      ],
+      {
+        input: "Inspect tilde shell secrets deny",
+        encoding: "utf8",
+        env: tildeEnv,
+      },
+    );
+    expect(tildeRun.status, tildeRun.stderr).toBe(0);
+    const tildeLog = JSON.parse(readFileSync(tildeMock.logFile, "utf8"));
+    expect(tildeLog.hookResults.map((r) => ({ path: r.path, decision: r.output?.decision }))).toEqual([
+      { path: tildeXdgOther, decision: "allow" },
+      { path: tildeXdgSecrets, decision: "deny" },
+      { path: "~/custom-tilde-xdg-data/shell/secrets.zsh", decision: "deny" },
+      { path: defaultSecrets, decision: "deny" },
+    ]);
+  });
 });
 
 describe("agy-run multi-turn stream-json, --mcp-config, and lifecycle hooks", () => {
@@ -3228,6 +3372,121 @@ writeFileSync(${JSON.stringify(inspectLog)}, JSON.stringify({ args, mcp, cliSett
     expect(inspected.received).toEqual([
       { event: "user", message: { content: "First turn" } },
       { event: "user", message: { content: "Second turn" } },
+    ]);
+  });
+
+  test("multi-turn stream-json internalDenyPaths denies ~/.local/share/shell/secrets.zsh and $XDG_DATA_HOME/shell/secrets.zsh (direct, tilde, .., symlink)", () => {
+    const work = join(scratch, "stream-shell-secrets-work");
+    const home = join(scratch, "stream-shell-secrets-home");
+    const defaultDataDir = join(home, ".local", "share");
+    const defaultShellDir = join(defaultDataDir, "shell");
+    const defaultSecrets = join(defaultShellDir, "secrets.zsh");
+    const defaultProfile = join(defaultShellDir, "profile.zsh");
+    const relXdgDataDir = join(work, "rel-stream-xdg-data");
+    const relXdgSecrets = join(relXdgDataDir, "shell", "secrets.zsh");
+    const relXdgProfile = join(relXdgDataDir, "shell", "profile.zsh");
+    const linkToDefaultSecrets = join(work, "link-stream-default-secrets.zsh");
+    const linkToRelXdgSecrets = join(work, "link-stream-xdg-secrets.zsh");
+
+    mkdirSync(defaultShellDir, { recursive: true });
+    mkdirSync(join(relXdgDataDir, "shell"), { recursive: true });
+    mkdirSync(join(relXdgDataDir, "other"), { recursive: true });
+    writeFileSync(defaultSecrets, "export RIOT_KEY='stream-default'\n", { mode: 0o600 });
+    writeFileSync(defaultProfile, "# profile\n");
+    writeFileSync(relXdgSecrets, "export RIOT_KEY='stream-xdg'\n", { mode: 0o600 });
+    writeFileSync(relXdgProfile, "# xdg profile\n");
+    symlinkSync(defaultSecrets, linkToDefaultSecrets);
+    symlinkSync(relXdgSecrets, linkToRelXdgSecrets);
+
+    const inspectLog = join(scratch, "stream-shell-secrets-inspect.json");
+    const fakeAgy = join(scratch, "fake-stream-shell-secrets-agy");
+    writeFileSync(
+      fakeAgy,
+      `#!/usr/bin/env bun
+import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+const args = process.argv.slice(2);
+if (args[0] === "login" && args[1] === "--status") {
+  console.log("Signed in");
+  process.exit(0);
+}
+const hooks = JSON.parse(readFileSync(join(process.env.HOME, ".gemini", "config", "hooks.json"), "utf8"));
+const preCmd = hooks["agy-run-policy"].PreToolUse[0].hooks[0].command;
+const check = (toolCall) => {
+  const res = spawnSync("/bin/sh", ["-c", preCmd], {
+    cwd: process.cwd(),
+    input: JSON.stringify({ cwd: process.cwd(), toolCall }),
+    encoding: "utf8",
+  });
+  const out = res.stdout.trim() ? JSON.parse(res.stdout.trim()) : null;
+  return { tool: toolCall.name, path: toolCall.args.Path ?? toolCall.args.AbsolutePath ?? null, decision: out?.decision ?? null };
+};
+
+const checks = [
+  check({ name: "read_file", args: { Path: ${JSON.stringify(defaultProfile)} } }),
+  check({ name: "read_file", args: { Path: ${JSON.stringify(relXdgProfile)} } }),
+  check({ name: "read_file", args: { Path: ${JSON.stringify(defaultSecrets)} } }),
+  check({ name: "read_file", args: { Path: "~/.local/share/shell/secrets.zsh" } }),
+  check({ name: "read_file", args: { Path: ${JSON.stringify(relXdgSecrets)} } }),
+  check({ name: "view_file", args: { AbsolutePath: "rel-stream-xdg-data/other/../shell/secrets.zsh" } }),
+  check({ name: "read_file", args: { Path: ${JSON.stringify(linkToDefaultSecrets)} } }),
+  check({ name: "read_file", args: { Path: ${JSON.stringify(linkToRelXdgSecrets)} } }),
+  check({ name: "edit_file", args: { Path: ${JSON.stringify(relXdgSecrets)}, Target: "a", Replacement: "b" } }),
+  check({ name: "write_file", args: { Path: ${JSON.stringify(defaultSecrets)}, Content: "x" } }),
+];
+writeFileSync(${JSON.stringify(inspectLog)}, JSON.stringify({ checks }, null, 2));
+
+console.log(JSON.stringify({ event: "init", conversation_id: "conv-sec-1", init: { model: "gemini-4-neon", cwd: process.cwd() } }));
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  console.log(JSON.stringify({ event: "result", result: { conversation_id: "conv-sec-1", status: "SUCCESS", response: "ok", num_turns: 1 } }));
+}
+`,
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const childEnv = {
+      ...process.env,
+      HOME: home,
+      XDG_DATA_HOME: "rel-stream-xdg-data",
+      AGY_RUN_BIN: fakeAgy,
+    };
+    delete childEnv.COCKPIT_PATHS_LOCAL;
+    delete childEnv.COCKPIT_PATHS_CONFIG;
+
+    const run = spawnSync(
+      process.execPath,
+      [
+        AGY_RUN,
+        "--cwd", work,
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--tools", "Read,Edit,Write",
+        "--strict-mcp-config",
+      ],
+      {
+        input: `${JSON.stringify({ type: "user", message: { role: "user", content: "Check shell secrets" } })}\n`,
+        encoding: "utf8",
+        env: childEnv,
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+
+    const inspected = JSON.parse(readFileSync(inspectLog, "utf8"));
+    expect(inspected.checks).toEqual([
+      { tool: "read_file", path: defaultProfile, decision: "allow" },
+      { tool: "read_file", path: relXdgProfile, decision: "allow" },
+      { tool: "read_file", path: defaultSecrets, decision: "deny" },
+      { tool: "read_file", path: "~/.local/share/shell/secrets.zsh", decision: "deny" },
+      { tool: "read_file", path: relXdgSecrets, decision: "deny" },
+      { tool: "view_file", path: "rel-stream-xdg-data/other/../shell/secrets.zsh", decision: "deny" },
+      { tool: "read_file", path: linkToDefaultSecrets, decision: "deny" },
+      { tool: "read_file", path: linkToRelXdgSecrets, decision: "deny" },
+      { tool: "edit_file", path: relXdgSecrets, decision: "deny" },
+      { tool: "write_file", path: defaultSecrets, decision: "deny" },
     ]);
   });
 });

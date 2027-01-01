@@ -1400,6 +1400,94 @@ repo-a\t M config.toml;
             )
             self.assertIn("~/.config/gh/hosts.yml", loaded["project_backups"][0]["exclude"])
 
+    def test_cockpit_paths_protects_default_and_custom_shell_secrets_zsh(self) -> None:
+        cp = fp._cockpit_paths
+        assert cp is not None
+        home = "/Users/alice"
+        default_secrets = Path("/Users/alice/.local/share/shell/secrets.zsh")
+
+        self.assertIn("~/.local/share/shell/secrets.zsh", cp.MANDATORY_SECRET_EXCLUDES)
+
+        # Default env includes ~/.local/share/shell/secrets.zsh
+        default_excludes = cp.secret_exclude_paths(None, home=home, env={"HOME": home})
+        self.assertIn(default_secrets, default_excludes)
+
+        # Absolute and tilde XDG_DATA_HOME cover default + custom shell/secrets.zsh without blocking siblings
+        for xdg_data_dir, expected_xdg_secrets in (
+            (
+                "/tmp/custom-xdg-data",
+                Path("/tmp/custom-xdg-data/shell/secrets.zsh"),
+            ),
+            (
+                "~/custom-xdg-data",
+                Path("/Users/alice/custom-xdg-data/shell/secrets.zsh"),
+            ),
+        ):
+            env = {"HOME": home, "XDG_DATA_HOME": xdg_data_dir}
+            excludes = cp.secret_exclude_paths(None, home=home, env=env)
+            self.assertIn(default_secrets, excludes)
+            self.assertIn(expected_xdg_secrets, excludes)
+            self.assertNotIn(expected_xdg_secrets.parent, excludes)
+            self.assertNotIn(expected_xdg_secrets.parent.parent, excludes)
+
+            for blocked in (
+                "~/.local/share/shell/secrets.zsh",
+                "~/.local/share/shell/sub/../secrets.zsh",
+                "~/.local/share/shell",
+                "~/.local/share",
+                str(default_secrets),
+                str(expected_xdg_secrets),
+                str(expected_xdg_secrets.parent),
+                str(expected_xdg_secrets.parent.parent),
+            ):
+                self.assertTrue(cp._overlaps_secrets(blocked, home=home, env=env), f"{xdg_data_dir}: {blocked}")
+
+            for allowed in (
+                "~/.local/share/other",
+                "~/.local/share/shell/profile.zsh",
+                "~/.local/share/shell/secrets.zsh.bak",
+                str(expected_xdg_secrets.parent / "profile.zsh"),
+                f"{expected_xdg_secrets}.bak",
+                str(expected_xdg_secrets.parent.parent / "other"),
+            ):
+                self.assertFalse(cp._overlaps_secrets(allowed, home=home, env=env), f"{xdg_data_dir}: {allowed}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            custom_xdg_data = root / "custom-xdg-data"
+            env = {"HOME": str(root), "XDG_DATA_HOME": str(custom_xdg_data)}
+            for slug, backup_root, allow in (
+                ("xdg-shell-secrets", custom_xdg_data, "shell/secrets.zsh"),
+                ("default-shell-secrets", root / ".local" / "share", "shell/secrets.zsh"),
+            ):
+                bad_reg = root / f"bad-{slug}.toml"
+                bad_reg.write_text(
+                    'schema_version = 1\ncockpits = []\n[core]\n[[project_backups]]\nid = "shell-secret"\n'
+                    f'root = "{backup_root}"\nallowlist = ["{allow}"]\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(cp.CockpitPathsError, "agent-board secrets"):
+                    cp.load_cockpit_paths(
+                        config_path=bad_reg,
+                        disable_local=True,
+                        home=root,
+                        env=env,
+                    )
+
+            safe_reg = root / "safe-shell-siblings.toml"
+            safe_reg.write_text(
+                'schema_version = 1\ncockpits = []\n[core]\n[[project_backups]]\nid = "shell-siblings"\n'
+                f'root = "{custom_xdg_data}"\nallowlist = ["other", "shell/profile.zsh", "shell/secrets.zsh.bak"]\n',
+                encoding="utf-8",
+            )
+            loaded = cp.load_cockpit_paths(
+                config_path=safe_reg,
+                disable_local=True,
+                home=root,
+                env=env,
+            )
+            self.assertIn("~/.local/share/shell/secrets.zsh", loaded["project_backups"][0]["exclude"])
+
 
 if __name__ == "__main__":
     unittest.main()
