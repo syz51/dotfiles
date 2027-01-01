@@ -70,7 +70,11 @@ can name. Keep a candidate you only half believe; drop one with no nameable fail
 6. **Tests and documents.** Find behavior the diff changes while its tests or documents
    still describe the old behavior, and new risky logic that no test reaches.
 7. **Cleanup.** Find code the diff adds that repeats an existing helper, that is dead or
-   more complex than its job needs, or that repeats work. Name the simpler form.
+   more complex than its job needs, or that repeats work. Name the simpler form. Also flag
+   legacy pattern mimicry where the diff introduces or repeats a deprecated or superseded
+   pattern alongside a newer canonical helper (use `conventions` or `simplification`, name
+   the canonical exemplar, and when multiple legacy copies remain, suggest a `$0` lint
+   ratchet such as `clippy.toml` `disallowed-methods` or `oxlint` `no-restricted-*`).
 
 ## 3. Report
 
