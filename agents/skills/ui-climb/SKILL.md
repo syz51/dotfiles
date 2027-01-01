@@ -122,6 +122,8 @@ Rules:
 - Never weaken `ui-climb.json`, `jobChecks`, fixtures, or special-case the headless browser environment to pass.
 - Do not change `ui-brief.md` mid-run without `--new-run`; runs are keyed to `(ui-climb.json, ui-brief.md, councilVersion)` and never invalidated by optional `frontend-avoid.md`.
 - Fix shared causes and verify every failing `jobCheck`'s cited element/region on the captured screenshots/filmstrips before re-running.
+- **Dead-end memory (`CLOSED_ROUTES.md`):** Check `CLOSED_ROUTES.md` (when present) before proposing a hypothesis — never retry a `CLOSED` route unless its **Reopen condition** is met. After any reverted round, append a dated entry with commit/run evidence and a concrete reopen condition (or file a board task if a ruler/harness blind spot caused the failure).
+- **Optional `hooks.postRound` (`climb post-round`):** For v3 `climb.json` runs (`factory climb round`), wire `hooks.postRound` to `["sh", "-c", "exec bun \"$HOME/.config/agents/factory/cli.js\" climb post-round --board <slug>"]` (or a repo-local `{sourceRoot}/...` script) to append non-promoting committed rounds to `${CLIMB_RUN_DIR}/closed-route-candidates.jsonl` and maintain one rolling board review task + deduplicated plateau `Proposal:` without dirtying git.
 - Report process friction (flaky physics checks, judge failures, or tool bugs) with `board feedback --about ui-climb`, then carry on.
 
 ## Phase 3 — Hand Over (Draft PR + HTML Report for Owner Merge)

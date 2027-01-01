@@ -5,7 +5,7 @@
 export const RESEARCH_PROFILES = ["quant", "formal-math", "philology-ir", "owner-paced"];
 export const LANGUAGES = ["rust", "bun", "python"];
 export const WORKTREE_DATA_MODES = ["cow", "symlink", "none"];
-export const CLIMB_DEAD_END_ARCHETYPES = new Set(["app-ui", "game-sim", "sim-distill"]);
+export const CLIMB_DEAD_END_ARCHETYPES = new Set(["app-ui", "game-sim", "agent-eval", "sim-distill"]);
 
 // Verified 40-character commit SHAs for GitHub Actions workflows.
 export const ACTION_SHAS = {
@@ -74,7 +74,7 @@ export const ARCHETYPES = {
     defaultLang: "bun",
     defaultWorktreeData: "symlink",
     oracleSummary: "Zero-warning lint (denyWarnings: true) + deterministic rubric/entailment/boundary graders + context budget gate",
-    harnessSummary: "climb.json (metric+text-pairwise, behavioral-qa, VerbosityBiasReport, bad/guard/control)",
+    harnessSummary: "climb.json (metric+text-pairwise, behavioral-qa, VerbosityBiasReport, bad/guard/control) + CLOSED_ROUTES.md",
   },
   "analytical-workbench": {
     defaultLang: "python",
@@ -588,6 +588,7 @@ function renderClimbConfig({ name, archetype, lang, worktreeData, target }) {
         simplifyAfterWin: true,
         maxTournamentBranches: 4,
       },
+      hooks: { postRound: null },
       hub: { kind: "eval", autoPublish: true },
     }, null, 2)}\n`;
   }

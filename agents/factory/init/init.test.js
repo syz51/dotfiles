@@ -251,8 +251,8 @@ describe("factory init across all 8 archetypes (11 profiles)", () => {
     expect(existsSync(join(bunDir, "artifacts/policy-table.json"))).toBe(true);
   });
 
-  test("game-sim, app-ui, and sim-distill stamp structured CLOSED_ROUTES.md and AGENTS.md dead-end contract", () => {
-    for (const archetype of ["game-sim", "app-ui", "sim-distill"]) {
+  test("game-sim, app-ui, agent-eval, and sim-distill stamp structured CLOSED_ROUTES.md and AGENTS.md dead-end contract", () => {
+    for (const archetype of ["game-sim", "app-ui", "agent-eval", "sim-distill"]) {
       const dir = makeTempDir(`factory-closed-routes-${archetype}-`);
       const res = initProject({ archetype, dir, isPublic: true, board: `demo-${archetype}` });
       expect(res.created, archetype).toContain("CLOSED_ROUTES.md");
@@ -267,6 +267,7 @@ describe("factory init across all 8 archetypes (11 profiles)", () => {
       expect(closedRoutes, archetype).toContain(`\`demo-${archetype}\``);
 
       const agentsMd = readFileSync(join(dir, "AGENTS.md"), "utf8");
+      expect(agentsMd, archetype).toContain("+ CLOSED_ROUTES.md");
       expect(agentsMd, archetype).toContain("## Closed Routes & Climb Dead-End Memory");
       expect(agentsMd, archetype).toContain("Check before experimenting");
       expect(agentsMd, archetype).toContain("Record dead ends");
@@ -285,6 +286,14 @@ describe("factory init across all 8 archetypes (11 profiles)", () => {
         encoding: "utf8",
       });
       expect(hygiene.status, `${archetype} hygiene: ${hygiene.stderr}`).toBe(0);
+    }
+
+    for (const archetype of ["cli-library-plugin", "service-infra", "analytical-workbench"]) {
+      const dir = makeTempDir(`factory-no-closed-routes-${archetype}-`);
+      const res = initProject({ archetype, dir });
+      expect(res.created, archetype).not.toContain("CLOSED_ROUTES.md");
+      const agentsMd = readFileSync(join(dir, "AGENTS.md"), "utf8");
+      expect(agentsMd, archetype).not.toContain("## Closed Routes & Climb Dead-End Memory");
     }
   });
 
