@@ -1013,7 +1013,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(sync.main(["install", "--dry-run"], run=Runner()), 0)
         self.assertEqual(plistlib.loads(out.getvalue().encode())["Label"], "com.syz51.config-sync")
 
-    def links(self, *, lexists, which, gemini=False, tailscale=False, user_tailscale=False, codex_lexists=..., codex_which=..., codex_home="/codex"):
+    def links(self, *, lexists, which, gemini=False, tailscale=False, user_tailscale=False, orca=False, user_orca=False, codex_lexists=..., codex_which=..., codex_home="/codex"):
         if codex_lexists is ...:
             codex_lexists = lexists
         if codex_which is ...:
@@ -1026,6 +1026,10 @@ class InstallTests(unittest.TestCase):
                 return tailscale
             if path == Path.home() / "Applications" / "Tailscale.app" / "Contents" / "MacOS" / "Tailscale":
                 return user_tailscale
+            if path == Path("/Applications/Orca.app/Contents/Resources/bin/orca"):
+                return orca
+            if path == Path.home() / "Applications" / "Orca.app" / "Contents" / "Resources" / "bin" / "orca":
+                return user_orca
             if path == Path(codex_home or (Path.home() / ".codex")):
                 return codex_lexists
             return lexists
@@ -1099,6 +1103,12 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.links(lexists=False, which=None, tailscale=True), expected)
         self.assertEqual(self.links(lexists=False, which=None, user_tailscale=True), expected)
         self.assertEqual(self.links(lexists=False, which=None, tailscale=False, user_tailscale=False), [])
+
+    def test_orca_app_checks_local_bin_orca_launcher_link(self):
+        expected = [(Path.home() / ".local/bin/orca", Path("/r/orca/bin/orca"))]
+        self.assertEqual(self.links(lexists=False, which=None, orca=True), expected)
+        self.assertEqual(self.links(lexists=False, which=None, user_orca=True), expected)
+        self.assertEqual(self.links(lexists=False, which=None, orca=False, user_orca=False), [])
 
 
 class ExtraReposTests(Sandbox):

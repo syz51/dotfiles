@@ -1,0 +1,139 @@
+#!/bin/sh
+# Runs the Orca.app bundled CLI launcher via /bin/bash so macOS does not execve
+# the shebang script inside Orca.app directly. Direct symlink execve into an .app
+# bundle triggers kTCCServiceSystemPolicyAppBundles kernel Sandbox approval checks
+# on the launcher and its child processes; if user tccd is wedged on an unanswered
+# headless UserNotificationCenter prompt, each exec stalls for the 5s Sandbox
+# approval watchdog (~32-35s for `orca --version` and 5s timeouts on `/bin/sh`
+# inside `orca plugin test`).
+#
+# Link on macOS hosts:
+#   ln -sfn ~/.config/orca/bin/orca ~/.local/bin/orca
+set -eu
+
+realpath_cmd=$(command -v realpath 2>/dev/null || true)
+if [ -z "$realpath_cmd" ]; then
+  for p in /bin/realpath /usr/bin/realpath; do
+    if [ -x "$p" ]; then
+      realpath_cmd=$p
+      break
+    fi
+  done
+fi
+
+resolve_path() {
+  target=$1
+  if [ -n "$realpath_cmd" ]; then
+    "$realpath_cmd" -- "$target" 2>/dev/null && return 0
+  fi
+  i=0
+  while [ -h "$target" ] && [ "$i" -lt 40 ]; do
+    i=$((i + 1))
+    dir=$(dirname -- "$target")
+    link=$(readlink -- "$target" 2>/dev/null) || break
+    case "$link" in
+      /*) target=$link ;;
+      *) target="$dir/$link" ;;
+    esac
+  done
+  dir=$(cd -P -- "$(dirname -- "$target")" 2>/dev/null && pwd) || return 1
+  printf '%s/%s\n' "$dir" "$(basename -- "$target")"
+}
+
+self=$(resolve_path "$0" || true)
+
+is_distinct_executable() {
+  candidate=$1
+  [ -f "$candidate" ] && [ -x "$candidate" ] || return 1
+  [ -n "$self" ] || return 0
+  resolved=$(resolve_path "$candidate" || true)
+  [ -n "$resolved" ] && [ "$resolved" != "$self" ] || return 1
+  return 0
+}
+
+find_bash() {
+  if [ -n "${ORCA_BASH_BIN:-}" ] && [ -x "$ORCA_BASH_BIN" ]; then
+    printf '%s\n' "$ORCA_BASH_BIN"
+    return 0
+  fi
+  if [ -x /bin/bash ]; then
+    printf '%s\n' /bin/bash
+    return 0
+  fi
+  command -v bash 2>/dev/null || true
+}
+
+exec_target() {
+  target=$1
+  shift
+  if [ -r "$target" ]; then
+    first_line=$(LC_ALL=C head -c 64 "$target" 2>/dev/null | head -n 1 || true)
+    case "$first_line" in
+      '#!'*bash*)
+        bash_bin=$(find_bash)
+        if [ -n "$bash_bin" ]; then
+          exec "$bash_bin" "$target" "$@"
+        fi
+        ;;
+      '#!'*/sh|'#!'*' sh'|'#!'*' sh '*)
+        if [ -x /bin/sh ]; then
+          exec /bin/sh "$target" "$@"
+        fi
+        ;;
+    esac
+  fi
+  exec "$target" "$@"
+}
+
+# 1. Preserve Orca's ORCA_CLI_COMMAND session handoff while still avoiding direct
+#    .app shebang execve when the session CLI is a bash script.
+session_cli=${ORCA_CLI_COMMAND:-}
+if [ -n "$session_cli" ] && [ "${ORCA_CLI_HANDOFF:-}" != "$session_cli" ]; then
+  case "$session_cli" in
+    /*)
+      if is_distinct_executable "$session_cli"; then
+        export ORCA_CLI_HANDOFF="$session_cli"
+        exec_target "$session_cli" "$@"
+      fi
+      ;;
+  esac
+fi
+unset ORCA_CLI_HANDOFF
+
+# 2. Prefer Orca.app's bundled CLI (system /Applications, then ~/Applications;
+#    ORCA_APPLICATIONS_DIR overrides for testing).
+if [ -n "${ORCA_APPLICATIONS_DIR:-}" ]; then
+  app_bin="$ORCA_APPLICATIONS_DIR/Orca.app/Contents/Resources/bin/orca"
+  if is_distinct_executable "$app_bin"; then
+    exec_target "$app_bin" "$@"
+  fi
+else
+  for app_bin in \
+    /Applications/Orca.app/Contents/Resources/bin/orca \
+    "${HOME:+$HOME/Applications/Orca.app/Contents/Resources/bin/orca}"
+  do
+    [ -n "$app_bin" ] || continue
+    if is_distinct_executable "$app_bin"; then
+      exec_target "$app_bin" "$@"
+    fi
+  done
+fi
+
+# 3. Fall back to another distinct `orca` binary on PATH.
+old_ifs=$IFS
+IFS=:
+set -f
+for dir in ${PATH:-}; do
+  [ -n "$dir" ] || dir=.
+  candidate="$dir/orca"
+  if is_distinct_executable "$candidate"; then
+    IFS=$old_ifs
+    set +f
+    exec_target "$candidate" "$@"
+  fi
+done
+IFS=$old_ifs
+set +f
+
+echo "orca: Orca.app CLI not found" >&2
+exit 127
