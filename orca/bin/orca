@@ -88,17 +88,29 @@ exec_target() {
 # 1. Preserve Orca's ORCA_CLI_COMMAND session handoff while still avoiding direct
 #    .app shebang execve when the session CLI is a bash script.
 session_cli=${ORCA_CLI_COMMAND:-}
-if [ -n "$session_cli" ] && [ "${ORCA_CLI_HANDOFF:-}" != "$session_cli" ]; then
+handoff_guard=0
+if [ -n "$session_cli" ]; then
   case "$session_cli" in
     /*)
-      if is_distinct_executable "$session_cli"; then
+      if [ "${ORCA_CLI_HANDOFF:-}" = "$session_cli" ]; then
+        handoff_guard=1
+      elif is_distinct_executable "$session_cli"; then
         export ORCA_CLI_HANDOFF="$session_cli"
         exec_target "$session_cli" "$@"
+      elif [ -f "$session_cli" ] && [ -x "$session_cli" ]; then
+        # session_cli resolves to this wrapper itself; keep ORCA_CLI_HANDOFF set
+        # when falling through to Orca.app (or PATH fallback) so Orca.app sees
+        # ORCA_CLI_HANDOFF == ORCA_CLI_COMMAND, skips bouncing back, and unsets it.
+        handoff_guard=1
       fi
       ;;
   esac
 fi
-unset ORCA_CLI_HANDOFF
+if [ "$handoff_guard" -eq 1 ]; then
+  export ORCA_CLI_HANDOFF="$session_cli"
+else
+  unset ORCA_CLI_HANDOFF
+fi
 
 # 2. Prefer Orca.app's bundled CLI (system /Applications, then ~/Applications;
 #    ORCA_APPLICATIONS_DIR overrides for testing).
