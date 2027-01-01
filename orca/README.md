@@ -37,7 +37,17 @@ uv run --no-project --python 3.11 python -B orca/orca_host.py reap-orphans --dry
 # Audit unhidden local repos for deleted paths and saved remote environments for stale IPs
 uv run --no-project --python 3.11 python -B orca/orca_host.py check-repos
 uv run --no-project --python 3.11 python -B orca/orca_host.py check-environments
+
+# Install and verify the ~/.local/bin/orca CLI wrapper (avoids macOS AppBundles TCC stalls)
+uv run --no-project --python 3.11 python -B orca/orca_host.py install-cli
+uv run --no-project --python 3.11 python -B orca/orca_host.py check-cli
 ```
+
+### Local CLI Wrapper (`orca/bin/orca`) & macOS TCC Stall Mitigation
+
+Do **not** symlink `~/.local/bin/orca` directly to `/Applications/Orca.app/Contents/Resources/bin/orca`. Direct `execve` of a `#!/usr/bin/env bash` script inside an `.app` bundle triggers macOS `kTCCServiceSystemPolicyAppBundles` kernel Sandbox approval upcalls on the launcher and its child processes (`dirname`, `readlink`, `Orca Agents`, and `/bin/sh` inside `orca plugin test`). On a headless Mac, if an unanswered `UserNotificationCenter` modal dialog (such as a Desktop folder TCC prompt) wedges SIP-protected user `tccd` in `CFUserNotificationReceiveResponse`, every approval upcall stalls for the 5.0s kernel Sandbox watchdog — turning `orca --version` into ~32–35s wall time and causing 5000ms `/bin/sh` timeouts in `orca plugin test`.
+
+`orca/bin/orca` (managed by `config-sync` at `~/.local/bin/orca` whenever `Orca.app` is installed, and installed directly with `orca_host.py install-cli`) invokes `Orca.app/Contents/Resources/bin/orca` through `/bin/bash` instead of direct `.app` shebang `execve`, preserving `Orca.app` auto-updates and `ORCA_CLI_COMMAND` handoffs while keeping `orca --version` <100ms and `orca plugin test` fast even if `tccd` is blocked. Run `orca_host.py check-cli` (or `--strict-tcc`) to verify wrapper wiring, CLI latency, and whether user `tccd` has a thread pile-up behind an open `UserNotificationCenter` prompt.
 
 ### Retention & Stale Updater Cleanup (`disk-alert` Daily Maintenance)
 

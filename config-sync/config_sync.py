@@ -425,7 +425,8 @@ def links(repo: Path) -> list:
     ~/.local/bin launchers (agent-schedule, agy-run, gnotebook, gnotebook-monitor, deck-view,
     no-session-env, session-search, vp, vpr) are checked as symlinks (mcp_config.json is
     reconciled separately so host-local entries like t3-code are preserved). When Tailscale.app
-    is installed, ~/.local/bin/tailscale is checked against shell/bin/tailscale."""
+    is installed, ~/.local/bin/tailscale is checked against shell/bin/tailscale; when Orca.app
+    is installed, ~/.local/bin/orca is checked against orca/bin/orca."""
     gemini_config = HOME / ".gemini" / "config"
     dotfiles_skills = (
         "cheat-sheets",
@@ -463,7 +464,13 @@ def links(repo: Path) -> list:
     )
     has_tailscale_app = any(os.path.lexists(app) for app in tailscale_apps)
     tailscale = [(HOME / ".local" / "bin" / "tailscale", repo / "shell" / "bin" / "tailscale")] if has_tailscale_app else []
-    return gemini + codex + tailscale
+    orca_apps = (
+        Path("/Applications/Orca.app/Contents/Resources/bin/orca"),
+        HOME / "Applications" / "Orca.app" / "Contents" / "Resources" / "bin" / "orca",
+    )
+    has_orca_app = any(os.path.lexists(app) for app in orca_apps)
+    orca = [(HOME / ".local" / "bin" / "orca", repo / "orca" / "bin" / "orca")] if has_orca_app else []
+    return gemini + codex + tailscale + orca
 
 
 @dataclass

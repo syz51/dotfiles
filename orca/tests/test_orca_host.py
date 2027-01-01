@@ -981,6 +981,404 @@ class TestOrcaHost(unittest.TestCase):
             self.assertTrue(null_report["ok"])
             self.assertEqual(null_report["environments"], [])
 
+    def test_orca_cli_argv_wraps_app_bundle_bash_script_and_skips_others(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app_script = root / "Orca.app" / "Contents" / "Resources" / "bin" / "orca"
+            app_script.parent.mkdir(parents=True)
+            app_script.write_text("#!/usr/bin/env bash\necho 1.4.329\n", encoding="utf-8")
+            app_script.chmod(0o755)
+
+            app_link = root / "orca-link"
+            app_link.symlink_to(app_script)
+
+            app_binary = root / "Orca.app" / "Contents" / "Resources" / "bin" / "orca-native"
+            app_binary.write_bytes(b"\xcf\xfa\xed\xfe\x00\x00\x00\x00")
+            app_binary.chmod(0o755)
+
+            plain_script = root / "plain-orca"
+            plain_script.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            plain_script.chmod(0o755)
+
+            self.assertEqual(
+                oh.orca_cli_argv(str(app_script), "--version", bash_bin="/bin/bash"),
+                ["/bin/bash", str(app_script.resolve()), "--version"],
+            )
+            self.assertEqual(
+                oh.orca_cli_argv(str(app_link), "status", "--json", bash_bin="/bin/bash"),
+                ["/bin/bash", str(app_script.resolve()), "status", "--json"],
+            )
+            self.assertEqual(
+                oh.orca_cli_argv(str(app_binary), "--version", bash_bin="/bin/bash"),
+                [str(app_binary), "--version"],
+            )
+            self.assertEqual(
+                oh.orca_cli_argv(str(plain_script), "--version", bash_bin="/bin/bash"),
+                [str(plain_script), "--version"],
+            )
+            self.assertEqual(
+                oh.orca_cli_argv("/nonexistent/orca", "--version", bash_bin="/bin/bash"),
+                ["/nonexistent/orca", "--version"],
+            )
+
+    def test_orca_launcher_wrapper_invokes_app_script_via_bash_and_handles_handoff_and_fallback(self) -> None:
+        launcher = oh.DEFAULT_CLI_WRAPPER_PATH
+        self.assertTrue(launcher.is_file(), f"missing launcher {launcher}")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home = root / "home"
+            apps = root / "Applications"
+            local_bin = home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            link = local_bin / "orca"
+            link.symlink_to(launcher)
+
+            fake_bash = root / "fake-bash"
+            fake_bash.write_text(
+                "#!/bin/sh\n"
+                'printf "BASH_WRAPPED|%s|" "$1"\n'
+                "shift\n"
+                'for a in "$@"; do printf "[%s]" "$a"; done\n'
+                'printf "|HANDOFF=%s\\n" "${ORCA_CLI_HANDOFF:-}"\n'
+                "exit 7\n",
+                encoding="utf-8",
+            )
+            fake_bash.chmod(0o755)
+
+            app_bin = apps / "Orca.app" / "Contents" / "Resources" / "bin" / "orca"
+            app_bin.parent.mkdir(parents=True)
+            app_bin.write_text("#!/usr/bin/env bash\necho DIRECT_EXEC_SHOULD_NOT_HAPPEN\n", encoding="utf-8")
+            app_bin.chmod(0o755)
+
+            base_env = {
+                "HOME": str(home),
+                "PATH": f"{local_bin}:/usr/bin:/bin",
+                "ORCA_APPLICATIONS_DIR": str(apps),
+                "ORCA_BASH_BIN": str(fake_bash),
+            }
+
+            # 1. Bundled bash script inside Orca.app is invoked via bash, preserving args and exit code.
+            res = subprocess.run(
+                [str(link), "plugin", "test", "arg with spaces", ""],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 7)
+            self.assertEqual(
+                res.stdout.strip(),
+                f"BASH_WRAPPED|{app_bin}|[plugin][test][arg with spaces][]|HANDOFF=",
+            )
+
+            # 2. ORCA_CLI_COMMAND pointing to another .app script hands off through bash with ORCA_CLI_HANDOFF set.
+            canary_bin = root / "Canary.app" / "Contents" / "Resources" / "bin" / "orca"
+            canary_bin.parent.mkdir(parents=True)
+            canary_bin.write_text("#!/usr/bin/env bash\necho DIRECT\n", encoding="utf-8")
+            canary_bin.chmod(0o755)
+            res_handoff = subprocess.run(
+                [str(link), "--version"],
+                env={**base_env, "ORCA_CLI_COMMAND": str(canary_bin)},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_handoff.returncode, 7)
+            self.assertEqual(
+                res_handoff.stdout.strip(),
+                f"BASH_WRAPPED|{canary_bin}|[--version]|HANDOFF={canary_bin}",
+            )
+
+            # 3. ORCA_CLI_COMMAND pointing back to ~/.local/bin/orca exports ORCA_CLI_HANDOFF so
+            #    Orca.app does not bounce back to ~/.local/bin/orca in an infinite exec loop.
+            res_self = subprocess.run(
+                [str(link), "--version"],
+                env={**base_env, "ORCA_CLI_COMMAND": str(link)},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_self.returncode, 7)
+            self.assertEqual(
+                res_self.stdout.strip(),
+                f"BASH_WRAPPED|{app_bin}|[--version]|HANDOFF={link}",
+            )
+
+            # 3b. When ORCA_CLI_HANDOFF already matches ORCA_CLI_COMMAND, preserve the guard on fallthrough.
+            res_guard = subprocess.run(
+                [str(link), "--version"],
+                env={
+                    **base_env,
+                    "ORCA_CLI_COMMAND": str(canary_bin),
+                    "ORCA_CLI_HANDOFF": str(canary_bin),
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_guard.returncode, 7)
+            self.assertEqual(
+                res_guard.stdout.strip(),
+                f"BASH_WRAPPED|{app_bin}|[--version]|HANDOFF={canary_bin}",
+            )
+
+            # 4. Non-bash executable target (e.g. future native binary / python script) is exec'd directly.
+            app_bin.write_text(f"#!{sys.executable}\nimport sys; print('DIRECT_EXEC', sys.argv[1:])\n", encoding="utf-8")
+            res_direct = subprocess.run(
+                [str(link), "--version"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_direct.returncode, 0)
+            self.assertEqual(res_direct.stdout.strip(), "DIRECT_EXEC ['--version']")
+
+            # 5. Missing Orca.app falls back to another distinct `orca` on PATH, never recursing on self.
+            app_bin.unlink()
+            extra_bin = root / "extra-bin"
+            extra_bin.mkdir()
+            fallback_orca = extra_bin / "orca"
+            fallback_orca.write_text("#!/usr/bin/env bash\necho FALLBACK\n", encoding="utf-8")
+            fallback_orca.chmod(0o755)
+            res_fallback = subprocess.run(
+                [str(link), "status"],
+                env={**base_env, "PATH": f"{local_bin}:{extra_bin}:/usr/bin:/bin"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_fallback.returncode, 7)
+            self.assertEqual(
+                res_fallback.stdout.strip(),
+                f"BASH_WRAPPED|{fallback_orca}|[status]|HANDOFF=",
+            )
+
+            # 6. No Orca.app and no fallback exits 127 cleanly.
+            res_missing = subprocess.run(
+                [str(link), "--version"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_missing.returncode, 127)
+            self.assertIn("not found", res_missing.stderr)
+
+    def test_orca_launcher_wrapper_real_handoff_bounce_never_loops(self) -> None:
+        """Exercise real /bin/bash against Orca.app's exact ORCA_CLI_COMMAND handoff logic."""
+        launcher = oh.DEFAULT_CLI_WRAPPER_PATH
+        self.assertTrue(launcher.is_file(), f"missing launcher {launcher}")
+        # Mirrors /Applications/Orca.app/Contents/Resources/bin/orca:6-22.
+        handoff_script_template = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "function real_file() {\n"
+            "  local source=$1 dir\n"
+            '  while [ -h "$source" ]; do\n'
+            '    dir="$(cd -P "$(dirname "$source")" >/dev/null 2>&1 && pwd)"\n'
+            '    source="$(readlink "$source")"\n'
+            '    [[ $source != /* ]] && source="$dir/$source"\n'
+            "  done\n"
+            '  echo "$(cd -P "$(dirname "$source")" >/dev/null 2>&1 && pwd)/$(basename "$source")"\n'
+            "}\n"
+            'SESSION_CLI="${ORCA_CLI_COMMAND:-}"\n'
+            'if [[ $SESSION_CLI == /* ]] && [ "${ORCA_CLI_HANDOFF:-}" != "$SESSION_CLI" ] &&\n'
+            '  [ -f "$SESSION_CLI" ] && [ -x "$SESSION_CLI" ] &&\n'
+            '  [ "$(real_file "$SESSION_CLI")" != "$(real_file "${BASH_SOURCE[0]}")" ]; then\n'
+            '  export ORCA_CLI_HANDOFF="$SESSION_CLI"\n'
+            '  exec "$SESSION_CLI" "$@"\n'
+            "fi\n"
+            "unset ORCA_CLI_HANDOFF\n"
+            'printf "%s|ARGS=%s|HANDOFF=%s\\n" "__TAG__" "$*" "${ORCA_CLI_HANDOFF:-}"\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home = root / "home"
+            apps = root / "Applications"
+            local_bin = home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            link = local_bin / "orca"
+            link.symlink_to(launcher)
+
+            app_bin = apps / "Orca.app" / "Contents" / "Resources" / "bin" / "orca"
+            app_bin.parent.mkdir(parents=True)
+            app_bin.write_text(handoff_script_template.replace("__TAG__", "ORCA_APP"), encoding="utf-8")
+            app_bin.chmod(0o755)
+
+            canary_bin = root / "Canary.app" / "Contents" / "Resources" / "bin" / "orca"
+            canary_bin.parent.mkdir(parents=True)
+            canary_bin.write_text(handoff_script_template.replace("__TAG__", "CANARY_APP"), encoding="utf-8")
+            canary_bin.chmod(0o755)
+
+            base_env = {
+                "HOME": str(home),
+                "PATH": f"{local_bin}:/usr/bin:/bin",
+                "ORCA_APPLICATIONS_DIR": str(apps),
+            }
+
+            # 1. ORCA_CLI_COMMAND pointing to ~/.local/bin/orca symlink completes without looping.
+            r1 = subprocess.run(
+                [str(link), "--version"],
+                env={**base_env, "ORCA_CLI_COMMAND": str(link)},
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r1.stdout.strip(), "ORCA_APP|ARGS=--version|HANDOFF=")
+
+            # 2. ORCA_CLI_COMMAND and ORCA_CLI_HANDOFF both set to ~/.local/bin/orca completes without looping.
+            r2 = subprocess.run(
+                [str(link), "--version"],
+                env={**base_env, "ORCA_CLI_COMMAND": str(link), "ORCA_CLI_HANDOFF": str(link)},
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(r2.stdout.strip(), "ORCA_APP|ARGS=--version|HANDOFF=")
+
+            # 3. ORCA_CLI_COMMAND pointing directly to the wrapper target (orca/bin/orca) completes without looping.
+            r3 = subprocess.run(
+                [str(link), "--version"],
+                env={**base_env, "ORCA_CLI_COMMAND": str(launcher.resolve())},
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertEqual(r3.stdout.strip(), "ORCA_APP|ARGS=--version|HANDOFF=")
+
+            # 4. Orca.app invoked first with ORCA_CLI_COMMAND=~/.local/bin/orca bounces once to wrapper and back cleanly.
+            r4 = subprocess.run(
+                ["/bin/bash", str(app_bin), "--version"],
+                env={**base_env, "ORCA_CLI_COMMAND": str(link)},
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            self.assertEqual(r4.stdout.strip(), "ORCA_APP|ARGS=--version|HANDOFF=")
+
+            # 5. ORCA_CLI_COMMAND pointing to a separate Canary.app hands off cleanly without looping.
+            r5 = subprocess.run(
+                [str(link), "--version"],
+                env={**base_env, "ORCA_CLI_COMMAND": str(canary_bin)},
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(r5.returncode, 0, r5.stderr)
+            self.assertEqual(r5.stdout.strip(), "CANARY_APP|ARGS=--version|HANDOFF=")
+
+            # 6. Copy of wrapper at ~/.local/bin/orca (not symlink) with ORCA_CLI_COMMAND pointing to itself.
+            copy_bin = root / "copy-bin" / "orca"
+            copy_bin.parent.mkdir()
+            shutil.copy2(launcher, copy_bin)
+            r6 = subprocess.run(
+                [str(copy_bin), "--version"],
+                env={**base_env, "ORCA_CLI_COMMAND": str(copy_bin)},
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(r6.returncode, 0, r6.stderr)
+            self.assertEqual(r6.stdout.strip(), "ORCA_APP|ARGS=--version|HANDOFF=")
+
+    def test_install_cli_wrapper_and_check_cli_health(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home = root / "home"
+            home.mkdir()
+            local_orca = oh.local_cli_path(home)
+            local_orca.parent.mkdir(parents=True)
+
+            # Direct symlink into an .app bundle fails check-cli.
+            fake_app_orca = root / "Orca.app" / "Contents" / "Resources" / "bin" / "orca"
+            fake_app_orca.parent.mkdir(parents=True)
+            fake_app_orca.write_text("#!/usr/bin/env bash\necho 1.4.329\n", encoding="utf-8")
+            fake_app_orca.chmod(0o755)
+            local_orca.symlink_to(fake_app_orca)
+
+            ticks = iter([100.0, 100.05])
+            fast_runner = lambda cmd, *, env=None, timeout=30.0: subprocess.CompletedProcess(cmd, 0, "1.4.329\n", "")
+            bad_report = oh.check_cli_health(
+                home=home,
+                check_tccd=False,
+                runner=fast_runner,
+                monotonic_fn=lambda: next(ticks),
+            )
+            self.assertFalse(bad_report["ok"])
+            self.assertEqual(bad_report["launcher_kind"], "direct_app_symlink")
+            self.assertTrue(any("kTCCServiceSystemPolicyAppBundles" in v for v in bad_report["violations"]))
+
+            # install-cli --dry-run does not modify symlink; real install replaces it atomically.
+            dry = oh.install_cli_wrapper(home=home, dry_run=True)
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(local_orca.resolve(), fake_app_orca.resolve())
+
+            installed = oh.install_cli_wrapper(home=home)
+            self.assertFalse(installed["dry_run"])
+            self.assertEqual(local_orca.resolve(), oh.DEFAULT_CLI_WRAPPER_PATH.resolve())
+
+            # Healthy wrapper + wedged macOS tccd produces a warning (ok=True) unless strict_tcc=True.
+            def tccd_wedged_runner(cmd, *, env=None, timeout=30.0):
+                if cmd[1:] == ["--version"]:
+                    return subprocess.CompletedProcess(cmd, 0, "1.4.329\n", "")
+                if cmd[:2] == ["ps", "-axo"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        "462 501 /System/Library/PrivateFrameworks/TCC.framework/Support/tccd\n"
+                        "74553 501 /System/Library/CoreServices/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter\n",
+                        "",
+                    )
+                if cmd == ["ps", "-M", "-p", "462"]:
+                    header = "USER PID TT %CPU STAT PRI STIME UTIME COMMAND\n"
+                    rows = "".join(f"u 462 ?? 0.0 S 31 0:00 0:00 tccd\n" for _ in range(26))
+                    return subprocess.CompletedProcess(cmd, 0, header + rows, "")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            ticks_ok = iter([200.0, 200.04])
+            warn_report = oh.check_cli_health(
+                home=home,
+                uid=501,
+                check_tccd=True,
+                strict_tcc=False,
+                runner=tccd_wedged_runner,
+                monotonic_fn=lambda: next(ticks_ok),
+            )
+            self.assertTrue(warn_report["ok"], warn_report)
+            self.assertEqual(warn_report["launcher_kind"], "wrapper_symlink")
+            self.assertTrue(warn_report["tccd"]["wedged_suspected"])
+            self.assertEqual(warn_report["tccd"]["tccd_threads"], 26)
+            self.assertEqual(len(warn_report["warnings"]), 1)
+
+            ticks_strict = iter([300.0, 300.04])
+            strict_report = oh.check_cli_health(
+                home=home,
+                uid=501,
+                check_tccd=True,
+                strict_tcc=True,
+                runner=tccd_wedged_runner,
+                monotonic_fn=lambda: next(ticks_strict),
+            )
+            self.assertFalse(strict_report["ok"])
+            self.assertTrue(any("user tccd" in v for v in strict_report["violations"]))
+
+            # Slow --version (> max_version_seconds) fails check-cli.
+            ticks_slow = iter([400.0, 434.64])
+            slow_report = oh.check_cli_health(
+                home=home,
+                check_tccd=False,
+                runner=fast_runner,
+                monotonic_fn=lambda: next(ticks_slow),
+            )
+            self.assertFalse(slow_report["ok"])
+            self.assertFalse(slow_report["version_ok"])
+            self.assertTrue(any("exceeds 2.0s limit" in v for v in slow_report["violations"]))
+
 
 if __name__ == "__main__":
     unittest.main()

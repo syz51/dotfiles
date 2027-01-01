@@ -29,6 +29,9 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 LABEL = "com.syz51.orca.serve"
 DEFAULT_PORT = 6768
 DEFAULT_ORCA_BIN = "/Applications/Orca.app/Contents/Resources/bin/orca"
+DEFAULT_CLI_WRAPPER_PATH = Path(__file__).resolve().parent / "bin" / "orca"
+DEFAULT_CLI_MAX_VERSION_SECONDS = 2.0
+DEFAULT_TCCD_THREAD_WARN_THRESHOLD = 10
 TEMPLATE_PATH = Path(__file__).resolve().parent / "com.syz51.orca.serve.plist"
 MANAGED_PREFS_PATH = Path("/Library/Managed Preferences/com.stablyai.orca.plist")
 # Orca's --supervise wrapper waits SERVE_CHILD_FORCE_KILL_GRACE_MS = 35s
@@ -108,6 +111,51 @@ def default_hooks_json(home: Optional[Path] = None) -> Path:
 def launch_agent_path(home: Optional[Path] = None) -> Path:
     base = home if home is not None else Path.home()
     return base / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+
+def local_cli_path(home: Optional[Path] = None) -> Path:
+    base = home if home is not None else Path.home()
+    return base / ".local" / "bin" / "orca"
+
+
+def _is_app_bundle_bash_script(orca_bin: str) -> Optional[Path]:
+    """Return resolved path when `orca_bin` is a bash shebang script inside a `.app` bundle."""
+    try:
+        candidate = Path(orca_bin)
+        if not candidate.exists() or not candidate.is_file():
+            return None
+        resolved = candidate.resolve()
+        if ".app/" not in resolved.as_posix():
+            return None
+        with resolved.open("rb") as fh:
+            lines = fh.read(64).splitlines()
+        first_line = lines[0] if lines else b""
+    except OSError:
+        return None
+    if first_line.startswith(b"#!") and b"bash" in first_line:
+        return resolved
+    return None
+
+
+def orca_cli_argv(
+    orca_bin: str,
+    *args: str,
+    bash_bin: Optional[str] = None,
+) -> list[str]:
+    """Build argv for invoking Orca CLI without direct `.app` shebang `execve`.
+
+    Direct `execve` of `/Applications/Orca.app/Contents/Resources/bin/orca` (a
+    `#!/usr/bin/env bash` script inside an `.app` bundle) triggers macOS
+    `kTCCServiceSystemPolicyAppBundles` kernel Sandbox approval checks on the
+    launcher and its children. Invoking the script via `/bin/bash` avoids that
+    path while leaving native binaries and test mocks untouched.
+    """
+    resolved_script = _is_app_bundle_bash_script(orca_bin)
+    if resolved_script is not None:
+        resolved_bash = bash_bin or ("/bin/bash" if os.access("/bin/bash", os.X_OK) else shutil.which("bash"))
+        if resolved_bash:
+            return [resolved_bash, str(resolved_script), *args]
+    return [orca_bin, *args]
 
 
 def orcad_lock_path(home: Optional[Path] = None) -> Path:
@@ -529,7 +577,7 @@ def disable_hooks(
 
     results: list[dict[str, Any]] = []
     for name, user_data in targets:
-        cmd = [resolved_bin, "agent", "hooks", "off"]
+        cmd = orca_cli_argv(resolved_bin, "agent", "hooks", "off")
         run_env = dict(base_env)
         if user_data is not None:
             run_env["ORCA_USER_DATA_PATH"] = str(user_data)
@@ -775,7 +823,7 @@ def wait_for_serve_ready(
 ) -> dict[str, Any]:
     """Wait until local orcad reports ready/reachable with a single live orcad PID."""
     resolved_home = (home if home is not None else Path.home()).expanduser()
-    cmd = [orca_bin, "status", "--environment", "local", "--json"]
+    cmd = orca_cli_argv(orca_bin, "status", "--environment", "local", "--json")
     run_env = dict(os.environ)
     run_env["HOME"] = str(resolved_home)
     run_env.pop("ORCA_ENVIRONMENT", None)
@@ -1079,7 +1127,7 @@ def check_plugin_runtime(
         run_env.pop("ORCA_ENVIRONMENT", None)
         run_env.pop("ORCA_PAIRING_CODE", None)
 
-    status_cmd = [resolved_bin, "status", "--environment", target_env, "--json"]
+    status_cmd = orca_cli_argv(resolved_bin, "status", "--environment", target_env, "--json")
     try:
         status_proc = runner(status_cmd, env=run_env, timeout=15.0)
     except subprocess.TimeoutExpired as exc:
@@ -1190,7 +1238,7 @@ def check_plugin_runtime(
     ok = True
 
     if probe_plugin_list:
-        list_cmd = [resolved_bin, "plugin", "list", "--environment", target_env, "--json"]
+        list_cmd = orca_cli_argv(resolved_bin, "plugin", "list", "--environment", target_env, "--json")
         try:
             list_proc = runner(list_cmd, env=run_env, timeout=15.0)
         except subprocess.TimeoutExpired as exc:
@@ -1499,7 +1547,7 @@ def check_repos(
     """Audit registered unhidden local Orca repos for missing paths or non-git folders."""
     resolved_bin = orca_bin or shutil.which("orca") or DEFAULT_ORCA_BIN
     clean_env = {k: v for k, v in os.environ.items() if k not in ("ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE")}
-    proc = runner([resolved_bin, "repo", "list", "--environment", "local", "--json"], env=clean_env)
+    proc = runner(orca_cli_argv(resolved_bin, "repo", "list", "--environment", "local", "--json"), env=clean_env)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
         raise OrcaHostError(f"orca repo list --json failed: {detail}")
@@ -1647,6 +1695,247 @@ def check_environments(
     }
 
 
+def install_cli_wrapper(
+    *,
+    home: Optional[Path] = None,
+    wrapper_path: Path = DEFAULT_CLI_WRAPPER_PATH,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Install `~/.local/bin/orca` as a symlink to the dotfiles `orca/bin/orca` wrapper."""
+    resolved_home = (home if home is not None else Path.home()).expanduser()
+    resolved_wrapper = wrapper_path.expanduser().resolve()
+    if not resolved_wrapper.is_file():
+        raise OrcaHostError(f"Orca CLI wrapper not found at {resolved_wrapper}")
+    if not os.access(resolved_wrapper, os.X_OK):
+        raise OrcaHostError(f"Orca CLI wrapper is not executable: {resolved_wrapper}")
+
+    link = local_cli_path(resolved_home)
+    previous_target: Optional[str] = None
+    if os.path.lexists(link):
+        if link.is_symlink():
+            previous_target = os.readlink(link)
+        elif link.is_dir():
+            raise OrcaHostError(f"refusing to replace directory at {link}")
+        else:
+            previous_target = "<regular file>"
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "link": str(link),
+            "target": str(resolved_wrapper),
+            "previous": previous_target,
+        }
+
+    link.parent.mkdir(parents=True, exist_ok=True)
+    tmp_link = link.parent / f".orca.link.{os.getpid()}.tmp"
+    tmp_link.unlink(missing_ok=True)
+    try:
+        tmp_link.symlink_to(resolved_wrapper)
+        os.replace(tmp_link, link)
+    except BaseException:
+        tmp_link.unlink(missing_ok=True)
+        raise
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "link": str(link),
+        "target": str(resolved_wrapper),
+        "previous": previous_target,
+    }
+
+
+def _inspect_tccd_health(
+    *,
+    uid: Optional[int] = None,
+    thread_warn_threshold: int = DEFAULT_TCCD_THREAD_WARN_THRESHOLD,
+    runner: Runner = _default_runner,
+) -> dict[str, Any]:
+    """Check whether per-user macOS `tccd` shows signs of a wedged TCC prompt."""
+    resolved_uid = os.getuid() if uid is None else uid
+    ps_proc = runner(["ps", "-axo", "pid=,uid=,command="], timeout=5.0)
+    if ps_proc.returncode != 0:
+        detail = (ps_proc.stderr or ps_proc.stdout or f"exit {ps_proc.returncode}").strip()
+        return {"checked": False, "wedged_suspected": False, "error": f"ps failed: {detail}"}
+
+    tccd_pid: Optional[int] = None
+    unc_pids: list[int] = []
+    for line in ps_proc.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            proc_uid = int(parts[1])
+        except ValueError:
+            continue
+        cmd = parts[2]
+        if proc_uid != resolved_uid:
+            continue
+        if cmd == "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd":
+            tccd_pid = pid
+        elif "UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter" in cmd:
+            unc_pids.append(pid)
+
+    thread_count: Optional[int] = None
+    if tccd_pid is not None:
+        th_proc = runner(["ps", "-M", "-p", str(tccd_pid)], timeout=5.0)
+        if th_proc.returncode == 0:
+            lines = [ln for ln in th_proc.stdout.splitlines() if ln.strip()]
+            # Subtract header row from `ps -M`.
+            thread_count = max(0, len(lines) - 1)
+
+    wedged = bool(
+        thread_count is not None
+        and thread_count >= thread_warn_threshold
+        and len(unc_pids) > 0
+    )
+    return {
+        "checked": True,
+        "tccd_pid": tccd_pid,
+        "tccd_threads": thread_count,
+        "user_notification_center_pids": sorted(unc_pids),
+        "thread_warn_threshold": thread_warn_threshold,
+        "wedged_suspected": wedged,
+    }
+
+
+def check_cli_health(
+    *,
+    home: Optional[Path] = None,
+    orca_bin: Optional[str] = None,
+    expected_wrapper: Path = DEFAULT_CLI_WRAPPER_PATH,
+    max_version_seconds: float = DEFAULT_CLI_MAX_VERSION_SECONDS,
+    tccd_thread_warn: int = DEFAULT_TCCD_THREAD_WARN_THRESHOLD,
+    check_tccd: Optional[bool] = None,
+    strict_tcc: bool = False,
+    uid: Optional[int] = None,
+    env: Optional[Mapping[str, str]] = None,
+    runner: Runner = _default_runner,
+    which: Callable[[str], Optional[str]] = shutil.which,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Audit `~/.local/bin/orca` wrapper safety, `orca --version` latency, and macOS `tccd` state."""
+    resolved_home = (home if home is not None else Path.home()).expanduser()
+    link = local_cli_path(resolved_home)
+    expected_resolved = expected_wrapper.expanduser().resolve() if expected_wrapper.exists() else None
+
+    violations: list[str] = []
+    warnings: list[str] = []
+    launcher_kind = "missing"
+    link_target: Optional[str] = None
+    link_resolved: Optional[str] = None
+
+    if os.path.lexists(link):
+        if link.is_symlink():
+            link_target = os.readlink(link)
+            try:
+                resolved = link.resolve(strict=True)
+            except OSError:
+                launcher_kind = "broken_symlink"
+                violations.append(f"{link} is a broken symlink -> {link_target}")
+            else:
+                link_resolved = str(resolved)
+                if expected_resolved is not None and resolved == expected_resolved:
+                    launcher_kind = "wrapper_symlink"
+                elif ".app/" in resolved.as_posix():
+                    launcher_kind = "direct_app_symlink"
+                    violations.append(
+                        f"{link} points directly into an .app bundle ({resolved}); "
+                        "direct .app shebang execve triggers kTCCServiceSystemPolicyAppBundles stalls. "
+                        "Install the dotfiles wrapper via `orca_host.py install-cli`."
+                    )
+                else:
+                    launcher_kind = "other_symlink"
+        elif link.is_file() and os.access(link, os.X_OK):
+            launcher_kind = "standalone_wrapper"
+            link_resolved = str(link.resolve())
+        else:
+            launcher_kind = "not_executable"
+            violations.append(f"{link} exists but is not an executable launcher")
+    elif orca_bin is None:
+        violations.append(
+            f"{link} is missing; install the dotfiles wrapper via `orca_host.py install-cli`"
+        )
+
+    resolved_bin = orca_bin or (str(link) if os.path.lexists(link) else None) or which("orca") or DEFAULT_ORCA_BIN
+    if orca_bin is not None and _is_app_bundle_bash_script(orca_bin) is not None:
+        violations.append(
+            f"orca_bin ({orca_bin}) invokes an .app bundle bash script directly; use {link} wrapper instead"
+        )
+
+    run_env = dict(os.environ if env is None else env)
+    run_env["HOME"] = str(resolved_home)
+    version: Optional[str] = None
+    elapsed_seconds: Optional[float] = None
+    version_ok = False
+    probe_timeout = max(5.0, max_version_seconds + 3.0)
+
+    t0 = monotonic_fn()
+    try:
+        proc = runner([resolved_bin, "--version"], env=run_env, timeout=probe_timeout)
+    except subprocess.TimeoutExpired:
+        elapsed_seconds = round(monotonic_fn() - t0, 3)
+        violations.append(
+            f"`{resolved_bin} --version` timed out after {probe_timeout:.1f}s "
+            f"(limit {max_version_seconds:.1f}s)"
+        )
+    except OSError as exc:
+        elapsed_seconds = round(monotonic_fn() - t0, 3)
+        violations.append(f"failed to execute `{resolved_bin} --version`: {exc}")
+    else:
+        elapsed_seconds = round(monotonic_fn() - t0, 3)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            violations.append(f"`{resolved_bin} --version` failed (exit {proc.returncode}): {detail}")
+        else:
+            version = proc.stdout.strip()
+            if elapsed_seconds > max_version_seconds:
+                violations.append(
+                    f"`{resolved_bin} --version` took {elapsed_seconds:.3f}s "
+                    f"(exceeds {max_version_seconds:.1f}s limit)"
+                )
+            else:
+                version_ok = True
+
+    should_check_tccd = (sys.platform == "darwin") if check_tccd is None else check_tccd
+    tccd_info: Optional[dict[str, Any]] = None
+    if should_check_tccd:
+        tccd_info = _inspect_tccd_health(
+            uid=uid,
+            thread_warn_threshold=tccd_thread_warn,
+            runner=runner,
+        )
+        if tccd_info.get("wedged_suspected"):
+            msg = (
+                f"macOS user tccd (pid {tccd_info['tccd_pid']}) has {tccd_info['tccd_threads']} threads "
+                f"while UserNotificationCenter (pids {tccd_info['user_notification_center_pids']}) is open; "
+                "an unanswered TCC permission dialog is likely blocking kernel Sandbox approval upcalls "
+                "(5s watchdog timeouts). Dismiss the UserNotificationCenter prompt on the host screen."
+            )
+            warnings.append(msg)
+            if strict_tcc:
+                violations.append(msg)
+
+    return {
+        "ok": len(violations) == 0,
+        "local_cli": str(link),
+        "launcher_kind": launcher_kind,
+        "link_target": link_target,
+        "link_resolved": link_resolved,
+        "orca_bin": resolved_bin,
+        "version": version,
+        "version_ok": version_ok,
+        "elapsed_seconds": elapsed_seconds,
+        "max_version_seconds": max_version_seconds,
+        "tccd": tccd_info,
+        "warnings": warnings,
+        "violations": violations,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Orca macOS host setup, plist validation, and parity guardrails.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1778,6 +2067,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_ce.add_argument("--home", type=Path, default=None, help="Override HOME directory")
     p_ce.add_argument("--timeout", type=float, default=3.0, help="TCP probe timeout in seconds (default 3.0)")
     p_ce.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_icli = sub.add_parser(
+        "install-cli",
+        help="Install ~/.local/bin/orca symlink to the dotfiles orca/bin/orca bash-invoking wrapper",
+    )
+    p_icli.add_argument("--home", type=Path, default=None, help="Override HOME directory")
+    p_icli.add_argument(
+        "--wrapper",
+        type=Path,
+        default=DEFAULT_CLI_WRAPPER_PATH,
+        help="Override path to orca/bin/orca wrapper script",
+    )
+    p_icli.add_argument("--dry-run", action="store_true", help="Print planned symlink without writing")
+    p_icli.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_ccli = sub.add_parser(
+        "check-cli",
+        help="Verify ~/.local/bin/orca avoids direct .app shebang execve, completes --version <2s, and check user tccd health",
+    )
+    p_ccli.add_argument("--home", type=Path, default=None, help="Override HOME directory")
+    p_ccli.add_argument("--orca-bin", default=None, help="Override orca executable to benchmark")
+    p_ccli.add_argument(
+        "--wrapper",
+        type=Path,
+        default=DEFAULT_CLI_WRAPPER_PATH,
+        help="Expected path to dotfiles orca/bin/orca wrapper",
+    )
+    p_ccli.add_argument(
+        "--max-seconds",
+        type=float,
+        default=DEFAULT_CLI_MAX_VERSION_SECONDS,
+        help=f"Maximum allowed wall time for `orca --version` (default {DEFAULT_CLI_MAX_VERSION_SECONDS})",
+    )
+    p_ccli.add_argument(
+        "--strict-tcc",
+        action="store_true",
+        help="Fail (exit 1) when user tccd appears wedged on an unanswered UserNotificationCenter prompt",
+    )
+    p_ccli.add_argument("--json", action="store_true", help="Emit JSON output")
 
     return p
 
@@ -1990,6 +2318,54 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         for ep in env["endpoints"]
                     )
                     print(f"  {env['name']} ({env['id'][:8]}): reachable={env['reachable']} [{eps}]")
+            return 0 if report["ok"] else 1
+
+        if args.cmd == "install-cli":
+            res = install_cli_wrapper(
+                home=args.home,
+                wrapper_path=args.wrapper,
+                dry_run=args.dry_run,
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                prefix = "[dry-run] " if res["dry_run"] else ""
+                prev = f" (was {res['previous']})" if res.get("previous") else ""
+                print(f"{prefix}orca install-cli: {res['link']} -> {res['target']}{prev}")
+            return 0
+
+        if args.cmd == "check-cli":
+            report = check_cli_health(
+                home=args.home,
+                orca_bin=args.orca_bin,
+                expected_wrapper=args.wrapper,
+                max_version_seconds=args.max_seconds,
+                strict_tcc=args.strict_tcc,
+            )
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                status = "OK" if report["ok"] else "FAIL"
+                elapsed = (
+                    f"{report['elapsed_seconds']:.3f}s"
+                    if report.get("elapsed_seconds") is not None
+                    else "n/a"
+                )
+                print(
+                    f"orca check-cli: {status} "
+                    f"(launcher={report['launcher_kind']}, version={report['version']!r}, elapsed={elapsed})"
+                )
+                tccd = report.get("tccd")
+                if isinstance(tccd, dict) and tccd.get("checked"):
+                    print(
+                        f"  tccd: pid={tccd.get('tccd_pid')} threads={tccd.get('tccd_threads')} "
+                        f"unc_pids={tccd.get('user_notification_center_pids')} "
+                        f"wedged_suspected={tccd.get('wedged_suspected')}"
+                    )
+                for w in report["warnings"]:
+                    print(f"  WARNING: {w}")
+                for v in report["violations"]:
+                    print(f"  VIOLATION: {v}")
             return 0 if report["ok"] else 1
 
     except OrcaHostError as exc:
