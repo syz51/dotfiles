@@ -2,8 +2,10 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { chromiumLaunchOptions, resolvePlaywrightInstall } from "../../skills/headless-browser/scripts/browse.ts";
 import { runProcess } from "../../tests/lib/process.js";
-import { browseArgv, CaptureError, journeyBrowseArgv, prepareRevision, serve } from "./capture.js";
+import { browseArgv, CaptureError, captureShots, journeyBrowseArgv, prepareRevision, serve } from "./capture.js";
 import {
   aggregateJourneyChecks,
   checkTotals,
@@ -449,6 +451,93 @@ describe("Layer 1 UX physics & gates", () => {
     });
     expect(jArgv.filter((a) => a === "--shot")).toHaveLength(2);
     expect(jArgv.at(-1)).toContain("escRestoreCheck");
+  });
+
+  test("captureShots reuses one browse --session across multiple shots in before/after order and falls back if --session is unsupported", async () => {
+    const tmp = mkdtempSync(join(scratch, "capture-session-"));
+    const events = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const { pathname } = new URL(req.url);
+        events.push(`http:${pathname}`);
+        return new Response("ok");
+      },
+    });
+    const prevBrowse = process.env.CLAUDE_FACTORY_BROWSE;
+    try {
+      const sessionLog = join(tmp, "session-log.jsonl");
+      const sessionBrowse = join(tmp, "session-browse.js");
+      writeFileSync(
+        sessionBrowse,
+        `import { appendFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(sessionLog)}, JSON.stringify({ argv: args }) + "\\n");
+if (args[0] === "--session") {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of rl) {
+    if (!line.trim()) continue;
+    const job = JSON.parse(line);
+    const out = job[job.indexOf("--shot") + 1];
+    writeFileSync(out, "png");
+    process.stdout.write(JSON.stringify({ status: 200, error: null, evals: [{ value: { overflowX: false } }, {}, { value: { tested: true, count: 0, samples: [] } }, { value: { tested: false, count: 0, samples: [] } }] }) + "\\n");
+  }
+  process.exit(0);
+}
+const out = args[args.indexOf("--shot") + 1];
+writeFileSync(out, "png");
+console.log(JSON.stringify({ status: 200, error: null, evals: [{ value: { overflowX: false } }, {}, { value: { tested: true, count: 0, samples: [] } }, { value: { tested: false, count: 0, samples: [] } }] }));
+`,
+      );
+      process.env.CLAUDE_FACTORY_BROWSE = sessionBrowse;
+      const shots = [
+        { id: "a.desktop-light", kind: "screen", path: "/a", width: 1280, height: 800, scheme: "light", before: ["/before-a"], after: ["/after-a"] },
+        { id: "b.phone-light", kind: "screen", path: "/b", width: 390, height: 844, scheme: "light", before: ["/before-b"], after: ["/after-b"] },
+      ];
+      const outDir1 = join(tmp, "out1");
+      const recs1 = await captureShots(shots, { dir: outDir1, origin: `http://127.0.0.1:${server.port}`, settleMs: 0 });
+      expect(recs1.map((r) => ({ id: r.id, error: r.error, status: r.status }))).toEqual([
+        { id: "a.desktop-light", error: null, status: 200 },
+        { id: "b.phone-light", error: null, status: 200 },
+      ]);
+      expect(events).toEqual(["http:/before-a", "http:/after-a", "http:/before-b", "http:/after-b"]);
+      const sessionSpawns = readFileSync(sessionLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(sessionSpawns).toEqual([{ argv: ["--session"] }]);
+
+      // Legacy single-shot browse script that rejects --session falls back automatically.
+      const legacyLog = join(tmp, "legacy-log.jsonl");
+      const legacyBrowse = join(tmp, "legacy-browse.js");
+      writeFileSync(
+        legacyBrowse,
+        `import { appendFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(legacyLog)}, JSON.stringify({ argv: args }) + "\\n");
+if (args[0] === "--session") {
+  console.error("unknown option: --session");
+  process.exit(2);
+}
+const out = args[args.indexOf("--shot") + 1];
+writeFileSync(out, "png");
+console.log(JSON.stringify({ status: 200, error: null, evals: [{ value: { overflowX: false } }, {}, { value: { tested: true, count: 0, samples: [] } }, { value: { tested: false, count: 0, samples: [] } }] }));
+`,
+      );
+      process.env.CLAUDE_FACTORY_BROWSE = legacyBrowse;
+      const outDir2 = join(tmp, "out2");
+      const recs2 = await captureShots(shots, { dir: outDir2, origin: `http://127.0.0.1:${server.port}`, settleMs: 0 });
+      expect(recs2.map((r) => ({ id: r.id, error: r.error, status: r.status }))).toEqual([
+        { id: "a.desktop-light", error: null, status: 200 },
+        { id: "b.phone-light", error: null, status: 200 },
+      ]);
+      const legacySpawns = readFileSync(legacyLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(legacySpawns).toHaveLength(3); // 1 rejected --session probe + 2 single-shot runs
+    } finally {
+      if (prevBrowse === undefined) delete process.env.CLAUDE_FACTORY_BROWSE;
+      else process.env.CLAUDE_FACTORY_BROWSE = prevBrowse;
+      server.stop(true);
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   test("evaluateScrollStability catches unexpected jumps while allowing explicit scroll or allowScrollShift", () => {
@@ -2254,11 +2343,26 @@ describe("Layer 4 decision.tsv ledger, plateau, locks, and HTML report", () => {
 });
 
 // End-to-end tests in real headless Chromium against a live Bun fixture server + git repo.
-const browsePath = [
-  process.env.CLAUDE_FACTORY_BROWSE,
-  join(import.meta.dir, "..", "..", "skills", "headless-browser", "scripts", "browse.ts"),
-  join(homedir(), ".config", "agents", "skills", "headless-browser", "scripts", "browse.ts"),
-].find((file) => file && existsSync(join(file, "..", "..", "node_modules", "playwright")));
+const localBrowseSkillDir = join(import.meta.dir, "..", "..", "skills", "headless-browser");
+const localBrowsePath = join(localBrowseSkillDir, "scripts", "browse.ts");
+const localPlaywright = resolvePlaywrightInstall(localBrowseSkillDir, join(localBrowseSkillDir, "scripts", "setup.sh"), {
+  autoSetup: false,
+});
+const browsePath = process.env.CLAUDE_FACTORY_BROWSE
+  ? process.env.CLAUDE_FACTORY_BROWSE
+  : localPlaywright.ok
+    ? localBrowsePath
+    : [
+        localBrowsePath,
+        join(homedir(), ".config", "agents", "skills", "headless-browser", "scripts", "browse.ts"),
+      ].find((file) => existsSync(join(file, "..", "..", "node_modules", "playwright")));
+
+async function loadPlaywright() {
+  if (!process.env.CLAUDE_FACTORY_BROWSE && localPlaywright.ok) {
+    return import(pathToFileURL(localPlaywright.entry).href);
+  }
+  return import(join(dirname(browsePath), "..", "node_modules", "playwright", "index.mjs"));
+}
 
 if (!browsePath) console.warn("ui v2 end to end: skipped, Playwright is not installed.");
 
@@ -3838,6 +3942,7 @@ describe.skipIf(!browsePath)("HTML Report Lightbox interactions in headless Chro
 
     let server = null;
     let browser = null;
+    const { launchOptions, cleanup: cleanupLaunch } = chromiumLaunchOptions();
     try {
       server = Bun.serve({
         hostname: "127.0.0.1",
@@ -3850,8 +3955,8 @@ describe.skipIf(!browsePath)("HTML Report Lightbox interactions in headless Chro
           return new Response(Bun.file(full), { headers: { "content-type": type } });
         },
       });
-      const playwright = await import(join(dirname(browsePath), "..", "node_modules", "playwright", "index.mjs"));
-      browser = await playwright.chromium.launch();
+      const playwright = await loadPlaywright();
+      browser = await playwright.chromium.launch(launchOptions);
       // Exercise full interaction flow on standalone report in light theme
       const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light" });
       const page = await ctx.newPage();
@@ -4083,6 +4188,7 @@ describe.skipIf(!browsePath)("HTML Report Lightbox interactions in headless Chro
       await darkCtx.close();
     } finally {
       await browser?.close();
+      cleanupLaunch();
       server?.stop(true);
     }
   }, 60_000);
@@ -4090,9 +4196,11 @@ describe.skipIf(!browsePath)("HTML Report Lightbox interactions in headless Chro
 
 describe.skipIf(!browsePath)("Layer 1 focusProbeInit & focusRingCheck in headless Chromium", () => {
   test("records unfocused baselines for 1x1px sr-only skip links, <summary>, and [contenteditable], excludes hidden controls, and fails missing focus rings", async () => {
-    const playwright = await import(join(dirname(browsePath), "..", "node_modules", "playwright", "index.mjs"));
-    const browser = await playwright.chromium.launch();
+    const playwright = await loadPlaywright();
+    const { launchOptions, cleanup: cleanupLaunch } = chromiumLaunchOptions();
+    let browser = null;
     try {
+      browser = await playwright.chromium.launch(launchOptions);
       const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
       const runProbe = async (html) => {
         await page.setContent(html, { waitUntil: "load" });
@@ -4193,7 +4301,8 @@ describe.skipIf(!browsePath)("Layer 1 focusProbeInit & focusRingCheck in headles
       expect(btnFail.check.count).toBe(1);
       expect(btnFail.check.samples[0]).toContain("button#btn-bad has no visible keyboard focus ring");
     } finally {
-      await browser.close();
+      await browser?.close();
+      cleanupLaunch();
     }
   }, 60_000);
 });

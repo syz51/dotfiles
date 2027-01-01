@@ -34,8 +34,8 @@ const SETUP_SCRIPT = join(import.meta.dir, "..", "..", "skills", "headless-brows
 
 export function BROWSE() {
   if (process.env.CLAUDE_FACTORY_BROWSE) return process.env.CLAUDE_FACTORY_BROWSE;
-  if (existsSync(join(LOCAL_BROWSE, "..", "..", "node_modules", "playwright"))) return LOCAL_BROWSE;
-  if (existsSync(join(CONFIG_BROWSE, "..", "..", "node_modules", "playwright"))) return CONFIG_BROWSE;
+  if (existsSync(LOCAL_BROWSE)) return LOCAL_BROWSE;
+  if (existsSync(CONFIG_BROWSE)) return CONFIG_BROWSE;
   return LOCAL_BROWSE;
 }
 
@@ -469,8 +469,10 @@ export function journeyBrowseArgv(shot, { url, stepOuts, settleMs, minFontPx = n
   return argv;
 }
 
+const BROWSE_TIMEOUT_MS = 120_000;
+
 async function browse(argv) {
-  const result = await runProcess(argv, { env: childEnv(process.env), timeout: 120_000 }).catch((error) => {
+  const result = await runProcess(argv, { env: childEnv(process.env), timeout: BROWSE_TIMEOUT_MS }).catch((error) => {
     throw new CaptureError(`the headless browser did not finish: ${error.message}`);
   });
   if (result.code === 3) {
@@ -484,83 +486,228 @@ async function browse(argv) {
   }
 }
 
+function createBrowseSession() {
+  let child = null;
+  let exited = null;
+  let exitInfo = null;
+  let stderr = "";
+  let stdoutBuf = "";
+  let queuedLines = [];
+  let pending = null;
+  let completedAny = false;
+  let fallbackSingleShot = false;
+  let closing = null;
+
+  const rejectPending = (err) => {
+    if (!pending) return;
+    const p = pending;
+    pending = null;
+    clearTimeout(p.timer);
+    p.reject(err);
+  };
+
+  const formatExitError = () => {
+    if (exitInfo?.error) return new CaptureError(`the headless browser did not finish: ${exitInfo.error.message}`);
+    if (exitInfo?.code === 3) {
+      const detail = tail(stderr.trim());
+      return new CaptureError(detail || `Playwright is not installed for the headless-browser skill: run sh ${SETUP_SCRIPT}`);
+    }
+    return new CaptureError(`the headless browser printed no report (exit ${exitInfo?.code ?? "null"}): ${tail(stderr.trim())}`);
+  };
+
+  const start = () => {
+    if (child) return;
+    child = spawn("bun", [BROWSE(), "--session"], {
+      env: childEnv(process.env),
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stdin.on("error", () => {});
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdoutBuf += chunk;
+      let nl;
+      while ((nl = stdoutBuf.indexOf("\n")) !== -1) {
+        const line = stdoutBuf.slice(0, nl);
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (!line.trim()) continue;
+        if (pending) {
+          const p = pending;
+          pending = null;
+          clearTimeout(p.timer);
+          p.resolve(line);
+        } else {
+          queuedLines.push(line);
+        }
+      }
+    });
+    exited = new Promise((resolve) => {
+      child.on("exit", (code, signal) => {
+        exitInfo = { code, signal };
+        rejectPending(formatExitError());
+        resolve(exitInfo);
+      });
+    });
+    child.on("error", (error) => {
+      exitInfo = { error };
+      rejectPending(formatExitError());
+    });
+  };
+
+  const close = (force = false) => {
+    if (!child) return Promise.resolve();
+    if (closing && !force) return closing;
+    closing = (async () => {
+      const proc = child;
+      try {
+        if (!force) proc.stdin.end();
+      } catch {}
+      if (!force) {
+        for (const deadline = Date.now() + 3000; !exitInfo && Date.now() < deadline; ) await sleep(25);
+      }
+      if (!exitInfo && !exitInfo?.error) {
+        const tree = descendants(proc.pid);
+        signalTree(proc.pid, tree, "SIGTERM");
+        for (const deadline = Date.now() + 2000; (!exitInfo || tree.some(running)) && Date.now() < deadline; ) await sleep(50);
+        if (!exitInfo || tree.some(running)) {
+          signalTree(proc.pid, tree, "SIGKILL");
+          await exited;
+        }
+      }
+    })();
+    return closing;
+  };
+
+  const run = async (argv) => {
+    if (fallbackSingleShot) return browse(argv);
+    start();
+    if (exitInfo) throw formatExitError();
+    const jobArgs = argv.slice(2);
+    const linePromise =
+      queuedLines.length > 0
+        ? Promise.resolve(queuedLines.shift())
+        : new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              pending = null;
+              close(true).catch(() => {});
+              reject(new CaptureError(`the headless browser did not finish: timed out after ${BROWSE_TIMEOUT_MS} ms`));
+            }, BROWSE_TIMEOUT_MS);
+            pending = { resolve, reject, timer };
+          });
+    try {
+      child.stdin.write(`${JSON.stringify(jobArgs)}\n`);
+    } catch (error) {
+      rejectPending(new CaptureError(`the headless browser did not finish: ${error.message}`));
+    }
+    let line;
+    try {
+      line = await linePromise;
+    } catch (err) {
+      if (!completedAny && exitInfo?.code === 2 && /unknown option:\s*--session/i.test(stderr)) {
+        fallbackSingleShot = true;
+        await close(true);
+        return browse(argv);
+      }
+      throw err;
+    }
+    completedAny = true;
+    try {
+      return JSON.parse(line);
+    } catch {
+      throw new CaptureError(`the headless browser printed invalid JSON: ${tail(line)}`);
+    }
+  };
+
+  return { run, close };
+}
+
 export async function captureShots(shots, { dir, origin, settleMs, minFontPx = null }) {
   mkdirSync(dir, { recursive: true });
   const records = [];
-  for (const shot of shots) {
-    const call = async (path) => {
-      const response = await get(`${origin}${path}`).catch((error) => ({ ok: false, status: error.message }));
-      if (!response.ok) throw new CaptureError(`GET ${path} for ${shot.id} failed: ${response.status}`);
-    };
-    for (const path of shot.before ?? []) await call(path);
+  const session = shots.length > 1 ? createBrowseSession() : null;
+  const runShot = (argv) => (session ? session.run(argv) : browse(argv));
+  try {
+    for (const shot of shots) {
+      const call = async (path) => {
+        const response = await get(`${origin}${path}`).catch((error) => ({ ok: false, status: error.message }));
+        if (!response.ok) throw new CaptureError(`GET ${path} for ${shot.id} failed: ${response.status}`);
+      };
+      for (const path of shot.before ?? []) await call(path);
 
-    if (shot.kind === "journey") {
-      const stepDir = join(dir, `${shot.id}.steps`);
-      mkdirSync(stepDir, { recursive: true });
-      const stepOuts = shot.journeySteps.map((step, idx) => join(stepDir, `${String(idx + 1).padStart(2, "0")}-${step.id}.png`));
-      const report = await browse(journeyBrowseArgv(shot, { url: `${origin}${shot.path}`, stepOuts, settleMs, minFontPx }));
-      for (const path of shot.after ?? []) await call(path);
+      if (shot.kind === "journey") {
+        const stepDir = join(dir, `${shot.id}.steps`);
+        mkdirSync(stepDir, { recursive: true });
+        const stepOuts = shot.journeySteps.map((step, idx) => join(stepDir, `${String(idx + 1).padStart(2, "0")}-${step.id}.png`));
+        const report = await runShot(journeyBrowseArgv(shot, { url: `${origin}${shot.path}`, stepOuts, settleMs, minFontPx }));
+        for (const path of shot.after ?? []) await call(path);
 
-      const evals = report.evals ?? [];
-      const n = shot.journeySteps.length;
-      const stepRecords = shot.journeySteps.map((step, idx) => ({
-        id: step.id,
-        label: step.label,
-        file: stepOuts[idx],
-        checks: evals[idx]?.value ?? null,
-      }));
-      const focusRing = evals[n + 1]?.value ?? { tested: false, count: 0, samples: [] };
-      const escRestore = evals[n + 2]?.value ?? { tested: false, count: 0, samples: [] };
-      const scrollAnchor = evaluateScrollStability(stepRecords, shot.journeySteps);
-      const out = join(dir, `${shot.id}.png`);
+        const evals = report.evals ?? [];
+        const n = shot.journeySteps.length;
+        const stepRecords = shot.journeySteps.map((step, idx) => ({
+          id: step.id,
+          label: step.label,
+          file: stepOuts[idx],
+          checks: evals[idx]?.value ?? null,
+        }));
+        const focusRing = evals[n + 1]?.value ?? { tested: false, count: 0, samples: [] };
+        const escRestore = evals[n + 2]?.value ?? { tested: false, count: 0, samples: [] };
+        const scrollAnchor = evaluateScrollStability(stepRecords, shot.journeySteps);
+        const out = join(dir, `${shot.id}.png`);
 
-      let error = report.error ?? (stepOuts.every((f) => existsSync(f)) ? null : "one or more journey step screenshots were not written");
-      if (!error && report.status >= 400) error = `HTTP ${report.status}`;
-      if (!error) {
-        try {
-          compositeFilmstrip(stepOuts, out);
-        } catch (err) {
-          error = `filmstrip compositing failed: ${err.message}`;
+        let error = report.error ?? (stepOuts.every((f) => existsSync(f)) ? null : "one or more journey step screenshots were not written");
+        if (!error && report.status >= 400) error = `HTTP ${report.status}`;
+        if (!error) {
+          try {
+            compositeFilmstrip(stepOuts, out);
+          } catch (err) {
+            error = `filmstrip compositing failed: ${err.message}`;
+          }
         }
-      }
-      records.push({
-        id: shot.id,
-        kind: "journey",
-        file: out,
-        error,
-        status: report.status,
-        checks: error ? null : aggregateJourneyChecks(stepRecords, scrollAnchor, focusRing, escRestore),
-        steps: stepRecords,
-        pageErrors: report.pageErrors ?? [],
-        consoleErrors: report.consoleErrors ?? [],
-        failedRequests: report.failedRequests ?? [],
-      });
-    } else {
-      const out = join(dir, `${shot.id}.png`);
-      const report = await browse(browseArgv(shot, { url: `${origin}${shot.path}`, out, settleMs, minFontPx }));
-      for (const path of shot.after ?? []) await call(path);
+        records.push({
+          id: shot.id,
+          kind: "journey",
+          file: out,
+          error,
+          status: report.status,
+          checks: error ? null : aggregateJourneyChecks(stepRecords, scrollAnchor, focusRing, escRestore),
+          steps: stepRecords,
+          pageErrors: report.pageErrors ?? [],
+          consoleErrors: report.consoleErrors ?? [],
+          failedRequests: report.failedRequests ?? [],
+        });
+      } else {
+        const out = join(dir, `${shot.id}.png`);
+        const report = await runShot(browseArgv(shot, { url: `${origin}${shot.path}`, out, settleMs, minFontPx }));
+        for (const path of shot.after ?? []) await call(path);
 
-      const evals = report.evals ?? [];
-      let error = report.error ?? (existsSync(out) ? null : "no screenshot was written");
-      if (!error && report.status >= 400) error = `HTTP ${report.status}`;
-      const baseChecks = evals[0]?.value ?? null;
-      const focusRing = evals[2]?.value ?? { tested: false, count: 0, samples: [] };
-      const escRestore = evals[3]?.value ?? { tested: false, count: 0, samples: [] };
-      const checks = baseChecks
-        ? { ...baseChecks, scrollAnchor: { count: 0, samples: [] }, focusRing, escRestore }
-        : null;
-      records.push({
-        id: shot.id,
-        kind: "screen",
-        file: out,
-        error,
-        status: report.status,
-        checks,
-        pageErrors: report.pageErrors ?? [],
-        consoleErrors: report.consoleErrors ?? [],
-        failedRequests: report.failedRequests ?? [],
-      });
+        const evals = report.evals ?? [];
+        let error = report.error ?? (existsSync(out) ? null : "no screenshot was written");
+        if (!error && report.status >= 400) error = `HTTP ${report.status}`;
+        const baseChecks = evals[0]?.value ?? null;
+        const focusRing = evals[2]?.value ?? { tested: false, count: 0, samples: [] };
+        const escRestore = evals[3]?.value ?? { tested: false, count: 0, samples: [] };
+        const checks = baseChecks
+          ? { ...baseChecks, scrollAnchor: { count: 0, samples: [] }, focusRing, escRestore }
+          : null;
+        records.push({
+          id: shot.id,
+          kind: "screen",
+          file: out,
+          error,
+          status: report.status,
+          checks,
+          pageErrors: report.pageErrors ?? [],
+          consoleErrors: report.consoleErrors ?? [],
+          failedRequests: report.failedRequests ?? [],
+        });
+      }
     }
+  } finally {
+    await session?.close();
   }
   return records;
 }
