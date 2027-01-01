@@ -397,7 +397,7 @@ test.each(["agent-desktop/token", "agent-desktop/fleet.toml", "agent-desktop/pol
   },
 );
 
-// Local CLI runtime state, credentials, and Climb Hub config under ~/.config/ stay untracked and gitignored.
+// Local CLI runtime state, credentials, machine-local profiles, and Climb Hub config under ~/.config/ stay untracked and gitignored.
 test.each([
   ["kb-rag-agent/config.json", "/kb-rag-agent/"],
   ["colab-cli/accounts/ultra-a.json", "/colab-cli/"],
@@ -405,6 +405,7 @@ test.each([
   ["rclone/colab-drive.conf", "/rclone/"],
   ["zenodo/token", "/zenodo/"],
   ["zenodo/config.json", "/zenodo/"],
+  ["tigervnc/default.tigervnc", "/tigervnc/"],
   ["agents/factory/climb-hub.json", "/agents/factory/climb-hub.json"],
   ["agents/skills/headless-browser/node_modules/playwright/package.json", "/agents/skills/headless-browser/node_modules/"],
 ])(
