@@ -6,16 +6,19 @@
 // `python3` interpreter invocations (e.g. `python`, `python3`, `/usr/bin/python3`,
 // `python3.12`) are allowed so remote Linux system scripts work without local macOS `uv`,
 // while `pip`, `pytest`/`py.test`, `ipython`, `pypy` (including `python3 -m pip`/`pytest`/
-// `ipython`), JS runtimes/package managers, `codex`, disallowed Claude models, and local
+// `ipython`), JS runtimes/package managers, `codex`, disallowed Claude and OpenAI/Codex
+// models, and local
 // `ssh` options (`ProxyCommand`, `LocalCommand`, `KnownHostsCommand`) stay blocked. So does
 // a launcher that starts a blocked tool: `bunx`, `bun x`, `vpx`, `vp exec` or `vp env exec`
 // running it, `vp node` and `vpx <script file>`, which run Node.js, and `vp dlx` and
 // Vite+'s package-management commands, which run the project's package manager (pnpm when no
 // lockfile names one). The `codex` CLI is blocked the same way: no session may start Codex
 // or its models. Commands that select any disallowed Claude model (`opus`, `haiku`, `sonnet`,
-// `fable`, or `claude-*`) via `--model`/`--fallback-model` (space or `=`) or `ANTHROPIC_MODEL`/
-// `CLAUDE_MODEL` environment assignments (including `export`/`declare`/`typeset`) are
-// blocked too, so a stale brief cannot start Claude/Anthropic calls.
+// `fable`, or `claude-*`) or OpenAI/Codex model (`gpt-*`, `gpt<N>`, `chatgpt-*`) via
+// `--model`/`--fallback-model` (space or `=`) or `ANTHROPIC*_MODEL`/`CLAUDE*_MODEL`/
+// `OPENAI*_MODEL`/`CODEX*_MODEL` environment assignments (including `export`/`declare`/
+// `typeset`) are blocked too, so a stale brief cannot start Claude/Anthropic or OpenAI/Codex
+// calls.
 // BUN_OPTIONS=--bun (set in ~/.zshenv) makes bun run and bunx use bun for tools whose
 // shebang names node. `uv run python`, `uv pip`, `bun run`, `vp check`, `vp test` and
 // words that only mention a runtime (`grep python`, `command -v node`, `ls ~/.codex`)
@@ -25,7 +28,7 @@
 // to by `xargs` is blocked. Opaque `xargs` invocations (and dynamic command names inside
 // `xargs`/`find -exec`/`watch`, such as `xargs sh -c '$0 -c 1'`) are blocked when the
 // command contains a whole-token mention of a banned runtime, launcher, Codex CLI, or
-// disallowed Claude model, and bare launcher invocations whose target `xargs` supplies
+// disallowed Claude/OpenAI model, and bare launcher invocations whose target `xargs` supplies
 // (`xargs bunx`, `xargs bun x`, `xargs vpx`, `xargs vp`, `xargs vp exec`, `xargs vp env`,
 // `xargs vp env exec`) are blocked too.
 // Exit 2 blocks the command and shows stderr to the harness; a crash is a non-blocking hook
@@ -89,13 +92,20 @@ const GITHUB_REMOTE = /^(?:(?:https?|ssh|git|git\+ssh):\/\/)?(?:[^@/\s]+@)?(?:ss
 // The Codex and Claude CLIs, by their names or, through bunx, their npm packages.
 const CODEX = /^(?:@openai\/)?codex$/i;
 const CLAUDE_CLI = /^(?:@anthropic-ai\/claude-code|claude|claude-api|claude-experiment)$/i;
-// Disallowed Claude/Anthropic models: any claude-* model, Opus, Haiku, Sonnet, or Fable
-// (including 5.2). No Claude plan is active, so errors direct callers to Antigravity
-// (Gemini 4 Neon via agy-run).
-const DISALLOWED_MODEL = /(?:^|[^a-z])(?:claude|opus|haiku|sonnet|fable)(?=$|[^a-z])/i;
+// Disallowed Claude/Anthropic and OpenAI/Codex models: any claude-* model, Opus, Haiku,
+// Sonnet, Fable (including 5.2), or gpt-* / gpt<N> / chatgpt-* model. Neither a Claude
+// plan nor a Codex subscription is active, so errors direct callers to Antigravity
+// (Gemini 4 Neon via agy-run). Bare `gpt` (e.g. GUID Partition Table tools) is excluded.
+const DISALLOWED_CLAUDE_MODEL = /(?:^|[^a-z])(?:claude|opus|haiku|sonnet|fable)(?=$|[^a-z])/i;
+const DISALLOWED_OPENAI_MODEL = /(?:^|[^a-z])(?:chat)?gpt(?:-[a-z0-9]+|[0-9][a-z0-9]*)(?=$|[^a-z0-9])/i;
+const matchDisallowedModel = (value) => {
+  if (DISALLOWED_CLAUDE_MODEL.test(value)) return "claude";
+  if (DISALLOWED_OPENAI_MODEL.test(value)) return "openai";
+  return undefined;
+};
 const MODEL_OPTIONS = new Set(["--model", "--fallback-model"]);
 const MODEL_OPTION_PREFIXES = ["--model=", "--fallback-model="];
-const MODEL_ENV = /^(?:ANTHROPIC|CLAUDE)(?:_[A-Z0-9]+)*_MODEL$/;
+const MODEL_ENV = /^(?:ANTHROPIC|CLAUDE|OPENAI|CODEX)(?:_[A-Z0-9]+)*_MODEL$/;
 const VAR_BUILTINS = new Set(["export", "declare", "typeset", "local", "readonly"]);
 // Text, search and lookup commands whose arguments are patterns or literal output rather
 // than a model selection for a CLI run (scripts piped from echo/printf into a shell are
@@ -110,7 +120,7 @@ const versionProbe = (words) => words.length === 2 && (
 // even split by line continuations, quotes, or backslashes ("no"de, n\ode, py\<LF>thon3),
 // are not parsed. `bunx` is included and `bun` with `xargs` passes so bare `xargs bunx` /
 // `xargs bun x` invocations are inspected even when the target package is piped from stdin.
-const MENTION = /python|pip|pypy|py\.?test|node|np[mx]|pnp|yarn|corepack|bunx|vp|vite-plus|codex|claude|opus|haiku|sonnet|fable/i;
+const MENTION = /python|pip|pypy|py\.?test|node|np[mx]|pnp|yarn|corepack|bunx|vp|vite-plus|codex|claude|opus|haiku|sonnet|fable|gpt(?:-[a-z0-9]|[0-9])|openai/i;
 // Whole-token mention of a banned runtime, launcher, Codex CLI, or Claude CLI for gating
 // opaque `xargs` commands without false positives on unrelated substrings (`svps`,
 // `viewport`, `pipeline`, `node_modules`).
@@ -122,16 +132,16 @@ const normalizeOpaqueText = (command) =>
     .replace(/\\\r?\n/g, "")
     .replace(/\\(?:[nrt0]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})/g, " ")
     .replace(/["'\\]/g, "");
-const hasDisallowedModelMention = (command) =>
-  DISALLOWED_MODEL.test(normalizeOpaqueText(command)) || DISALLOWED_MODEL.test(normalizePrefilter(command));
+const disallowedModelMentionProvider = (command) =>
+  matchDisallowedModel(normalizeOpaqueText(command)) ?? matchDisallowedModel(normalizePrefilter(command)) ?? null;
 const hasOpaqueRuntimeMention = (command) => {
   const opaqueText = normalizeOpaqueText(command);
   const plainText = normalizePrefilter(command);
   return (
     OPAQUE_RUNTIME_TOKEN.test(opaqueText)
     || OPAQUE_RUNTIME_TOKEN.test(plainText)
-    || DISALLOWED_MODEL.test(opaqueText)
-    || DISALLOWED_MODEL.test(plainText)
+    || matchDisallowedModel(opaqueText) !== undefined
+    || matchDisallowedModel(plainText) !== undefined
   );
 };
 // Options of bun and `bun x` that take the next word as their value.
@@ -298,8 +308,9 @@ function disallowedModelAssignment(assignments) {
     if (eq <= 0) continue;
     const name = entry.slice(0, eq);
     const value = entry.slice(eq + 1);
-    if (MODEL_ENV.test(name) && DISALLOWED_MODEL.test(value)) {
-      return { model: value, envVar: name, assignment: entry };
+    const provider = MODEL_ENV.test(name) ? matchDisallowedModel(value) : undefined;
+    if (provider) {
+      return { model: value, envVar: name, assignment: entry, provider };
     }
   }
   return undefined;
@@ -328,13 +339,15 @@ function disallowedModelFlag(words) {
     if (word === "--") break;
     if (MODEL_OPTIONS.has(word)) {
       const value = words[i + 1];
-      if (value !== undefined && DISALLOWED_MODEL.test(value)) return { model: value, flag: word };
+      const provider = value !== undefined ? matchDisallowedModel(value) : undefined;
+      if (provider) return { model: value, flag: word, provider };
       i += 1;
     } else {
       const prefix = MODEL_OPTION_PREFIXES.find((p) => word.startsWith(p));
       if (prefix) {
         const value = word.slice(prefix.length);
-        if (DISALLOWED_MODEL.test(value)) return { model: value, flag: prefix.slice(0, -1) };
+        const provider = matchDisallowedModel(value);
+        if (provider) return { model: value, flag: prefix.slice(0, -1), provider };
       }
     }
   }
@@ -342,9 +355,9 @@ function disallowedModelFlag(words) {
 }
 
 /**
- * The disallowed Claude model selection `words` or `assignments` makes (opus, haiku, sonnet,
- * fable including 5.2, or claude-*), following launchers (`bunx`, `vpx`, `vp exec`,
- * `vp env exec`, `vp dlx`).
+ * The disallowed Claude or OpenAI/Codex model selection `words` or `assignments` makes
+ * (opus, haiku, sonnet, fable including 5.2, claude-*, or gpt-* / gpt<N> / chatgpt-*),
+ * following launchers (`bunx`, `vpx`, `vp exec`, `vp env exec`, `vp dlx`).
  */
 export function disallowedModel(words, assignments = []) {
   const assigned = disallowedModelAssignment(assignments);
@@ -381,6 +394,11 @@ function formatModelViolation(denied, words) {
   const how = denied.envVar
     ? `sets ${denied.envVar}=${denied.model}`
     : `passes ${denied.flag} ${denied.model}${denied.via ? ` through ${denied.via}` : ""}`;
+  if (denied.provider === "openai") {
+    return `${subject} ${how}, which is a disallowed OpenAI/Codex model. The user has no Codex subscription `
+      + "— do not select gpt-* or other OpenAI models. Use Antigravity (`gemini-4-neon` via `~/.local/bin/agy-run`), "
+      + "and correct the brief if it named this model.";
+  }
   return `${subject} ${how}, which is a disallowed Claude model. The user has no Claude plan `
     + "— do not select Sonnet, Fable, or other Claude models. Use Antigravity (`gemini-4-neon` via `~/.local/bin/agy-run`), "
     + "and correct the brief if it named this model.";
@@ -462,7 +480,7 @@ export function runtimeViolation(
     const hasMention = runtimeMention ?? hasOpaqueRuntimeMention(words.join(" "));
     if (!hasMention) return undefined;
     return `\`${words.join(" ")}\`: xargs runs the words it reads as a command or script the guard cannot see, `
-      + "so it cannot verify whether it starts a banned runtime, package manager, Codex CLI, or disallowed Claude model. "
+      + "so it cannot verify whether it starts a banned runtime, package manager, Codex/Claude CLI, or disallowed Claude/OpenAI model. "
       + 'Write the command out literally, pass each item as an argument (`xargs -I{} sh -c \'… "$1" …\' _ {}`), or loop with `while read`.';
   }
   if (words.length === 0) return undefined;
@@ -483,14 +501,18 @@ export function runtimeViolation(
       const hasMention = runtimeMention ?? hasOpaqueRuntimeMention(words.join(" "));
       if (hasMention) {
         return `\`${words.join(" ")}\`: the shell fills in the command name \`${words[0]}\` inside a repeating wrapper (such as \`xargs\`), `
-          + "so the guard cannot verify whether it starts a banned runtime, package manager, Codex/Claude CLI, or disallowed Claude model. "
+          + "so the guard cannot verify whether it starts a banned runtime, package manager, Codex/Claude CLI, or disallowed Claude/OpenAI model. "
           + "Write the command name literally instead of expanding it from input.";
       }
     }
-    if ((appended || repeating) && (modelMention ?? hasDisallowedModelMention(words.join(" ")))) {
+    const mentionedModel = modelMention === undefined
+      ? disallowedModelMentionProvider(words.join(" "))
+      : modelMention;
+    if ((appended || repeating) && mentionedModel) {
       const flag = dynamicModelFlag(words, { appended, repeating });
       if (flag) {
-        return `\`${words.join(" ")}\`: xargs supplies the value of \`${flag}\` dynamically in a command mentioning a disallowed Claude model. `
+        const label = mentionedModel === "openai" ? "OpenAI/Codex" : "Claude";
+        return `\`${words.join(" ")}\`: xargs supplies the value of \`${flag}\` dynamically in a command mentioning a disallowed ${label} model. `
           + "Use Antigravity (`gemini-4-neon` via `~/.local/bin/agy-run`) instead.";
       }
     }
@@ -650,7 +672,7 @@ export function findRuntimeViolation(command, cwd) {
   const unquoted = normalizePrefilter(command);
   if (!MENTION.test(unquoted) && !(/\bbun\b/i.test(unquoted) && /xargs/i.test(unquoted))) return undefined;
   const runtimeMention = hasOpaqueRuntimeMention(command);
-  const modelMention = hasDisallowedModelMention(command);
+  const modelMention = disallowedModelMentionProvider(command);
   return visitCommands(
     command,
     cwd,

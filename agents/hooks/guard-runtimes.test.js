@@ -246,6 +246,46 @@ describe("blocks", () => {
     ["CLAUDE_MODEL=haiku bun scripts/eval.js"],
     ["export ANTHROPIC_MODEL=claude-fable-5-2"],
     ["export CLAUDE_MODEL=claude-4"],
+    // disallowed OpenAI / gpt-* models and OPENAI*_MODEL / CODEX*_MODEL env vars (dotfiles-1299)
+    ["agy-run --model gpt-5 hi"],
+    ["agy-run --model=gpt-4o hi"],
+    ["agy-run --fallback-model gpt-5.4 hi"],
+    ["agy-run --fallback-model=gpt-5.4 hi"],
+    ["agy-run --model gpt-5-codex hi"],
+    ["agy-run --model gpt-4.1-mini hi"],
+    ["agy-run --model=GPT-5 hi"],
+    ["agy-run --model gpt4o hi"],
+    ["agy-run --model gpt5 hi"],
+    ["agy-run --model chatgpt-4o-latest hi"],
+    ["agy-run --model openai/gpt-5 hi"],
+    ['agy-run --model="gpt"-4o hi'],
+    ["agy-run --model=g\\pt-5 hi"],
+    ["bun scripts/eval.js --model gpt-5"],
+    ["bun scripts/eval.js --model=gpt-4o"],
+    ["uv run python scripts/eval.py --fallback-model gpt-5.4"],
+    ["OPENAI_MODEL=gpt-5 bun scripts/eval.js"],
+    ["OPENAI_API_MODEL=gpt-4o bun scripts/eval.js"],
+    ["CODEX_MODEL=gpt-5.4 bun scripts/eval.js"],
+    ["CODEX_SUBAGENT_MODEL=gpt-5.4 bun scripts/eval.js"],
+    ["FOO=1 OPENAI_MODEL=gpt-5 bun scripts/eval.js"],
+    ["no-session-env OPENAI_MODEL=gpt-5 bun scripts/eval.js"],
+    ["env OPENAI_MODEL=gpt-5 bun scripts/eval.js"],
+    ["env -S 'CODEX_MODEL=gpt-5.4 bun scripts/eval.js'"],
+    ["OPENAI_MODEL=gpt-5"],
+    ["CODEX_MODEL=gpt-5.4; bun scripts/eval.js"],
+    ["export OPENAI_API_MODEL=gpt-4o"],
+    ["export -x CODEX_MODEL=gpt-5.4 && bun scripts/eval.js"],
+    ["declare -x OPENAI_MODEL=gpt-5"],
+    ["typeset -x CODEX_MODEL=gpt-5.4"],
+    ["bash -lc 'agy-run --model gpt-5 hi'"],
+    ["bash -lc 'OPENAI_MODEL=gpt-5 bun scripts/eval.js'"],
+    ["ssh host 'agy-run --model=gpt-4o hi'"],
+    ["ssh host 'CODEX_MODEL=gpt-5.4 bun scripts/eval.js'"],
+    ["echo 'agy-run --fallback-model gpt-5.4 hi' | sh"],
+    ["bunx some-cli --model gpt-5"],
+    ["vp exec -- tool --model gpt-5"],
+    ["vpx -c 'tool --model=gpt-4o'"],
+    ["vpx -c 'OPENAI_MODEL=gpt-5 tool'"],
   ])("%s", (command) => {
     expect(verdict(command)).toBeDefined();
   });
@@ -389,6 +429,34 @@ describe("allows", () => {
     ["agy-run --model fabled hi"],
     ["agy-run --model corpus hi"],
     ["agy-run --model octopus hi"],
+    // bare GPT partition table tokens and benign mentions of gpt-* / OPENAI_MODEL / CODEX_MODEL (dotfiles-1299)
+    ["diskutil partitionDisk disk2 GPT APFS Work 0b"],
+    ["diskutil eraseDisk APFS Work GPT disk2"],
+    ["fdisk -l /dev/sda"],
+    ["gdisk -l /dev/sda"],
+    ["sgdisk -p /dev/sda"],
+    ["parted -s /dev/sda mklabel gpt"],
+    ["parted /dev/sda --model gpt"],
+    ["export OPENAI_MODEL=gemini-4-neon"],
+    ["export CODEX_MODEL=gemini-4-neon"],
+    ["unset OPENAI_MODEL CODEX_MODEL"],
+    ["echo agy-run --model gpt-5 hi"],
+    ["echo OPENAI_MODEL=gpt-5"],
+    ["echo CODEX_MODEL=gpt-5.4"],
+    ["printf '%s\\n' --model gpt-4o"],
+    ["grep -rn gpt-5 agents/"],
+    ["grep -F -e --model=gpt-4o agents/"],
+    ["rg -- '--model=gpt-5' agents/"],
+    ["rg -e OPENAI_MODEL=gpt-5 agents/"],
+    ["git grep -e --fallback-model=gpt-5.4"],
+    ["git commit -m 'Block --model gpt-5 and OPENAI_MODEL=gpt-4o'"],
+    ['bun test agents/hooks/guard-runtimes.test.js -t "--model=gpt-4o"'],
+    ['agy-run "Explain why --model gpt-5 is banned"'],
+    ["agy-run -- --model gpt-5"],
+    ["cat <<'EOF' > run.sh\nOPENAI_MODEL=gpt-5 agy-run --model gpt-5 hi\nEOF"],
+    ["agy-run --model gpt hi"],
+    ["agy-run --model gpt_table hi"],
+    ["agy-run --model libgpt-1 hi"],
   ])("%s", (command) => {
     expect(verdict(command)).toBeUndefined();
   });
@@ -448,6 +516,24 @@ test("the reason names the command and the replacement", () => {
     expect(guidance, command).not.toContain("claude-fable-5-2");
     expect(reason, command).toContain("correct the brief");
   }
+  for (const command of [
+    "agy-run --model gpt-5 hi",
+    "agy-run --model=gpt-4o hi",
+    "agy-run --fallback-model gpt-5.4 hi",
+    "bun scripts/eval.js --model=gpt-4o",
+    "OPENAI_MODEL=gpt-5 bun scripts/eval.js",
+    "export OPENAI_API_MODEL=gpt-4o",
+    "CODEX_MODEL=gpt-5.4 bun scripts/eval.js",
+    "vp exec -- tool --model gpt-5",
+  ]) {
+    const reason = verdict(command);
+    expect(reason, command).toContain("disallowed OpenAI/Codex model");
+    expect(reason, command).toContain("no Codex subscription");
+    expect(reason, command).toContain("gemini-4-neon");
+    expect(reason, command).toContain("~/.local/bin/agy-run");
+    expect(reason, command).toContain("correct the brief");
+  }
+  expect(verdict('printf "gpt-5\\n" | xargs -I{} agy-run --model {} hi')).toContain("disallowed OpenAI/Codex model");
 });
 
 test("local python refusal leads with uv run --no-project python, names -I, sandbox --no-cache flags, and the Edit tool", () => {
@@ -788,6 +874,33 @@ describe("hook process", () => {
     }
   });
 
+  test("blocks OpenAI / gpt-* models and OPENAI/CODEX model env vars with exit 2 and recommends Gemini 4 Neon (dotfiles-1299)", () => {
+    for (const command of [
+      "agy-run --model gpt-5 hi",
+      "agy-run --model=gpt-4o hi",
+      "agy-run --fallback-model gpt-5.4 hi",
+      "OPENAI_MODEL=gpt-5 bun scripts/eval.js",
+      "export OPENAI_API_MODEL=gpt-4o",
+      "CODEX_MODEL=gpt-5.4 bun scripts/eval.js",
+    ]) {
+      const result = bash(command);
+      expect(result.code, command).toBe(2);
+      expect(result.stderr, command).toStartWith("Blocked by the guard-runtimes hook:");
+      expect(result.stderr, command).toContain("no Codex subscription");
+      expect(result.stderr, command).toContain("gemini-4-neon");
+      expect(result.stderr, command).toContain("~/.local/bin/agy-run");
+    }
+    for (const command of [
+      "diskutil partitionDisk disk2 GPT APFS Work 0b",
+      "parted -s /dev/sda mklabel gpt",
+      "gdisk -l /dev/sda",
+      "grep -rn gpt-5 agents/",
+      "echo OPENAI_MODEL=gpt-5",
+    ]) {
+      expect(bash(command), command).toEqual({ code: 0, stderr: "" });
+    }
+  });
+
   // Codex sends its exec_command calls as tool_name Bash with the command string and the
   // call's workdir as cwd, plus fields Claude Code does not send.
   test("blocks a bare runtime in Codex-shaped input", () => {
@@ -1038,6 +1151,12 @@ describe("line-continued prefilter and runtime/model blocking (dotfiles-944)", (
     ["agy-run --model op\\\nus hi"],
     ["agy-run --model hai\\\nku hi"],
     ["export CLAUDE_MODEL=fa\\\nble-5-2"],
+    // POSIX backslash-LF continuations splitting disallowed OpenAI/gpt models
+    ["agy-run --model gp\\\nt-5 hi"],
+    ["agy-run --model=gpt-\\\n4o hi"],
+    ["agy-run --fallback-model gpt\\\n-5.4 hi"],
+    ["OPENAI_MODEL=gp\\\nt-5 bun scripts/eval.js"],
+    ["export CODEX_MODEL=gpt-\\\n5.4"],
     // CRLF variants where a real POSIX shell executes the banned runtime/model on the next line
     ["echo ok \\\r\npython3 -c 1"],
     ["echo ok \\\r\npy\\\nthon3 -c 1"],
@@ -1128,6 +1247,14 @@ describe("opaque xargs, bare launcher xargs, and appended version probes (dotfil
     `printf "sonnet\\n" | xargs claude -p --model`,
     `printf "sonnet\\n" | xargs -I{} claude -p --model {} hi`,
     `printf "fable\\n" | xargs sh -c 'claude -p --model "$0" hi'`,
+    // opaque and dynamic xargs mentioning disallowed OpenAI / gpt-* models (dotfiles-1299)
+    `printf "gpt-5\\n" | xargs -I{} sh -c "agy-run --model {} hi"`,
+    `printf "gpt-4o\\n" | xargs -I{} sh -c 'OPENAI_MODEL={} tool'`,
+    `printf "OPENAI_MODEL=gpt-5\\n" | xargs env`,
+    `printf "gpt-5.4\\n" | xargs -I{} agy-run --model {} hi`,
+    `printf "gpt-5\\n" | xargs agy-run --model`,
+    `printf "gpt-5.4\\n" | xargs agy-run --fallback-model`,
+    `printf "gpt-5\\n" | xargs sh -c 'agy-run --model "$0" hi'`,
     // bare and dynamic launcher invocations under xargs
     `echo "npm install" | xargs bunx`,
     `echo "codex" | xargs bunx`,
@@ -1187,6 +1314,10 @@ describe("opaque xargs, bare launcher xargs, and appended version probes (dotfil
     `echo "pipx" | xargs -I{} sh -c "echo {}"`,
     `echo "nodemon" | xargs -I{} sh -c "echo {}"`,
     `echo "fabled" | xargs -I{} sh -c "echo {}"`,
+    `echo "gpt" | xargs -I{} sh -c "echo {}"`,
+    `echo "GPT" | xargs -I{} sh -c "echo {}"`,
+    `echo "gpt-5" | xargs echo`,
+    `echo "gpt-5" | xargs sh -c 'echo "$1"' _`,
     `echo "gemini-4-neon" | xargs -I{} agy-run --model {} hi`,
     // benign xargs invocations with explicit allowed launcher targets or safe argument passing
     `echo "foo.ts" | xargs bunx tsc`,

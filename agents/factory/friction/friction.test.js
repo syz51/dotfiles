@@ -1920,7 +1920,7 @@ describe("expected refusal filters", () => {
     expect(expectedRefusalReason("tool call denied by pre-tool hook: Blocked by the guard-runtimes hook: `$v1/bin/python -c import foo` runs python directly. Run Python through uv instead: `uv run --no-project python …`")).toBe("guard-runtimes-python");
     expect(expectedRefusalReason("Blocked by the guard-runtimes hook: `pip install foo` runs pip on the remote host over ssh. Python packaging and test tools run through uv there too: use `uv pip …`")).toBe("guard-runtimes-python");
     expect(expectedRefusalReason("Blocked by the guard-runtimes hook: `codex exec hi` runs codex. The user has no Codex subscription, so never start the Codex CLI or a gpt-* model.")).toBe("guard-runtimes-codex");
-    // Regression test: live guard-runtimes.js refusal copy for all disallowed Claude models and Claude CLI.
+    // Regression test: live guard-runtimes.js refusal copy for all disallowed Claude and OpenAI/gpt models and Claude CLI.
     for (const command of [
       "agy-run --model claude-sonnet-5-5 hi",
       "agy-run --model opus hi",
@@ -1928,12 +1928,18 @@ describe("expected refusal filters", () => {
       "agy-run --model claude-fable-5-2 hi",
       "agy-run --model claude-4 hi",
       "claude -p hi",
+      "agy-run --model gpt-5 hi",
+      "agy-run --model=gpt-4o hi",
+      "agy-run --fallback-model gpt-5.4 hi",
+      "OPENAI_MODEL=gpt-5 bun scripts/eval.js",
+      "export OPENAI_API_MODEL=gpt-4o",
+      "CODEX_MODEL=gpt-5.4 bun scripts/eval.js",
     ]) {
       const violation = findRuntimeViolation(command, "/tmp");
       expect(violation, command).toBeDefined();
       const hookMsg = `Blocked by the guard-runtimes hook: ${violation}`;
       expect(expectedRefusalReason(hookMsg), command).toBe("guard-runtimes-model");
-      expect(expectedFindingReason({ about: "hooks", title: "guard-runtimes blocked Claude", detail: "Blocked by guard", error: hookMsg }), command).toBe("guard-runtimes-model");
+      expect(expectedFindingReason({ about: "hooks", title: "guard-runtimes blocked disallowed model", detail: "Blocked by guard", error: hookMsg }), command).toBe("guard-runtimes-model");
     }
     expect(expectedRefusalReason("Blocked by the guard-runtimes hook: `npm install` runs npm. Use `bun` or `bunx` instead (`bun install`, `bun run <script>`, `bunx <tool>`)")).toBe("guard-runtimes-js-pm");
 
