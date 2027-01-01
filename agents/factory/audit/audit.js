@@ -743,7 +743,7 @@ export function hostPostureFindings({ paths, geminiHooks, env = process.env }) {
     ));
   } else {
     try {
-      loadCockpitPaths({ primaryPath: cockpitPathsToml, home: paths.home, env, fallback: false });
+      loadCockpitPaths({ configPath: cockpitPathsToml, home: paths.home, env, fallback: false });
       const rawToml = Bun.TOML.parse(readFileSync(cockpitPathsToml, "utf8"));
       const excludes = Array.isArray(rawToml?.core?.exclude_paths) ? rawToml.core.exclude_paths : [];
       const missing = REQUIRED_EXCLUDE_SUFFIXES.filter(
