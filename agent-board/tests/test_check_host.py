@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import contextlib
 import io
 import json
@@ -667,6 +668,127 @@ class MainCliTests(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         self.assertIn("Postgres 18.7 accepting connections", buf.getvalue())
+
+
+class DoctorProbesTests(unittest.TestCase):
+    def test_tailscale_key_expiry_disabled_passes(self):
+        payload = json.dumps({"BackendState": "Running", "Self": {"KeyExpiry": None}})
+        res = check_host.check_tailscale_key_expiry(
+            run=lambda _: check_host.CommandOutput(0, payload),
+            which=lambda name: f"/usr/bin/{name}",
+            platform="linux",
+        )
+        self.assertTrue(res.ok)
+        self.assertIn("disabled", res.detail)
+
+    def test_tailscale_key_expiry_soon_or_required_fails(self):
+        payload = json.dumps({"BackendState": "Running", "Self": {"KeyExpiry": "2027-01-15T00:00:00Z"}})
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        res = check_host.check_tailscale_key_expiry(
+            run=lambda _: check_host.CommandOutput(0, payload),
+            which=lambda name: f"/usr/bin/{name}",
+            platform="linux",
+            now=now,
+            warn_days=30,
+        )
+        self.assertFalse(res.ok)
+        self.assertIn("14 days left", res.detail)
+
+        payload_far = json.dumps({"BackendState": "Running", "Self": {"KeyExpiry": "2027-06-27T00:00:00Z"}})
+        res_ok = check_host.check_tailscale_key_expiry(
+            run=lambda _: check_host.CommandOutput(0, payload_far),
+            which=lambda name: f"/usr/bin/{name}",
+            platform="linux",
+            now=now,
+            warn_days=30,
+        )
+        self.assertTrue(res_ok.ok)
+        res_strict = check_host.check_tailscale_key_expiry(
+            run=lambda _: check_host.CommandOutput(0, payload_far),
+            which=lambda name: f"/usr/bin/{name}",
+            platform="linux",
+            now=now,
+            require_disabled=True,
+        )
+        self.assertFalse(res_strict.ok)
+
+    def test_linux_tmp_mount_flags_tmpfs_and_skips_macos(self):
+        res_mac = check_host.check_linux_tmp_mount(platform="darwin")
+        self.assertTrue(res_mac.ok)
+        self.assertTrue(res_mac.skipped)
+
+        res_tmpfs = check_host.check_linux_tmp_mount(
+            run=lambda _: check_host.CommandOutput(0, "tmpfs\n"),
+            platform="linux",
+        )
+        self.assertFalse(res_tmpfs.ok)
+        self.assertIn("tmp.mount", res_tmpfs.fix)
+
+        res_btrfs = check_host.check_linux_tmp_mount(
+            run=lambda _: check_host.CommandOutput(0, "btrfs\n"),
+            platform="linux",
+        )
+        self.assertTrue(res_btrfs.ok)
+        self.assertIn("btrfs", res_btrfs.detail)
+
+    def test_macbook_rapl_cap_detects_100w_drift_and_passes_22w(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dmi = Path(tmp) / "product_name"
+            rapl = Path(tmp) / "pl1_uw"
+            dmi.write_text("MacBookPro15,1\n", encoding="utf-8")
+            rapl.write_text("100000000\n", encoding="utf-8")
+
+            res_bad = check_host.check_macbook_rapl_cap(
+                platform="linux", dmi_product_path=dmi, rapl_pl1_path=rapl
+            )
+            self.assertFalse(res_bad.ok)
+            self.assertIn("100.0 W", res_bad.detail)
+
+            rapl.write_text("22000000\n", encoding="utf-8")
+            res_ok = check_host.check_macbook_rapl_cap(
+                platform="linux", dmi_product_path=dmi, rapl_pl1_path=rapl
+            )
+            self.assertTrue(res_ok.ok)
+            self.assertIn("22.0 W", res_ok.detail)
+
+            dmi.write_text("ThinkPad X1\n", encoding="utf-8")
+            res_skip = check_host.check_macbook_rapl_cap(
+                platform="linux", dmi_product_path=dmi, rapl_pl1_path=rapl
+            )
+            self.assertTrue(res_skip.ok)
+            self.assertTrue(res_skip.skipped)
+
+    def test_git_tmp_packs_flags_large_leaks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_dir = Path(tmp) / "repo" / ".git" / "objects" / "pack"
+            pack_dir.mkdir(parents=True)
+            (pack_dir / "tmp_pack_deadbeef").write_bytes(b"x" * 2048)
+
+            res_ok = check_host.check_git_tmp_packs(roots=[Path(tmp)], warn_bytes=4096)
+            self.assertTrue(res_ok.ok)
+
+            res_fail = check_host.check_git_tmp_packs(roots=[Path(tmp)], warn_bytes=1024)
+            self.assertFalse(res_fail.ok)
+            self.assertIn("1 leftover", res_fail.detail)
+
+    def test_orphan_dev_servers_detects_old_reparented_vite(self):
+        ps_out = (
+            "   1    0 10-00:00:00 /sbin/systemd\n"
+            " 500    1  2-01:00:00 node /home/u/app/node_modules/.bin/vite --port 5173\n"
+            " 501  499  3-00:00:00 node /home/u/app/node_modules/.bin/vite --port 5174\n"
+            " 502    1     00:15:00 python3 -m http.server 8000\n"
+        )
+        res = check_host.check_orphan_dev_servers(
+            run=lambda _: check_host.CommandOutput(0, ps_out),
+        )
+        self.assertFalse(res.ok)
+        self.assertIn("1 orphan", res.detail)
+        self.assertIn("oldest 2d", res.detail)
+
+        res_clean = check_host.check_orphan_dev_servers(
+            run=lambda _: check_host.CommandOutput(0, "1 0 10-00:00:00 /sbin/systemd\n"),
+        )
+        self.assertTrue(res_clean.ok)
 
 
 if __name__ == "__main__":

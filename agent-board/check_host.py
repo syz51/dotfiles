@@ -18,6 +18,7 @@ Verifies the host tooling that headless `board watch` workers and review judges 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -37,10 +38,18 @@ DEFAULT_PG_PORT = 54329
 DEFAULT_PG_USER = "kbrag"
 DEFAULT_PG_DB = "kbrag"
 DEFAULT_PG_MAJOR = 17
+DEFAULT_TS_EXPIRY_WARN_DAYS = 30
+DEFAULT_RAPL_MAX_PL1_UW = 35_000_000
+DEFAULT_GIT_TMP_PACK_WARN_BYTES = 1_000_000_000
+DEFAULT_ORPHAN_MIN_AGE_SECS = 86400
 
 SEMVER_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
 PG_VERSION_RE = re.compile(r"\b(\d+)(?:\.(\d+))?")
 OAUTH_TOKEN_LINE_RE = re.compile(r"^\s*oauth_token\s*:\s*(\S+)\s*$")
+DEV_SERVER_RE = re.compile(
+    r"\b(vite(?!-plus\b)|next dev|next-server|webpack|astro dev|wrangler dev|"
+    r"(?:pnpm|npm|bun|yarn) (?:run )?dev|http\.server|serve -)(?!\S*\.log\b)"
+)
 
 
 @dataclass(frozen=True)
@@ -641,6 +650,298 @@ def check_postgres(
     )
 
 
+def _parse_ps_etime(text: str) -> Optional[int]:
+    """Parse `ps -o etime` ([[dd-]hh:]mm:ss) into seconds."""
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    days_part, sep, rest = cleaned.rpartition("-")
+    try:
+        days = int(days_part) if sep else 0
+        parts = [int(p) for p in rest.split(":")]
+    except ValueError:
+        return None
+    if len(parts) == 2:
+        hours, mins, secs = 0, parts[0], parts[1]
+    elif len(parts) == 3:
+        hours, mins, secs = parts
+    else:
+        return None
+    return days * 86400 + hours * 3600 + mins * 60 + secs
+
+
+def check_tailscale_key_expiry(
+    *,
+    run: Runner = default_run,
+    which: WhichFn = shutil.which,
+    platform: str = sys.platform,
+    now: Optional[datetime] = None,
+    warn_days: int = DEFAULT_TS_EXPIRY_WARN_DAYS,
+    require_disabled: bool = False,
+) -> CheckResult:
+    cli = which("tailscale")
+    if not cli and platform == "darwin":
+        app_cli = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+        if app_cli.is_file():
+            cli = str(app_cli)
+    if not cli:
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=True,
+            skipped=True,
+            detail="tailscale CLI not found",
+        )
+    res = run([os.path.realpath(cli), "status", "--json"])
+    if res.returncode != 0:
+        summary = _first_nonempty_line(res.stderr, res.stdout) or f"exit {res.returncode}"
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail=f"tailscale status --json failed ({summary})",
+            fix="Ensure tailscaled is running and authenticated: tailscale status",
+        )
+    try:
+        payload = json.loads(res.stdout)
+    except ValueError:
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail="tailscale status --json returned invalid JSON",
+            fix="Check tailscale daemon health: tailscale status",
+        )
+    backend_state = payload.get("BackendState")
+    if backend_state != "Running":
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail=f"tailscale BackendState is {backend_state!r}",
+            fix="Reconnect Tailscale: sudo tailscale up",
+        )
+    expiry = (payload.get("Self") or {}).get("KeyExpiry")
+    if not expiry:
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=True,
+            detail="Tailscale node key expiry disabled",
+        )
+    try:
+        exp_dt = datetime.strptime(str(expiry)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail=f"unrecognized Tailscale KeyExpiry format: {expiry!r}",
+            fix="Inspect `tailscale status --json` and disable key expiry in Tailscale Admin Console",
+        )
+    current = now or datetime.now(timezone.utc)
+    days_left = (exp_dt - current).days
+    fix = "Disable key expiry for this host in https://login.tailscale.com/admin/machines"
+    if require_disabled or days_left < warn_days:
+        return CheckResult(
+            name="tailscale-key-expiry",
+            ok=False,
+            detail=f"Tailscale node key expires {exp_dt.strftime('%Y-%m-%d')} ({days_left} days left)",
+            fix=fix,
+        )
+    return CheckResult(
+        name="tailscale-key-expiry",
+        ok=True,
+        detail=f"Tailscale node key expires {exp_dt.strftime('%Y-%m-%d')} ({days_left} days left; consider disabling key expiry for 24/7 hosts)",
+    )
+
+
+def check_linux_tmp_mount(
+    *,
+    run: Runner = default_run,
+    platform: str = sys.platform,
+) -> CheckResult:
+    if not platform.startswith("linux"):
+        return CheckResult(
+            name="linux-tmp-mount",
+            ok=True,
+            skipped=True,
+            detail="skipped on non-Linux host",
+        )
+    res = run(["findmnt", "-no", "FSTYPE", "--target", "/tmp"])
+    if res.returncode != 0 or not res.stdout.strip():
+        summary = _first_nonempty_line(res.stderr, res.stdout) or f"exit {res.returncode}"
+        return CheckResult(
+            name="linux-tmp-mount",
+            ok=False,
+            detail=f"could not determine /tmp filesystem ({summary})",
+            fix="Verify /tmp mount via `findmnt /tmp`",
+        )
+    fstype = res.stdout.strip().splitlines()[0].strip()
+    if fstype == "tmpfs":
+        return CheckResult(
+            name="linux-tmp-mount",
+            ok=False,
+            detail="/tmp is RAM-backed tmpfs (parallel agents can exhaust RAM)",
+            fix="Move /tmp to disk: sudo systemctl mask tmp.mount && sudo reboot",
+        )
+    return CheckResult(
+        name="linux-tmp-mount",
+        ok=True,
+        detail=f"/tmp is disk-backed ({fstype})",
+    )
+
+
+def check_macbook_rapl_cap(
+    *,
+    platform: str = sys.platform,
+    dmi_product_path: Path = Path("/sys/class/dmi/id/product_name"),
+    rapl_pl1_path: Path = Path("/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw"),
+    max_pl1_uw: int = DEFAULT_RAPL_MAX_PL1_UW,
+) -> CheckResult:
+    if not platform.startswith("linux"):
+        return CheckResult(
+            name="macbook-rapl-cap",
+            ok=True,
+            skipped=True,
+            detail="skipped on non-Linux host",
+        )
+    try:
+        product = dmi_product_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        product = ""
+    if product != "MacBookPro15,1":
+        return CheckResult(
+            name="macbook-rapl-cap",
+            ok=True,
+            skipped=True,
+            detail=f"not MacBookPro15,1 ({product or 'unknown'})",
+        )
+    try:
+        pl1_uw = int(rapl_pl1_path.read_text(encoding="utf-8", errors="replace").strip())
+    except (OSError, ValueError) as exc:
+        return CheckResult(
+            name="macbook-rapl-cap",
+            ok=False,
+            detail=f"cannot read MacBookPro15,1 RAPL PL1 at {rapl_pl1_path} ({exc})",
+            fix="Ensure intel_rapl_msr is loaded and run apply-omarchy-hardening-root.sh",
+        )
+    pl1_w = pl1_uw / 1_000_000.0
+    max_w = max_pl1_uw / 1_000_000.0
+    if pl1_uw > max_pl1_uw:
+        return CheckResult(
+            name="macbook-rapl-cap",
+            ok=False,
+            detail=f"MacBookPro15,1 RAPL PL1 is {pl1_w:.1f} W (> {max_w:.1f} W ceiling; thermald may have reset PL1)",
+            fix="Run sudo ~/Developer/vps/infra/linux-omarchy/apply-omarchy-hardening-root.sh to mask thermald and enforce 22 W PL1",
+        )
+    return CheckResult(
+        name="macbook-rapl-cap",
+        ok=True,
+        detail=f"MacBookPro15,1 RAPL PL1 capped at {pl1_w:.1f} W (<= {max_w:.1f} W)",
+    )
+
+
+def check_git_tmp_packs(
+    *,
+    roots: Optional[Sequence[Path]] = None,
+    warn_bytes: int = DEFAULT_GIT_TMP_PACK_WARN_BYTES,
+) -> CheckResult:
+    home = Path.home()
+    scan_roots = list(roots) if roots is not None else [
+        home / "Developer",
+        home / "Code",
+        home / ".local" / "share" / "agent-board" / "worktrees",
+    ]
+    count = 0
+    total_bytes = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    for base in scan_roots:
+        if not base.is_dir():
+            continue
+        for dirpath, dirs, _ in os.walk(base):
+            rel_parts = Path(dirpath).relative_to(base).parts
+            depth = len(rel_parts)
+            if ".git" in dirs:
+                pack_dir = Path(dirpath) / ".git" / "objects" / "pack"
+                if pack_dir.is_dir():
+                    for pack in pack_dir.glob("tmp_pack_*"):
+                        try:
+                            st = pack.stat()
+                        except OSError:
+                            continue
+                        key = (st.st_dev, st.st_ino)
+                        if key not in seen_inodes:
+                            seen_inodes.add(key)
+                            count += 1
+                            total_bytes += st.st_size
+                dirs[:] = []
+                continue
+            if depth >= 3:
+                dirs[:] = []
+            else:
+                dirs[:] = [d for d in dirs if d != "node_modules" and not d.startswith(".")]
+
+    if total_bytes >= warn_bytes:
+        gb = total_bytes / 1e9
+        return CheckResult(
+            name="git-tmp-packs",
+            ok=False,
+            detail=f"{count} leftover git tmp_pack_* files totaling {gb:.2f} GB",
+            fix="Remove stale .git/objects/pack/tmp_pack_* files from aborted fetches once no git fetch is running",
+        )
+    detail = (
+        f"{count} leftover git tmp_pack_* files ({total_bytes / 1e6:.1f} MB)"
+        if count
+        else "no leftover git tmp_pack_* files"
+    )
+    return CheckResult(name="git-tmp-packs", ok=True, detail=detail)
+
+
+def check_orphan_dev_servers(
+    *,
+    run: Runner = default_run,
+    min_age_secs: int = DEFAULT_ORPHAN_MIN_AGE_SECS,
+) -> CheckResult:
+    res = run(["ps", "-eo", "pid=,ppid=,etime=,args="])
+    if res.returncode != 0:
+        summary = _first_nonempty_line(res.stderr, res.stdout) or f"exit {res.returncode}"
+        return CheckResult(
+            name="orphan-dev-servers",
+            ok=False,
+            detail=f"could not inspect process list ({summary})",
+            fix="Verify `ps -eo pid=,ppid=,etime=,args=` works on this host",
+        )
+    procs: dict[str, tuple[str, str, str, str]] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4 and parts[0].isdigit():
+            procs[parts[0]] = (parts[0], parts[1], parts[2], parts[3])
+    daemon_pids = {
+        pid
+        for pid, (_, _, _, args) in procs.items()
+        if re.search(r"(^|/)(systemd|launchd)( |$)", args)
+    }
+    orphans: list[tuple[int, str]] = []
+    for pid, ppid, etime, args in procs.values():
+        if not DEV_SERVER_RE.search(args):
+            continue
+        if re.match(r"(\S*/)?(tmux|SCREEN) ", args):
+            continue
+        if ppid != "1" and ppid not in daemon_pids:
+            continue
+        age = _parse_ps_etime(etime)
+        if age is not None and age > min_age_secs:
+            orphans.append((age, pid))
+    if orphans:
+        oldest_days = max(age for age, _ in orphans) // 86400
+        return CheckResult(
+            name="orphan-dev-servers",
+            ok=False,
+            detail=f"{len(orphans)} orphan dev server(s) older than {min_age_secs // 3600}h (oldest {oldest_days}d)",
+            fix="Inspect and stop leaked background dev servers; launch long-running jobs with `systemd-run --user`",
+        )
+    return CheckResult(
+        name="orphan-dev-servers",
+        ok=True,
+        detail="no orphan dev servers older than 24h",
+    )
+
+
 def run_checks(
     *,
     run: Runner = default_run,
@@ -657,8 +958,11 @@ def run_checks(
     pg_major: Optional[int] = DEFAULT_PG_MAJOR,
     platform: str = sys.platform,
     skip_postgres: bool = False,
+    doctor: bool = False,
+    ts_expiry_warn_days: int = DEFAULT_TS_EXPIRY_WARN_DAYS,
+    require_no_ts_expiry: bool = False,
 ) -> list[CheckResult]:
-    return [
+    results = [
         check_gh_auth(
             run=run,
             which=which,
@@ -681,6 +985,23 @@ def run_checks(
             skip=skip_postgres,
         ),
     ]
+    if doctor:
+        results.extend(
+            [
+                check_tailscale_key_expiry(
+                    run=run,
+                    which=which,
+                    platform=platform,
+                    warn_days=ts_expiry_warn_days,
+                    require_disabled=require_no_ts_expiry,
+                ),
+                check_linux_tmp_mount(run=run, platform=platform),
+                check_macbook_rapl_cap(platform=platform),
+                check_git_tmp_packs(),
+                check_orphan_dev_servers(run=run),
+            ]
+        )
+    return results
 
 
 def _parse_version_arg(value: str) -> tuple[int, int, int]:
@@ -773,6 +1094,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Allow keyring-only gh auth without checking hosts.yml",
     )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Also run extended unattended-host health probes (Tailscale key expiry, Linux /tmp mount, MacBookPro15,1 RAPL cap, git tmp_pack leaks, orphan dev servers)",
+    )
+    parser.add_argument(
+        "--tailscale-expiry-warn-days",
+        type=int,
+        default=DEFAULT_TS_EXPIRY_WARN_DAYS,
+        help=f"Fail --doctor if Tailscale node key expires within N days (default: {DEFAULT_TS_EXPIRY_WARN_DAYS})",
+    )
+    parser.add_argument(
+        "--require-no-tailscale-expiry",
+        action="store_true",
+        help="Fail --doctor whenever Tailscale node key expiry is not disabled (recommended for 24/7 hosts)",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON summary")
     return parser
 
@@ -802,6 +1139,9 @@ def main(
         pg_major=args.pg_major or None,
         platform=platform,
         skip_postgres=args.skip_postgres,
+        doctor=args.doctor,
+        ts_expiry_warn_days=args.tailscale_expiry_warn_days,
+        require_no_ts_expiry=args.require_no_tailscale_expiry,
     )
     all_ok = all(item.ok for item in results)
 
