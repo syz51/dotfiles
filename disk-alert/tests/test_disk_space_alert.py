@@ -2132,7 +2132,7 @@ class DailyCacheAndLaunchAgentTest(unittest.TestCase):
 
 
 class DailyBranchPruneTest(unittest.TestCase):
-    """Real git repositories verifying safe merged-branch pruning guards (`git branch -d` only)."""
+    """Real git repositories verifying safe ancestry-merged (`-d`) and squash-merged (`-D`) branch pruning guards."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -2656,6 +2656,417 @@ class DailyBranchPruneTest(unittest.TestCase):
         self.assertEqual(rc_real, 0)
         self.assertFalse(self.has_branch(self.repo, "feat/cli-old"))
         self.assertFalse(self.has_branch(self.repo, "feat/racing"))
+
+    def _git_objects(self, repo: Path) -> set[str]:
+        common = Path(self._git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        objects_dir = common / "objects"
+        return {
+            str(path.relative_to(objects_dir))
+            for path in objects_dir.rglob("*")
+            if path.is_file()
+        }
+
+    def _commit_files(
+        self,
+        repo: Path,
+        files: dict[str, bytes | str | None],
+        message: str,
+        *,
+        ts: str | None = None,
+    ) -> str:
+        for rel, content in files.items():
+            target = repo / rel
+            if content is None:
+                if target.exists():
+                    target.unlink()
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(content, bytes):
+                    target.write_bytes(content)
+                else:
+                    target.write_text(content, encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", message, ts=ts or self.old_ts)
+        return self._git(repo, "rev-parse", "HEAD")
+
+    def _squash_merge_into_main(self, repo: Path, branch: str, *, ts: str | None = None) -> str:
+        self._git(repo, "switch", "-q", "main")
+        self._git(repo, "merge", "-q", "--squash", branch)
+        self._git(repo, "commit", "-q", "-m", f"squash {branch}", ts=ts or self.old_ts)
+        squash_sha = self._git(repo, "rev-parse", "HEAD")
+        self._git(repo, "push", "-q", "origin", "main")
+        return squash_sha
+
+    def test_prunes_squash_merged_branches_with_uppercase_D_while_keeping_lowercase_d_for_ancestry_merged_and_no_dangling_objects(self):
+        # Seed main with a shared file so line-shifted squash-merges are also exercised.
+        self._commit_files(
+            self.repo,
+            {"shared.txt": "".join(f"line {i}\n" for i in range(1, 41))},
+            "seed shared",
+        )
+        self._git(self.repo, "push", "-q", "origin", "main")
+        base_sha = self._git(self.repo, "rev-parse", "main")
+
+        # 1. Normal ancestry-merged branch -> must use `git branch -d` ONLY.
+        self._git(self.repo, "switch", "-q", "-c", "feat/ancestry-merged", base_sha)
+        ancestry_tip = self._commit_files(self.repo, {"ancestry.txt": "merged normally\n"}, "ancestry work")
+        self._git(self.repo, "switch", "-q", "main")
+        self._git(self.repo, "merge", "-q", "--no-ff", "feat/ancestry-merged", "-m", "merge ancestry", ts=self.old_ts)
+        self._git(self.repo, "push", "-q", "origin", "main")
+        self._age_branch_refs(self.repo, "feat/ancestry-merged", self.old_dt)
+
+        # 2. Multi-commit squash-merged branch (text + binary + line-shifted edit after main advances).
+        self._git(self.repo, "switch", "-q", "-c", "feat/squash-multi", base_sha)
+        self._commit_files(
+            self.repo,
+            {"multi.txt": "step 1\n", "blob.bin": b"\x00\x01\x02squash-binary\xff"},
+            "multi c1",
+        )
+        shared_lines = (self.repo / "shared.txt").read_text(encoding="utf-8").splitlines(keepends=True)
+        shared_lines[35] = "line 36 edited by feat/squash-multi\n"
+        squash_multi_tip = self._commit_files(
+            self.repo,
+            {"multi.txt": "step 1\nstep 2\n", "shared.txt": "".join(shared_lines)},
+            "multi c2",
+        )
+        # Main advances at the top of shared.txt (shifting line numbers) before squash-merging.
+        self._git(self.repo, "switch", "-q", "main")
+        main_shared = "header 1\nheader 2\n" + (self.repo / "shared.txt").read_text(encoding="utf-8")
+        self._commit_files(self.repo, {"shared.txt": main_shared, "other.txt": "unrelated\n"}, "main advances")
+        squash_multi_commit = self._squash_merge_into_main(self.repo, "feat/squash-multi")
+        self._age_branch_refs(self.repo, "feat/squash-multi", self.old_dt)
+
+        # 3. Squash-merged branch with pruned (`: gone`) upstream -> pruned with `-D`.
+        self._git(self.repo, "switch", "-q", "-c", "feat/squash-gone-up", "main")
+        squash_gone_tip = self._commit_files(self.repo, {"gone.txt": "gone upstream\n"}, "gone work")
+        self._git(self.repo, "push", "-q", "-u", "origin", "feat/squash-gone-up")
+        squash_gone_commit = self._squash_merge_into_main(self.repo, "feat/squash-gone-up")
+        self._git(self.repo, "push", "-q", "origin", "--delete", "feat/squash-gone-up")
+        self._age_branch_refs(self.repo, "feat/squash-gone-up", self.old_dt)
+
+        # 4. Squash-merged branch with synced upstream (`origin/feat == local tip`) -> pruned with `-D`.
+        self._git(self.repo, "switch", "-q", "-c", "feat/squash-synced-up", "main")
+        squash_synced_tip = self._commit_files(self.repo, {"synced.txt": "synced upstream\n"}, "synced work")
+        self._git(self.repo, "push", "-q", "-u", "origin", "feat/squash-synced-up")
+        squash_synced_commit = self._squash_merge_into_main(self.repo, "feat/squash-synced-up")
+        self._age_branch_refs(self.repo, "feat/squash-synced-up", self.old_dt)
+
+        # 5. Squash-merged branch created tracking `origin/main` -> pruned with `-D`.
+        self._git(self.repo, "switch", "-q", "-c", "feat/squash-tracks-main", "--track", "origin/main")
+        squash_track_tip = self._commit_files(self.repo, {"tracks_main.txt": "tracks default\n"}, "tracks main")
+        squash_track_commit = self._squash_merge_into_main(self.repo, "feat/squash-tracks-main")
+        self._age_branch_refs(self.repo, "feat/squash-tracks-main", self.old_dt)
+
+        # 6. Unmerged branch with real diff -> PRESERVED.
+        self._git(self.repo, "switch", "-q", "-c", "feat/unmerged-real", "main")
+        self._commit_files(self.repo, {"wip.txt": "never merged\n"}, "wip")
+        self._age_branch_refs(self.repo, "feat/unmerged-real", self.old_dt)
+
+        # 7. Unmerged branch whose remote upstream is `: gone` -> PRESERVED (never prune `: gone` without patch-id proof).
+        self._git(self.repo, "switch", "-q", "-c", "feat/unmerged-gone-up", "main")
+        self._commit_files(self.repo, {"unmerged_gone.txt": "deleted remote only\n"}, "unmerged gone")
+        self._git(self.repo, "push", "-q", "-u", "origin", "feat/unmerged-gone-up")
+        self._git(self.repo, "push", "-q", "origin", "--delete", "feat/unmerged-gone-up")
+        self._age_branch_refs(self.repo, "feat/unmerged-gone-up", self.old_dt)
+
+        # 8. Partially squashed branch: commit 1 was squashed, commit 2 was added after -> PRESERVED.
+        self._git(self.repo, "switch", "-q", "-c", "feat/partially-squashed", "main")
+        self._commit_files(self.repo, {"partial.txt": "part 1\n"}, "partial c1")
+        self._squash_merge_into_main(self.repo, "feat/partially-squashed")
+        self._git(self.repo, "switch", "-q", "feat/partially-squashed")
+        self._commit_files(self.repo, {"partial.txt": "part 1\npart 2 unmerged\n"}, "partial c2")
+        self._git(self.repo, "switch", "-q", "main")
+        self._age_branch_refs(self.repo, "feat/partially-squashed", self.old_dt)
+
+        objects_before = self._git_objects(self.repo)
+        recorded: list[list[str]] = []
+
+        def spy_runner(args, input_text):
+            recorded.append(list(args))
+            return alert.run_command(args, input_text)
+
+        expected_deleted_names = {
+            "feat/ancestry-merged",
+            "feat/squash-multi",
+            "feat/squash-gone-up",
+            "feat/squash-synced-up",
+            "feat/squash-tracks-main",
+        }
+        expected_kept_names = {
+            "main",
+            "feat/unmerged-real",
+            "feat/unmerged-gone-up",
+            "feat/partially-squashed",
+        }
+
+        dry, dry_errs = alert.sweep_merged_branches(self.config_for(self.repo), spy_runner, self.now, dry_run=True)
+        self.assertEqual(dry_errs, [])
+        self.assertIsNone(dry[0]["error"])
+        self.assertEqual({d["branch"] for d in dry[0]["deleted"]}, expected_deleted_names)
+        self.assertEqual(self._git_objects(self.repo), objects_before)
+        for name in expected_deleted_names | expected_kept_names:
+            self.assertTrue(self.has_branch(self.repo, name), f"dry-run deleted {name}")
+        for cmd in recorded:
+            self.assertNotIn("commit-tree", cmd)
+            self.assertNotIn("fetch", cmd)
+            if "branch" in cmd:
+                self.assertNotIn("-d", cmd)
+                self.assertNotIn("-D", cmd)
+
+        recorded.clear()
+        res, errs = alert.sweep_merged_branches(self.config_for(self.repo), spy_runner, self.now, dry_run=False)
+        self.assertEqual(errs, [])
+        self.assertIsNone(res[0]["error"])
+        self.assertEqual(self._git_objects(self.repo), objects_before)
+
+        by_branch = {d["branch"]: d for d in res[0]["deleted"]}
+        self.assertEqual(set(by_branch), expected_deleted_names)
+        self.assertEqual(by_branch["feat/ancestry-merged"], {"branch": "feat/ancestry-merged", "sha": ancestry_tip})
+        self.assertEqual(
+            by_branch["feat/squash-multi"],
+            {
+                "branch": "feat/squash-multi",
+                "sha": squash_multi_tip,
+                "squash_merged": True,
+                "matched_commit": squash_multi_commit,
+            },
+        )
+        self.assertEqual(by_branch["feat/squash-gone-up"]["sha"], squash_gone_tip)
+        self.assertEqual(by_branch["feat/squash-gone-up"]["matched_commit"], squash_gone_commit)
+        self.assertEqual(by_branch["feat/squash-synced-up"]["sha"], squash_synced_tip)
+        self.assertEqual(by_branch["feat/squash-synced-up"]["matched_commit"], squash_synced_commit)
+        self.assertEqual(by_branch["feat/squash-tracks-main"]["sha"], squash_track_tip)
+        self.assertEqual(by_branch["feat/squash-tracks-main"]["matched_commit"], squash_track_commit)
+
+        for gone in expected_deleted_names:
+            self.assertFalse(self.has_branch(self.repo, gone), f"expected {gone} pruned")
+        for kept in expected_kept_names:
+            self.assertTrue(self.has_branch(self.repo, kept), f"expected {kept} kept")
+
+        # Verify `-d` was used ONLY for ancestry-merged, `-D` ONLY for verified squash-merged, and no commit-tree/fetch.
+        branch_delete_cmds = [cmd for cmd in recorded if "branch" in cmd and ("-d" in cmd or "-D" in cmd)]
+        self.assertIn(["-d", "--", "feat/ancestry-merged"], [cmd[-3:] for cmd in branch_delete_cmds])
+        for cmd in branch_delete_cmds:
+            if cmd[-1] == "feat/ancestry-merged":
+                self.assertIn("-d", cmd)
+                self.assertNotIn("-D", cmd)
+            else:
+                self.assertIn("-D", cmd)
+                self.assertIn(cmd[-1], expected_deleted_names - {"feat/ancestry-merged"})
+        for cmd in recorded:
+            self.assertNotIn("commit-tree", cmd)
+            self.assertNotIn("fetch", cmd)
+
+    def test_squash_merged_guards_preserve_worktree_protected_recent_empty_diff_and_upstream_diverged(self):
+        self._commit_files(self.repo, {"base.txt": "base\n"}, "base")
+        self._git(self.repo, "push", "-q", "origin", "main")
+
+        def make_squashed(name: str, filename: str, *, commit_dt: datetime | None = None, ref_dt: datetime | None = None) -> str:
+            cdt = commit_dt or self.old_dt
+            rdt = ref_dt or cdt
+            ts = str(int(cdt.timestamp()))
+            self._git(self.repo, "switch", "-q", "-c", name, "main")
+            tip = self._commit_files(self.repo, {filename: f"content for {name}\n"}, f"work {name}", ts=ts)
+            self._squash_merge_into_main(self.repo, name, ts=ts)
+            self._age_branch_refs(self.repo, name, rdt)
+            return tip
+
+        # 1. Checked out in a linked worktree -> checked_out.
+        make_squashed("feat/squash-wt", "wt.txt")
+        wt = self.root / "wt-squash"
+        self._git(self.repo, "worktree", "add", "-q", str(wt), "feat/squash-wt")
+
+        # 2. Mid-rebase in a linked worktree -> checked_out.
+        make_squashed("feat/squash-rebase", "rebase.txt")
+        wt_rebase = self.root / "wt-squash-rebase"
+        self._git(self.repo, "worktree", "add", "-q", str(wt_rebase), "feat/squash-rebase")
+        env = {**self.base_env, "GIT_SEQUENCE_EDITOR": "sed -i.bak s/^pick/edit/"}
+        subprocess.run(
+            ["git", "-C", str(wt_rebase), "rebase", "-q", "-i", "HEAD~1"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+
+        # 3. Recent squash-merged branch (<24h) -> recent.
+        make_squashed("feat/squash-recent", "recent.txt", commit_dt=self.recent_dt)
+
+        # 4. Protected branch name (`master`) -> default_branch.
+        make_squashed("master", "master_change.txt")
+
+        # 5. Non-ancestry-merged empty-commit branch -> empty_diff.
+        self._git(self.repo, "switch", "-q", "-c", "feat/empty-commit", "main")
+        self._git(self.repo, "commit", "-q", "--allow-empty", "-m", "empty commit", ts=self.old_ts)
+        self._git(self.repo, "switch", "-q", "main")
+        self._age_branch_refs(self.repo, "feat/empty-commit", self.old_dt)
+
+        # 6. Non-ancestry-merged self-reverted branch (net diff is empty) -> empty_diff.
+        self._git(self.repo, "switch", "-q", "-c", "feat/self-reverted", "main")
+        self._commit_files(self.repo, {"temp.txt": "added\n"}, "add temp")
+        self._commit_files(self.repo, {"temp.txt": None}, "remove temp")
+        self._git(self.repo, "switch", "-q", "main")
+        self._age_branch_refs(self.repo, "feat/self-reverted", self.old_dt)
+
+        # 7. Existing upstream ref is AHEAD of local tip -> upstream_ahead.
+        self._git(self.repo, "switch", "-q", "-c", "feat/squash-up-ahead", "main")
+        c1_ahead = self._commit_files(self.repo, {"up_ahead.txt": "v1\n"}, "up ahead v1")
+        self._git(self.repo, "push", "-q", "-u", "origin", "feat/squash-up-ahead")
+        self._squash_merge_into_main(self.repo, "feat/squash-up-ahead")
+        self._git(self.repo, "switch", "-q", "feat/squash-up-ahead")
+        self._commit_files(self.repo, {"up_ahead.txt": "v1\nv2 on remote\n"}, "up ahead v2")
+        self._git(self.repo, "push", "-q", "origin", "feat/squash-up-ahead")
+        self._git(self.repo, "reset", "-q", "--hard", c1_ahead)
+        self._git(self.repo, "switch", "-q", "main")
+        self._age_branch_refs(self.repo, "feat/squash-up-ahead", self.old_dt)
+
+        # 8. Existing upstream ref DIVERGED from local tip and default_ref -> upstream_diverged.
+        self._git(self.repo, "switch", "-q", "-c", "feat/squash-up-diverged", "main")
+        c1_div = self._commit_files(self.repo, {"up_div.txt": "v1\n"}, "up div v1")
+        self._git(self.repo, "push", "-q", "-u", "origin", "feat/squash-up-diverged")
+        self._squash_merge_into_main(self.repo, "feat/squash-up-diverged")
+        self._git(self.repo, "switch", "-q", "feat/squash-up-diverged")
+        self._git(self.repo, "reset", "-q", "--hard", f"{c1_div}~1")
+        self._commit_files(self.repo, {"up_div.txt": "different remote work\n"}, "up div remote")
+        self._git(self.repo, "push", "-q", "--force", "origin", "feat/squash-up-diverged")
+        self._git(self.repo, "reset", "-q", "--hard", c1_div)
+        self._git(self.repo, "switch", "-q", "main")
+        self._age_branch_refs(self.repo, "feat/squash-up-diverged", self.old_dt)
+
+        # 9. Stale upstream behind local tip (local ahead of upstream, upstream not in default_ref) -> upstream_diverged.
+        self._git(self.repo, "switch", "-q", "-c", "feat/squash-up-stale", "main")
+        self._commit_files(self.repo, {"up_stale.txt": "v1\n"}, "up stale v1")
+        self._git(self.repo, "push", "-q", "-u", "origin", "feat/squash-up-stale")
+        self._commit_files(self.repo, {"up_stale.txt": "v1\nv2\n"}, "up stale v2")
+        self._squash_merge_into_main(self.repo, "feat/squash-up-stale")
+        self._age_branch_refs(self.repo, "feat/squash-up-stale", self.old_dt)
+
+        # 10. Orphan branch with unrelated history -> preserved.
+        self._git(self.repo, "switch", "-q", "--orphan", "feat/orphan")
+        self._commit_files(self.repo, {"orphan.txt": "orphan\n"}, "orphan")
+        self._git(self.repo, "switch", "-q", "main")
+        self._age_branch_refs(self.repo, "feat/orphan", self.old_dt)
+
+        # 11. Control squash-merged branch -> pruned.
+        make_squashed("feat/squash-ok", "ok.txt")
+
+        dry, dry_errs = alert.sweep_merged_branches(self.config_for(self.repo), alert.run_command, self.now, dry_run=True)
+        self.assertEqual(dry_errs, [])
+        self.assertIsNone(dry[0]["error"])
+        self.assertEqual([d["branch"] for d in dry[0]["deleted"]], ["feat/squash-ok"])
+
+        res, errs = alert.sweep_merged_branches(self.config_for(self.repo), alert.run_command, self.now, dry_run=False)
+        self.assertEqual(errs, [])
+        self.assertIsNone(res[0]["error"])
+        self.assertEqual([d["branch"] for d in res[0]["deleted"]], ["feat/squash-ok"])
+        self.assertFalse(self.has_branch(self.repo, "feat/squash-ok"))
+
+        reasons = {p["branch"]: p["reason"] for p in res[0]["protected"]}
+        self.assertEqual(reasons["feat/squash-wt"], "checked_out")
+        self.assertEqual(reasons["feat/squash-rebase"], "checked_out")
+        self.assertEqual(reasons["feat/squash-recent"], "recent")
+        self.assertEqual(reasons["master"], "default_branch")
+        self.assertEqual(reasons["feat/empty-commit"], "empty_diff")
+        self.assertEqual(reasons["feat/self-reverted"], "empty_diff")
+        self.assertEqual(reasons["feat/squash-up-ahead"], "upstream_ahead")
+        self.assertEqual(reasons["feat/squash-up-diverged"], "upstream_diverged")
+        self.assertEqual(reasons["feat/squash-up-stale"], "upstream_diverged")
+        for kept in (
+            "main",
+            "master",
+            "feat/squash-wt",
+            "feat/squash-rebase",
+            "feat/squash-recent",
+            "feat/empty-commit",
+            "feat/self-reverted",
+            "feat/squash-up-ahead",
+            "feat/squash-up-diverged",
+            "feat/squash-up-stale",
+            "feat/orphan",
+        ):
+            self.assertTrue(self.has_branch(self.repo, kept), f"expected {kept} preserved")
+
+    def test_squash_merged_tip_moved_since_check_and_fail_closed_on_git_errors_and_timeouts(self):
+        self._commit_files(self.repo, {"base.txt": "base\n"}, "base")
+        self._git(self.repo, "push", "-q", "origin", "main")
+
+        def make_squashed(name: str, filename: str, *, push_upstream: bool = False) -> str:
+            self._git(self.repo, "switch", "-q", "-c", name, "main")
+            tip = self._commit_files(self.repo, {filename: f"payload {name}\n"}, f"work {name}")
+            if push_upstream:
+                self._git(self.repo, "push", "-q", "-u", "origin", name)
+            self._squash_merge_into_main(self.repo, name)
+            self._age_branch_refs(self.repo, name, self.old_dt)
+            return tip
+
+        racing_tip = make_squashed("feat/squash-racing", "racing.txt")
+        timeout_diff_tip = make_squashed("feat/squash-timeout-diff", "tdiff.txt")
+        timeout_pid_tip = make_squashed("feat/squash-timeout-pid", "tpid.txt")
+        make_squashed("feat/squash-timeout-up", "tup.txt", push_upstream=True)
+        unicode_tip = make_squashed("feat/squash-unicode", "tuni.txt")
+        make_squashed("feat/squash-clean", "clean.txt")
+
+        delete_calls: list[list[str]] = []
+
+        def fault_runner(args, input_text):
+            if "branch" in args and ("-D" in args or "-d" in args):
+                delete_calls.append(list(args))
+            # 1. Simulate concurrent tip move right before `git branch -D`.
+            if "rev-parse" in args and "refs/heads/feat/squash-racing^{commit}" in args:
+                return subprocess.CompletedProcess(args, 0, "f" * 40 + "\n", "")
+            # 2. Simulate git timeout on diff for timeout_diff_tip.
+            if "diff" in args and timeout_diff_tip in args:
+                return subprocess.CompletedProcess(args, alert.TIMEOUT_EXIT, "", "timed out")
+            # 3. Simulate git timeout on patch-id for timeout_pid_tip's branch diff.
+            if (
+                "patch-id" in args
+                and input_text
+                and not input_text.startswith("commit ")
+                and "payload feat/squash-timeout-pid" in input_text
+            ):
+                return subprocess.CompletedProcess(args, alert.TIMEOUT_EXIT, "", "timed out")
+            # 4. Simulate git timeout on upstream rev-parse for feat/squash-timeout-up.
+            if "rev-parse" in args and "refs/remotes/origin/feat/squash-timeout-up^{commit}" in args:
+                return subprocess.CompletedProcess(args, alert.TIMEOUT_EXIT, "", "timed out")
+            # 5. Simulate UnicodeDecodeError on raw non-UTF-8 diff output.
+            if "diff" in args and unicode_tip in args:
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+            return alert.run_command(args, input_text)
+
+        res, errs = alert.sweep_merged_branches(self.config_for(self.repo), fault_runner, self.now, dry_run=False)
+        self.assertEqual(errs, [])
+        self.assertIsNone(res[0]["error"])
+        self.assertEqual([d["branch"] for d in res[0]["deleted"]], ["feat/squash-clean"])
+        self.assertEqual([cmd[-3:] for cmd in delete_calls], [["-D", "--", "feat/squash-clean"]])
+
+        reasons = {p["branch"]: p["reason"] for p in res[0]["protected"]}
+        self.assertEqual(reasons["feat/squash-racing"], "moved_since_check")
+        self.assertEqual(reasons["feat/squash-timeout-diff"], "squash_check_failed")
+        self.assertEqual(reasons["feat/squash-timeout-pid"], "squash_check_failed")
+        self.assertEqual(reasons["feat/squash-timeout-up"], "squash_check_failed")
+        self.assertEqual(reasons["feat/squash-unicode"], "squash_check_failed")
+        self.assertTrue(racing_tip)
+        for kept in (
+            "feat/squash-racing",
+            "feat/squash-timeout-diff",
+            "feat/squash-timeout-pid",
+            "feat/squash-timeout-up",
+            "feat/squash-unicode",
+        ):
+            self.assertTrue(self.has_branch(self.repo, kept), f"expected {kept} preserved")
+        self.assertFalse(self.has_branch(self.repo, "feat/squash-clean"))
+
+        # 6. Simulate timeout on `git log -p` scanning default_ref commits -> fails closed, deletes nothing.
+        def log_timeout_runner(args, input_text):
+            if "log" in args and "--no-walk=unsorted" in args:
+                return subprocess.CompletedProcess(args, alert.TIMEOUT_EXIT, "", "timed out")
+            return alert.run_command(args, input_text)
+
+        res_log, errs_log = alert.sweep_merged_branches(
+            self.config_for(self.repo), log_timeout_runner, self.now, dry_run=False
+        )
+        self.assertEqual(errs_log, [])
+        self.assertEqual(res_log[0]["deleted"], [])
+        log_reasons = {p["branch"]: p["reason"] for p in res_log[0]["protected"]}
+        self.assertEqual(log_reasons["feat/squash-racing"], "squash_check_failed")
+        self.assertTrue(self.has_branch(self.repo, "feat/squash-racing"))
 
 
 class MemorySwapAlertTest(unittest.TestCase):
