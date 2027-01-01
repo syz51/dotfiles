@@ -11,6 +11,8 @@ import { AGY_RUN, ClaudeCallError, claudeBin, judge, runTask, useAntigravity } f
 import { hostId, sanitizeHost } from "./host.js";
 import { fromLitellm, litellmFetchedAt, LITELLM_FILE, LITELLM_URL, MAX_AGE_MS, refreshLitellm } from "./litellm.js";
 import { normalizeUsage, priceSource, requestCost } from "./pricing.js";
+import { buildHostSnapshot, mergeRemoteScores, publishHostSnapshot, SNAPSHOT_VERSION, validateSnapshot } from "./snapshots.js";
+import { latestBySession } from "../evolve/evaluate.js";
 import {
   appendJsonl,
   legacyStateDir,
@@ -203,8 +205,12 @@ describe("state", () => {
     expect(() => readJsonl(lines)).toThrow(":2: malformed");
     const json = statePath("c.json");
     expect(readJson(json, "none")).toBe("none");
-    writeJsonAtomic(json, { ok: true });
-    expect(readJson(json)).toEqual({ ok: true });
+    writeJsonAtomic(json, { ok: true, nested: { a: 1 } });
+    expect(readJson(json)).toEqual({ ok: true, nested: { a: 1 } });
+    expect(readFileSync(json, "utf8")).toBe('{\n  "ok": true,\n  "nested": {\n    "a": 1\n  }\n}\n');
+    writeJsonAtomic(json, { ok: true, nested: { a: 1 } }, { compact: true });
+    expect(readFileSync(json, "utf8")).toBe('{"ok":true,"nested":{"a":1}}\n');
+    expect(readJson(json)).toEqual({ ok: true, nested: { a: 1 } });
     expect(readdirSync(scratch).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
@@ -1943,6 +1949,134 @@ describe("hostId", () => {
     expect(hostId({ HOME: fakeHome, BOARD_HOME: "~/custom-board" })).toBe("custom-mac");
     expect(hostId({ HOME: fakeHome, BOARD_HOME: "  ~/custom-board/  " })).toBe("custom-mac");
     expect(hostId({ HOME: fakeHome, BOARD_HOME: "~" })).toBe("home-root-mac");
+  });
+});
+
+describe("host snapshots", () => {
+  const emptyLoaders = {
+    loadClaude: async () => [],
+    loadCodex: () => [],
+    loadAntigravity: () => [],
+  };
+
+  test("buildHostSnapshot deduplicates scores per sessionId keeping latest and latest judged non-error, compatible with mergeRemoteScores", async () => {
+    const now = Date.parse("2026-12-30T12:00:00.000Z");
+    const scoresPath = join(scratch, "scores.jsonl");
+    const rows = [
+      // s-det-only: 4 duplicate detector-only rows across rubric bumps and mid-session hash updates -> keeps only latest.
+      { sessionId: "s-det-only", transcriptSha: "sha-1", rubricVersion: 14, scoredAt: "2026-12-28T09:00:00.000Z", endedAt: "2026-12-28T08:00:00.000Z", detectors: { r: { verdict: "fail" } }, model: null, dimensions: null, error: null },
+      { sessionId: "s-det-only", transcriptSha: "sha-2", rubricVersion: 15, scoredAt: "2026-12-29T09:00:00.000Z", endedAt: "2026-12-29T08:53:18.000Z", detectors: { r: { verdict: "fail" } }, model: null, dimensions: null, error: null },
+      { sessionId: "s-det-only", transcriptSha: "sha-2", rubricVersion: 16, scoredAt: "2026-12-29T10:00:00.000Z", endedAt: "2026-12-29T08:53:18.000Z", detectors: { r: { verdict: "pass" } }, model: null, dimensions: null, error: null },
+      // Out-of-order older row appended later must not beat newer scoredAt.
+      { sessionId: "s-det-only", transcriptSha: "sha-1", rubricVersion: 14, scoredAt: "2026-12-27T09:00:00.000Z", endedAt: "2026-12-27T08:00:00.000Z", detectors: { r: { verdict: "fail" } }, model: null, dimensions: null, error: null },
+
+      // s-upgraded: detector-only then judged upgrade -> keeps only the judged latest record.
+      { sessionId: "s-upgraded", transcriptSha: "sha-u1", rubricVersion: 15, scoredAt: "2026-12-28T10:00:00.000Z", endedAt: "2026-12-28T09:30:00.000Z", detectors: {}, model: null, dimensions: null, error: null },
+      { sessionId: "s-upgraded", transcriptSha: "sha-u1", rubricVersion: 15, scoredAt: "2026-12-28T11:00:00.000Z", endedAt: "2026-12-28T09:30:00.000Z", detectors: {}, model: "gemini-4-neon", dimensions: { "scope-creep": { verdict: "pass", evidence: "ok" } }, error: null },
+
+      // s-judged-then-bumped: older judged (r14), newer judged (r15), intermediate detector-only (r16a), newest detector-only (r16b) -> keeps r15 judged + r16b latest.
+      { sessionId: "s-judged-then-bumped", transcriptSha: "sha-b1", rubricVersion: 14, scoredAt: "2026-12-26T10:00:00.000Z", endedAt: "2026-12-26T09:00:00.000Z", detectors: {}, model: "gemini-4-neon", dimensions: { "scope-creep": { verdict: "fail", evidence: "old" } }, error: null },
+      { sessionId: "s-judged-then-bumped", transcriptSha: "sha-b1", rubricVersion: 15, scoredAt: "2026-12-27T10:00:00.000Z", endedAt: "2026-12-26T09:00:00.000Z", detectors: {}, model: "gemini-4-neon", dimensions: { "scope-creep": { verdict: "pass", evidence: "new" } }, error: null },
+      { sessionId: "s-judged-then-bumped", transcriptSha: "sha-b1", rubricVersion: 16, scoredAt: "2026-12-28T10:00:00.000Z", endedAt: "2026-12-26T09:00:00.000Z", detectors: { r: { verdict: "fail" } }, model: null, dimensions: null, error: null },
+      { sessionId: "s-judged-then-bumped", transcriptSha: "sha-b2", rubricVersion: 16, scoredAt: "2026-12-29T10:00:00.000Z", endedAt: "2026-12-29T09:00:00.000Z", detectors: { r: { verdict: "pass" } }, model: null, dimensions: null, error: null },
+
+      // s-judged-then-errored: valid judged record followed by errored judge attempt (even if dimensions is non-null) -> keeps valid judged + latest errored.
+      { sessionId: "s-judged-then-errored", transcriptSha: "sha-e1", rubricVersion: 15, scoredAt: "2026-12-28T12:00:00.000Z", endedAt: "2026-12-28T11:00:00.000Z", detectors: {}, model: "gemini-4-neon", dimensions: { "scope-creep": { verdict: "pass", evidence: "ok" } }, error: null },
+      { sessionId: "s-judged-then-errored", transcriptSha: "sha-e2", rubricVersion: 16, scoredAt: "2026-12-29T12:00:00.000Z", endedAt: "2026-12-29T11:00:00.000Z", detectors: {}, model: "gemini-4-neon", dimensions: { "scope-creep": { verdict: "fail", evidence: "partial" } }, error: "HTTP 429" },
+
+      // Foreign host and expired (>30d) records stay excluded.
+      { sessionId: "s-foreign", host: "other-mac", transcriptSha: "sha-f", rubricVersion: 16, scoredAt: "2026-12-29T10:00:00.000Z", endedAt: "2026-12-29T09:00:00.000Z", detectors: {} },
+      { sessionId: "s-old", transcriptSha: "sha-o", rubricVersion: 14, scoredAt: "2026-11-01T10:00:00.000Z", endedAt: "2026-11-01T09:00:00.000Z", detectors: {} },
+    ];
+    writeFileSync(scoresPath, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    const snapshot = await buildHostSnapshot({
+      host: "sunmacbook-air",
+      now,
+      scoresPath,
+      ...emptyLoaders,
+    });
+
+    expect(validateSnapshot(snapshot)).toBeNull();
+    expect(snapshot.scores.map((r) => [r.sessionId, r.transcriptSha, r.rubricVersion, Boolean(r.dimensions && !r.error), r.error, r.host])).toEqual([
+      ["s-det-only", "sha-2", 16, false, null, "sunmacbook-air"],
+      ["s-upgraded", "sha-u1", 15, true, null, "sunmacbook-air"],
+      ["s-judged-then-bumped", "sha-b1", 15, true, null, "sunmacbook-air"],
+      ["s-judged-then-bumped", "sha-b2", 16, false, null, "sunmacbook-air"],
+      ["s-judged-then-errored", "sha-e1", 15, true, null, "sunmacbook-air"],
+      ["s-judged-then-errored", "sha-e2", 16, false, "HTTP 429", "sunmacbook-air"],
+    ]);
+
+    // Compatible with mergeRemoteScores: upgrades an existing detector-only record on the receiver,
+    // merges all deduplicated rows cleanly, and skips everything on a repeat merge.
+    const remoteScoresPath = join(scratch, "remote-scores.jsonl");
+    appendJsonl(remoteScoresPath, {
+      sessionId: "s-upgraded",
+      host: "sunmacbook-air",
+      transcriptSha: "sha-u1",
+      rubricVersion: 15,
+      scoredAt: "2026-12-28T10:00:00.000Z",
+      endedAt: "2026-12-28T09:30:00.000Z",
+      detectors: {},
+      model: null,
+      dimensions: null,
+      error: null,
+    });
+    expect(mergeRemoteScores([snapshot], { localHost: "host-pro", scoresPath: remoteScoresPath })).toEqual({
+      added: 6,
+      skipped: 0,
+      hosts: ["sunmacbook-air"],
+    });
+    expect(mergeRemoteScores([snapshot], { localHost: "host-pro", scoresPath: remoteScoresPath })).toEqual({
+      added: 0,
+      skipped: 6,
+      hosts: [],
+    });
+
+    // Downstream latestBySession on merged remote scores matches latestBySession on the local window.
+    const mergedBySession = latestBySession(readJsonl(remoteScoresPath));
+    expect(mergedBySession.get("s-upgraded").latestJudged.dimensions["scope-creep"].verdict).toBe("pass");
+    expect(mergedBySession.get("s-judged-then-bumped").latest.rubricVersion).toBe(16);
+    expect(mergedBySession.get("s-judged-then-bumped").latestJudged.rubricVersion).toBe(15);
+    expect(mergedBySession.get("s-judged-then-errored").latest.error).toBe("HTTP 429");
+    expect(mergedBySession.get("s-judged-then-errored").latestJudged.transcriptSha).toBe("sha-e1");
+  });
+
+  test("publishHostSnapshot writes compact single-line JSON valid under validateSnapshot", async () => {
+    const now = Date.parse("2026-12-30T12:00:00.000Z");
+    const scoresPath = join(scratch, "compact-scores.jsonl");
+    appendJsonl(scoresPath, {
+      sessionId: "s1",
+      transcriptSha: "sha-1",
+      rubricVersion: 16,
+      scoredAt: "2026-12-29T10:00:00.000Z",
+      endedAt: "2026-12-29T09:00:00.000Z",
+      detectors: { "package-runner": { verdict: "pass", hits: [] } },
+      model: null,
+      dimensions: null,
+      error: null,
+    });
+    const out = join(scratch, "sunmacbook-air.json");
+    const { file, target, snapshot } = await publishHostSnapshot({
+      host: "sunmacbook-air",
+      now,
+      upload: false,
+      out,
+      scoresPath,
+      env: { ...process.env, AGENT_FACTORY_STATE: join(scratch, "state") },
+      ...emptyLoaders,
+    });
+
+    expect(file).toBe(out);
+    expect(target).toBeNull();
+    const raw = readFileSync(out, "utf8");
+    expect(raw.endsWith("\n")).toBe(true);
+    expect(raw.slice(0, -1)).not.toContain("\n");
+    expect(raw).not.toContain("\n  ");
+    const parsed = JSON.parse(raw);
+    expect(validateSnapshot(parsed)).toBeNull();
+    expect(parsed.version).toBe(SNAPSHOT_VERSION);
+    expect(parsed).toEqual(snapshot);
   });
 });
 

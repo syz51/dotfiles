@@ -135,10 +135,11 @@ export function readJsonl(path) {
 }
 
 // Replaces path with value as JSON, so readers never see a half-written file.
-export function writeJsonAtomic(path, value) {
+export function writeJsonAtomic(path, value, { compact = false } = {}) {
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);
+  const serialized = compact ? JSON.stringify(value) : JSON.stringify(value, null, 2);
+  writeFileSync(temporary, `${serialized}\n`);
   renameSync(temporary, path);
 }
 

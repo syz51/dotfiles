@@ -165,6 +165,49 @@ export function validateSnapshot(value) {
   return null;
 }
 
+function scoreTimestamp(record) {
+  const scored = Date.parse(record.scoredAt ?? "");
+  if (Number.isFinite(scored)) return scored;
+  const ended = Date.parse(record.endedAt ?? "");
+  return Number.isFinite(ended) ? ended : -Infinity;
+}
+
+// Collapses raw append-only score rows per sessionId to at most two records:
+// the latest record overall and, when distinct, the latest judged non-error
+// record (preserving judged upgrades for mergeRemoteScores and latestBySession).
+function deduplicateScores(records) {
+  const bySession = new Map();
+  for (const record of records) {
+    if (!record || typeof record.sessionId !== "string" || !record.sessionId) continue;
+    const ts = scoreTimestamp(record);
+    const isJudged = Boolean(record.dimensions && !record.error);
+    const prev = bySession.get(record.sessionId);
+    if (!prev) {
+      bySession.set(record.sessionId, {
+        latest: record,
+        latestTs: ts,
+        latestJudged: isJudged ? record : null,
+        latestJudgedTs: isJudged ? ts : -Infinity,
+      });
+      continue;
+    }
+    if (ts >= prev.latestTs) {
+      prev.latest = record;
+      prev.latestTs = ts;
+    }
+    if (isJudged && ts >= prev.latestJudgedTs) {
+      prev.latestJudged = record;
+      prev.latestJudgedTs = ts;
+    }
+  }
+  const result = [];
+  for (const { latest, latestJudged } of bySession.values()) {
+    if (latestJudged && latestJudged !== latest) result.push(latestJudged);
+    result.push(latest);
+  }
+  return result;
+}
+
 export async function buildHostSnapshot({
   host = hostId(),
   days = 14,
@@ -201,12 +244,12 @@ export async function buildHostSnapshot({
   }, host));
 
   const scoreSince = now - scoreDays * DAY_MS;
-  const scores = readJsonl(scoresPath)
-    .filter((record) => {
-      if (record.host && record.host !== host) return false;
-      const at = Date.parse(record.endedAt ?? record.scoredAt);
-      return Number.isFinite(at) && at >= scoreSince;
-    })
+  const recentScores = readJsonl(scoresPath).filter((record) => {
+    if (record.host && record.host !== host) return false;
+    const at = Date.parse(record.endedAt ?? record.scoredAt);
+    return Number.isFinite(at) && at >= scoreSince;
+  });
+  const scores = deduplicateScores(recentScores)
     .map((record) => (record.host ? record : { ...record, host }));
 
   return {
@@ -369,7 +412,7 @@ export async function publishHostSnapshot({
   const resolvedScoresPath = scoresPath ?? stateReadPath(["scores.jsonl"], env);
   const snapshot = await buildHostSnapshot({ host: resolvedHost, days, scoreDays, now, scoresPath: resolvedScoresPath, ...buildOptions });
   const file = out ?? localSnapshotFile(resolvedHost, resolvedState);
-  writeJsonAtomic(file, snapshot);
+  writeJsonAtomic(file, snapshot, { compact: true });
   let target = null;
   if (upload) target = await uploadSnapshot(file, { host: resolvedHost, dest: resolvedDest, env });
   return { file, target, snapshot };
