@@ -59,6 +59,7 @@ uv
 /agent-board/upgrade.conf
 /kache/github-star-prompt-shown
 /masters/
+/tigervnc/
 
 # Python bytecode caches.
 __pycache__/
