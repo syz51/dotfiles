@@ -81,14 +81,22 @@ export const byPriority = (candidates) => [...candidates].sort((a, b) => b.signa
 // a second the same transcript failing the same way.
 const MAX_JUDGE_ERRORS = 2;
 
-// Why a session cannot be scored now, or null. scored is the set of
-// `${sessionId}:${sha}:${rubricVersion}` keys that already have a judged record, and
-// errors counts the errored judge records of each key.
-export function ineligible(session, { sha, scored, errors = new Map(), retryErrors = false, now, explicit = false, rubricVersion = RUBRIC.version }) {
+// Cheap metadata checks that reject a session without reading or hashing its transcript.
+export function metadataIneligible(session, { now, explicit = false }) {
   if (!session.prompts.length) return "no prompts";
   if (!session.endedAt || now - Date.parse(session.endedAt) < QUIET_MINUTES * 60_000) return "active in the last 30 minutes";
   if (explicit) return null;
   if (session.automation) return "automation";
+  return null;
+}
+
+// Why a session cannot be scored now, or null. scored is the set of
+// `${sessionId}:${sha}:${rubricVersion}` keys that already have a judged record, and
+// errors counts the errored judge records of each key.
+export function ineligible(session, { sha, scored, errors = new Map(), retryErrors = false, now, explicit = false, rubricVersion = RUBRIC.version }) {
+  const metaReason = metadataIneligible(session, { now, explicit });
+  if (metaReason) return metaReason;
+  if (explicit) return null;
   const key = `${session.id}:${sha}:${rubricVersion}`;
   if (scored.has(key)) return "already scored";
   if (!retryErrors && (errors.get(key) ?? 0) >= MAX_JUDGE_ERRORS) return `judge failed ${MAX_JUDGE_ERRORS} times`;
@@ -291,13 +299,14 @@ function parseOptions(argv) {
 }
 
 // Sessions to consider: the explicit ones (by id or unique prefix), else the window's.
-async function selectSessions(options, now) {
+async function selectSessions(options, now, { sessions: preloaded } = {}) {
   if (!options.sessions.length) {
+    if (preloaded !== undefined) return preloaded.map((session) => ({ session, explicit: false }));
     const since = now - options.days * 86_400_000;
     const sessions = [...(await loadSessionsParallel({ since })), ...loadAntigravitySessions({ since })];
     return sessions.map((session) => ({ session, explicit: false }));
   }
-  const all = [...(await loadSessionsParallel()), ...loadAntigravitySessions()];
+  const all = preloaded ?? [...(await loadSessionsParallel()), ...loadAntigravitySessions()];
   return options.sessions.map((id) => {
     const matches = all.filter((session) => session.id === id || session.id.startsWith(id));
     if (matches.length !== 1) throw new Error(`--session ${id} matches ${matches.length} sessions`);
@@ -334,7 +343,7 @@ function printTable(rows) {
 
 const projectName = (session) => (session.cwd ?? session.project).split("/").filter(Boolean).at(-1) ?? "?";
 
-export async function run(argv, { now = Date.now() } = {}) {
+export async function run(argv, { now = Date.now(), sessions, hashTranscript = transcriptSha } = {}) {
   let options;
   try {
     options = parseOptions(argv);
@@ -347,8 +356,7 @@ export async function run(argv, { now = Date.now() } = {}) {
     return 0;
   }
   const file = scoresFile();
-  const existing = readJsonl(file);
-  const keys = scoredKeys(existing);
+  const keys = scoredKeys(readJsonl(file));
   const candidates = [];
   // Sessions skipped before judging starts, and those whose transcript went while it ran.
   const skipped = {};
@@ -361,8 +369,13 @@ export async function run(argv, { now = Date.now() } = {}) {
   const reportLate = () => {
     if (Object.keys(late).length) console.log(`Skipped while scoring: ${summary(late)}.`);
   };
-  for (const { session, explicit } of await selectSessions(options, now)) {
-    const sha = unlessGone(() => transcriptSha(session.file));
+  for (const { session, explicit } of await selectSessions(options, now, { sessions })) {
+    const metaReason = metadataIneligible(session, { now, explicit });
+    if (metaReason) {
+      skip(skipped, { session, explicit }, metaReason);
+      continue;
+    }
+    const sha = unlessGone(() => hashTranscript(session.file));
     const reason = sha === undefined ? GONE : ineligible(session, { sha, scored: keys.judged, errors: keys.errors, retryErrors: options.retryErrors, now, explicit });
     if (reason) {
       skip(skipped, { session, explicit }, reason);
@@ -412,6 +425,7 @@ export async function run(argv, { now = Date.now() } = {}) {
   const schema = judgeSchema();
   const budget = createBudget(options.quota);
   const rows = [];
+  const written = [];
   let total = 0;
   let errors = 0;
   let stoppedReason = null;
@@ -482,6 +496,7 @@ export async function run(argv, { now = Date.now() } = {}) {
     total += record.costUSD;
     if (record.error) errors++;
     appendJsonl(file, record);
+    written.push(record);
     rows.push(row(candidate, record, formatUsd(record.costUSD)));
   }
 
@@ -496,13 +511,14 @@ export async function run(argv, { now = Date.now() } = {}) {
     }
     const record = { ...base(candidate, runDetectors(candidate.session, records)), model: null, effort: null, costUSD: 0, dimensions: null, corrections: null, summary: null, error: null };
     appendJsonl(file, record);
+    written.push(record);
     rows.push(row(candidate, record, "-"));
   }
 
   printTable(rows);
   const judged = rows.filter((entry) => entry.judgeCost !== "-");
   const counts = {};
-  for (const record of readJsonl(file).slice(existing.length))
+  for (const record of written)
     for (const [id, result] of [...Object.entries(record.detectors ?? {}), ...Object.entries(record.dimensions ?? {})]) {
       counts[id] ??= { pass: 0, fail: 0, na: 0, blockedHits: 0, unblockedHits: 0, hasHitSplit: false };
       counts[id][result.verdict]++;
