@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as antigravity from "../lib/antigravity.js";
+import * as codex from "../lib/codex.js";
 import { readJsonl, writeJsonAtomic } from "../lib/state.js";
 import { defaultStorageCatalog, loadRemoteSnapshots, mergeRemoteScores, mergeSessionEntries, parseStoragectlList, remoteSnapshotsDir, SNAPSHOT_VERSION, storagectlEnv, syncRemoteSnapshots, uploadSnapshot } from "../lib/snapshots.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
-import { DEFAULT_CLI, failed, internal, LABEL, needsAttention, plist, run, runWeekly, SNAPSHOT_LABEL, snapshotPlist, snapshotSystemdUnits, stepEnv, steps, SYSTEMD_SNAPSHOT_UNIT, SYSTEMD_WEEKLY_UNIT, weeklySystemdUnits } from "./cli.js";
+import * as transcripts from "../lib/transcripts.js";
+import { DEFAULT_CLI, failed, internal, LABEL, needsAttention, plist, run, runSnapshot, runWeekly, SNAPSHOT_LABEL, snapshotPlist, snapshotSystemdUnits, stepEnv, steps, SYSTEMD_SNAPSHOT_UNIT, SYSTEMD_WEEKLY_UNIT, weeklySystemdUnits } from "./cli.js";
 
 let scratch;
 const saved = {};
@@ -706,6 +709,75 @@ process.exit(1);
     expect(snapshot.sessions.map((s) => s.id)).toEqual(["session-push-1"]);
     expect(snapshot.scores.map((s) => s.sessionId)).toEqual(["prev-scored-1"]);
     expect(proc.stdout.toString()).toContain(`Snapshot for host-pro: 1 sessions, 1 scores -> ${localFile} (uploaded to sai:factory/snapshots/host-pro.json)`);
+  }, 20_000);
+
+  test("runSnapshot loads sessions once and shares them across runScore and publishHostSnapshot when runScoring is true", async () => {
+    const now = Date.now();
+    const older = now - 2 * 3_600_000;
+    const claudeConfig = join(scratch, "shared-claude");
+    const codexHome = join(scratch, "shared-codex");
+    const brainRoot = join(scratch, "shared-agy");
+    const out = join(scratch, "shared-snapshot.json");
+
+    // 1. Eligible Claude session
+    const claudeTranscript = new Transcript({ sessionId: "shared-claude-1", start: older })
+      .prompt("Run test")
+      .tool("Bash", { command: "npm test" }, "ok")
+      .text("Done");
+    writeProjects([{ transcript: claudeTranscript }], join(claudeConfig, "projects"));
+
+    // 2. Eligible Antigravity session
+    const agyId = "shared-agy-1";
+    const agyLogDir = join(brainRoot, agyId, ".system_generated", "logs");
+    mkdirSync(agyLogDir, { recursive: true });
+    writeFileSync(join(agyLogDir, "transcript.jsonl"), [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", created_at: new Date(older).toISOString(), content: "<USER_REQUEST>\nCheck snapshot\n</USER_REQUEST>" },
+      { type: "PLANNER_RESPONSE", source: "MODEL", created_at: new Date(older + 5_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 50, output_tokens: 20, cache_read_tokens: 0, content: "Checked." },
+    ].map((record) => JSON.stringify(record)).join("\n") + "\n");
+
+    // 3. Codex session (included in snapshot, not scored by runScore)
+    const codexId = "11111111-2222-4333-8444-555555555555";
+    const codexDir = join(codexHome, "sessions", "2026", "12", "30");
+    mkdirSync(codexDir, { recursive: true });
+    writeFileSync(join(codexDir, `rollout-2026-12-30T10-00-00-${codexId}.jsonl`), [
+      { timestamp: new Date(older).toISOString(), ordinal: 0, type: "session_meta", payload: { id: codexId, cwd: "/Users/test/project" } },
+      { timestamp: new Date(older + 1_000).toISOString(), ordinal: 1, type: "response_item", payload: { type: "message", role: "user", content: "Check codex" } },
+      { timestamp: new Date(older + 5_000).toISOString(), ordinal: 2, type: "turn_context", payload: { model: "gpt-5", cwd: "/Users/test/project" } },
+    ].map((record) => JSON.stringify(record)).join("\n") + "\n");
+
+    setEnv({
+      CLAUDE_CONFIG_DIR: claudeConfig,
+      CODEX_HOME: codexHome,
+      AGY_BRAIN_ROOT: brainRoot,
+      BOARD_HOME: join(scratch, "no-board"),
+      T3CODE_HOME: join(scratch, "no-t3"),
+    });
+
+    const claudeSpy = spyOn(transcripts, "loadSessionsParallel");
+    const codexSpy = spyOn(codex, "loadCodexSessions");
+    const agySpy = spyOn(antigravity, "loadAntigravitySessions");
+    const logSpy = spyOn(console, "log").mockImplementation(() => {});
+    const errSpy = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await runSnapshot({ days: 14, scoreSample: 0, runScoring: true, upload: false, out, now })).toBe(0);
+      expect(claudeSpy).toHaveBeenCalledTimes(1);
+      expect(codexSpy).toHaveBeenCalledTimes(1);
+      expect(agySpy).toHaveBeenCalledTimes(1);
+    } finally {
+      claudeSpy.mockRestore();
+      codexSpy.mockRestore();
+      agySpy.mockRestore();
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+
+    const writtenScores = readJsonl(join(scratch, "state", "scores.jsonl"));
+    expect(writtenScores.map((r) => r.sessionId).sort()).toEqual([agyId, claudeTranscript.sessionId]);
+    expect(writtenScores.find((r) => r.sessionId === claudeTranscript.sessionId).detectors["package-runner"].verdict).toBe("fail");
+
+    const snapshot = JSON.parse(readFileSync(out, "utf8"));
+    expect(snapshot.sessions.map((s) => s.id).sort()).toEqual([codexId, agyId, claudeTranscript.sessionId].sort());
+    expect(snapshot.scores.map((r) => r.sessionId).sort()).toEqual([agyId, claudeTranscript.sessionId]);
   }, 20_000);
 
   test("usage errors exit 2", async () => {

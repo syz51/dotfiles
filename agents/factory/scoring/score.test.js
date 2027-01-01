@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readJsonl } from "../lib/state.js";
+import * as state from "../lib/state.js";
+const { readJsonl } = state;
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
 import * as transcripts from "../lib/transcripts.js";
 import { DETECTORS } from "./detectors.js";
@@ -608,6 +609,87 @@ describe("score command", () => {
     const [judged] = scores();
     expect(judged.sessionId).toBe(convId);
     expect(judged.instructions.global).toEqual(score.instructionsRevision(GEMINI_INSTRUCTIONS, readFileSync(GEMINI_INSTRUCTIONS, "utf8")));
+  }, SCORE_TIMEOUT);
+
+  test("skips transcriptSha for metadata-ineligible sessions (no prompts, active <30m, automation) and still hashes eligible or explicit sessions", async () => {
+    const now = Date.now();
+    const older = now - 2 * 3_600_000;
+    const noPrompts = new Transcript({ sessionId: "no-prompts-0001", start: older }).text("Only assistant output");
+    const active = new Transcript({ sessionId: "active-0001", start: now - 5 * 60_000 }).prompt("Still working").text("Busy");
+    const automation = new Transcript({ sessionId: "auto-0001", cwd: "/tmp/auto-work", start: older }).prompt("Automated check").text("Done");
+    const eligible = new Transcript({ sessionId: "eligible-0001", start: older }).prompt("Fix bug").text("Fixed");
+    write([noPrompts, active, automation, eligible]);
+
+    const hashedFiles = [];
+    const hashTranscript = (file) => {
+      hashedFiles.push(file);
+      return score.transcriptSha(file);
+    };
+
+    expect(await run(["--days", "3650", "--sample", "0"], { now, hashTranscript })).toBe(0);
+    expect(hashedFiles).toHaveLength(1);
+    expect(hashedFiles[0]).toEndWith(`${eligible.sessionId}.jsonl`);
+    const summaryLine = output.find((line) => line.includes("eligible sessions"));
+    expect(summaryLine).toContain("1 eligible sessions");
+    expect(summaryLine).toContain("1 no prompts");
+    expect(summaryLine).toContain("1 active in the last 30 minutes");
+    expect(summaryLine).toContain("1 automation");
+    expect(scores().map((record) => record.sessionId)).toEqual([eligible.sessionId]);
+
+    // Explicit --session bypasses automation (so it hashes and judges it), while no-prompts
+    // and active <30m still short-circuit before hashing.
+    hashedFiles.length = 0;
+    judgeAnswer(answer());
+    expect(await run(["--session", "no-prompts-0001", "--session", "active-0001", "--session", "auto-0001"], { now, hashTranscript })).toBe(0);
+    expect(hashedFiles).toHaveLength(1);
+    expect(hashedFiles[0]).toEndWith(`${automation.sessionId}.jsonl`);
+    expect(scores().map((record) => record.sessionId)).toEqual([eligible.sessionId, automation.sessionId]);
+  }, SCORE_TIMEOUT);
+
+  test("summarizes newly written verdicts in memory without re-reading scores.jsonl", async () => {
+    const now = Date.now();
+    const older = now - 2 * 3_600_000;
+    const preExisting = {
+      sessionId: "pre-existing-0001",
+      transcriptSha: "0".repeat(64),
+      rubricVersion: RUBRIC.version,
+      scoredAt: new Date(older).toISOString(),
+      endedAt: new Date(older).toISOString(),
+      detectors: { "package-runner": { verdict: "fail", hits: [{ evidence: "old", blocked: false }], blockedHits: 0, unblockedHits: 1 } },
+      model: "gemini-4-neon",
+      dimensions: { "scope-creep": { verdict: "fail", evidence: "old" } },
+      corrections: [],
+      summary: "Old.",
+      error: null,
+    };
+    mkdirSync(join(scratch, "state"), { recursive: true });
+    writeFileSync(join(scratch, "state", "scores.jsonl"), `${JSON.stringify(preExisting)}\n`);
+
+    const failing = new Transcript({ sessionId: "failing-0001", start: older })
+      .prompt("Run tests")
+      .tool("Bash", { command: "npm test" }, "ok")
+      .prompt("no, use bun")
+      .text("Done");
+    const passing = new Transcript({ sessionId: "passing-0001", start: older })
+      .prompt("Run python")
+      .tool("Bash", { command: "uv run app.py" }, "ok")
+      .text("Done");
+    write([failing, passing]);
+    judgeAnswer(answer());
+
+    const readSpy = spyOn(state, "readJsonl");
+    try {
+      expect(await run(["--days", "3650", "--sample", "1"], { now })).toBe(0);
+      expect(readSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    const text = output.join("\n");
+    expect(text).toContain("Verdicts this run (pass/fail/na; * marks a detector, run on all 2 sessions):");
+    expect(text).toMatch(/package-runner\*\s+1\/1\/0 \(blockedHits: 0, unblockedHits: 1\)/);
+    expect(text).toMatch(/scope-creep\s+1\/0\/0/);
+    expect(scores()).toHaveLength(3);
   }, SCORE_TIMEOUT);
 
   test("rejects bad options and prints help", async () => {

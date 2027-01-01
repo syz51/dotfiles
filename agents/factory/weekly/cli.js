@@ -5,11 +5,14 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { childEnv, runProcess } from "../../tests/lib/process.js";
+import { loadAntigravitySessions } from "../lib/antigravity.js";
+import { loadCodexSessions } from "../lib/codex.js";
 import { hostId } from "../lib/host.js";
 import { agentStatus, installAgent, plistPath, plistText, schedulerPlatform, storageLaunchdEnv, toolPath, uninstallAgent } from "../lib/launchd.js";
 import { localSnapshotFile, publishHostSnapshot, snapshotDest, syncRemoteSnapshots } from "../lib/snapshots.js";
 import { acquireLock, stateDir, statePath, stateReadPath, writeJsonAtomic } from "../lib/state.js";
 import { formatSystemdUnits, installSystemdTimer, servicePath, serviceUnitText, storageSystemdEnv, systemdTimerStatus, systemdToolPath, timerPath, timerUnitText, uninstallSystemdTimer } from "../lib/systemd.js";
+import { loadSessionsParallel } from "../lib/transcripts.js";
 import { summaryLines as boardLines } from "../board/cli.js";
 import { summaryLines as evolveLines } from "../evolve/cli.js";
 import { dotfilesSkills, skillCommits, weeklySkillLines, weeklySkillReport } from "../metrics/skills.js";
@@ -375,18 +378,56 @@ async function snapshotInstall({ print, days, dest }) {
 
 const singleLineDetail = (error) => String(error?.message ?? error ?? "").replace(/\s+/g, " ").trim() || "unknown error";
 
-export async function runSnapshot({ days = 14, scoreSample = 0, runScoring = true, dest = snapshotDest(), upload = true, out } = {}) {
+export async function runSnapshot({
+  days = 14,
+  scoreSample = 0,
+  runScoring = true,
+  dest = snapshotDest(),
+  upload = true,
+  out,
+  now = Date.now(),
+  loadClaude = loadSessionsParallel,
+  loadCodex = loadCodexSessions,
+  loadAntigravity = loadAntigravitySessions,
+} = {}) {
+  const since = now - days * 86_400_000;
+  let claudeSessions;
+  let antigravitySessions;
   if (runScoring) {
+    let loadedForScore = false;
     try {
-      const scoreCode = await runScore(["--days", String(days), "--sample", String(scoreSample)]);
-      if (scoreCode !== 0) console.error(`Local scoring exited ${scoreCode}; exporting available score records anyway.`);
+      claudeSessions = await loadClaude({ since, until: now });
+      antigravitySessions = loadAntigravity({ since, until: now });
+      loadedForScore = true;
     } catch (error) {
       console.error(`Local scoring failed (${singleLineDetail(error)}); exporting available score records anyway.`);
+    }
+    if (loadedForScore) {
+      try {
+        const scoreCode = await runScore(
+          ["--days", String(days), "--sample", String(scoreSample)],
+          { now, sessions: [...claudeSessions, ...antigravitySessions] },
+        );
+        if (scoreCode !== 0) console.error(`Local scoring exited ${scoreCode}; exporting available score records anyway.`);
+      } catch (error) {
+        console.error(`Local scoring failed (${singleLineDetail(error)}); exporting available score records anyway.`);
+      }
     }
   }
   let published;
   try {
-    published = await publishHostSnapshot({ host: hostId(), days, dest, upload, out });
+    const sessions = claudeSessions && antigravitySessions
+      ? [...claudeSessions, ...loadCodex({ since, until: now }), ...antigravitySessions]
+      : undefined;
+    published = await publishHostSnapshot({
+      host: hostId(),
+      days,
+      now,
+      dest,
+      upload,
+      out,
+      ...(sessions ? { sessions } : { loadClaude, loadCodex, loadAntigravity }),
+    });
   } catch (error) {
     console.error(`Snapshot failed: ${singleLineDetail(error)}`);
     return 1;

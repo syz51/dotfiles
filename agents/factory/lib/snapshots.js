@@ -215,13 +215,14 @@ export async function buildHostSnapshot({
   now = Date.now(),
   skills = dotfilesSkills(),
   preloads = agentPreloads(),
+  sessions: preloadedSessions,
   loadClaude = loadSessionsParallel,
   loadCodex = loadCodexSessions,
   loadAntigravity = loadAntigravitySessions,
   scoresPath = stateReadPath(["scores.jsonl"]),
 } = {}) {
   const since = now - days * DAY_MS;
-  const loaded = [
+  const loaded = preloadedSessions ?? [
     ...(await loadClaude({ since, until: now })),
     ...loadCodex({ since, until: now }),
     ...loadAntigravity({ since, until: now }),
