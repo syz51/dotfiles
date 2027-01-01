@@ -3,12 +3,14 @@
 // and report what the page logged. Prints one JSON object on stdout.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
 const HELP = `usage: browse.ts <url> [options] [steps...]
+       browse.ts --session
 
 options
   --width N          viewport width (default 1280)
@@ -19,6 +21,7 @@ options
   --timeout MS       timeout for navigation and each step (default 15000)
   --strict           exit 1 when the page threw or logged an error
   --dir DIR          base folder for numbered and relative-PATH screenshots (default $TMPDIR/headless-browser)
+  --session          keep one browser open and run newline-delimited JSON argv arrays from stdin
 
 steps, run in the order given
   --click SEL        click an element (CSS or Playwright selector)
@@ -503,17 +506,88 @@ export async function launchBrowser<T>(
   }
 }
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  if (!args.length || args[0] === '-h' || args[0] === '--help') {
-    console.log(HELP);
-    process.exit(args.length ? 0 : 2);
+// On macOS, chrome-headless-shell runs AppKit's state-restoration open() on
+// ~/Library/Autosave Information during launch, which can stall for ~5-6s per
+// browser startup. Redirecting CoreFoundation's home via CFFIXED_USER_HOME to
+// an isolated empty temp directory avoids the stall without mutating user state.
+export function chromiumLaunchOptions(
+  opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; tempRoot?: string } = {},
+): { launchOptions: { env?: Record<string, string> }; cleanup: () => void } {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  if (platform !== 'darwin' || env.CFFIXED_USER_HOME) {
+    return { launchOptions: {}, cleanup: () => {} };
   }
+  const baseTmp = opts.tempRoot ?? env.TMPDIR ?? tmpdir();
+  mkdirSync(baseTmp, { recursive: true });
+  const cfHome = mkdtempSync(join(baseTmp, 'headless-browser-cfhome-'));
+  const launchEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined) launchEnv[k] = v;
+  }
+  launchEnv.CFFIXED_USER_HOME = cfHome;
+  return {
+    launchOptions: { env: launchEnv },
+    cleanup: () => rmSync(cfHome, { recursive: true, force: true }),
+  };
+}
 
-  const skillDir = resolve(import.meta.dir, '..');
-  const setupScript = join(import.meta.dir, 'setup.sh');
+type ParsedBrowseArgs = {
+  url: string;
+  opts: {
+    width: number;
+    height: number;
+    scale: number;
+    scheme: 'light' | 'dark' | undefined;
+    reducedMotion: boolean;
+    timeout: number;
+    strict: boolean;
+    dir: string;
+  };
+  steps: Step[];
+};
 
-  const opts = { width: 1280, height: 900, scale: 1, scheme: undefined as 'light' | 'dark' | undefined, reducedMotion: false, timeout: 15000, strict: false, dir: join(process.env.TMPDIR ?? tmpdir(), 'headless-browser') };
+type BrowseReport = {
+  url: string;
+  title: string;
+  status: number | null;
+  screenshots: string[];
+  evals: { expression: string; value: unknown }[];
+  pageErrors: string[];
+  consoleErrors: string[];
+  consoleWarnings: string[];
+  failedRequests: string[];
+  error: string | null;
+  failedStep: FailedStep | null;
+};
+
+function emptyReport(error: string | null = null): BrowseReport {
+  return {
+    url: '',
+    title: '',
+    status: null,
+    screenshots: [],
+    evals: [],
+    pageErrors: [],
+    consoleErrors: [],
+    consoleWarnings: [],
+    failedRequests: [],
+    error,
+    failedStep: null,
+  };
+}
+
+export function parseBrowseArgs(args: string[]): ParsedBrowseArgs {
+  const opts = {
+    width: 1280,
+    height: 900,
+    scale: 1,
+    scheme: undefined as 'light' | 'dark' | undefined,
+    reducedMotion: false,
+    timeout: 15000,
+    strict: false,
+    dir: join(process.env.TMPDIR ?? tmpdir(), 'headless-browser'),
+  };
   const steps: Step[] = [];
   let url = '';
   const takesArg = new Set(['click', 'hover', 'fill', 'press', 'scroll', 'wait', 'wait-for', 'goto', 'eval', 'element']);
@@ -522,14 +596,14 @@ async function main(): Promise<void> {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (!a.startsWith('--')) {
-      if (url) fail(`unexpected argument: ${a}`);
+      if (url) throw new Error(`unexpected argument: ${a}`);
       url = a;
       continue;
     }
     const name = a.slice(2);
     const next = () => {
       const v = args[++i];
-      if (v === undefined) fail(`--${name} needs a value`);
+      if (v === undefined) throw new Error(`--${name} needs a value`);
       return v;
     };
     switch (name) {
@@ -538,7 +612,7 @@ async function main(): Promise<void> {
       case 'scale': opts.scale = Number(next()); break;
       case 'scheme': {
         const v = next();
-        if (v !== 'light' && v !== 'dark') fail('--scheme takes light or dark');
+        if (v !== 'light' && v !== 'dark') throw new Error('--scheme takes light or dark');
         opts.scheme = v;
         break;
       }
@@ -551,13 +625,16 @@ async function main(): Promise<void> {
         else if (optionalArg.has(name)) {
           const v = args[i + 1];
           steps.push({ kind: name, arg: v !== undefined && !v.startsWith('--') ? args[++i] : undefined });
-        } else fail(`unknown option: ${a}`);
+        } else throw new Error(`unknown option: ${a}`);
     }
   }
-  if (!url) fail('missing url');
+  if (!url) throw new Error('missing url');
   if (!/^[a-z]+:/i.test(url)) url = /^(localhost|127\.|\[::1\])/.test(url) ? `http://${url}` : `https://${url}`;
   if (!steps.some((s) => ['shot', 'full', 'element'].includes(s.kind))) steps.push({ kind: 'shot' });
+  return { url, opts, steps };
+}
 
+async function runBrowseJob(browser: any, { url, opts, steps }: ParsedBrowseArgs): Promise<BrowseReport> {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '').replace('T', '-');
   let shotCount = 0;
   const shotPath = (p?: string) => {
@@ -566,62 +643,23 @@ async function main(): Promise<void> {
     return out;
   };
 
-  const report = {
-    url: '',
-    title: '',
-    status: null as number | null,
-    screenshots: [] as string[],
-    evals: [] as { expression: string; value: unknown }[],
-    pageErrors: [] as string[],
-    consoleErrors: [] as string[],
-    consoleWarnings: [] as string[],
-    failedRequests: [] as string[],
-    error: null as string | null,
-    failedStep: null as FailedStep | null,
-  };
-
-  // Resolve the pinned install first (local node_modules, a version-matching
-  // installed skill fallback, or auto-setup) so Bun never quietly auto-installs
-  // an unpinned Playwright whose browser build may not be present.
-  const autoSetup = process.env.HEADLESS_BROWSER_NO_AUTO_SETUP !== '1';
-  const resolved = resolvePlaywrightInstall(skillDir, setupScript, { autoSetup });
-  if (!resolved.ok) {
-    console.error(resolved.message);
-    process.exit(3);
-  }
-  const playwright = await import(pathToFileURL(resolved.entry).href);
-
-  let browser;
+  const report = emptyReport();
+  let page: any = null;
   try {
-    browser = await launchBrowser(() => playwright.chromium.launch(), {
-      setupScript: resolved.setupScript,
-      autoSetup,
-      setupAlreadyAttempted: resolved.setupAttempted,
-      priorSetupDetail: resolved.setupDetail,
-    });
-  } catch (e) {
-    if (e instanceof MissingBrowserError) {
-      console.error(e.message);
-      process.exit(3);
-    }
-    console.error(sanitizePlaywrightError(e instanceof Error ? e.message : String(e)));
-    process.exit(1);
-  }
-  try {
-    const page = await browser.newPage({
+    page = await browser.newPage({
       viewport: { width: opts.width, height: opts.height },
       deviceScaleFactor: opts.scale,
       colorScheme: opts.scheme,
       reducedMotion: opts.reducedMotion ? 'reduce' : undefined,
     });
     page.setDefaultTimeout(opts.timeout);
-    page.on('pageerror', (e) => report.pageErrors.push(e.stack ?? String(e)));
-    page.on('console', (m) => {
+    page.on('pageerror', (e: any) => report.pageErrors.push(e.stack ?? String(e)));
+    page.on('console', (m: any) => {
       if (m.type() === 'error') report.consoleErrors.push(m.text());
       else if (m.type() === 'warning') report.consoleWarnings.push(m.text());
     });
-    page.on('requestfailed', (r) => report.failedRequests.push(`${r.failure()?.errorText ?? 'failed'} ${r.url()}`));
-    page.on('response', (r) => {
+    page.on('requestfailed', (r: any) => report.failedRequests.push(`${r.failure()?.errorText ?? 'failed'} ${r.url()}`));
+    page.on('response', (r: any) => {
       if (r.status() >= 400) report.failedRequests.push(`${r.status()} ${r.url()}`);
     });
 
@@ -641,12 +679,12 @@ async function main(): Promise<void> {
             break;
           }
           case 'press': await page.keyboard.press(arg); break;
-          case 'scroll': await page.evaluate((y) => window.scrollTo(0, y), Number(arg)); break;
+          case 'scroll': await page.evaluate((y: number) => window.scrollTo(0, y), Number(arg)); break;
           case 'wait': await page.waitForTimeout(Number(arg)); break;
           case 'wait-for': await page.waitForSelector(arg, { state: 'visible' }); break;
           case 'goto': await page.goto(arg, { waitUntil: 'load' }); break;
           case 'eval': {
-            const value = await page.evaluate((src) => {
+            const value = await page.evaluate((src: string) => {
               // eslint-disable-next-line no-eval
               const v = (0, eval)(src);
               return Promise.resolve(v).then((x) => JSON.parse(JSON.stringify(x ?? null)));
@@ -688,12 +726,114 @@ async function main(): Promise<void> {
   } catch (e) {
     report.error = firstErrorLine(e);
   } finally {
-    await browser.close();
+    await page?.close?.().catch(() => {});
+  }
+  return report;
+}
+
+async function writeLine(line: string): Promise<void> {
+  if (!process.stdout.write(`${line}\n`)) {
+    await new Promise<void>((resolveWrite) => process.stdout.once('drain', resolveWrite));
+  }
+}
+
+async function openBrowser(skillDir: string, setupScript: string): Promise<{ browser: any; cleanup: () => void }> {
+  // Resolve the pinned install first (local node_modules, a version-matching
+  // installed skill fallback, or auto-setup) so Bun never quietly auto-installs
+  // an unpinned Playwright whose browser build may not be present.
+  const autoSetup = process.env.HEADLESS_BROWSER_NO_AUTO_SETUP !== '1';
+  const resolved = resolvePlaywrightInstall(skillDir, setupScript, { autoSetup });
+  if (!resolved.ok) {
+    console.error(resolved.message);
+    process.exit(3);
+  }
+  const playwright = await import(pathToFileURL(resolved.entry).href);
+  const { launchOptions, cleanup } = chromiumLaunchOptions();
+
+  try {
+    const browser = await launchBrowser(() => playwright.chromium.launch(launchOptions), {
+      setupScript: resolved.setupScript,
+      autoSetup,
+      setupAlreadyAttempted: resolved.setupAttempted,
+      priorSetupDetail: resolved.setupDetail,
+    });
+    return { browser, cleanup };
+  } catch (e) {
+    cleanup();
+    if (e instanceof MissingBrowserError) {
+      console.error(e.message);
+      process.exit(3);
+    }
+    console.error(sanitizePlaywrightError(e instanceof Error ? e.message : String(e)));
+    process.exit(1);
+  }
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  if (!args.length || args[0] === '-h' || args[0] === '--help') {
+    console.log(HELP);
+    process.exit(args.length ? 0 : 2);
+  }
+
+  const skillDir = resolve(import.meta.dir, '..');
+  const setupScript = join(import.meta.dir, 'setup.sh');
+
+  if (args[0] === '--session') {
+    if (args.length > 1) fail(`unexpected argument: ${args[1]}`);
+    const { browser, cleanup } = await openBrowser(skillDir, setupScript);
+    const onSignal = () => {
+      cleanup();
+      process.exit(130);
+    };
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
+    try {
+      const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+      for await (const rawLine of rl) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        let report: BrowseReport;
+        try {
+          const parsedJson: unknown = JSON.parse(line);
+          if (!Array.isArray(parsedJson) || !parsedJson.every((v) => typeof v === 'string')) {
+            throw new Error('session request must be a JSON array of strings');
+          }
+          const parsed = parseBrowseArgs(parsedJson);
+          report = await runBrowseJob(browser, parsed);
+        } catch (e) {
+          report = emptyReport(firstErrorLine(e));
+        }
+        await writeLine(JSON.stringify(report));
+      }
+    } finally {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      await browser?.close?.().catch(() => {});
+      cleanup();
+    }
+    process.exit(0);
+  }
+
+  let parsed: ParsedBrowseArgs;
+  try {
+    parsed = parseBrowseArgs(args);
+  } catch (e) {
+    fail(e instanceof Error ? e.message : String(e));
+  }
+
+  const { browser, cleanup } = await openBrowser(skillDir, setupScript);
+  let report: BrowseReport;
+  try {
+    report = await runBrowseJob(browser, parsed);
+  } finally {
+    await browser?.close?.().catch(() => {});
+    cleanup();
   }
 
   console.log(JSON.stringify(report, null, 2));
   const broken = report.pageErrors.length + report.consoleErrors.length > 0;
-  process.exit(report.error ? 1 : opts.strict && broken ? 1 : 0);
+  process.exit(report.error ? 1 : parsed.opts.strict && broken ? 1 : 0);
 }
 
 function fail(msg: string): never {

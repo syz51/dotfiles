@@ -3,6 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  chromiumLaunchOptions,
   defaultFallbackSkillDirs,
   ensurePlaywrightSynced,
   findMatchingFallbackSkillDir,
@@ -1101,6 +1102,135 @@ export const chromium = {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("chromiumLaunchOptions isolates CFFIXED_USER_HOME on darwin and cleans up temp dir", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "hb-cfhome-test-"));
+    try {
+      const darwin = chromiumLaunchOptions({
+        platform: "darwin",
+        env: { PATH: "/usr/bin", UNDEF: undefined },
+        tempRoot,
+      });
+      const cfHome = darwin.launchOptions.env?.CFFIXED_USER_HOME;
+      expect(cfHome).toBeTruthy();
+      expect(cfHome.startsWith(tempRoot)).toBe(true);
+      expect(existsSync(cfHome)).toBe(true);
+      expect(darwin.launchOptions.env?.PATH).toBe("/usr/bin");
+      expect("UNDEF" in darwin.launchOptions.env).toBe(false);
+      darwin.cleanup();
+      expect(existsSync(cfHome)).toBe(false);
+
+      const preset = chromiumLaunchOptions({
+        platform: "darwin",
+        env: { CFFIXED_USER_HOME: "/custom/cfhome" },
+        tempRoot,
+      });
+      expect(preset.launchOptions).toEqual({});
+      preset.cleanup();
+
+      const linux = chromiumLaunchOptions({
+        platform: "linux",
+        env: { PATH: "/usr/bin" },
+        tempRoot,
+      });
+      expect(linux.launchOptions).toEqual({});
+      linux.cleanup();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("--session reuses a single browser launch across JSONL jobs, isolates pages, and recovers from bad requests", async () => {
+    const root = mkdtempSync(join(tmpdir(), "hb-session-cli-"));
+    try {
+      const scriptsDir = join(root, "scripts");
+      const pwDir = join(root, "node_modules", "playwright");
+      const fakeBrowse = join(scriptsDir, "browse.ts");
+      const stateFile = join(root, "session-state.json");
+      mkdirSync(scriptsDir, { recursive: true });
+      mkdirSync(pwDir, { recursive: true });
+      copyFileSync(SCRIPT, fakeBrowse);
+      writeFileSync(join(root, "package.json"), JSON.stringify({ name: "hb", type: "module", dependencies: { playwright: "1.66.1" } }));
+      writeFileSync(join(pwDir, "package.json"), JSON.stringify({ name: "playwright", version: "1.66.1", type: "module", main: "index.js" }));
+      writeFileSync(
+        join(pwDir, "index.js"),
+        `import { writeFileSync } from "node:fs";
+const state = { launches: 0, pages: [], pageCloses: 0, browserCloses: 0 };
+const persist = () => writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(state));
+export const chromium = {
+  async launch() {
+    state.launches++;
+    persist();
+    return {
+      async newPage(opts) {
+        state.pages.push(opts);
+        persist();
+        let currentUrl = "";
+        return {
+          setDefaultTimeout() {},
+          on() {},
+          async goto(u) { currentUrl = u; return { status: () => 200 }; },
+          async screenshot({ path }) { writeFileSync(path, currentUrl); },
+          url() { return currentUrl; },
+          async title() { return "Title:" + opts.colorScheme; },
+          async close() { state.pageCloses++; persist(); },
+        };
+      },
+      async close() { state.browserCloses++; persist(); },
+    };
+  },
+};
+`,
+      );
+
+      // Extra args with --session fail with exit 2.
+      const badArg = Bun.spawnSync(["bun", fakeBrowse, "--session", "extra"], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, HEADLESS_BROWSER_NO_AUTO_SETUP: "1" },
+      });
+      expect(badArg.exitCode).toBe(2);
+
+      const shot1 = join(root, "shots", "one.png");
+      const shot2 = join(root, "shots", "two.png");
+      const input = [
+        JSON.stringify(["http://127.0.0.1:1/a", "--width", "1280", "--height", "800", "--scheme", "light", "--shot", shot1]),
+        "not-json",
+        JSON.stringify(["--unknown-flag"]),
+        JSON.stringify(["http://127.0.0.1:1/b", "--width", "390", "--height", "844", "--scheme", "dark", "--reduced-motion", "--shot", shot2]),
+      ].join("\n") + "\n";
+
+      const proc = Bun.spawn(["bun", fakeBrowse, "--session"], {
+        stdin: new Blob([input]),
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, HEADLESS_BROWSER_NO_AUTO_SETUP: "1" },
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(exitCode, stderr).toBe(0);
+      const reports = stdout.trim().split("\n").map((line) => JSON.parse(line));
+      expect(reports).toHaveLength(4);
+      expect(reports[0]).toMatchObject({ error: null, status: 200, url: "http://127.0.0.1:1/a", title: "Title:light", screenshots: [shot1] });
+      expect(reports[1].error).toBeTruthy();
+      expect(reports[2].error).toContain("unknown option: --unknown-flag");
+      expect(reports[3]).toMatchObject({ error: null, status: 200, url: "http://127.0.0.1:1/b", title: "Title:dark", screenshots: [shot2] });
+
+      const state = JSON.parse(readFileSync(stateFile, "utf8"));
+      expect(state.launches).toBe(1);
+      expect(state.pages).toEqual([
+        { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, colorScheme: "light", reducedMotion: undefined },
+        { viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, colorScheme: "dark", reducedMotion: "reduce" },
+      ]);
+      expect(state.pageCloses).toBe(2);
+      expect(state.browserCloses).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 if (!HAS_PLAYWRIGHT) console.warn("headless-browser end to end: skipped, Playwright is not installed.");
@@ -1311,5 +1441,43 @@ describe.skipIf(!HAS_PLAYWRIGHT)("browse.ts end-to-end in headless Chromium", ()
     } finally {
       rmSync(emptyBrowsers, { recursive: true, force: true });
     }
+  }, 30_000);
+
+  test("--session captures multiple isolated views in one real Chromium instance", async () => {
+    const shotLight = join(scratch, "session-light.png");
+    const shotDark = join(scratch, "session-dark.png");
+    const input = [
+      JSON.stringify([
+        baseUrl,
+        "--width", "1280", "--height", "800", "--scheme", "light",
+        "--eval", "({ w: innerWidth, dark: matchMedia('(prefers-color-scheme: dark)').matches })",
+        "--shot", shotLight,
+      ]),
+      JSON.stringify([
+        baseUrl,
+        "--width", "390", "--height", "844", "--scheme", "dark", "--reduced-motion",
+        "--eval", "({ w: innerWidth, dark: matchMedia('(prefers-color-scheme: dark)').matches, reduced: matchMedia('(prefers-reduced-motion: reduce)').matches })",
+        "--shot", shotDark,
+      ]),
+    ].join("\n") + "\n";
+
+    const proc = Bun.spawn(["bun", SCRIPT, "--session"], {
+      stdin: new Blob([input]),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(exitCode, stderr).toBe(0);
+    const [r1, r2] = stdout.trim().split("\n").map((l) => JSON.parse(l));
+    expect(r1.error).toBeNull();
+    expect(r1.evals[0].value).toEqual({ w: 1280, dark: false });
+    expect(r2.error).toBeNull();
+    expect(r2.evals[0].value).toEqual({ w: 390, dark: true, reduced: true });
+    expect(existsSync(shotLight)).toBe(true);
+    expect(existsSync(shotDark)).toBe(true);
   }, 30_000);
 });
