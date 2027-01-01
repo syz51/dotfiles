@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main as factoryMain } from "../cli.js";
 import {
+  BOARD_SESSION_ENV_VARS,
   CLOSED_ROUTE_TASK_TITLE,
   classifyPostRound,
   countTrailingStalledRounds,
@@ -14,6 +15,7 @@ import {
   parseDecisionVerdicts,
   run as postRoundCliRun,
   runPostRound,
+  stripBoardSessionEnv,
 } from "./post-round.js";
 
 const tempDirs = [];
@@ -29,22 +31,39 @@ afterEach(() => {
   }
 });
 
-function makeFakeBoardBin(dir, { lsOutput = "[]", lsExit = 0, lsBySearch = null, addId = "demo-99" } = {}) {
+function makeFakeBoardBin(
+  dir,
+  { lsOutput = "[]", lsExit = 0, lsStderr = "", lsBySearch = null, addId = "demo-99", addExit = 0, addStderr = "" } = {},
+) {
   const binPath = join(dir, "fake-board.js");
   const logPath = join(dir, "board-calls.jsonl");
+  const envLogPath = join(dir, "board-envs.jsonl");
   const script = `#!/usr/bin/env bun
 import { appendFileSync } from "node:fs";
 const argv = process.argv.slice(2);
 appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(argv) + "\\n");
+appendFileSync(${JSON.stringify(envLogPath)}, JSON.stringify({
+  BOARD_AGENT: process.env.BOARD_AGENT ?? null,
+  BOARD_MANAGED: process.env.BOARD_MANAGED ?? null,
+  BOARD_TASK: process.env.BOARD_TASK ?? null,
+  BOARD_RUN_ID: process.env.BOARD_RUN_ID ?? null,
+  BOARD_SESSION_ID: process.env.BOARD_SESSION_ID ?? null,
+  T3CODE_THREAD_ID: process.env.T3CODE_THREAD_ID ?? null,
+  ORCA_AGENT_SESSION_ID: process.env.ORCA_AGENT_SESSION_ID ?? null,
+  BOARD_HOME: process.env.BOARD_HOME ?? null,
+}) + "\\n");
 if (argv[0] === "ls") {
   const searchIdx = argv.indexOf("--search");
   const searchTerm = searchIdx >= 0 ? argv[searchIdx + 1] : "";
   const bySearch = ${JSON.stringify(lsBySearch)};
   const out = bySearch && Object.hasOwn(bySearch, searchTerm) ? bySearch[searchTerm] : ${JSON.stringify(lsOutput)};
+  if (${JSON.stringify(lsStderr)}) process.stderr.write(${JSON.stringify(lsStderr)} + "\\n");
   process.stdout.write(out + "\\n");
   process.exit(${lsExit});
 }
 if (argv[0] === "add") {
+  if (${JSON.stringify(addStderr)}) process.stderr.write(${JSON.stringify(addStderr)} + "\\n");
+  if (${addExit} !== 0) process.exit(${addExit});
   process.stdout.write(JSON.stringify({ id: ${JSON.stringify(addId)} }) + "\\n");
   process.exit(0);
 }
@@ -52,7 +71,7 @@ process.exit(0);
 `;
   writeFileSync(binPath, script, "utf8");
   chmodSync(binPath, 0o755);
-  return { binPath, logPath };
+  return { binPath, logPath, envLogPath };
 }
 
 function readFakeBoardCalls(logPath) {
@@ -322,5 +341,121 @@ describe("climb post-round candidate log and board escalation integration", () =
     const dirtyOut = runPostRound({ roundJson: dirtyRound, runDir: dirtyDir, board: "demo", boardBin: fake.binPath });
     expect(dirtyOut.recorded).toBe(false);
     expect(existsSync(join(dirtyDir, "closed-route-candidates.jsonl"))).toBe(false);
+  });
+
+  test("strips BOARD_AGENT/BOARD_MANAGED/BOARD_TASK and cockpit session vars from board child env while preserving BOARD_HOME", () => {
+    const sanitized = stripBoardSessionEnv({
+      PATH: process.env.PATH,
+      BOARD_HOME: "/tmp/custom-board-home",
+      BOARD_AGENT: "antigravity:run-test",
+      BOARD_MANAGED: "1",
+      BOARD_TASK: "dotfiles-1304",
+      BOARD_RUN_ID: "run-9",
+      BOARD_SESSION_ID: "sess-9",
+      T3CODE_THREAD_ID: "thr-1",
+      ORCA_AGENT_SESSION_ID: "orca-1",
+      UNDEF_KEY: undefined,
+    });
+    for (const key of [
+      ...BOARD_SESSION_ENV_VARS,
+      "BOARD_RUN_ID",
+      "BOARD_SESSION_ID",
+      "T3CODE_THREAD_ID",
+      "ORCA_AGENT_SESSION_ID",
+      "UNDEF_KEY",
+    ]) {
+      expect(Object.hasOwn(sanitized, key)).toBe(false);
+    }
+    expect(sanitized.BOARD_HOME).toBe("/tmp/custom-board-home");
+
+    const dir = makeTempDir("climb-post-round-env-");
+    const roundPath = join(dir, "round-1.json");
+    writeFileSync(
+      roundPath,
+      JSON.stringify({ id: "round-1", sha: "abcdef123456", dirty: false, verdict: "revert", hypothesis: "env check" }),
+    );
+    const fake = makeFakeBoardBin(dir, { lsOutput: "[]", addId: "demo-101" });
+    const out = runPostRound({
+      roundJson: roundPath,
+      runDir: dir,
+      board: "demo",
+      stalledRounds: 5,
+      boardBin: fake.binPath,
+      env: {
+        ...process.env,
+        BOARD_HOME: "/tmp/isolated-board-home",
+        BOARD_AGENT: "antigravity:run-test",
+        BOARD_MANAGED: "1",
+        BOARD_TASK: "demo-1",
+        BOARD_RUN_ID: "run-1",
+        BOARD_SESSION_ID: "sess-1",
+        T3CODE_THREAD_ID: "thr-1",
+        ORCA_AGENT_SESSION_ID: "orca-1",
+      },
+    });
+    expect(out.board.errors).toEqual([]);
+    const observedEnvs = readFakeBoardCalls(fake.envLogPath);
+    expect(observedEnvs.length).toBeGreaterThanOrEqual(3);
+    for (const childEnvSnapshot of observedEnvs) {
+      expect(childEnvSnapshot).toEqual({
+        BOARD_AGENT: null,
+        BOARD_MANAGED: null,
+        BOARD_TASK: null,
+        BOARD_RUN_ID: null,
+        BOARD_SESSION_ID: null,
+        T3CODE_THREAD_ID: null,
+        ORCA_AGENT_SESSION_ID: null,
+        BOARD_HOME: "/tmp/isolated-board-home",
+      });
+    }
+  });
+
+  test("postRoundCliRun exits 1 when board escalation encounters errors while still printing --json summary", async () => {
+    const dir = makeTempDir("climb-post-round-exit1-");
+    const roundPath = join(dir, "round-2.json");
+    writeFileSync(
+      roundPath,
+      JSON.stringify({ id: "round-2", sha: "999888777666", dirty: false, verdict: "revert", hypothesis: "board err" }),
+    );
+    const fake = makeFakeBoardBin(dir, {
+      lsOutput: "",
+      lsExit: 1,
+      lsStderr: "board: simulated auth failure",
+    });
+
+    const stdoutLines = [];
+    const stderrLines = [];
+    const origLog = console.log;
+    const origErr = console.error;
+    console.log = (...a) => stdoutLines.push(a.join(" "));
+    console.error = (...a) => stderrLines.push(a.join(" "));
+    let exitCode;
+    try {
+      exitCode = await postRoundCliRun([
+        "--round-json",
+        roundPath,
+        "--run-dir",
+        dir,
+        "--board",
+        "demo",
+        "--stalled-rounds",
+        "5",
+        "--board-bin",
+        fake.binPath,
+        "--json",
+      ]);
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+    }
+
+    expect(exitCode).toBe(1);
+    expect(existsSync(join(dir, "closed-route-candidates.jsonl"))).toBe(true);
+    expect(stderrLines.some((line) => line.includes("simulated auth failure"))).toBe(true);
+    const summary = JSON.parse(stdoutLines.join("\n"));
+    expect(summary.recorded).toBe(true);
+    expect(summary.board.closedRouteAction).toBe("error");
+    expect(summary.board.errors).toHaveLength(1);
+    expect(summary.board.errors[0]).toContain("simulated auth failure");
   });
 });

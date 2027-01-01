@@ -9,9 +9,22 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { childEnv } from "../../tests/lib/process.js";
 
 export const CLOSED_ROUTE_TASK_TITLE = "Review reverted climb rounds and update CLOSED_ROUTES.md";
 export const PLATEAU_PROPOSAL_TITLE = "Proposal: Review climb plateau and next-stage strategy";
+export const BOARD_SESSION_ENV_VARS = ["BOARD_AGENT", "BOARD_MANAGED", "BOARD_TASK"];
+
+export function stripBoardSessionEnv(env = process.env) {
+  const sanitized = childEnv(env);
+  for (const name of BOARD_SESSION_ENV_VARS) {
+    delete sanitized[name];
+  }
+  for (const [key, value] of Object.entries(sanitized)) {
+    if (value === undefined) delete sanitized[key];
+  }
+  return sanitized;
+}
 
 export const DEAD_END_VERDICTS = new Set(["revert", "inconclusive", "tie", "gate_fail", "physics_fail"]);
 export const PROMOTING_VERDICTS = new Set(["keep", "pass"]);
@@ -231,9 +244,10 @@ export function resolveBoardBin(explicitBin, env = process.env) {
   return typeof Bun !== "undefined" && typeof Bun.which === "function" ? (Bun.which("board") ?? null) : null;
 }
 
-function runBoard(bin, args, cwd) {
+function runBoard(bin, args, cwd, env) {
   const proc = spawnSync(bin, args, {
     cwd,
+    env,
     encoding: "utf8",
     timeout: 10_000,
   });
@@ -248,12 +262,13 @@ function agentFlags(agent) {
   return ["--agent", agent, "--register"];
 }
 
-function findActiveTaskByTitle(bin, board, exactTitle, cwd) {
+function findActiveTaskByTitle(bin, board, exactTitle, cwd, env) {
   const searchTerm = searchTermFromTitle(exactTitle);
   const res = runBoard(
     bin,
     ["ls", "--board", board, "--open", "--search", searchTerm, "--json"],
     cwd,
+    env,
   );
   if (!res.ok) {
     return { ok: false, error: res.stderr || "board ls failed" };
@@ -276,8 +291,8 @@ function findActiveTaskByTitle(bin, board, exactTitle, cwd) {
   }
 }
 
-function escalateClosedRouteToBoard({ bin, board, agent, taskTitle, noteText, cwd, logger }) {
-  const lookup = findActiveTaskByTitle(bin, board, taskTitle, cwd);
+function escalateClosedRouteToBoard({ bin, board, agent, taskTitle, noteText, cwd, env, logger }) {
+  const lookup = findActiveTaskByTitle(bin, board, taskTitle, cwd, env);
   if (!lookup.ok) {
     const msg = `climb post-round: skipping closed-route board update (${lookup.error})`;
     logger(msg);
@@ -289,6 +304,7 @@ function escalateClosedRouteToBoard({ bin, board, agent, taskTitle, noteText, cw
       bin,
       ["note", lookup.task.id, ...agentFlags(agent), "--kind", "finding", noteText],
       cwd,
+      env,
     );
     if (!noted.ok) {
       const msg = `climb post-round: failed to append note to ${lookup.task.id}: ${noted.stderr}`;
@@ -322,6 +338,7 @@ function escalateClosedRouteToBoard({ bin, board, agent, taskTitle, noteText, cw
       "Every finding note reviewed and either recorded in CLOSED_ROUTES.md or routed to a follow-up board task",
     ],
     cwd,
+    env,
   );
   if (!created.ok || !created.stdout) {
     const msg = `climb post-round: failed to create rolling task: ${created.stderr || "empty output"}`;
@@ -337,6 +354,7 @@ function escalateClosedRouteToBoard({ bin, board, agent, taskTitle, noteText, cw
         bin,
         ["note", taskId, ...agentFlags(agent), "--kind", "finding", noteText],
         cwd,
+        env,
       );
       if (!noted.ok) {
         const msg = `climb post-round: failed to attach note to ${taskId}: ${noted.stderr}`;
@@ -352,8 +370,8 @@ function escalateClosedRouteToBoard({ bin, board, agent, taskTitle, noteText, cw
   }
 }
 
-function escalatePlateauToBoard({ bin, board, agent, plateauTitle, proposalBody, cwd, logger }) {
-  const lookup = findActiveTaskByTitle(bin, board, plateauTitle, cwd);
+function escalatePlateauToBoard({ bin, board, agent, plateauTitle, proposalBody, cwd, env, logger }) {
+  const lookup = findActiveTaskByTitle(bin, board, plateauTitle, cwd, env);
   if (!lookup.ok) {
     const msg = `climb post-round: skipping plateau proposal (${lookup.error})`;
     logger(msg);
@@ -386,6 +404,7 @@ function escalatePlateauToBoard({ bin, board, agent, plateauTitle, proposalBody,
       "CLOSED_ROUTES.md updated and next-stage ruler/harness upgrade or structural climb plan decided",
     ],
     cwd,
+    env,
   );
   if (!created.ok) {
     const msg = `climb post-round: failed to file plateau proposal: ${created.stderr}`;
@@ -509,6 +528,7 @@ export function runPostRound(options = {}) {
   }
 
   boardState.attempted = true;
+  const boardEnv = stripBoardSessionEnv(env);
   const noteText = formatClosedRouteNote(runId, round);
   const closedRes = escalateClosedRouteToBoard({
     bin: boardBin,
@@ -517,6 +537,7 @@ export function runPostRound(options = {}) {
     taskTitle,
     noteText,
     cwd,
+    env: boardEnv,
     logger,
   });
   boardState.closedRouteAction = closedRes.action;
@@ -534,6 +555,7 @@ export function runPostRound(options = {}) {
       plateauTitle,
       proposalBody,
       cwd,
+      env: boardEnv,
       logger,
     });
     boardState.plateauAction = plateauRes.action;
@@ -606,7 +628,7 @@ export async function run(argv) {
     if (values.json) {
       console.log(JSON.stringify(outcome, null, 2));
     }
-    return 0;
+    return outcome.board.errors.length > 0 ? 1 : 0;
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     return 2;

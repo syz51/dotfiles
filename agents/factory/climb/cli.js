@@ -73,7 +73,7 @@ import {
   UI_DECISION_COLUMNS,
 } from "./ledger.js";
 import { evaluateMetricRound, evaluateStopPredicate } from "./metric.js";
-import { run as runPostRoundCli } from "./post-round.js";
+import { BOARD_SESSION_ENV_VARS, run as runPostRoundCli } from "./post-round.js";
 import { renderReport } from "./report.js";
 import {
   baselineVersions,
@@ -583,8 +583,12 @@ export async function runPostRoundHook(config, run, result, { logger = log } = {
   if (!cmd?.length) return null;
   const resolvedCmd = resolvePostRoundCommand(cmd, { sourceRoot: config.rootDir ?? "" });
   const roundFile = join(run.dir, "rounds", `${result.id}.json`);
+  const baseEnv = stepEnv(config, config.rootDir);
+  for (const name of BOARD_SESSION_ENV_VARS) {
+    delete baseEnv[name];
+  }
   const env = {
-    ...stepEnv(config, config.rootDir),
+    ...baseEnv,
     CLIMB_RUN_ID: run.id,
     CLIMB_RUN_DIR: run.dir,
     CLIMB_ROUND_ID: result.id,

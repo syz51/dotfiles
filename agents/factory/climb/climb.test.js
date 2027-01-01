@@ -6309,11 +6309,19 @@ describe("runPostRoundHook {sourceRoot} expansion and failure surfacing", () => 
     expect(cmd[1]).toBe("{sourceRoot}/scripts/post-round.js");
   });
 
-  test("runPostRoundHook expands {sourceRoot}, passes CLIMB_CONFIG & CLIMB_STALLED_ROUNDS, and logs warning on non-zero exit", async () => {
+  test("runPostRoundHook expands {sourceRoot}, strips BOARD_AGENT/BOARD_MANAGED/BOARD_TASK & session env vars, preserves BOARD_HOME, and logs warning on non-zero exit", async () => {
     const repo = join(scratch, "post-round-repo");
     const runDir = join(scratch, "post-round-run");
     mkdirSync(join(repo, "scripts"), { recursive: true });
     mkdirSync(join(runDir, "rounds"), { recursive: true });
+    setEnv({
+      BOARD_AGENT: "antigravity:run-test",
+      BOARD_MANAGED: "1",
+      BOARD_TASK: "dotfiles-1304",
+      T3CODE_THREAD_ID: "thr-1",
+      ORCA_AGENT_SESSION_ID: "orca-1",
+      BOARD_HOME: "/tmp/post-round-board-home",
+    });
 
     const envLog = join(scratch, "post-round-env.json");
     writeFileSync(
@@ -6329,6 +6337,12 @@ writeFileSync(${JSON.stringify(envLog)}, JSON.stringify({
   config: process.env.CLIMB_CONFIG,
   stalledRounds: process.env.CLIMB_STALLED_ROUNDS,
   sourceRoot: process.env.CLIMB_SOURCE_ROOT,
+  boardAgent: process.env.BOARD_AGENT ?? null,
+  boardManaged: process.env.BOARD_MANAGED ?? null,
+  boardTask: process.env.BOARD_TASK ?? null,
+  t3Thread: process.env.T3CODE_THREAD_ID ?? null,
+  orcaSession: process.env.ORCA_AGENT_SESSION_ID ?? null,
+  boardHome: process.env.BOARD_HOME ?? null,
 }));
 `,
     );
@@ -6366,6 +6380,12 @@ process.exit(17);
       config: configPath,
       stalledRounds: "3",
       sourceRoot: repo,
+      boardAgent: null,
+      boardManaged: null,
+      boardTask: null,
+      t3Thread: null,
+      orcaSession: null,
+      boardHome: "/tmp/post-round-board-home",
     });
 
     const failConfig = {
@@ -6383,6 +6403,39 @@ process.exit(17);
     expect(failWarnings[0]).toContain("warning: postRound hook exited 17");
     expect(failWarnings[0]).toContain(join(repo, "scripts", "hook-fail.js"));
     expect(failWarnings[0]).toContain("simulated hook failure detail");
+
+    // Shared `post-round.js` helper exiting 1 on board failure surfaces warning via runPostRoundHook
+    writeFileSync(
+      join(runDir, "rounds", "round-2.json"),
+      JSON.stringify({ id: "round-2", sha: "deadbeef1234", dirty: false, verdict: "revert", hypothesis: "failing board" }),
+    );
+    const failingBoard = join(scratch, "post-round-fail-board.js");
+    writeFileSync(
+      failingBoard,
+      `#!/usr/bin/env bun
+process.stderr.write("board: simulated board server error\\n");
+process.exit(1);
+`,
+    );
+    chmodSync(failingBoard, 0o755);
+    const postRoundScript = join(import.meta.dir, "post-round.js");
+    const boardFailWarnings = [];
+    const boardFailRes = await runPostRoundHook(
+      {
+        file: configPath,
+        rootDir: repo,
+        plateau: { stalledRounds: 3 },
+        hooks: { postRound: ["bun", postRoundScript, "--board", "demo", "--board-bin", failingBoard] },
+      },
+      run,
+      result,
+      { logger: (m) => boardFailWarnings.push(m) },
+    );
+    expect(boardFailRes.ok).toBe(false);
+    expect(boardFailRes.code).toBe(1);
+    expect(boardFailWarnings).toHaveLength(1);
+    expect(boardFailWarnings[0]).toContain("warning: postRound hook exited 1");
+    expect(boardFailWarnings[0]).toContain("simulated board server error");
   });
 
   test("climb round expands {sourceRoot} in hooks.postRound and wires post-round dead-end logging end-to-end", async () => {
