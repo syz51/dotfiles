@@ -71,9 +71,15 @@ const HOST_PROMPT = [
 ];
 export const isHostPrompt = (text) => HOST_PROMPT.some((pattern) => pattern.test(text));
 
-// The brief an orchestrating agent starts a delegated T3 Code thread with.
-const AGENT_BRIEF = [/^Act as the [\w -]+ sub-?agent\b/i, /^Delegated task\b/];
-export const isAgentBrief = (text) => AGENT_BRIEF.some((pattern) => pattern.test(text));
+// The brief an orchestrating agent, daemon dispatcher, or scheduled job starts a session with.
+const AGENT_BRIEF = [
+  /^Act as the [\w -]+ sub-?agent\b/i,
+  /^Delegated task\b/,
+  /^\s*# (?:Worker|Judge)\b/,
+  /^Native macOS LaunchAgent scheduled run:/,
+  /^This session was started by the disk space monitor\b/,
+];
+export const isAgentBrief = (text) => typeof text === "string" && AGENT_BRIEF.some((pattern) => pattern.test(text));
 
 // A user prompt record's text, unless it is meta, a compact summary, a sidechain, a
 // prompt the host injected (promptSource "system"), only tool results, or an interrupt.
