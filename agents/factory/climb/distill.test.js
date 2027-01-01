@@ -1103,4 +1103,183 @@ writeFileSync(resPath, JSON.stringify({
     expect(noHistBad.ok).toBe(true);
     expect(noHistBad.distill.simFidelity.rankCorrelation).toBeNull();
   });
+
+  test("climb tournament logs signed artifact_bytes_delta to decision.tsv (including '-' when unavailable and subdir git fallback)", async () => {
+    // 1. Champion from previous round + branches with positive, negative, zero, and unavailable canonicalBytes
+    const repo = initRepo("e2e-tournament-bytes-delta");
+    const cfgPath = scaffoldDistillRepo(repo);
+    const cfgJson = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfgJson.name = "tournament-bytes-delta";
+    cfgJson.checks = [["sh", "-c", "test ! -f fail-check.flag"]];
+    writeFileSync(cfgPath, JSON.stringify(cfgJson, null, 2) + "\n");
+
+    const writeSpec = (spec) => {
+      writeFileSync(join(repo, "src", "policy_spec.json"), JSON.stringify(spec));
+    };
+
+    // Round 1 establishes Champion with a known canonical byte count
+    writeSpec({
+      rules: [
+        { id: "base-rule", w: 0.10, note: "medium baseline rule" },
+        { id: "extra-rule", w: 0.0, note: "padding bytes 1234567890" },
+      ],
+    });
+    expect(await climbRun(["distill", "--config", cfgPath])).toBe(0);
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "round 1 champion");
+    expect(await climbRun(["round", "--config", cfgPath, "--no-sync", "-m", "r1 champ"])).toBe(0);
+    const champSha = git(repo, "rev-parse", "HEAD");
+    const champCanonBytes = canonicalizeArtifactBuffer(
+      readFileSync(join(repo, "artifacts", "policy-table.json")),
+      "artifacts/policy-table.json",
+    ).canonicalBytes;
+
+    // Branch A: larger canonical artifact (+delta)
+    git(repo, "checkout", "-q", "-b", "branch-larger", champSha);
+    writeSpec({
+      rules: [
+        { id: "base-rule", w: 0.14, note: "medium baseline rule" },
+        { id: "extra-rule", w: 0.0, note: "padding bytes 1234567890" },
+        { id: "added-rule", w: 0.02, note: "additional rule increasing canonical size" },
+      ],
+    });
+    expect(await climbRun(["distill", "--config", cfgPath])).toBe(0);
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "branch-larger");
+    const largerCanonBytes = canonicalizeArtifactBuffer(
+      readFileSync(join(repo, "artifacts", "policy-table.json")),
+      "artifacts/policy-table.json",
+    ).canonicalBytes;
+
+    // Branch B: smaller canonical artifact (-delta)
+    git(repo, "checkout", "-q", "-b", "branch-smaller", champSha);
+    writeSpec({ rules: [{ id: "base-rule", w: 0.12, note: "slim" }] });
+    expect(await climbRun(["distill", "--config", cfgPath])).toBe(0);
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "branch-smaller");
+    const smallerCanonBytes = canonicalizeArtifactBuffer(
+      readFileSync(join(repo, "artifacts", "policy-table.json")),
+      "artifacts/policy-table.json",
+    ).canonicalBytes;
+
+    // Branch C: fails checks before evaluateDistillGates -> no branch.distill.canonicalBytes -> "-"
+    git(repo, "checkout", "-q", "-b", "branch-check-fail", champSha);
+    writeFileSync(join(repo, "fail-check.flag"), "fail\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "branch-check-fail");
+
+    git(repo, "checkout", "-q", "feat/distill");
+    expect(
+      await climbRun([
+        "tournament",
+        "--config",
+        cfgPath,
+        "--candidates",
+        "branch-larger,branch-smaller,branch-check-fail",
+      ]),
+    ).toBe(0);
+
+    const runObj = findRun(loadConfig(cfgPath));
+    const rows = readDecisions(join(runObj.dir, "decision.tsv"));
+    const largerRow = rows.find((r) => r.hypothesis === "tournament branch branch-larger");
+    const smallerRow = rows.find((r) => r.hypothesis === "tournament branch branch-smaller");
+    const failRow = rows.find((r) => r.hypothesis === "tournament branch branch-check-fail");
+
+    expect(largerCanonBytes).toBeGreaterThan(champCanonBytes);
+    expect(smallerCanonBytes).toBeLessThan(champCanonBytes);
+    expect(largerRow.artifact_bytes_delta).toBe(`+${largerCanonBytes - champCanonBytes}`);
+    expect(smallerRow.artifact_bytes_delta).toBe(`${smallerCanonBytes - champCanonBytes}`);
+    expect(failRow.verdict).toBe("gate_fail");
+    expect(failRow.artifact_bytes_delta).toBe("-");
+
+    // 2. Monorepo subdirectory where baseline is Champion (champion.round === null -> gitShowBuffer + prefix fallback)
+    const subRepo = join(scratch, "monorepo-tournament-bytes");
+    const subDir = join(subRepo, "packages", "policy");
+    mkdirSync(join(subDir, "data", "holdout"), { recursive: true });
+    writeFileSync(join(subDir, "data", "holdout", "secret.jsonl"), '{"q":"secret","a":"42"}\n');
+    git(subRepo, "init", "-q", "-b", "main");
+    writeFileSync(join(subRepo, "README.md"), "# monorepo\n");
+
+    const subCfgPath = scaffoldDistillRepo(subDir);
+    const subCfgRaw = JSON.parse(readFileSync(subCfgPath, "utf8"));
+    subCfgRaw.name = "subdir-tournament-bytes";
+    writeFileSync(subCfgPath, JSON.stringify(subCfgRaw, null, 2) + "\n");
+
+    writeFileSync(
+      join(subDir, "src", "policy_spec.json"),
+      JSON.stringify({ rules: [{ id: "baseline-rule", w: 0.08, note: "baseline canonical artifact" }] }) + "\n",
+    );
+    expect(await climbRun(["distill", "--config", subCfgPath])).toBe(0);
+    git(subRepo, "add", ".");
+    git(subRepo, "commit", "-q", "-m", "subdir baseline with artifact");
+    git(subRepo, "update-ref", "refs/remotes/origin/main", "HEAD");
+    const baseSha = git(subRepo, "rev-parse", "HEAD");
+    const baseCanonBytes = canonicalizeArtifactBuffer(
+      readFileSync(join(subDir, "artifacts", "policy-table.json")),
+      "artifacts/policy-table.json",
+    ).canonicalBytes;
+
+    git(subRepo, "checkout", "-q", "-b", "feat/subdir-tourney");
+
+    // Branch with identical canonical size (+0) and better score
+    git(subRepo, "checkout", "-q", "-b", "sub-same", baseSha);
+    writeFileSync(
+      join(subDir, "src", "policy_spec.json"),
+      JSON.stringify({ prettyPrint: true, rules: [{ id: "baseline-rule", w: 0.12, note: "baseline canonical artifact" }] }) + "\n",
+    );
+    expect(await climbRun(["distill", "--config", subCfgPath])).toBe(0);
+    git(subRepo, "add", ".");
+    git(subRepo, "commit", "-q", "-m", "sub-same canonical size");
+
+    // Branch with smaller canonical size (-delta) and highest score
+    git(subRepo, "checkout", "-q", "-b", "sub-smaller", baseSha);
+    writeFileSync(
+      join(subDir, "src", "policy_spec.json"),
+      JSON.stringify({ rules: [{ id: "short", w: 0.16 }] }) + "\n",
+    );
+    expect(await climbRun(["distill", "--config", subCfgPath])).toBe(0);
+    git(subRepo, "add", ".");
+    git(subRepo, "commit", "-q", "-m", "sub-smaller canonical size");
+    const subSmallerBytes = canonicalizeArtifactBuffer(
+      readFileSync(join(subDir, "artifacts", "policy-table.json")),
+      "artifacts/policy-table.json",
+    ).canonicalBytes;
+
+    git(subRepo, "checkout", "-q", "feat/subdir-tourney");
+    expect(await climbRun(["tournament", "--config", subCfgPath, "--candidates", "sub-same,sub-smaller"])).toBe(0);
+
+    const subRunObj = findRun(loadConfig(subCfgPath));
+    const subRows = readDecisions(join(subRunObj.dir, "decision.tsv"));
+    expect(subRows).toHaveLength(2);
+    const sameRow = subRows.find((r) => r.hypothesis === "tournament branch sub-same");
+    const subSmallerRow = subRows.find((r) => r.hypothesis === "tournament branch sub-smaller");
+    expect(sameRow.artifact_bytes_delta).toBe("+0");
+    expect(subSmallerBytes).toBeLessThan(baseCanonBytes);
+    expect(subSmallerRow.artifact_bytes_delta).toBe(`${subSmallerBytes - baseCanonBytes}`);
+
+    // 3. Baseline without artifact (champion canonical bytes unavailable) -> "-"
+    const noBaseArtRepo = initRepo("e2e-tournament-no-base-art");
+    const noBaseCfgPath = scaffoldDistillRepo(noBaseArtRepo);
+    const noBaseCfgRaw = JSON.parse(readFileSync(noBaseCfgPath, "utf8"));
+    noBaseCfgRaw.name = "tournament-no-base-art";
+    writeFileSync(noBaseCfgPath, JSON.stringify(noBaseCfgRaw, null, 2) + "\n");
+    writeFileSync(join(noBaseArtRepo, "src", "policy_spec.json"), JSON.stringify({ rules: [{ id: "a", w: 0.10 }] }));
+    expect(await climbRun(["distill", "--config", noBaseCfgPath])).toBe(0);
+    git(noBaseArtRepo, "add", ".");
+    git(noBaseArtRepo, "commit", "-q", "-m", "branch-a");
+    const branchASha = git(noBaseArtRepo, "rev-parse", "HEAD");
+    git(noBaseArtRepo, "branch", "no-base-a", branchASha);
+
+    writeFileSync(join(noBaseArtRepo, "src", "policy_spec.json"), JSON.stringify({ rules: [{ id: "b", w: 0.15 }] }));
+    expect(await climbRun(["distill", "--config", noBaseCfgPath])).toBe(0);
+    git(noBaseArtRepo, "add", ".");
+    git(noBaseArtRepo, "commit", "-q", "-m", "branch-b");
+    git(noBaseArtRepo, "branch", "no-base-b", "HEAD");
+
+    expect(await climbRun(["tournament", "--config", noBaseCfgPath, "--candidates", "no-base-a,no-base-b"])).toBe(0);
+    const noBaseRunObj = findRun(loadConfig(noBaseCfgPath));
+    const noBaseRows = readDecisions(join(noBaseRunObj.dir, "decision.tsv"));
+    expect(noBaseRows).toHaveLength(2);
+    expect(noBaseRows.every((r) => r.artifact_bytes_delta === "-")).toBe(true);
+  });
 });

@@ -602,6 +602,28 @@ async function runPostRoundHook(config, run, result) {
   return { ok: proc.code === 0, code: proc.code, output: `${proc.stdout}\n${proc.stderr}`.trim().slice(-1000) };
 }
 
+function championCanonicalBytes(config, { champion, fullPrevious, repo, repoDistillArtifactPath }) {
+  if (!config.distill?.artifactPath) return null;
+  if (champion.round !== null) {
+    const champRound = fullPrevious.find((r) => r.round === champion.round);
+    if (typeof champRound?.distill?.canonicalBytes === "number" && Number.isFinite(champRound.distill.canonicalBytes)) {
+      return champRound.distill.canonicalBytes;
+    }
+  }
+  if (repo && repoDistillArtifactPath) {
+    const champBuf = gitShowBuffer(repo, champion.sha, repoDistillArtifactPath);
+    if (champBuf) {
+      const champCanon = canonicalizeArtifactBuffer(champBuf, config.distill.artifactPath);
+      if (champCanon.ok && Number.isFinite(champCanon.canonicalBytes)) return champCanon.canonicalBytes;
+    }
+  }
+  return null;
+}
+
+function formatArtifactBytesDelta(delta) {
+  return typeof delta === "number" && Number.isFinite(delta) ? `${delta >= 0 ? "+" : ""}${delta}` : "-";
+}
+
 function decisionColumnsFor(config) {
   if (config.version === 2) return UI_DECISION_COLUMNS;
   return config.distill ? CLIMB_DISTILL_DECISION_COLUMNS : CLIMB_DECISION_COLUMNS;
@@ -624,10 +646,7 @@ function decisionRowFor(config, result) {
   const hardGates = result.gates?.ok ? "pass" : "fail";
   const m = result.metric ?? null;
   const pw = result.pairwise ?? null;
-  const bytesDelta =
-    typeof result.artifact_bytes_delta === "number" && Number.isFinite(result.artifact_bytes_delta)
-      ? `${result.artifact_bytes_delta >= 0 ? "+" : ""}${result.artifact_bytes_delta}`
-      : "-";
+  const bytesDelta = formatArtifactBytesDelta(result.artifact_bytes_delta);
   return {
     id: result.id,
     hypothesis: result.hypothesis,
@@ -1315,21 +1334,13 @@ async function roundCommand(config, values, { call = undefined } = {}) {
     if (config.distill?.artifactPath) {
       if (simplifyStats?.artifact?.canonicalBytesDelta !== undefined) {
         artifactBytesDelta = simplifyStats.artifact.canonicalBytesDelta;
-      } else if (typeof distillGate?.summary?.canonicalBytes === "number") {
-        let champCanonicalBytes = null;
-        if (champion.round !== null) {
-          const champRound = fullPrevious.find((r) => r.round === champion.round);
-          if (typeof champRound?.distill?.canonicalBytes === "number") {
-            champCanonicalBytes = champRound.distill.canonicalBytes;
-          }
-        }
-        if (champCanonicalBytes === null) {
-          const champBuf = gitShowBuffer(repo, champion.sha, repoDistillArtifactPath);
-          if (champBuf) {
-            const champCanon = canonicalizeArtifactBuffer(champBuf, config.distill.artifactPath);
-            if (champCanon.ok) champCanonicalBytes = champCanon.canonicalBytes;
-          }
-        }
+      } else if (typeof distillGate?.summary?.canonicalBytes === "number" && Number.isFinite(distillGate.summary.canonicalBytes)) {
+        const champCanonicalBytes = championCanonicalBytes(config, {
+          champion,
+          fullPrevious,
+          repo,
+          repoDistillArtifactPath,
+        });
         if (typeof champCanonicalBytes === "number") {
           artifactBytesDelta = distillGate.summary.canonicalBytes - champCanonicalBytes;
         }
@@ -2063,6 +2074,17 @@ async function tournamentCommand(config, values, { call = undefined } = {}) {
     });
 
     const cols = decisionColumnsFor(config);
+    let champCanonicalBytes = null;
+    if (config.distill?.artifactPath) {
+      const repo = await repoRoot(config.rootDir);
+      const repoDistillArtifactPath = prefixRepoPath(repoPrefixFor(repo, config.rootDir), config.distill.artifactPath);
+      champCanonicalBytes = championCanonicalBytes(config, {
+        champion,
+        fullPrevious,
+        repo,
+        repoDistillArtifactPath,
+      });
+    }
     const isBudgetStop = outcome.stage === "budget" || Boolean(outcome.budgetExceeded);
     const eliminatedRefs = new Set(
       (outcome.matches ?? []).flatMap((m) =>
@@ -2080,6 +2102,12 @@ async function tournamentCommand(config, values, { call = undefined } = {}) {
           : isWinner
             ? "keep"
             : "tie";
+      const branchBytesDelta =
+        typeof champCanonicalBytes === "number" &&
+        typeof branch.distill?.canonicalBytes === "number" &&
+        Number.isFinite(branch.distill.canonicalBytes)
+          ? branch.distill.canonicalBytes - champCanonicalBytes
+          : null;
       const row = {
         id: branch.branchId,
         hypothesis: `tournament branch ${branch.ref}`,
@@ -2095,6 +2123,7 @@ async function tournamentCommand(config, values, { call = undefined } = {}) {
           branch.primaryMetric && championData.primaryMetric
             ? `${branch.primaryMetric.value - championData.primaryMetric.value >= 0 ? "+" : ""}${fmtMetric(branch.primaryMetric.value - championData.primaryMetric.value)}`
             : "-",
+        ...(config.distill ? { artifact_bytes_delta: formatArtifactBytesDelta(branchBytesDelta) } : {}),
         pairwise_verdict: isWinner ? "candidate" : isBudgetBranch || !branch.ok ? "skipped" : "eliminated",
         verdict,
         note: isWinner
