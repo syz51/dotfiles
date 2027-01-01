@@ -490,6 +490,71 @@ describe("transcripts", () => {
     }
   });
 
+  test("isAgentBrief and loadAntigravitySessions classify daemon # Worker/# Judge and scheduled openers as agent without marking them automation", () => {
+    // Positive AGENT_BRIEF openers (legacy + daemon + scheduled jobs).
+    for (const brief of [
+      "Act as the research subagent",
+      "Act as the implementation sub-agent for this task.",
+      "Delegated task: fix it",
+      "# Worker\n\nDo one task in your worktree on a task branch.",
+      "  \n# Judge\n\nCoordinator on the assigned board for one judgment.",
+      "Native macOS LaunchAgent scheduled run: label=com.syz.weekly, job_id=j1, model=gemini-4-neon, effort=high, board_agent=cron, cwd=/Users/u/work.",
+      "This session was started by the disk space monitor (`~/.config/disk-alert/disk_space_alert.py`, LaunchAgent `com.syz.disk-alert`).",
+    ]) {
+      expect(isAgentBrief(brief)).toBe(true);
+    }
+
+    // Negative cases: normal human prompts, mid-sentence mentions, and non-boundary prefixes.
+    for (const prompt of [
+      "Fix the login bug",
+      "Please act as the reviewer",
+      "How does # Worker work?",
+      "Explain the # Judge verdict on dotfiles-1310",
+      "# Workers in the queue are stuck",
+      "# Judgement call on metrics",
+      "Why did Native macOS LaunchAgent scheduled run: fail overnight?",
+      "Check why This session was started by the disk space monitor fired",
+      "",
+      null,
+      undefined,
+    ]) {
+      expect(isAgentBrief(prompt)).toBe(false);
+    }
+
+    // End-to-end loadAntigravitySessions check with non-temp daemon worktree CWDs.
+    const brain = join(scratch, "brain-origin");
+    const worktreeCwd = "/Users/u/.local/share/agent-board/worktrees/github.com-syz51-dotfiles/run-1";
+    const cases = [
+      ["conv-worker", "<USER_REQUEST>\n# Worker\n\nDo one task in your worktree.\n</USER_REQUEST>", "agent"],
+      ["conv-judge", "<USER_REQUEST>\n# Judge\n\nReview the open PRs.\n</USER_REQUEST>", "agent"],
+      ["conv-launchagent", "<USER_REQUEST>\nNative macOS LaunchAgent scheduled run: label=com.syz.nightly, job_id=n1.\n</USER_REQUEST>", "agent"],
+      ["conv-disk-alert", "<USER_REQUEST>\nThis session was started by the disk space monitor (`~/.config/disk-alert/disk_space_alert.py`).\n</USER_REQUEST>", "agent"],
+      ["conv-human-mention", "<USER_REQUEST>\nHow does # Worker work?\n</USER_REQUEST>", "person"],
+      ["conv-human-normal", "<USER_REQUEST>\nFix the factory metrics origin split.\n</USER_REQUEST>", "person"],
+    ];
+    for (const [id, content] of cases) {
+      const logs = join(brain, id, ".system_generated", "logs");
+      mkdirSync(logs, { recursive: true });
+      writeFileSync(
+        join(logs, "transcript.jsonl"),
+        JSON.stringify({
+          type: "USER_INPUT",
+          source: "USER_EXPLICIT",
+          created_at: "2027-01-01T10:00:00Z",
+          cwd: worktreeCwd,
+          content,
+        }) + "\n",
+      );
+    }
+
+    const byId = Object.fromEntries(loadAntigravitySessions({ roots: [brain] }).map((s) => [s.id, s]));
+    for (const [id, , expectedOrigin] of cases) {
+      expect(byId[id].cwd).toBe(worktreeCwd);
+      expect(byId[id].origin).toBe(expectedOrigin);
+      expect(byId[id].automation).toBe(false);
+    }
+  });
+
   test("long tool output keeps its start and end", () => {
     const long = `${"a".repeat(3000)}https://github.com/o/r/pull/9`;
     const root = writeProjects([{ transcript: new Transcript().tool("Bash", { command: "gh pr create" }, [{ type: "text", text: long }]) }]);
