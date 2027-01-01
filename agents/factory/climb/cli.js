@@ -73,6 +73,7 @@ import {
   UI_DECISION_COLUMNS,
 } from "./ledger.js";
 import { evaluateMetricRound, evaluateStopPredicate } from "./metric.js";
+import { BOARD_SESSION_ENV_VARS, run as runPostRoundCli } from "./post-round.js";
 import { renderReport } from "./report.js";
 import {
   baselineVersions,
@@ -163,6 +164,8 @@ const CLIMB_USAGE = `Usage: bun ~/.config/agents/factory/cli.js climb <subcomman
   status        Show Champion, quota usage, decision.tsv, plateau, and --simplify guidance.
                 Pass --all to inspect every climb*.json / ui-climb.json config in the repo.
   report        Write one standalone self-contained HTML comparison report.
+  post-round    Record non-promoting committed rounds to closed-route-candidates.jsonl and
+                idempotently escalate dead ends / plateaus to the work board.
   publish-tsv   Publish a decision.tsv trend report into the Climb Observatory hub.
 
 Options
@@ -569,24 +572,43 @@ export async function refreshObservatory(config, run, { preview = null, baseline
   });
 }
 
-async function runPostRoundHook(config, run, result) {
+export function resolvePostRoundCommand(cmd, { sourceRoot = "" } = {}) {
+  if (!Array.isArray(cmd)) return [];
+  if (!sourceRoot) return [...cmd];
+  return cmd.map((part) => String(part).replaceAll("{sourceRoot}", () => sourceRoot));
+}
+
+export async function runPostRoundHook(config, run, result, { logger = log } = {}) {
   const cmd = config.hooks?.postRound;
   if (!cmd?.length) return null;
+  const resolvedCmd = resolvePostRoundCommand(cmd, { sourceRoot: config.rootDir ?? "" });
   const roundFile = join(run.dir, "rounds", `${result.id}.json`);
+  const baseEnv = stepEnv(config, config.rootDir);
+  for (const name of BOARD_SESSION_ENV_VARS) {
+    delete baseEnv[name];
+  }
   const env = {
-    ...stepEnv(config, config.rootDir),
+    ...baseEnv,
     CLIMB_RUN_ID: run.id,
     CLIMB_RUN_DIR: run.dir,
     CLIMB_ROUND_ID: result.id,
     CLIMB_VERDICT: result.verdict,
     CLIMB_ROUND_JSON: roundFile,
+    ...(config.file ? { CLIMB_CONFIG: config.file } : {}),
+    ...(config.plateau?.stalledRounds ? { CLIMB_STALLED_ROUNDS: String(config.plateau.stalledRounds) } : {}),
   };
-  const proc = await runProcess(cmd, { cwd: config.rootDir, env, timeout: 120_000 }).catch((err) => ({
+  const proc = await runProcess(resolvedCmd, { cwd: config.rootDir, env, timeout: 120_000 }).catch((err) => ({
     code: null,
     stdout: "",
     stderr: err.message,
   }));
-  return { ok: proc.code === 0, code: proc.code, output: `${proc.stdout}\n${proc.stderr}`.trim().slice(-1000) };
+  const output = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`.trim().slice(-1000);
+  const hookResult = { ok: proc.code === 0, code: proc.code, output, command: resolvedCmd };
+  if (!hookResult.ok) {
+    const detail = output ? `: ${output}` : "";
+    logger(`warning: postRound hook exited ${proc.code ?? "without finishing"} (${resolvedCmd.join(" ")})${detail}`);
+  }
+  return hookResult;
 }
 
 function championCanonicalBytes(config, { champion, fullPrevious, repo, repoDistillArtifactPath }) {
@@ -2424,6 +2446,9 @@ async function publishTsvCommand(values) {
 
 export async function run(argv, { alias = "climb", call = undefined } = {}) {
   const usage = alias === "ui" ? UI_USAGE : CLIMB_USAGE;
+  if (argv[0] === "post-round") {
+    return runPostRoundCli(argv.slice(1));
+  }
   let values;
   let positionals;
   try {
