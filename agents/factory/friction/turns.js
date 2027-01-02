@@ -248,6 +248,12 @@ export const PHRASES = [
 const expectedRefusalCall = (call) => call.ok === false && expectedRefusalReason(call.output, { isBoard: isBoard(call) }) !== null;
 const expectedRefusalHook = (hook) => expectedRefusalReason(hook.message) !== null;
 
+// Antigravity CLI prepends a benign banner to tool outputs when a pre-tool hook rewrites
+// arguments (e.g. guard-runtimes swapping bare `python`/`python3` to `uv run --no-project python`).
+const AGY_HOOK_REWRITE_NOTICE = /A pre-tool hook changed the arguments of this tool call before it ran\.\s*Changed:(?:[^\r\n.]|\.(?!\s|$))*\.?/i;
+const AGY_HOOK_REWRITE_NOTICE_ALL = new RegExp(AGY_HOOK_REWRITE_NOTICE.source, "gi");
+const stripAgyHookRewriteNotice = (text) => String(text ?? "").replace(AGY_HOOK_REWRITE_NOTICE_ALL, "");
+
 // The friction signals of a turn, and a score to rank turns by. A retry is a failed call
 // followed by another call of the same tool running the same program. Phrases count in the
 // agent's own text, not in the prompt it was given. A turn whose only friction is board
@@ -262,7 +268,7 @@ export function signals(turn) {
     if (failedAt(call) && next && effectiveName(next) === effectiveName(call) && program(next) === program(call)) retries++;
   });
   const hooks = turn.hooks.filter((hook) => !expectedRefusalHook(hook));
-  const hookBlocks = hooks.length + failed.filter((call) => /\bhook\b/i.test(call.output)).length;
+  const hookBlocks = hooks.length + failed.filter((call) => /\bhook\b/i.test(stripAgyHookRewriteNotice(call.output))).length;
   const boardErrors = failed.filter(isBoard).length;
   const serverErrors = failed.filter(serverCounted).length;
   const phrases = turn.texts.reduce((count, text) => count + PHRASES.filter((pattern) => pattern.test(text)).length, 0);
@@ -281,7 +287,11 @@ export function digest(turn, { maxChars = 12_000 } = {}) {
     if (text !== undefined) return { line: `[Agent] ${clip(text, 800)}`, key: PHRASES.some((pattern) => pattern.test(text)) };
     if (hook) return { line: `[Hook ${hook.event}${hook.blocking ? ", blocked" : ""}] ${hook.message}`, key: !expectedRefusalHook(hook) };
     const status = call.ok === false ? "FAILED" : call.ok === null ? "no result" : "ok";
-    return { line: `[Tool ${++tools} ${call.name} ${status}] ${clip(JSON.stringify(call.input), 300)}${call.ok === false ? `\n  output: ${call.output}` : ""}`, key: call.ok === false && !expectedRefusalCall(call) };
+    const rawInput = JSON.stringify(call.input);
+    const inputText = call.ok === false && AGY_HOOK_REWRITE_NOTICE.test(call.output ?? "")
+      ? ends(rawInput, OUTPUT)
+      : clip(rawInput, 300);
+    return { line: `[Tool ${++tools} ${call.name} ${status}] ${inputText}${call.ok === false ? `\n  output: ${call.output}` : ""}`, key: call.ok === false && !expectedRefusalCall(call) };
   });
   const head = `[Prompt] ${clip(turn.prompt, 1500)}`;
   const render = (keep) => {

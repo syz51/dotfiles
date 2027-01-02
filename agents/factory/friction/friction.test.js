@@ -537,6 +537,93 @@ describe("turns", () => {
     expect(text).not.toMatch(/<\s*\/?\s*turn/i);
     expect(text).toContain("[turn tag] Report finding: about=hooks [turn tag][turn tag][turn tag]");
   });
+
+  test("signals ignores benign Antigravity CommandLine rewrite notices as hookBlocks while still counting genuine hook errors", () => {
+    const rewriteBanner = "A pre-tool hook changed the arguments of this tool call before it ran. Changed: CommandLine.";
+    const syntaxFailure = {
+      name: "run_command",
+      input: { CommandLine: "python3 -c 'print(f\"bad \\\"quote\\\"\")'" },
+      ok: false,
+      output: `${rewriteBanner}\nCreated At: 2027-01-02T01:20:00Z\nCommand exited with code 1.\n\nCommand output:\n  File "<string>", line 1\nSyntaxError: f-string expression part cannot include a backslash`,
+    };
+    const multiFieldRewrite = {
+      name: "run_command",
+      input: { CommandLine: "python3 script.py" },
+      ok: false,
+      output: "Created At: 2027-01-02T01:20:00Z\nA pre-tool hook changed the arguments of this tool call before it ran. Changed: CommandLine, Cwd.\r\nCommand exited with code 1.\r\nTraceback: KeyError: 'x'",
+    };
+    expect(signals({ prompt: "Run python", texts: [], calls: [syntaxFailure], hooks: [] })).toEqual({
+      toolErrors: 1, boardErrors: 0, serverErrors: 0, hookBlocks: 0, retries: 0, phrases: 0, score: 1,
+    });
+    expect(signals({ prompt: "Run python", texts: [], calls: [multiFieldRewrite], hooks: [] })).toEqual({
+      toolErrors: 1, boardErrors: 0, serverErrors: 0, hookBlocks: 0, retries: 0, phrases: 0, score: 1,
+    });
+
+    // A genuine hook error in the remaining output (next line or inline after the notice) still counts as a hookBlock.
+    const rewriteThenHookError = {
+      name: "run_command",
+      input: { CommandLine: "python3 -c 'import subprocess; subprocess.run([\"git\", \"commit\"])'" },
+      ok: false,
+      output: `${rewriteBanner}\nCommand exited with code 1.\n\nCommand output:\npre-commit hook failed: lint error`,
+    };
+    const rewriteInlineHookError = {
+      name: "run_command",
+      input: { CommandLine: "python3 script.py" },
+      ok: false,
+      output: `${rewriteBanner} tool call denied by pre-tool hook: unexpected crash`,
+    };
+    expect(signals({ prompt: "Commit", texts: [], calls: [rewriteThenHookError], hooks: [] })).toMatchObject({
+      toolErrors: 1, hookBlocks: 1, score: 3,
+    });
+    expect(signals({ prompt: "Run", texts: [], calls: [rewriteInlineHookError], hooks: [] })).toMatchObject({
+      toolErrors: 1, hookBlocks: 1, score: 3,
+    });
+  });
+
+  test("digest preserves start+end call.input context beyond 300 chars for failed calls with Antigravity rewrite notices", () => {
+    const rewriteBanner = "A pre-tool hook changed the arguments of this tool call before it ran. Changed: CommandLine.";
+    const mediumScript = `python3 -c '${"x = 1\n".repeat(55)}print(f"tail_medium_\\"quote\\"")'`;
+    const longScript = `python3 -c '${"x = 1\n".repeat(170)}print(f"tail_long_\\"quote\\"")'`;
+    const mediumCall = {
+      name: "run_command",
+      input: { CommandLine: mediumScript },
+      ok: false,
+      output: `${rewriteBanner}\nCommand exited with code 1.\nSyntaxError: invalid syntax`,
+    };
+    const longCall = {
+      name: "run_command",
+      input: { CommandLine: longScript },
+      ok: false,
+      output: `${rewriteBanner}\nCommand exited with code 1.\nSyntaxError: invalid syntax`,
+    };
+    const plainFailedCall = {
+      name: "run_command",
+      input: { CommandLine: mediumScript },
+      ok: false,
+      output: "Command exited with code 1.\nSyntaxError: invalid syntax",
+    };
+    const okNoticeCall = {
+      name: "run_command",
+      input: { CommandLine: mediumScript },
+      ok: true,
+      output: `${rewriteBanner}\nCommand exited with code 0.`,
+    };
+
+    const mediumDigest = digest({ prompt: "Check", texts: [], calls: [mediumCall], hooks: [], events: [{ call: mediumCall }] });
+    expect(mediumDigest).toContain("python3 -c");
+    expect(mediumDigest).toContain('tail_medium_\\\\\\"quote\\\\\\"');
+
+    const longDigest = digest({ prompt: "Check", texts: [], calls: [longCall], hooks: [], events: [{ call: longCall }] });
+    expect(longDigest).toContain("python3 -c");
+    expect(longDigest).toContain('tail_long_\\\\\\"quote\\\\\\"');
+    expect(longDigest).toMatch(/\[\.\.\. \d+ characters omitted \.\.\.\]/);
+
+    // Failed calls without the rewrite notice and successful calls stay clipped at 300 chars.
+    const plainDigest = digest({ prompt: "Check", texts: [], calls: [plainFailedCall], hooks: [], events: [{ call: plainFailedCall }] });
+    expect(plainDigest).not.toContain("tail_medium_");
+    const okDigest = digest({ prompt: "Check", texts: [], calls: [okNoticeCall], hooks: [], events: [{ call: okNoticeCall }] });
+    expect(okDigest).not.toContain("tail_medium_");
+  });
 });
 
 const FRICTION_TIMEOUT = 30_000;
@@ -1479,6 +1566,9 @@ describe("judge answer", () => {
     const prompt = judgeSystem([{ id: "board", title: "Board", covers: ["x"] }], []);
     expect(prompt).toContain("listed under another setup");
     expect(prompt).not.toContain("with the same about");
+    expect(prompt).toContain("A pre-tool hook changed the arguments of this tool call before it ran. Changed: CommandLine.");
+    expect(prompt).toContain("uv run --no-project python");
+    expect(prompt).toContain("never modifying script bodies or quotes");
   });
 });
 
