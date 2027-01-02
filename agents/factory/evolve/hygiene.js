@@ -332,11 +332,12 @@ async function addProposal(board, spec, registerState) {
   try {
     return await call([...baseArgs, ...(registerState.pass ? ["--register"] : []), "--json"], {
       what: `board add on ${board}`,
+      retry: "connect",
     });
   } catch (error) {
     if (!registerState.pass || !UNKNOWN_REGISTER_FLAG.test(String(error?.message ?? ""))) throw error;
     registerState.pass = false;
-    return call([...baseArgs, "--json"], { what: `board add on ${board}` });
+    return call([...baseArgs, "--json"], { what: `board add on ${board}`, retry: "connect" });
   }
 }
 

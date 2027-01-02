@@ -5,7 +5,7 @@
 // compression/retirement in the same PR.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { call, listTasks } from "../board/cli.js";
+import { BODY_LIST_LIMIT, BODY_LIST_MAX_PAGES, call, listTasks } from "../board/cli.js";
 import { clip } from "../lib/proposal.js";
 import { readJsonl } from "../lib/state.js";
 import { detectorDimensions } from "../scoring/rubric.js";
@@ -752,10 +752,11 @@ export function buildCompilationTask(candidate) {
 }
 
 export async function listBoardTasksAllStatuses(board) {
-  const activeAndClosed = await listTasks(["--board", board, "--detailed", "--fields", "id,title,status,body,created_at,updated_at"]);
+  const pageOptions = { limit: BODY_LIST_LIMIT, maxPages: BODY_LIST_MAX_PAGES };
+  const activeAndClosed = await listTasks(["--board", board, "--detailed", "--fields", "id,title,status,body,created_at,updated_at"], pageOptions);
   let icebox = [];
   try {
-    icebox = await listTasks(["--board", board, "--icebox", "--detailed", "--fields", "id,title,status,body,created_at,updated_at"]);
+    icebox = await listTasks(["--board", board, "--icebox", "--detailed", "--fields", "id,title,status,body,created_at,updated_at"], pageOptions);
   } catch (error) {
     if (!UNKNOWN_ICEBOX_FLAG.test(String(error?.message ?? ""))) throw error;
   }
@@ -791,7 +792,7 @@ export async function fileCompilationTasks({
   let boards = null;
   if (needsBoardLookup) {
     try {
-      boards = await call(["boards", "--json"]);
+      boards = await call(["boards", "--json"], { retry: "read" });
     } catch (error) {
       errors.push(`board boards: ${error.message}`);
     }
@@ -907,11 +908,12 @@ export async function fileCompilationTasks({
       try {
         added = await call([...baseArgs, ...(passRegister ? ["--register"] : []), "--json"], {
           what: `board add on ${candidate.board}`,
+          retry: "connect",
         });
       } catch (error) {
         if (!passRegister || !UNKNOWN_REGISTER_FLAG.test(String(error?.message ?? ""))) throw error;
         passRegister = false;
-        added = await call([...baseArgs, "--json"], { what: `board add on ${candidate.board}` });
+        added = await call([...baseArgs, "--json"], { what: `board add on ${candidate.board}`, retry: "connect" });
       }
       const entry = {
         lesson: candidate.lessonId,
@@ -974,7 +976,7 @@ export async function fileRegressionTasks({
   let boards = null;
   if (needsBoardLookup) {
     try {
-      boards = await call(["boards", "--json"]);
+      boards = await call(["boards", "--json"], { retry: "read" });
     } catch (error) {
       errors.push(`board boards: ${error.message}`);
     }
@@ -1099,11 +1101,12 @@ export async function fileRegressionTasks({
       try {
         added = await call([...baseArgs, ...(passRegister ? ["--register"] : []), "--json"], {
           what: `board add on ${candidate.board}`,
+          retry: "connect",
         });
       } catch (error) {
         if (!passRegister || !UNKNOWN_REGISTER_FLAG.test(String(error?.message ?? ""))) throw error;
         passRegister = false;
-        added = await call([...baseArgs, "--json"], { what: `board add on ${candidate.board}` });
+        added = await call([...baseArgs, "--json"], { what: `board add on ${candidate.board}`, retry: "connect" });
       }
       result.filed.push({ ...meta, task: added?.id ?? null, dryRun: false });
       boardTasks.get(candidate.board).push({ id: added?.id, title: spec.title, status: "open", body: spec.body });
