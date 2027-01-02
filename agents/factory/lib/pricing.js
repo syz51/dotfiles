@@ -20,17 +20,30 @@ export const PRICES = {
   "claude-haiku-5-5": { input: 0.1, output: 0.5, cacheRead: 0.01, long: { above: 100_000, input: 0.5, output: 2.5, cacheRead: 0.05 } },
   // Antigravity / Gemini 4 Neon (covered by Google AI subscription; estimated API-equivalent rates).
   "gemini-4-neon": { input: 2.5, output: 15, cacheRead: 0.25 },
-  "gemini-4-neon-low": { input: 2.5, output: 15, cacheRead: 0.25 },
-  "gemini-4-neon-medium": { input: 2.5, output: 15, cacheRead: 0.25 },
-  "gemini-4-neon-high": { input: 2.5, output: 15, cacheRead: 0.25 },
-  "gemini-4-neon-xhigh": { input: 2.5, output: 15, cacheRead: 0.25 },
   "gemini-3.8-flash": { input: 0.3, output: 2.5, cacheRead: 0.03 },
 };
 
+const EFFORT_SUFFIX = /-(low|medium|high|xhigh)$/;
+
+function exactPrice(model) {
+  if (Object.hasOwn(PRICES, model)) return { source: "table", price: PRICES[model] };
+  const price = litellmPrice(model);
+  return price ? { source: "litellm", price } : null;
+}
+
+// Resolves a model's price and source. Exact matches (PRICES then LiteLLM) take precedence
+// over base-model fallback after stripping a trailing Antigravity effort suffix.
+function lookupPrice(model) {
+  if (typeof model !== "string" || !model) return null;
+  const exact = exactPrice(model);
+  if (exact) return exact;
+  const base = model.replace(EFFORT_SUFFIX, "");
+  return base && base !== model ? exactPrice(base) : null;
+}
+
 // Where a model's price comes from: "table", "litellm", or null when it has none.
 export function priceSource(model) {
-  if (Object.hasOwn(PRICES, model)) return "table";
-  return litellmPrice(model) ? "litellm" : null;
+  return lookupPrice(model)?.source ?? null;
 }
 
 export const emptyUsage = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 });
@@ -58,7 +71,7 @@ export function addUsage(total, usage) {
 // Cost of one API request, or null for a model without a known price. A price may state
 // its cache-write rates; otherwise they follow Anthropic's multipliers.
 export function requestCost(model, usage) {
-  const price = Object.hasOwn(PRICES, model) ? PRICES[model] : litellmPrice(model);
+  const price = lookupPrice(model)?.price ?? null;
   if (!price) return null;
   const prompt = usage.input + usage.cacheRead + usage.cacheWrite5m + usage.cacheWrite1h;
   const rate = price.long && prompt > price.long.above ? { ...price, ...price.long } : price;
