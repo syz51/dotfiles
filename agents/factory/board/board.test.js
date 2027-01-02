@@ -7,7 +7,7 @@ import { runSuite } from "../lib/proposal.js";
 import { appendJsonl, readJsonl } from "../lib/state.js";
 import { run as propose } from "../scoring/propose.js";
 import { RUBRIC } from "../scoring/rubric.js";
-import { call, isRetryableBoardError, listTasks, run as collect } from "./cli.js";
+import { BODY_LIST_LIMIT, BODY_LIST_MAX_PAGES, call, isRetryableBoardError, listTasks, run as collect } from "./cli.js";
 import { boardCandidate, boardPrompt, boardSignals, defaultsOnly, readSnapshot } from "./proposal.js";
 
 const FAKE_CLAUDE = join(import.meta.dir, "..", "lib", "testing", "fake-claude.js");
@@ -88,6 +88,7 @@ beforeEach(() => {
   setEnv({
     CLAUDE_FACTORY_STATE: join(scratch, "state"),
     CLAUDE_FACTORY_BOARD: fakeBoard(),
+    CLAUDE_FACTORY_BOARD_RETRY_MS: undefined,
     CLAUDE_FACTORY_BIN: FAKE_CLAUDE,
     CLAUDE_FACTORY_GH: gh,
     FAKE_BOARD_LOG: join(scratch, "board.jsonl"),
@@ -134,7 +135,7 @@ describe("board command", () => {
     const out = join(scratch, "state", "snapshot.json");
     expect(await collect(["--days", "7", "--json", "--out", out])).toBe(0);
     // The two calls run together, so their order varies.
-    expect(log("board.jsonl").sort()).toEqual([["ls", "--board", "board-feedback", "--open", "--json", "--limit", "1000"], ["stats", "--days", "7", "--json"]]);
+    expect(log("board.jsonl").sort()).toEqual([["ls", "--board", "board-feedback", "--open", "--json", "--limit", String(BODY_LIST_LIMIT)], ["stats", "--days", "7", "--json"]]);
     const snapshot = JSON.parse(readFileSync(out, "utf8"));
     expect(snapshot).toMatchObject({ days: 7, stats: STATS, errors: [] });
     // Closed feedback is left out.
@@ -186,27 +187,30 @@ describe("board command", () => {
     expect(prompt).not.toContain("signature");
   }, CLI_TIMEOUT);
 
-  test("pages with --after when more than 1000 open tasks exist, reads all of them, and handles stalled pagination", async () => {
+  test("pages with --after at <=50 items per page, reads >5,000-item histories without truncating, and handles stalled pagination", async () => {
+    expect(BODY_LIST_LIMIT).toBeLessThanOrEqual(50);
+    expect(BODY_LIST_MAX_PAGES * BODY_LIST_LIMIT).toBeGreaterThan(5000);
     const out = join(scratch, "state", "snapshot.json");
     const lsFile = join(scratch, "tasks.json");
-    const open = Array.from({ length: 1050 }, (_, i) => ({ ...FEEDBACK[0], id: `board-feedback-${i + 1}`, title: `Open ${i + 1}` }));
+    const open = Array.from({ length: 120 }, (_, i) => ({ ...FEEDBACK[0], id: `board-feedback-${i + 1}`, title: `Open ${i + 1}` }));
     const closed = Array.from({ length: 10 }, (_, i) => ({ ...FEEDBACK[1], id: `board-feedback-done-${i + 1}` }));
     writeFileSync(lsFile, JSON.stringify([...closed, ...open]));
     setEnv({ FAKE_BOARD_LS_FILE: lsFile });
     expect(await collect(["--json", "--out", out])).toBe(0);
     const snapshot = JSON.parse(readFileSync(out, "utf8"));
     expect(snapshot.errors).toEqual([]);
-    expect(snapshot.feedback).toHaveLength(1050);
-    expect([snapshot.feedback[0].id, snapshot.feedback.at(-1).id]).toEqual(["board-feedback-1", "board-feedback-1050"]);
+    expect(snapshot.feedback).toHaveLength(120);
+    expect([snapshot.feedback[0].id, snapshot.feedback.at(-1).id]).toEqual(["board-feedback-1", "board-feedback-120"]);
     expect(log("board.jsonl").filter((args) => args[0] === "ls")).toEqual([
-      ["ls", "--board", "board-feedback", "--open", "--json", "--limit", "1000"],
-      ["ls", "--board", "board-feedback", "--open", "--after", "board-feedback-1000", "--json", "--limit", "1000"],
+      ["ls", "--board", "board-feedback", "--open", "--json", "--limit", "50"],
+      ["ls", "--board", "board-feedback", "--open", "--after", "board-feedback-50", "--json", "--limit", "50"],
+      ["ls", "--board", "board-feedback", "--open", "--after", "board-feedback-100", "--json", "--limit", "50"],
     ]);
 
     // An exact page-size multiple asks for the next page, gets [], and succeeds.
-    writeFileSync(lsFile, JSON.stringify(open.slice(0, 1000)));
+    writeFileSync(lsFile, JSON.stringify(open.slice(0, 50)));
     expect(await collect(["--json", "--out", out])).toBe(0);
-    expect(JSON.parse(readFileSync(out, "utf8")).feedback).toHaveLength(1000);
+    expect(JSON.parse(readFileSync(out, "utf8")).feedback).toHaveLength(50);
 
     // Deduplicates repeated ids across pages without losing subsequent tasks.
     const dupes = [
@@ -219,40 +223,131 @@ describe("board command", () => {
     expect((await listTasks(["--board", "board-feedback"], { limit: 2 })).map((t) => t.id)).toEqual(["t-1", "t-2", "t-3"]);
 
     // A server that ignores --after fails instead of looping forever.
-    writeFileSync(lsFile, JSON.stringify(open.slice(0, 1000)));
+    writeFileSync(lsFile, JSON.stringify(open.slice(0, 50)));
     setEnv({ FAKE_BOARD_IGNORE_AFTER: "1" });
     expect(await collect(["--json", "--out", out])).toBe(1);
-    expect(JSON.parse(readFileSync(out, "utf8")).errors).toEqual([expect.stringContaining("pagination stalled at board-feedback-1000")]);
+    expect(JSON.parse(readFileSync(out, "utf8")).errors).toEqual([expect.stringContaining("pagination stalled at board-feedback-50")]);
+
+    // Histories beyond 5,000 items (>100 pages at limit 50) complete cleanly without hitting a 5,000-task cap.
+    const fastLog = join(scratch, "fast-board.log");
+    const fastBoard = script(join(scratch, "fast-board"), `#!/bin/sh
+echo "$*" >> ${JSON.stringify(fastLog)}
+if [ "$1" = "stats" ]; then
+  printf '%s\\n' ${JSON.stringify(JSON.stringify(STATS))}
+  exit 0
+fi
+after=0
+limit=50
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--after" ]; then after="\${arg#board-feedback-}"; fi
+  if [ "$prev" = "--limit" ]; then limit="$arg"; fi
+  prev="$arg"
+done
+awk -v start="$((after + 1))" -v limit="$limit" -v total="5020" '
+BEGIN {
+  printf "["
+  n = 0
+  for (i = start; i <= total && n < limit; i++) {
+    if (n > 0) printf ","
+    printf "{\\"id\\":\\"board-feedback-%d\\",\\"title\\":\\"Open %d\\",\\"body\\":\\"\\",\\"status\\":\\"open\\",\\"created_at\\":\\"2026-11-05T10:00:00Z\\"}", i, i
+    n++
+  }
+  print "]"
+}'
+`);
+    setEnv({ CLAUDE_FACTORY_BOARD: fastBoard, FAKE_BOARD_IGNORE_AFTER: undefined });
+    expect(await collect(["--json", "--out", out])).toBe(0);
+    const largeSnapshot = JSON.parse(readFileSync(out, "utf8"));
+    expect(largeSnapshot.errors).toEqual([]);
+    expect(largeSnapshot.feedback).toHaveLength(5020);
+    expect([largeSnapshot.feedback[0].id, largeSnapshot.feedback.at(-1).id]).toEqual(["board-feedback-1", "board-feedback-5020"]);
+    const lsLines = readFileSync(fastLog, "utf8").trim().split("\n").filter((line) => line.startsWith("ls "));
+    expect(lsLines).toHaveLength(101);
+    expect(lsLines.every((line) => line.includes("--limit 50"))).toBe(true);
   }, CLI_TIMEOUT);
 
-  test("retries transient transport/timeout errors on reads and connect-only writes, never on non-transient or ambiguous write errors", async () => {
+  test("retries transient transport/timeout/5xx errors on reads and connect-only writes, never on task-ID 5xx false positives or ambiguous write errors", async () => {
     expect(isRetryableBoardError("board ls exited 1: board: board server did not answer within 20s: reading the server's answer: error decoding response body", "read")).toBe(true);
     expect(isRetryableBoardError("board show x exited 1: board: board server unreachable: operation timed out", "read")).toBe(true);
     expect(isRetryableBoardError("board ls: Process timeout after 60000 ms: /usr/bin/board", "read")).toBe(true);
-    expect(isRetryableBoardError("board ls exited 1: error: the server does not filter live feedback items yet; upgrade it", "read")).toBe(false);
-    expect(isRetryableBoardError("board show x exited 1: error: not found: x", "read")).toBe(false);
+    // Genuine HTTP 502/503/504 transport/server errors are retryable.
+    for (const genuine of [
+      "board ls exited 1: error: server answered 502",
+      "board ls exited 1: error: server answered 502 Bad Gateway",
+      "board stats --days 7 --json exited 1: board: HTTP 503",
+      "board boards --json exited 1: HTTP/1.1 504 Gateway Timeout",
+      "board show dotfiles-502 exited 1: HTTP status server error (503 Service Unavailable)",
+      "board ls exited 1: status 502",
+      "board ls exited 1: status code 504",
+      "board ls exited 1: 504 Gateway Time-out",
+      "board ls exited 1: error: bad gateway",
+      "board ls exited 1: error: service unavailable",
+      "board ls exited 1: error: gateway timeout",
+    ]) {
+      expect(isRetryableBoardError(genuine, "read"), genuine).toBe(true);
+    }
+    // Permanent errors and task IDs ending in -502/-503/-504 must NEVER match 5xx retries.
+    for (const permanent of [
+      "board show dotfiles-502 exited 1: error: not found",
+      "board show board-feedback-503 --json exited 1: error: no such task board-feedback-503",
+      "board show agent-board-504 --json exited 1: error: not found: agent-board-504",
+      "board show status-502 exited 1: error: not found",
+      "board ls --board dotfiles exited 1: error: server answered 404",
+      "board ls exited 1: error: the server does not filter live feedback items yet; upgrade it",
+      "board show x exited 1: error: not found: x",
+    ]) {
+      expect(isRetryableBoardError(permanent, "read"), permanent).toBe(false);
+    }
     expect(isRetryableBoardError("board feedback exited 1: board: board server unreachable: client error (Connect): operation timed out", "connect")).toBe(true);
     expect(isRetryableBoardError("board feedback exited 1: board: board server did not answer within 20s: no change was sent, so check server health", "connect")).toBe(true);
     expect(isRetryableBoardError("board feedback exited 1: board: board server did not answer within 20s: check with a read whether this change took effect: operation timed out", "connect")).toBe(false);
     expect(isRetryableBoardError("board ls exited 1: board: board server unreachable", "none")).toBe(false);
 
-    const counterFile = join(scratch, "attempts.json");
-    writeFileSync(counterFile, JSON.stringify({}));
+    const attemptLog = join(scratch, "attempts.jsonl");
+    writeFileSync(attemptLog, "");
+    const attemptCounts = () => {
+      const out = {};
+      for (const line of readFileSync(attemptLog, "utf8").split("\n").filter(Boolean)) {
+        const key = JSON.parse(line);
+        out[key] = (out[key] ?? 0) + 1;
+      }
+      return out;
+    };
     const flakyBoard = script(join(scratch, "flaky-board"), `#!/usr/bin/env bun
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
-const counts = JSON.parse(readFileSync(${JSON.stringify(counterFile)}, "utf8"));
 const key = args.join(" ");
-counts[key] = (counts[key] ?? 0) + 1;
-writeFileSync(${JSON.stringify(counterFile)}, JSON.stringify(counts));
+appendFileSync(${JSON.stringify(attemptLog)}, JSON.stringify(key) + "\\n");
+const attempt = readFileSync(${JSON.stringify(attemptLog)}, "utf8").split("\\n").filter(Boolean).filter((line) => JSON.parse(line) === key).length;
+if (args[0] === "stats") {
+  if (attempt === 1) {
+    console.error("board: HTTP 503 Service Unavailable");
+    process.exit(1);
+  }
+  console.log(${JSON.stringify(JSON.stringify(STATS))});
+  process.exit(0);
+}
+if (args[0] === "show" && args[1] === "dotfiles-502") {
+  console.error("error: not found");
+  process.exit(1);
+}
 if (args[0] === "ls") {
   const afterIdx = args.indexOf("--after");
   const after = afterIdx >= 0 ? args[afterIdx + 1] : null;
+  if (args.includes("--open")) {
+    if (attempt === 1) {
+      console.error("board: error: server answered 502");
+      process.exit(1);
+    }
+    console.log(JSON.stringify([${JSON.stringify(FEEDBACK[0])}]));
+    process.exit(0);
+  }
   if (!after) {
     console.log(JSON.stringify([{ id: "t-1", title: "one", status: "open" }, { id: "t-2", title: "two", status: "open" }]));
     process.exit(0);
   }
-  if (counts[key] === 1) {
+  if (attempt === 1) {
     console.error("board: board server did not answer within 20s: no change was sent, so check server health or repeat it in a few seconds: reading the server's answer: error decoding response body");
     process.exit(1);
   }
@@ -260,7 +355,7 @@ if (args[0] === "ls") {
   process.exit(0);
 }
 if (args[0] === "feedback" && args.includes("connect-flaky")) {
-  if (counts[key] === 1) {
+  if (attempt === 1) {
     console.error("board: board server unreachable: client error (Connect): operation timed out");
     process.exit(1);
   }
@@ -273,22 +368,37 @@ if (args[0] === "feedback" && args.includes("ambiguous-timeout")) {
 }
 process.exit(1);
 `);
-    setEnv({ CLAUDE_FACTORY_BOARD: flakyBoard });
+    setEnv({ CLAUDE_FACTORY_BOARD: flakyBoard, CLAUDE_FACTORY_BOARD_RETRY_MS: "0,0" });
+
+    // `factory board` collect() recovers cleanly from transient HTTP 503 on stats and 502 on ls.
+    const out = join(scratch, "state", "flaky-snapshot.json");
+    expect(await collect(["--days", "7", "--json", "--out", out])).toBe(0);
+    const recovered = JSON.parse(readFileSync(out, "utf8"));
+    expect(recovered.errors).toEqual([]);
+    expect(recovered.stats).toEqual(STATS);
+    expect(recovered.feedback.map((task) => task.id)).toEqual(["board-feedback-1"]);
+    const countsAfterCollect = attemptCounts();
+    expect(countsAfterCollect["stats --days 7 --json"]).toBe(2);
+    expect(countsAfterCollect[`ls --board board-feedback --open --json --limit ${BODY_LIST_LIMIT}`]).toBe(2);
+
+    // Permanent 404 on task ID ending in -502 is NOT retried.
+    await expect(call(["show", "dotfiles-502", "--json"], { retry: "read", retryDelaysMs: [0, 0] })).rejects.toThrow("error: not found");
+    expect(attemptCounts()["show dotfiles-502 --json"]).toBe(1);
 
     // Page 2 fails once with a body-decode timeout and succeeds on retry.
     const listed = await listTasks(["--board", "board-feedback"], { limit: 2, retryDelaysMs: [0, 0] });
     expect(listed.map((t) => t.id)).toEqual(["t-1", "t-2", "t-3"]);
-    const countsAfterList = JSON.parse(readFileSync(counterFile, "utf8"));
+    const countsAfterList = attemptCounts();
     expect(countsAfterList["ls --board board-feedback --after t-2 --json --limit 2"]).toBe(2);
 
     // Connect-only write retries once and succeeds.
     const created = await call(["feedback", "connect-flaky"], { retry: "connect", retryDelaysMs: [0, 0] });
     expect(created.task.id).toBe("board-feedback-9");
-    expect(JSON.parse(readFileSync(counterFile, "utf8"))["feedback connect-flaky"]).toBe(2);
+    expect(attemptCounts()["feedback connect-flaky"]).toBe(2);
 
     // Ambiguous post-send write timeout is NOT retried.
     await expect(call(["feedback", "ambiguous-timeout"], { retry: "connect", retryDelaysMs: [0, 0] })).rejects.toThrow("check with a read whether this change took effect");
-    expect(JSON.parse(readFileSync(counterFile, "utf8"))["feedback ambiguous-timeout"]).toBe(1);
+    expect(attemptCounts()["feedback ambiguous-timeout"]).toBe(1);
   }, CLI_TIMEOUT);
 });
 

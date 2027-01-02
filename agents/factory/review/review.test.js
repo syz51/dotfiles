@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { main } from "../cli.js";
 import { readJsonl } from "../lib/state.js";
 import {
-  AGENT, CONFIG_FILE, createBoardBudget, DEFAULT_LIMITS, DIFF_REVIEW_SKILL, diffReviewInstructions,
+  AGENT, boardRepos, CONFIG_FILE, createBoardBudget, DEFAULT_LIMITS, DIFF_REVIEW_SKILL, diffReviewInstructions,
   effectiveTimeout, isEmptyReview, loadConfig, nextRotationKey, openTitles, prepare, proposalBody,
   remoteUrl, resolveTargets, reviewPrompt, reviewRepo, rotateTargets, summaryLines, targetKey,
   verifyPrompt, verifySchema,
@@ -162,7 +162,7 @@ beforeEach(() => {
   setEnv({
     CLAUDE_FACTORY_BIN: FAKE, CLAUDE_FACTORY_AGY_BIN: undefined, CLAUDE_FACTORY_PROVIDER: undefined,
     CLAUDE_FACTORY_STATE: join(scratch, "state"), FAKE_CLAUDE_MODE: "script", FAKE_CLAUDE_SCRIPT: SCRIPT,
-    CLAUDE_FACTORY_BOARD: fakeBoard(), FAKE_BOARD_LOG: join(scratch, "board.jsonl"), FAKE_BOARD_BOARDS_FILE: undefined, FAKE_BOARD_LS_FILE: undefined, CLAUDE_FACTORY_REVIEW_REMOTE: remotes,
+    CLAUDE_FACTORY_BOARD: fakeBoard(), CLAUDE_FACTORY_BOARD_RETRY_MS: undefined, FAKE_BOARD_LOG: join(scratch, "board.jsonl"), FAKE_BOARD_BOARDS_FILE: undefined, FAKE_BOARD_LS_FILE: undefined, CLAUDE_FACTORY_REVIEW_REMOTE: remotes,
     FAKE_REVIEW_LOG: join(scratch, "sessions.jsonl"), FAKE_REVIEW_TEXT: DEFAULT_REVIEW_JSON,
     FAKE_REVIEW_FAIL: undefined, FAKE_REVIEW_EMPTY: undefined, FAKE_VERIFY_NONE: undefined, FAKE_BOARD_ADD_FAIL: undefined, FAKE_BOARD_ADD_FAIL_ON: undefined, FAKE_BOARD_NO_REGISTER: undefined,
   });
@@ -535,6 +535,75 @@ describe("reviewRepo", () => {
     expect(adds[0]).toContain("--register");
     expect(adds[1]).not.toContain("--register");
     expect(adds[2]).not.toContain("--register");
+  }, REVIEW_TIMEOUT);
+
+  test("retries transient read errors on board boards and connect-only errors on board add, never ambiguous post-send timeouts", async () => {
+    const counterFile = join(scratch, "review-retry-counts.json");
+    writeFileSync(counterFile, JSON.stringify({}));
+    const flakyBoard = join(scratch, "flaky-review-board.js");
+    writeFileSync(flakyBoard, `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const counts = JSON.parse(readFileSync(${JSON.stringify(counterFile)}, "utf8"));
+const key = args[0] === "add" ? "add:" + args[1] + (args.includes("--register") ? ":reg" : "") : args.join(" ");
+counts[key] = (counts[key] ?? 0) + 1;
+writeFileSync(${JSON.stringify(counterFile)}, JSON.stringify(counts));
+
+if (args[0] === "boards") {
+  if (counts[key] === 1 || counts[key] === 3) {
+    console.error(counts[key] === 1 ? "board: error: server answered 502" : "board: HTTP/1.1 504 Gateway Timeout");
+    process.exit(1);
+  }
+  console.log(JSON.stringify([{ slug: "dotfiles", status: "active", autopilot: true, kind: "project", repos: ["github.com/o/dotfiles"] }]));
+  process.exit(0);
+}
+if (args[0] === "ls") {
+  console.log("[]");
+  process.exit(0);
+}
+if (args[0] === "add") {
+  if (args[1]?.includes("first race") && counts[key] === 1) {
+    console.error("board: board server unreachable: client error (Connect): operation timed out");
+    process.exit(1);
+  }
+  if (args[1]?.includes("second race")) {
+    console.error("board: board server did not answer within 20s: check with a read whether this change took effect before you repeat it: operation timed out");
+    process.exit(1);
+  }
+  console.log(JSON.stringify({ id: "dotfiles-777", title: args[1] }));
+  process.exit(0);
+}
+process.exit(2);
+`);
+    chmodSync(flakyBoard, 0o755);
+    setEnv({
+      CLAUDE_FACTORY_BOARD: flakyBoard,
+      CLAUDE_FACTORY_BOARD_RETRY_MS: "0,0",
+      FAKE_REVIEW_TEXT: JSON.stringify([
+        { file: "a.js", line: 1, category: "correctness", summary: "first race REAL", failure_scenario: "Race 1." },
+        { file: "a.js", line: 2, category: "correctness", summary: "second race REAL", failure_scenario: "Race 2." },
+      ]),
+    });
+
+    // boardRepos() recovers from 502 on attempt 1 -> succeeds on attempt 2.
+    expect(await boardRepos(["dotfiles"])).toEqual([{ board: "dotfiles", repo: "github.com/o/dotfiles" }]);
+    // resolveTargets() recovers from 504 on attempt 3 -> succeeds on attempt 4.
+    const resolved = await resolveTargets({ boards: ["dotfiles"], discoverAutopilot: false });
+    expect(resolved.targets).toEqual([{ board: "dotfiles", repo: "github.com/o/dotfiles" }]);
+
+    // reviewRepo() retries connect error for finding 1 (succeeds on attempt 2) and does NOT retry
+    // ambiguous post-send timeout for finding 2 (stops after attempt 1).
+    const record = await reviewRepo(target, config(), { now: NOW });
+    expect(record.confirmed.map((f) => [f.title, f.task, f.error ? "err" : null])).toEqual([
+      ["Fix first race REAL", "dotfiles-777", null],
+      ["Fix second race REAL", null, "err"],
+    ]);
+    expect(record.error).toContain("check with a read whether this change took effect");
+
+    const counts = JSON.parse(readFileSync(counterFile, "utf8"));
+    expect(counts["boards --json"]).toBe(4);
+    expect(counts["add:Fix first race REAL:reg"]).toBe(2);
+    expect(counts["add:Fix second race REAL:reg"]).toBe(1);
   }, REVIEW_TIMEOUT);
 });
 

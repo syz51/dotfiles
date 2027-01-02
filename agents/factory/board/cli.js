@@ -26,9 +26,29 @@ export const FEEDBACK_BOARD = "board-feedback";
 const CLOSED = new Set(["done", "dropped"]);
 // The most tasks the server returns at once.
 export const LIST_LIMIT = 1000;
+// DERP-safe page size for full-body `board ls` calls (~1.7–2 KB per task, ~85–100 KB per
+// HTTP response) so multi-hundred-item listings stay well under board's per-request timeout.
+export const BODY_LIST_LIMIT = 50;
 const MAX_PAGES = 100;
+// Page-cap headroom for full-body listings (2,000 * 50 = 100,000 tasks, matching
+// LIST_LIMIT * MAX_PAGES) so growing histories like board-feedback do not hit a 5,000-task cap.
+export const BODY_LIST_MAX_PAGES = Math.ceil((LIST_LIMIT * MAX_PAGES) / BODY_LIST_LIMIT);
 export const DEFAULT_RETRY_DELAYS_MS = [1_000, 2_000];
-const TRANSIENT_READ_ERROR = /Process timeout after \d+ ms|board server unreachable|board server did not answer within|operation timed out|error decoding response body|connection reset|broken pipe|unexpected eof|\b50[234]\b/i;
+const TRANSIENT_HTTP_5XX = /\b(?:http(?:\/\d(?:\.\d)?)?(?:\s+status)?(?:\s+server\s+error)?|status(?:\s+code)?|server\s+(?:answered|returned|responded(?:\s+with)?|error)|upstream)[\s:=(]+50[234]\b|\b(?:bad\s+gateway|service\s+unavailable|gateway\s+time-?out)\b/i;
+const TRANSIENT_READ_ERROR = new RegExp(
+  [
+    /Process timeout after \d+ ms/,
+    /board server unreachable/,
+    /board server did not answer within/,
+    /operation timed out/,
+    /error decoding response body/,
+    /connection reset/,
+    /broken pipe/,
+    /unexpected eof/,
+    TRANSIENT_HTTP_5XX,
+  ].map((re) => re.source).join("|"),
+  "i",
+);
 const TRANSIENT_CONNECT_ERROR = /no change was sent|client error \(Connect\)/i;
 const AMBIGUOUS_WRITE_ERROR = /check with a read whether this change took effect/i;
 const STAT_FIELDS = ["days", "tasks_created", "tasks_done", "claims_refused", "tasks_taken_stale", "lease_conflicts", "asks_created", "asks_answered", "done_without_check_evidence"];
@@ -142,8 +162,8 @@ function checkFeedback(tasks) {
 export async function collect({ days }) {
   const snapshot = { collectedAt: new Date().toISOString(), days, stats: null, feedback: null, errors: [] };
   const [stats, feedback] = await Promise.allSettled([
-    call(["stats", "--days", String(days), "--json"]).then(checkStats),
-    listTasks(["--board", FEEDBACK_BOARD, "--open"]).then(checkFeedback),
+    call(["stats", "--days", String(days), "--json"], { retry: "read" }).then(checkStats),
+    listTasks(["--board", FEEDBACK_BOARD, "--open"], { limit: BODY_LIST_LIMIT, maxPages: BODY_LIST_MAX_PAGES }).then(checkFeedback),
   ]);
   if (stats.status === "fulfilled") snapshot.stats = stats.value;
   else snapshot.errors.push(stats.reason.message);

@@ -7,7 +7,7 @@
 // A failed `board` call is reported and makes the command exit 1; the report then holds
 // what did work.
 import { parseArgs } from "node:util";
-import { call, FEEDBACK_BOARD, listTasks } from "../board/cli.js";
+import { BODY_LIST_LIMIT, BODY_LIST_MAX_PAGES, call, FEEDBACK_BOARD, listTasks } from "../board/cli.js";
 import { clip } from "../lib/proposal.js";
 import { loadSetups } from "../setups/cli.js";
 import {
@@ -101,7 +101,7 @@ async function owners(ids, errors) {
   const worker = async () => {
     for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
       try {
-        const detail = await call(["show", id, "--json"]);
+        const detail = await call(["show", id, "--json"], { retry: "read" });
         if (!string(detail?.task?.status)) throw new Error(`board show ${id}: expected a task with a status`);
         found.set(id, {
           status: detail.task.status,
@@ -130,7 +130,7 @@ async function declinedNotes(ids, errors) {
   const worker = async () => {
     for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
       try {
-        const detail = await call(["show", id, "--json"]);
+        const detail = await call(["show", id, "--json"], { retry: "read" });
         found.set(id, Array.isArray(detail?.notes) ? detail.notes : []);
       } catch (error) {
         errors.push(error.message);
@@ -143,7 +143,7 @@ async function declinedNotes(ids, errors) {
 
 async function loadBoardStatuses(errors) {
   try {
-    const boards = await call(["boards", "--json"]);
+    const boards = await call(["boards", "--json"], { retry: "read" });
     if (!Array.isArray(boards)) throw new Error("board boards: expected a list of boards");
     const map = new Map();
     for (const board of boards) {
@@ -386,7 +386,7 @@ async function collectWithMeta({
   }
   let tasks;
   try {
-    tasks = checkTasks(await listTasks(["--board", FEEDBACK_BOARD]));
+    tasks = checkTasks(await listTasks(["--board", FEEDBACK_BOARD], { limit: BODY_LIST_LIMIT, maxPages: BODY_LIST_MAX_PAGES }));
   } catch (error) {
     result.errors.push(error.message);
     return { result, boardStatuses: null, now };

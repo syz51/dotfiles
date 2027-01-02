@@ -123,7 +123,7 @@ export function remoteUrl(repo, env = process.env) {
 // The configured boards' repositories: [{ board, repo }]. A missing board or one with no
 // repository is an error, as the config names it.
 export async function boardRepos(slugs) {
-  const boards = await call(["boards", "--json"]);
+  const boards = await call(["boards", "--json"], { retry: "read" });
   if (!Array.isArray(boards)) throw new Error("board boards: expected a list of boards");
   return slugs.flatMap((slug) => {
     const board = boards.find((entry) => entry?.slug === slug);
@@ -138,7 +138,7 @@ export async function boardRepos(slugs) {
 // Boards in excludeBoards are skipped. When onlyBoards is supplied (--board), every slug
 // must belong to the resolved set and only those boards are expanded.
 export async function resolveTargets(config, { onlyBoards = null, boards = null } = {}) {
-  const allBoards = boards ?? await call(["boards", "--json"]);
+  const allBoards = boards ?? await call(["boards", "--json"], { retry: "read" });
   if (!Array.isArray(allBoards)) throw new Error("board boards: expected a list of boards");
   const bySlug = new Map();
   for (const entry of allBoards) {
@@ -436,11 +436,11 @@ export async function reviewRepo({ board, repo }, config, { file = true, now = D
       try {
         let added;
         try {
-          added = await call([...baseArgs, ...(passRegister ? ["--register"] : []), "--json"], { what: `board add on ${board}` });
+          added = await call([...baseArgs, ...(passRegister ? ["--register"] : []), "--json"], { what: `board add on ${board}`, retry: "connect" });
         } catch (error) {
           if (!passRegister || !UNKNOWN_REGISTER_FLAG.test(String(error?.message ?? ""))) throw error;
           passRegister = false;
-          added = await call([...baseArgs, "--json"], { what: `board add on ${board}` });
+          added = await call([...baseArgs, "--json"], { what: `board add on ${board}`, retry: "connect" });
         }
         record.confirmed.push({ ...finding, task: added?.id ?? null });
       } catch (error) {

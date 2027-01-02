@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BODY_LIST_LIMIT } from "../board/cli.js";
 import { checkTasks, report, run, summaryLines } from "./cli.js";
 import {
   buildClarityProposal,
   buildStaleRoutedProposal,
   clarityHygieneKey,
   countPostDeclineReports,
+  escalateFeedbackHygiene,
   extractLastActivityAt,
   findExistingClarityProposal,
   findExistingStaleProposal,
@@ -24,8 +26,11 @@ import {
   COMPILE_INTENT,
   compilationSummaryLines,
   compileKey,
+  fileCompilationTasks,
+  fileRegressionTasks,
   findExistingCompilationTask,
   findExistingRegressionTask,
+  listBoardTasksAllStatuses,
   loadLessons,
   parseLessonFrontmatter,
   REGRESSION_INTENT,
@@ -257,6 +262,7 @@ if (args[0] === "ls") {
     chmodSync(board, 0o755);
     setEnv({
       CLAUDE_FACTORY_BOARD: board,
+      CLAUDE_FACTORY_BOARD_RETRY_MS: undefined,
       FAKE_BOARD_LOG: join(scratch, "board.jsonl"),
       FAKE_BOARD_LS: JSON.stringify(TASKS),
       FAKE_BOARD_LS_FILE: undefined,
@@ -291,7 +297,7 @@ if (args[0] === "ls") {
   test("reads the feedback board and each routed owner once, and prints the report", async () => {
     expect(await run(["--days", "7"])).toBe(0);
     const [list, ...shows] = calls();
-    expect(list).toEqual(["ls", "--board", "board-feedback", "--json", "--limit", "1000"]);
+    expect(list).toEqual(["ls", "--board", "board-feedback", "--json", "--limit", String(BODY_LIST_LIMIT)]);
     // Duplicates and declined items have no owner to look up.
     expect(shows.map((args) => args[1]).sort()).toEqual(["agent-board-12", "dotfiles-2", "dotfiles-9"]);
     expect(shows.every((args) => args[0] === "show" && args[2] === "--json")).toBe(true);
@@ -317,7 +323,7 @@ if (args[0] === "ls") {
   test("an unreadable list fails the report; bad options exit 2", async () => {
     setEnv({ FAKE_BOARD_LS: "not json" });
     expect(await run([])).toBe(1);
-    expect(output.join("\n")).toContain("Failed: board ls --board board-feedback --json --limit 1000: unreadable output");
+    expect(output.join("\n")).toContain(`Failed: board ls --board board-feedback --json --limit ${BODY_LIST_LIMIT}: unreadable output`);
     output.length = 0;
     setEnv({ FAKE_BOARD_LS: JSON.stringify([{ ...TASKS[0], feedback: { about: "board" } }]) });
     expect(await run(["--json"])).toBe(1);
@@ -337,7 +343,7 @@ if (args[0] === "ls") {
     expect(output[0]).toContain("Usage: bun ~/.config/agents/factory/cli.js evolve");
   }, EVOLVE_TIMEOUT);
 
-  test("pages with --after when more than 1000 tasks exist and counts items on every page", async () => {
+  test("pages with --after at <=50 items per page, reads >5,000-item histories in evolve and listBoardTasksAllStatuses, and detects stalled pagination", async () => {
     const lsFile = join(scratch, "tasks.json");
     const recent = new Date(Date.now() - 2 * 3_600_000).toISOString();
     const old = new Date(Date.now() - 30 * 24 * 3_600_000).toISOString();
@@ -346,27 +352,110 @@ if (args[0] === "ls") {
       feedback: { about: "board", source: "agent", signature: `sig-${id}`, reports: 1, reporters: ["claude:a"], last_reported_at: at, ...(resolution && { resolution }) },
     });
     const many = [
-      ...Array.from({ length: 1000 }, (_, i) => mk(`g${i + 1}`, { at: i === 0 ? recent : old })),
-      ...Array.from({ length: 49 }, (_, i) => mk(`g${1001 + i}`, { at: recent })),
-      mk("g1050", { at: recent, resolution: { kind: "routed", at: recent, by: "t3:triage", task: "agent-board-12" } }),
+      ...Array.from({ length: 50 }, (_, i) => mk(`g${i + 1}`, { at: i === 0 ? recent : old })),
+      ...Array.from({ length: 50 }, (_, i) => mk(`g${51 + i}`, { at: recent })),
+      ...Array.from({ length: 19 }, (_, i) => mk(`g${101 + i}`, { at: recent })),
+      mk("g120", { at: recent, resolution: { kind: "routed", at: recent, by: "t3:triage", task: "agent-board-12" } }),
     ];
     writeFileSync(lsFile, JSON.stringify(many));
     setEnv({ FAKE_BOARD_LS_FILE: lsFile });
     expect(await run(["--json"])).toBe(0);
     const result = JSON.parse(output[0]);
     expect(result.errors).toEqual([]);
-    // 1 active item on page 1 + 50 active items on page 2, including the routed item on page 2.
-    expect(result.totals).toMatchObject({ items: 51, reports: 51, routedOpen: 1 });
+    // 1 active item on page 1 + 50 on page 2 + 20 on page 3, including the routed item on page 3.
+    expect(result.totals).toMatchObject({ items: 71, reports: 71, routedOpen: 1 });
     expect(calls().filter((args) => args[0] === "ls")).toEqual([
-      ["ls", "--board", "board-feedback", "--json", "--limit", "1000"],
-      ["ls", "--board", "board-feedback", "--after", "g1000", "--json", "--limit", "1000"],
+      ["ls", "--board", "board-feedback", "--json", "--limit", "50"],
+      ["ls", "--board", "board-feedback", "--after", "g50", "--json", "--limit", "50"],
+      ["ls", "--board", "board-feedback", "--after", "g100", "--json", "--limit", "50"],
     ]);
 
     // Stalled pagination is reported and exits 1.
     output.length = 0;
     setEnv({ FAKE_BOARD_IGNORE_AFTER: "1" });
     expect(await run(["--json"])).toBe(1);
-    expect(JSON.parse(output[0]).errors).toEqual([expect.stringContaining("pagination stalled at g1000")]);
+    expect(JSON.parse(output[0]).errors).toEqual([expect.stringContaining("pagination stalled at g50")]);
+
+    // Full-history >5,000-item pagination (>100 pages at limit 50) works in both
+    // `factory evolve` and `listBoardTasksAllStatuses` without hitting a 5,000-item cap.
+    const fastLog = join(scratch, "fast-evolve-board.log");
+    const fastBoard = join(scratch, "fast-evolve-board");
+    writeFileSync(fastBoard, `#!/bin/sh
+echo "$*" >> ${JSON.stringify(fastLog)}
+after=0
+limit=50
+board="board-feedback"
+icebox=0
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--after" ]; then after="\${arg#g}"; after="\${after#t-}"; after="\${after#ice-}"; fi
+  if [ "$prev" = "--limit" ]; then limit="$arg"; fi
+  if [ "$prev" = "--board" ]; then board="$arg"; fi
+  if [ "$arg" = "--icebox" ]; then icebox=1; fi
+  prev="$arg"
+done
+if [ "$board" = "board-feedback" ]; then
+  awk -v start="$((after + 1))" -v limit="$limit" -v total="5020" -v recent=${JSON.stringify(recent)} -v old=${JSON.stringify(old)} '
+  BEGIN {
+    printf "["
+    n = 0
+    for (i = start; i <= total && n < limit; i++) {
+      if (n > 0) printf ","
+      at = (i == 1 || i > 5000) ? recent : old
+      printf "{\\"id\\":\\"g%d\\",\\"title\\":\\"item g%d\\",\\"status\\":\\"done\\",\\"created_at\\":\\"%s\\",\\"feedback\\":{\\"about\\":\\"board\\",\\"source\\":\\"agent\\",\\"signature\\":\\"sig-%d\\",\\"reports\\":1,\\"reporters\\":[\\"claude:a\\"],\\"last_reported_at\\":\\"%s\\"}}", i, i, at, i, at
+      n++
+    }
+    print "]"
+  }'
+  exit 0
+fi
+if [ "$icebox" = "1" ]; then
+  awk -v start="$((after + 1))" -v limit="$limit" -v total="60" '
+  BEGIN {
+    printf "["
+    n = 0
+    for (i = start; i <= total && n < limit; i++) {
+      if (n > 0) printf ","
+      printf "{\\"id\\":\\"ice-%d\\",\\"title\\":\\"Ice %d\\",\\"status\\":\\"open\\",\\"body\\":\\"body %d\\",\\"created_at\\":\\"2026-11-05T10:00:00Z\\",\\"updated_at\\":\\"2026-11-05T10:00:00Z\\"}", i, i, i
+      n++
+    }
+    print "]"
+  }'
+  exit 0
+fi
+awk -v start="$((after + 1))" -v limit="$limit" -v total="5020" '
+BEGIN {
+  printf "["
+  n = 0
+  for (i = start; i <= total && n < limit; i++) {
+    if (n > 0) printf ","
+    printf "{\\"id\\":\\"t-%d\\",\\"title\\":\\"Task %d\\",\\"status\\":\\"open\\",\\"body\\":\\"body %d\\",\\"created_at\\":\\"2026-11-05T10:00:00Z\\",\\"updated_at\\":\\"2026-11-05T10:00:00Z\\"}", i, i, i
+    n++
+  }
+  print "]"
+}'
+`);
+    chmodSync(fastBoard, 0o755);
+    setEnv({ CLAUDE_FACTORY_BOARD: fastBoard, FAKE_BOARD_IGNORE_AFTER: undefined });
+
+    output.length = 0;
+    expect(await run(["--json"])).toBe(0);
+    const largeEvolve = JSON.parse(output[0]);
+    expect(largeEvolve.errors).toEqual([]);
+    // g1 + g5001..g5020 = 21 active items across 101 pages.
+    expect(largeEvolve.totals).toMatchObject({ items: 21, reports: 21 });
+
+    const allDotfiles = await listBoardTasksAllStatuses("dotfiles");
+    expect(allDotfiles).toHaveLength(5080);
+    expect([allDotfiles[0].id, allDotfiles[5019].id, allDotfiles[5020].id, allDotfiles.at(-1).id]).toEqual(["t-1", "t-5020", "ice-1", "ice-60"]);
+    const logged = readFileSync(fastLog, "utf8").trim().split("\n");
+    const fbPages = logged.filter((line) => line.includes("--board board-feedback"));
+    const activePages = logged.filter((line) => line.includes("--board dotfiles") && !line.includes("--icebox"));
+    const iceboxPages = logged.filter((line) => line.includes("--board dotfiles") && line.includes("--icebox"));
+    expect(fbPages).toHaveLength(101);
+    expect(activePages).toHaveLength(101);
+    expect(iceboxPages).toHaveLength(2);
+    expect(logged.every((line) => line.includes("--limit 50"))).toBe(true);
   }, EVOLVE_TIMEOUT);
 
   test("--evaluate bridges scores.jsonl and lessons/*.md to lab evaluate and returns structured statistical verdicts", async () => {
@@ -1472,6 +1561,238 @@ adopted: "2026-12-10T00:00:00Z"
       expect(fields).toContain("created_at");
       expect(fields).toContain("updated_at");
     }
+  }, EVOLVE_TIMEOUT);
+
+  test("retries transient read errors on show/boards and connect-only errors on add, never ambiguous post-send timeouts", async () => {
+    const now = Date.now();
+    const daysAgo = (d) => new Date(now - d * 24 * 3_600_000).toISOString();
+    const attemptLog = join(scratch, "retry-attempts.jsonl");
+    writeFileSync(attemptLog, "");
+    const attemptCounts = () => {
+      const out = {};
+      for (const line of readFileSync(attemptLog, "utf8").split("\n").filter(Boolean)) {
+        const key = JSON.parse(line);
+        out[key] = (out[key] ?? 0) + 1;
+      }
+      return out;
+    };
+    const fbTasks = [
+      {
+        id: "bf-routed",
+        title: "routed stale",
+        status: "done",
+        created_at: daysAgo(45),
+        feedback: {
+          about: "board",
+          source: "agent",
+          signature: "sig-routed",
+          reports: 1,
+          reporters: ["a"],
+          last_reported_at: daysAgo(45),
+          resolution: { kind: "routed", at: daysAgo(45), by: "t3:triage", task: "dotfiles-10" },
+        },
+      },
+      {
+        id: "bf-declined",
+        title: "declined recurring",
+        status: "done",
+        created_at: daysAgo(15),
+        feedback: {
+          about: "hooks",
+          source: "agent",
+          signature: "sig-declined",
+          reports: 5,
+          reporters: ["a"],
+          last_reported_at: daysAgo(1),
+          resolution: { kind: "declined", at: daysAgo(10), by: "t3:triage", reason: "use uv run" },
+        },
+      },
+    ];
+    const flakyBoard = join(scratch, "flaky-evolve-board");
+    writeFileSync(flakyBoard, `#!/usr/bin/env bun
+import { appendFileSync, readFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const opt = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
+const key = args[0] === "add"
+  ? "add:" + (opt("--board") ?? "") + ":" + args[1] + (args.includes("--register") ? ":reg" : "")
+  : args.join(" ");
+appendFileSync(${JSON.stringify(attemptLog)}, JSON.stringify(key) + "\\n");
+const attempt = readFileSync(${JSON.stringify(attemptLog)}, "utf8").split("\\n").filter(Boolean).filter((line) => JSON.parse(line) === key).length;
+
+if (args[0] === "ls") {
+  const board = opt("--board");
+  if (board === "board-feedback") {
+    console.log(${JSON.stringify(JSON.stringify(fbTasks))});
+    process.exit(0);
+  }
+  console.log("[]");
+  process.exit(0);
+}
+if (args[0] === "show") {
+  if (attempt === 1) {
+    console.error("board: error: server answered 502 Bad Gateway");
+    process.exit(1);
+  }
+  if (args[1] === "dotfiles-10") {
+    console.log(JSON.stringify({ task: { id: "dotfiles-10", status: "open", board: "dotfiles", created_at: ${JSON.stringify(daysAgo(45))}, updated_at: ${JSON.stringify(daysAgo(40))} }, notes: [], history: [] }));
+    process.exit(0);
+  }
+  if (args[1] === "bf-declined") {
+    console.log(JSON.stringify({
+      task: { id: "bf-declined", status: "done" },
+      notes: [
+        { kind: "feedback", at: ${JSON.stringify(daysAgo(8))}, text: "reported again (2 reports): hit" },
+        { kind: "feedback", at: ${JSON.stringify(daysAgo(4))}, text: "reported again (3 reports): hit" },
+        { kind: "feedback", at: ${JSON.stringify(daysAgo(2))}, text: "reported again (4 reports): hit" },
+        { kind: "feedback", at: ${JSON.stringify(daysAgo(1))}, text: "reported again (5 reports): hit" },
+      ],
+      history: [],
+    }));
+    process.exit(0);
+  }
+  process.exit(1);
+}
+if (args[0] === "boards") {
+  const mode = process.env.FLAKY_BOARDS_MODE ?? "once";
+  if (mode === "once" && attempt === 1) {
+    console.error("board: HTTP 503 Service Unavailable");
+    process.exit(1);
+  }
+  if (mode === "fail-next" && attempt === Number(process.env.FLAKY_BOARDS_FAIL_AT ?? "0")) {
+    console.error("board: HTTP/1.1 504 Gateway Timeout");
+    process.exit(1);
+  }
+  console.log(JSON.stringify([
+    { slug: "dotfiles", status: "active", repos: ["github.com/syz51/dotfiles"] },
+    { slug: "t3code", status: "active", repos: ["github.com/syz51/t3code"] },
+  ]));
+  process.exit(0);
+}
+if (args[0] === "add") {
+  const mode = process.env.FLAKY_ADD_MODE ?? "connect";
+  if (mode === "connect" && attempt === 1) {
+    console.error("board: board server unreachable: client error (Connect): operation timed out");
+    process.exit(1);
+  }
+  if (mode === "ambiguous") {
+    console.error("board: board server did not answer within 20s: check with a read whether this change took effect before you repeat it: operation timed out");
+    process.exit(1);
+  }
+  console.log(JSON.stringify({ id: (opt("--board") ?? "dotfiles") + "-999", title: args[1], status: "open" }));
+  process.exit(0);
+}
+process.exit(2);
+`);
+    chmodSync(flakyBoard, 0o755);
+    setEnv({ CLAUDE_FACTORY_BOARD: flakyBoard, CLAUDE_FACTORY_BOARD_RETRY_MS: "0,0", FLAKY_ADD_MODE: "connect", FLAKY_BOARDS_MODE: "once" });
+
+    // 1. evolve run with --escalate: show (owners + declinedNotes), boards (loadBoardStatuses),
+    //    and hygiene board add all recover from transient read / connect errors.
+    output.length = 0;
+    expect(await run(["--days", "7", "--escalate", "--stale-threshold", "1", "--max-stale", "1", "--max-clarity", "1", "--json"])).toBe(0);
+    const evolved = JSON.parse(output[0]);
+    expect(evolved.errors).toEqual([]);
+    expect(evolved.hygiene.stale.filed).toHaveLength(1);
+    expect(evolved.hygiene.clarity.filed).toHaveLength(1);
+    let counts = attemptCounts();
+    expect(counts["show dotfiles-10 --json"]).toBe(2);
+    expect(counts["show bf-declined --json"]).toBe(2);
+    expect(counts["boards --json"]).toBe(2);
+    const hygieneAddKeys = Object.keys(counts).filter((k) => k.startsWith("add:dotfiles:"));
+    expect(hygieneAddKeys).toHaveLength(2);
+    for (const k of hygieneAddKeys) expect(counts[k]).toBe(2);
+
+    // 2. Ambiguous post-send timeout in hygiene addProposal is NEVER retried (1 attempt only).
+    writeFileSync(attemptLog, "");
+    setEnv({ FLAKY_ADD_MODE: "ambiguous" });
+    const ambHygiene = await escalateFeedbackHygiene({
+      staleRouted: [{ id: "bf-a", task: "t3code-1", board: "t3code", about: "board", title: "x", status: "open", ageDays: 40, idleDays: 40 }],
+      boardStatuses: new Map([["t3code", "active"]]),
+      staleThreshold: 1,
+      maxStale: 1,
+      maxClarity: 0,
+      now,
+    });
+    expect(ambHygiene.stale.filed).toEqual([]);
+    expect(ambHygiene.errors).toEqual([expect.stringContaining("check with a read whether this change took effect")]);
+    counts = attemptCounts();
+    const ambHygieneKey = Object.keys(counts).find((k) => k.startsWith("add:t3code:"));
+    expect(counts[ambHygieneKey]).toBe(1);
+
+    // 3. fileCompilationTasks and fileRegressionTasks: transient `board boards` 504 + `board add`
+    //    connect failure recover cleanly, while ambiguous post-send timeout on `board add` is never retried.
+    const lessonsDir = join(scratch, "retry-lessons");
+    mkdirSync(lessonsDir, { recursive: true });
+    writeFileSync(join(lessonsDir, "c1.md"), `---
+id: c1-compile
+title: Enforce oxlint no-raw-sql
+kind: bad
+status: verified
+scope: instruction
+rule: Never interpolate SQL.
+repo: github.com/syz51/t3code
+metric:
+  tool: oxlint
+  rule: no-raw-sql
+adopted: "2026-12-01T00:00:00Z"
+---
+`);
+    writeFileSync(join(lessonsDir, "r1.md"), `---
+id: r1-regress
+title: Regressed rule
+kind: bad
+status: adopted
+scope: instruction
+rule: Avoid bad pattern.
+repo: github.com/syz51/t3code
+metric:
+  tool: oxlint
+  rule: bad-pattern
+adopted: "2026-12-01T00:00:00Z"
+---
+`);
+    const evaluation = {
+      evaluations: [
+        { lesson: "c1-compile", verdict: "improved", metric: "oxlint:no-raw-sql", before: { n: 10, positives: 5, rate: 0.5 }, after: { n: 10, positives: 0, rate: 0 } },
+        { lesson: "r1-regress", verdict: "worse", metric: "oxlint:bad-pattern", before: { n: 10, positives: 1, rate: 0.1 }, after: { n: 10, positives: 5, rate: 0.5 } },
+      ],
+    };
+
+    // Compile: boards fails on call #1 -> retries on #2; add fails once on connect -> retries and succeeds.
+    writeFileSync(attemptLog, "");
+    setEnv({ FLAKY_BOARDS_MODE: "fail-next", FLAKY_BOARDS_FAIL_AT: "1", FLAKY_ADD_MODE: "connect" });
+    const compiled = await fileCompilationTasks({ evaluation, scoresPath: join(scratch, "no-scores.jsonl"), lessonsDir });
+    expect(compiled.errors).toEqual([]);
+    expect(compiled.filed).toHaveLength(1);
+    expect(compiled.filed[0].board).toBe("t3code");
+    counts = attemptCounts();
+    expect(counts["boards --json"]).toBe(2);
+    const compileAddKey = Object.keys(counts).find((k) => k.startsWith("add:t3code:Compile "));
+    expect(counts[compileAddKey]).toBe(2);
+
+    // Regression: boards fails on call #3 -> retries on #4; add fails once on connect -> retries and succeeds.
+    setEnv({ FLAKY_BOARDS_MODE: "fail-next", FLAKY_BOARDS_FAIL_AT: "3", FLAKY_ADD_MODE: "connect" });
+    const regressed = await fileRegressionTasks({ evaluation, scoresPath: join(scratch, "no-scores.jsonl"), lessonsDir });
+    expect(regressed.errors).toEqual([]);
+    expect(regressed.filed).toHaveLength(1);
+    expect(regressed.filed[0].board).toBe("t3code");
+    counts = attemptCounts();
+    expect(counts["boards --json"]).toBe(4);
+    const regressAddKey = Object.keys(counts).find((k) => k.startsWith("add:t3code:Proposal: "));
+    expect(counts[regressAddKey]).toBe(2);
+
+    // Ambiguous post-send timeout on compile & regression board add is NEVER retried.
+    writeFileSync(attemptLog, "");
+    setEnv({ FLAKY_BOARDS_MODE: "none", FLAKY_ADD_MODE: "ambiguous" });
+    const ambCompile = await fileCompilationTasks({ evaluation, scoresPath: join(scratch, "no-scores.jsonl"), lessonsDir });
+    expect(ambCompile.filed).toEqual([]);
+    expect(ambCompile.errors).toEqual([expect.stringContaining("check with a read whether this change took effect")]);
+    const ambRegress = await fileRegressionTasks({ evaluation, scoresPath: join(scratch, "no-scores.jsonl"), lessonsDir });
+    expect(ambRegress.filed).toEqual([]);
+    expect(ambRegress.errors).toEqual([expect.stringContaining("check with a read whether this change took effect")]);
+    counts = attemptCounts();
+    expect(counts[Object.keys(counts).find((k) => k.startsWith("add:t3code:Compile "))]).toBe(1);
+    expect(counts[Object.keys(counts).find((k) => k.startsWith("add:t3code:Proposal: "))]).toBe(1);
   }, EVOLVE_TIMEOUT);
 });
 
