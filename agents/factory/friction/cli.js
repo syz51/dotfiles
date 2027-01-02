@@ -63,6 +63,12 @@ const ERROR_LINE = 160;
 const MATCH_WINDOW = 7 * 24 * HOUR;
 const MATCH_ITEMS = 200;
 const CLOSED_MATCH_ITEMS = 50;
+// Page size for `board ls --live` / `--open` in friction capture. Live feedback items
+// carry full task bodies (~1.7–2 KB uncompressed each), so requesting 1000 in a single
+// HTTP response (>550 KB) routinely exceeds board's 20s timeout (and 8s per-attempt read
+// timeout) over Tailscale DERP relays. Paging in 50-item chunks (~85–100 KB per response)
+// keeps every request comfortably under timeout while paging up to 5000 live items.
+export const LIVE_LIST_LIMIT = 50;
 const CLOSED = new Set(["done", "dropped"]);
 const LIVE_UNSUPPORTED = /the server does not filter live feedback items yet;\s*upgrade it|unexpected argument '--live'/i;
 // Duplicate and routing links followed at most, as the board does.
@@ -258,7 +264,7 @@ function feedbackItems(tasks, { openOnly = false } = {}) {
 // The board's unresolved feedback items, by id: fallback when the server or CLI lacks
 // `board ls --live`.
 export async function unresolvedItems() {
-  return feedbackItems(await listTasks(["--board", FEEDBACK_BOARD, "--open"]), { openOnly: true });
+  return feedbackItems(await listTasks(["--board", FEEDBACK_BOARD, "--open"], { limit: LIVE_LIST_LIMIT }), { openOnly: true });
 }
 
 // The board's live feedback items, by id (unresolved, declined, or routed to / duplicating
@@ -267,7 +273,7 @@ export async function unresolvedItems() {
 async function fetchLiveItems() {
   let tasks;
   try {
-    tasks = await listTasks(["--live", "--board", FEEDBACK_BOARD]);
+    tasks = await listTasks(["--live", "--board", FEEDBACK_BOARD], { limit: LIVE_LIST_LIMIT });
   } catch (error) {
     if (!LIVE_UNSUPPORTED.test(String(error?.message ?? ""))) throw error;
     return { items: await unresolvedItems(), liveFilter: false };
@@ -522,7 +528,7 @@ async function boardCapabilities() {
 // duplicate links to the canonical feedback item's id, setup and signature, while keeping a
 // routed item's own feedback id, setup and signature (its target is a plain task).
 async function itemState(id, depth = 0) {
-  const shown = await boardCall(["show", id, "--json"], { what: `board show ${id}` });
+  const shown = await boardCall(["show", id, "--json"], { what: `board show ${id}`, retry: "read" });
   const task = shown?.task;
   if (typeof task?.status !== "string") throw new Error(`board show ${id}: expected {task: {status}}`);
   const about = task.feedback?.about;
@@ -613,7 +619,7 @@ async function file(record, finding, n, filed, live = new Map(), { agent = frict
   }
   const args = ["--agent", agent, ...(register ? ["--register"] : []), "feedback", "--source", "capture", "--about", about, "--activity", finding.activity];
   if (sentSignature) args.push("--signature", sentSignature);
-  const result = await boardCall([...args, "--json", "--", feedbackText(finding, record)], { what: `board feedback for ${filing}` });
+  const result = await boardCall([...args, "--json", "--", feedbackText(finding, record)], { what: `board feedback for ${filing}`, retry: "connect" });
   // The board answers with the item the report was filed on or added to.
   const task = result?.task?.id;
   if (typeof task !== "string") throw new Error("board feedback: expected {task: {id}, duplicate, reports}");

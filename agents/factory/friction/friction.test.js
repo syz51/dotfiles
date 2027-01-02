@@ -8,7 +8,7 @@ import { readJson, readJsonl } from "../lib/state.js";
 import { Rollout, writeRollouts } from "../lib/testing/codex.js";
 import { Transcript, writeProjects } from "../lib/testing/transcripts.js";
 import { locate } from "../scoring/review-scope.js";
-import { batchJudgeSchema, batchJudgeSystem, checkBatchFindings, checkFindings, completedTurns, DEFAULT_BATCH_SIZE, DEFAULT_CLI, feedbackText, filedItems, frictionAgent, judgeSchema, judgeSystem, LABEL, liveItems, matchItems, MAX_BATCH_CHARS, parseBatchFindings, planBatches, plist, run, skippedCwd, subprocessErrorLine, SYSTEMD_UNIT, systemdUnits, unresolvedItems } from "./cli.js";
+import { batchJudgeSchema, batchJudgeSystem, checkBatchFindings, checkFindings, completedTurns, DEFAULT_BATCH_SIZE, DEFAULT_CLI, feedbackText, filedItems, frictionAgent, judgeSchema, judgeSystem, LABEL, LIVE_LIST_LIMIT, liveItems, matchItems, MAX_BATCH_CHARS, parseBatchFindings, planBatches, plist, run, skippedCwd, subprocessErrorLine, SYSTEMD_UNIT, systemdUnits, unresolvedItems } from "./cli.js";
 import { findRuntimeViolation } from "../../hooks/guard-runtimes.js";
 import { expectedFindingReason, expectedRefusalReason } from "./filters.js";
 import { claudeTurns, codexTurns, digest, filedFeedback, resolvedFeedback, signals } from "./turns.js";
@@ -116,6 +116,7 @@ console.log(JSON.stringify({ task: { id: "board-feedback-" + count, board: "boar
 `);
   setEnv({
     CLAUDE_FACTORY_STATE: join(scratch, "state"), CLAUDE_FACTORY_BIN: FAKE_CLAUDE, CLAUDE_FACTORY_AGY_BIN: undefined, CLAUDE_FACTORY_BOARD: board,
+    CLAUDE_FACTORY_BOARD_RETRY_MS: "0,0",
     CLAUDE_FACTORY_HOST: "test-host", CLAUDE_FACTORY_SNAPSHOT_SYNC: "off",
     CLAUDE_FACTORY_PLATFORM: "darwin",
     CLAUDE_FACTORY_LAUNCH_AGENTS: join(scratch, "LaunchAgents"), CLAUDE_FACTORY_LAUNCHCTL: launchctl,
@@ -1033,7 +1034,7 @@ describe("matching known items", () => {
     expect(call.system).toContain('# Known items');
     expect(call.system).toContain('## board\n\n- board-feedback-40: "Item board-feedback-40"');
     expect(call.system).toContain('## hooks\n\n- board-feedback-41: "Item board-feedback-41"');
-    expect(log("board.jsonl").filter((args) => args[0] === "ls")).toEqual([["ls", "--live", "--board", "board-feedback", "--json", "--limit", "1000"]]);
+    expect(log("board.jsonl").filter((args) => args[0] === "ls")).toEqual([["ls", "--live", "--board", "board-feedback", "--json", "--limit", String(LIVE_LIST_LIMIT)]]);
     const filed = feedbackCalls();
     expect(filed).toHaveLength(2);
     for (const args of filed) expect(args.slice(0, -2)).toEqual(["--agent", frictionAgent(), "--register", "feedback", "--source", "capture", "--about", "board", "--activity", "build", "--signature", "board:item board-feedback-40", "--json"]);
@@ -1194,8 +1195,8 @@ describe("matching known items", () => {
     expect(await run(["run"], context(roots))).toBe(0);
     expect(console.error).not.toHaveBeenCalled();
     expect(log("board.jsonl").filter((args) => args[0] === "ls")).toEqual([
-      ["ls", "--live", "--board", "board-feedback", "--json", "--limit", "1000"],
-      ["ls", "--board", "board-feedback", "--open", "--json", "--limit", "1000"],
+      ["ls", "--live", "--board", "board-feedback", "--json", "--limit", String(LIVE_LIST_LIMIT)],
+      ["ls", "--board", "board-feedback", "--open", "--json", "--limit", String(LIVE_LIST_LIMIT)],
     ]);
     const [call] = log("claude.jsonl");
     expect(call.system).toContain('- board-feedback-40: "Item board-feedback-40"');
@@ -1277,17 +1278,18 @@ describe("matching known items", () => {
     answer("");
     expect(await run(["run"], context(roots))).toBe(1);
     expect(console.error.mock.calls.flat().join("\n")).toContain("Listing live feedback failed; matching only capture's own items");
-    expect(log("board.jsonl").filter((args) => args[0] === "ls")).toEqual([["ls", "--live", "--board", "board-feedback", "--json", "--limit", "1000"]]);
+    expect(log("board.jsonl").filter((args) => args[0] === "ls")).toEqual([["ls", "--live", "--board", "board-feedback", "--json", "--limit", String(LIVE_LIST_LIMIT)]]);
     expect(log("claude.jsonl")[0].system).toContain("board-feedback-30");
     expect(feedbackCalls()).toHaveLength(2);
   }, FRICTION_TIMEOUT);
 
-  test("pages with --after when more than 1000 live items exist and offers the newest ones to the judge", async () => {
+  test("pages with --after in DERP-safe LIVE_LIST_LIMIT chunks and offers the newest ones to the judge", async () => {
     const roots = fixture();
     const tasksFile = join(scratch, "tasks.json");
     const statuses = ["open", "doing", "blocked", "review", "done"];
+    const total = LIVE_LIST_LIMIT * 4 + 25;
     const tasks = {};
-    for (let i = 1; i <= 1050; i++) {
+    for (let i = 1; i <= total; i++) {
       const id = `board-feedback-${i}`;
       const at = new Date(Date.UTC(2026, 9, 1, 0, i)).toISOString();
       const status = statuses[(i - 1) % statuses.length];
@@ -1304,19 +1306,97 @@ describe("matching known items", () => {
     setEnv({ FAKE_BOARD_TASKS_FILE: tasksFile });
 
     const all = await liveItems();
-    expect(all.size).toBe(1050);
-    expect([all.has("board-feedback-1"), all.has("board-feedback-1050"), all.has("board-feedback-fixed-1")]).toEqual([true, true, false]);
+    expect(all.size).toBe(total);
+    expect([all.has("board-feedback-1"), all.has(`board-feedback-${total}`), all.has("board-feedback-fixed-1")]).toEqual([true, true, false]);
     expect(log("board.jsonl").filter((args) => args[0] === "ls")).toEqual([
-      ["ls", "--live", "--board", "board-feedback", "--json", "--limit", "1000"],
-      ["ls", "--live", "--board", "board-feedback", "--after", "board-feedback-1000", "--json", "--limit", "1000"],
+      ["ls", "--live", "--board", "board-feedback", "--json", "--limit", String(LIVE_LIST_LIMIT)],
+      ["ls", "--live", "--board", "board-feedback", "--after", `board-feedback-${LIVE_LIST_LIMIT}`, "--json", "--limit", String(LIVE_LIST_LIMIT)],
+      ["ls", "--live", "--board", "board-feedback", "--after", `board-feedback-${LIVE_LIST_LIMIT * 2}`, "--json", "--limit", String(LIVE_LIST_LIMIT)],
+      ["ls", "--live", "--board", "board-feedback", "--after", `board-feedback-${LIVE_LIST_LIMIT * 3}`, "--json", "--limit", String(LIVE_LIST_LIMIT)],
+      ["ls", "--live", "--board", "board-feedback", "--after", `board-feedback-${LIVE_LIST_LIMIT * 4}`, "--json", "--limit", String(LIVE_LIST_LIMIT)],
     ]);
 
     reset();
-    answer("board-feedback-1050");
+    answer(`board-feedback-${total}`);
     expect(await run(["run"], context(roots))).toBe(0);
-    // Item 1050 (a declined done item) sits on page 2 and is the newest, so the judge sees it first in Known items.
-    expect(log("claude.jsonl")[0].system).toContain('- board-feedback-1050: "Live item 1050"');
-    expect(feedbackCalls()[0]).toContain("board:item-1050");
+    // The newest item sits on the final page (past MATCH_ITEMS=200), so the judge sees it first in Known items.
+    expect(log("claude.jsonl")[0].system).toContain(`- board-feedback-${total}: "Live item ${total}"`);
+    expect(feedbackCalls()[0]).toContain(`board:item-${total}`);
+  }, FRICTION_TIMEOUT);
+
+  test("recovers cleanly from transient board ls, show, and connect-only feedback timeouts without retrying ambiguous writes", async () => {
+    const roots = fixture();
+    const stateFile = join(scratch, "flaky-state.json");
+    writeFileSync(stateFile, JSON.stringify({ ls: 0, show: 0, feedback: 0 }));
+    const flakyBoard = script(join(scratch, "flaky-friction-board"), `#!/usr/bin/env bun
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--help")) {
+  console.log("Usage: board feedback [OPTIONS] <TEXT>\\n      --agent <AGENT>\\n      --register\\n      --about <ABOUT>\\n      --source <SOURCE>\\n      --signature <SIGNATURE>\\n      --json");
+  process.exit(0);
+}
+appendFileSync(process.env.FAKE_BOARD_LOG, JSON.stringify(args) + "\\n");
+const counts = JSON.parse(readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+if (args[0] === "ls") {
+  counts.ls++;
+  writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(counts));
+  if (counts.ls === 1) {
+    console.error("board: board server did not answer within 20s: no change was sent, so check server health or repeat it in a few seconds: reading the server's answer: error decoding response body");
+    process.exit(1);
+  }
+  console.log(JSON.stringify([{
+    id: "board-feedback-40", board: "board-feedback", title: "Item board-feedback-40", status: "open", created_at: "2026-10-31T08:00:00Z",
+    feedback: { about: "board", source: "agent", signature: "board:item board-feedback-40", last_reported_at: "2026-10-31T08:00:00Z", reports: 1 },
+  }]));
+  process.exit(0);
+}
+if (args[0] === "show") {
+  counts.show++;
+  writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(counts));
+  if (counts.show === 1) {
+    console.error("board: board server did not answer within 20s: no change was sent, so check server health or repeat it in a few seconds: board server unreachable: operation timed out");
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    task: {
+      id: "board-feedback-40", board: "board-feedback", title: "Item board-feedback-40", status: "open", created_at: "2026-10-31T08:00:00Z",
+      feedback: { about: "board", source: "agent", signature: "board:item board-feedback-40", last_reported_at: "2026-10-31T08:00:00Z", reports: 1 },
+    },
+    notes: [], evidence: [], history: [],
+  }));
+  process.exit(0);
+}
+counts.feedback++;
+writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(counts));
+if (process.env.FAKE_AMBIGUOUS_WRITE) {
+  console.error("board: board server did not answer within 20s: check with a read whether this change took effect before you repeat it: operation timed out");
+  process.exit(1);
+}
+if (counts.feedback === 1) {
+  console.error("board: board server unreachable: client error (Connect): operation timed out");
+  process.exit(1);
+}
+console.log(JSON.stringify({ task: { id: "board-feedback-40", board: "board-feedback", title: "Item board-feedback-40", status: "open" }, duplicate: true, reports: 2 }));
+`);
+    setEnv({ CLAUDE_FACTORY_BOARD: flakyBoard });
+    answer("board-feedback-40");
+    expect(await run(["run"], context(roots))).toBe(0);
+    const counts = JSON.parse(readFileSync(stateFile, "utf8"));
+    expect(counts.ls).toBe(2);
+    expect(counts.show).toBe(3); // 1 transient failure + 1 success for turn 1, 1 success for turn 2
+    expect(counts.feedback).toBe(3); // 1 connect timeout + 1 success for turn 1, 1 success for turn 2
+    expect(records().filter((r) => r.kind === "filed")).toHaveLength(2);
+    expect(records().filter((r) => r.kind === "file-error")).toHaveLength(0);
+
+    // An ambiguous post-send timeout on `board feedback` must not be retried.
+    reset();
+    writeFileSync(stateFile, JSON.stringify({ ls: 1, show: 1, feedback: 0 }));
+    setEnv({ FAKE_AMBIGUOUS_WRITE: "1" });
+    answer("board-feedback-40");
+    expect(await run(["run"], context(roots))).toBe(1);
+    const afterAmbiguous = JSON.parse(readFileSync(stateFile, "utf8"));
+    expect(afterAmbiguous.feedback).toBe(2); // 1 attempt per turn, 0 retries
+    expect(records().filter((r) => r.kind === "file-error")).toHaveLength(2);
   }, FRICTION_TIMEOUT);
 
   test("unresolvedItems fallback skips closed items even when the server ignores --open", async () => {
