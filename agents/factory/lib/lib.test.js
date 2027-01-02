@@ -10,7 +10,7 @@ import { AGY_TIMEOUT_EXIT_CODE } from "../../../gemini/bin/agy-run.js";
 import { AGY_RUN, ClaudeCallError, claudeBin, judge, runTask, useAntigravity } from "./claude.js";
 import { hostId, sanitizeHost } from "./host.js";
 import { fromLitellm, litellmFetchedAt, LITELLM_FILE, LITELLM_URL, MAX_AGE_MS, refreshLitellm } from "./litellm.js";
-import { normalizeUsage, priceSource, requestCost } from "./pricing.js";
+import { normalizeUsage, PRICES, priceSource, requestCost } from "./pricing.js";
 import { buildHostSnapshot, mergeRemoteScores, publishHostSnapshot, SNAPSHOT_VERSION, validateSnapshot } from "./snapshots.js";
 import { latestBySession } from "../evolve/evaluate.js";
 import {
@@ -80,6 +80,48 @@ describe("pricing", () => {
     expect(priceSource("claude-fable-5-2")).toBe("table");
     expect(requestCost("claude-fable-5-2", tokens)).toBeCloseTo(8 + 40 + 0.2 + 10 + 16);
   });
+
+  test("resolves effort-suffixed PRICES models via base-model fallback while preserving exact-match precedence", () => {
+    setEnv({ CLAUDE_FACTORY_STATE: scratch });
+    const tokens = { input: 1e6, output: 1e6, cacheRead: 1e6, cacheWrite5m: 1e6, cacheWrite1h: 1e6 };
+    expect(priceSource("claude-opus-5-5-high")).toBe("table");
+    expect(requestCost("claude-opus-5-5-high", tokens)).toBeCloseTo(requestCost("claude-opus-5-5", tokens));
+    expect(priceSource("claude-fable-5-2-medium")).toBe("table");
+    expect(requestCost("claude-fable-5-2-medium", tokens)).toBeCloseTo(requestCost("claude-fable-5-2", tokens));
+    expect(priceSource("gemini-4-neon-xhigh")).toBe("table");
+    expect(requestCost("gemini-4-neon-xhigh", tokens)).toBeCloseTo(requestCost("gemini-4-neon", tokens));
+    expect(priceSource("claude-haiku-5-5-low")).toBe("table");
+    expect(requestCost("claude-haiku-5-5-low", { ...tokens, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 })).toBeCloseTo(0.5 + 2.5);
+
+    // An exact PRICES entry takes precedence over base-model fallback.
+    PRICES["claude-opus-5-5-xhigh"] = { input: 12, output: 60, cacheRead: 0.6 };
+    try {
+      expect(priceSource("claude-opus-5-5-xhigh")).toBe("table");
+      expect(requestCost("claude-opus-5-5-xhigh", { input: 1e6, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 })).toBeCloseTo(12);
+    } finally {
+      delete PRICES["claude-opus-5-5-xhigh"];
+    }
+
+    // Unknown models, non-effort or repeated suffixes, empty/non-strings, and prototype keys stay unpriced.
+    for (const model of [
+      "unknown-model-high",
+      "gemini-helium-high",
+      "claude-opus-5-5-ultra",
+      "claude-opus-5-5-high-high",
+      "-high",
+      "",
+      null,
+      undefined,
+      "toString",
+      "toString-high",
+      "constructor-low",
+      "__proto__-medium",
+      "hasOwnProperty-xhigh",
+    ]) {
+      expect(priceSource(model)).toBeNull();
+      expect(requestCost(model, tokens)).toBeNull();
+    }
+  });
 });
 
 describe("LiteLLM fallback prices", () => {
@@ -120,6 +162,43 @@ describe("LiteLLM fallback prices", () => {
     expect(requestCost("claude-opus-5-5", tokens({ input: 1e6 }))).toBeCloseTo(4);
     expect([priceSource("gpt-test"), priceSource("claude-opus-5-5"), priceSource("embedding-test"), priceSource("toString")]).toEqual(["litellm", "table", null, null]);
     expect(litellmFetchedAt()).toBe("2026-11-07T00:00:00.000Z");
+  });
+
+  test("resolves effort-suffixed LiteLLM models via base-model fallback with exact-match precedence", () => {
+    const dir = join(scratch, "effort-litellm");
+    writeJsonAtomic(join(dir, LITELLM_FILE), {
+      fetchedAt: "2026-11-07T00:00:00.000Z",
+      source: LITELLM_URL,
+      prices: {
+        ...entries,
+        "gpt-test-low": { input_cost_per_token: perToken(6), output_cost_per_token: perToken(30) },
+        "claude-opus-5-5-low": { input_cost_per_token: perToken(11), output_cost_per_token: perToken(22) },
+      },
+    });
+    setEnv({ CLAUDE_FACTORY_STATE: dir });
+
+    // Effort-suffixed LiteLLM fallback hits (including long-prompt tier).
+    expect(priceSource("gpt-test-high")).toBe("litellm");
+    expect(requestCost("gpt-test-high", tokens({ input: 50_000, output: 50_000, cacheRead: 50_000, cacheWrite5m: 50_000 }))).toBeCloseTo(0.05 * (2 + 10 + 0.1 + 2.5));
+    expect(requestCost("gpt-test-medium", tokens({ input: 100_000, cacheRead: 200_000, output: 100_000 }))).toBeCloseTo(0.1 * 4 + 0.2 * 0.2 + 0.1 * 15);
+    expect(priceSource("bare-test-xhigh")).toBe("litellm");
+    expect(requestCost("bare-test-xhigh", tokens({ input: 1e6, output: 1e6 }))).toBeCloseTo(4);
+
+    // Exact LiteLLM match beats both base LiteLLM and base PRICES fallback.
+    expect(priceSource("gpt-test-low")).toBe("litellm");
+    expect(requestCost("gpt-test-low", tokens({ input: 1e6, output: 1e6 }))).toBeCloseTo(36);
+    expect(priceSource("claude-opus-5-5-low")).toBe("litellm");
+    expect(requestCost("claude-opus-5-5-low", tokens({ input: 1e6, output: 1e6 }))).toBeCloseTo(33);
+
+    // On base-model fallback, PRICES still beats LiteLLM.
+    expect(priceSource("claude-opus-5-5-high")).toBe("table");
+    expect(requestCost("claude-opus-5-5-high", tokens({ input: 1e6 }))).toBeCloseTo(4);
+
+    // Unpriced / prototype-property names with effort suffixes stay null.
+    for (const model of ["embedding-test-high", "unknown-model-low", "toString-high", "constructor-xhigh"]) {
+      expect(priceSource(model)).toBeNull();
+      expect(requestCost(model, tokens({ input: 1e6 }))).toBeNull();
+    }
   });
 
   test("refreshes a missing or week-old list, keeps a fresh one, and notes a failed fetch", async () => {
