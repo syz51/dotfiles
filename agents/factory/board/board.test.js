@@ -7,7 +7,7 @@ import { runSuite } from "../lib/proposal.js";
 import { appendJsonl, readJsonl } from "../lib/state.js";
 import { run as propose } from "../scoring/propose.js";
 import { RUBRIC } from "../scoring/rubric.js";
-import { listTasks, run as collect } from "./cli.js";
+import { call, isRetryableBoardError, listTasks, run as collect } from "./cli.js";
 import { boardCandidate, boardPrompt, boardSignals, defaultsOnly, readSnapshot } from "./proposal.js";
 
 const FAKE_CLAUDE = join(import.meta.dir, "..", "lib", "testing", "fake-claude.js");
@@ -223,6 +223,72 @@ describe("board command", () => {
     setEnv({ FAKE_BOARD_IGNORE_AFTER: "1" });
     expect(await collect(["--json", "--out", out])).toBe(1);
     expect(JSON.parse(readFileSync(out, "utf8")).errors).toEqual([expect.stringContaining("pagination stalled at board-feedback-1000")]);
+  }, CLI_TIMEOUT);
+
+  test("retries transient transport/timeout errors on reads and connect-only writes, never on non-transient or ambiguous write errors", async () => {
+    expect(isRetryableBoardError("board ls exited 1: board: board server did not answer within 20s: reading the server's answer: error decoding response body", "read")).toBe(true);
+    expect(isRetryableBoardError("board show x exited 1: board: board server unreachable: operation timed out", "read")).toBe(true);
+    expect(isRetryableBoardError("board ls: Process timeout after 60000 ms: /usr/bin/board", "read")).toBe(true);
+    expect(isRetryableBoardError("board ls exited 1: error: the server does not filter live feedback items yet; upgrade it", "read")).toBe(false);
+    expect(isRetryableBoardError("board show x exited 1: error: not found: x", "read")).toBe(false);
+    expect(isRetryableBoardError("board feedback exited 1: board: board server unreachable: client error (Connect): operation timed out", "connect")).toBe(true);
+    expect(isRetryableBoardError("board feedback exited 1: board: board server did not answer within 20s: no change was sent, so check server health", "connect")).toBe(true);
+    expect(isRetryableBoardError("board feedback exited 1: board: board server did not answer within 20s: check with a read whether this change took effect: operation timed out", "connect")).toBe(false);
+    expect(isRetryableBoardError("board ls exited 1: board: board server unreachable", "none")).toBe(false);
+
+    const counterFile = join(scratch, "attempts.json");
+    writeFileSync(counterFile, JSON.stringify({}));
+    const flakyBoard = script(join(scratch, "flaky-board"), `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const counts = JSON.parse(readFileSync(${JSON.stringify(counterFile)}, "utf8"));
+const key = args.join(" ");
+counts[key] = (counts[key] ?? 0) + 1;
+writeFileSync(${JSON.stringify(counterFile)}, JSON.stringify(counts));
+if (args[0] === "ls") {
+  const afterIdx = args.indexOf("--after");
+  const after = afterIdx >= 0 ? args[afterIdx + 1] : null;
+  if (!after) {
+    console.log(JSON.stringify([{ id: "t-1", title: "one", status: "open" }, { id: "t-2", title: "two", status: "open" }]));
+    process.exit(0);
+  }
+  if (counts[key] === 1) {
+    console.error("board: board server did not answer within 20s: no change was sent, so check server health or repeat it in a few seconds: reading the server's answer: error decoding response body");
+    process.exit(1);
+  }
+  console.log(JSON.stringify([{ id: "t-3", title: "three", status: "open" }]));
+  process.exit(0);
+}
+if (args[0] === "feedback" && args.includes("connect-flaky")) {
+  if (counts[key] === 1) {
+    console.error("board: board server unreachable: client error (Connect): operation timed out");
+    process.exit(1);
+  }
+  console.log(JSON.stringify({ task: { id: "board-feedback-9" }, duplicate: false, reports: 1 }));
+  process.exit(0);
+}
+if (args[0] === "feedback" && args.includes("ambiguous-timeout")) {
+  console.error("board: board server did not answer within 20s: check with a read whether this change took effect before you repeat it: operation timed out");
+  process.exit(1);
+}
+process.exit(1);
+`);
+    setEnv({ CLAUDE_FACTORY_BOARD: flakyBoard });
+
+    // Page 2 fails once with a body-decode timeout and succeeds on retry.
+    const listed = await listTasks(["--board", "board-feedback"], { limit: 2, retryDelaysMs: [0, 0] });
+    expect(listed.map((t) => t.id)).toEqual(["t-1", "t-2", "t-3"]);
+    const countsAfterList = JSON.parse(readFileSync(counterFile, "utf8"));
+    expect(countsAfterList["ls --board board-feedback --after t-2 --json --limit 2"]).toBe(2);
+
+    // Connect-only write retries once and succeeds.
+    const created = await call(["feedback", "connect-flaky"], { retry: "connect", retryDelaysMs: [0, 0] });
+    expect(created.task.id).toBe("board-feedback-9");
+    expect(JSON.parse(readFileSync(counterFile, "utf8"))["feedback connect-flaky"]).toBe(2);
+
+    // Ambiguous post-send write timeout is NOT retried.
+    await expect(call(["feedback", "ambiguous-timeout"], { retry: "connect", retryDelaysMs: [0, 0] })).rejects.toThrow("check with a read whether this change took effect");
+    expect(JSON.parse(readFileSync(counterFile, "utf8"))["feedback ambiguous-timeout"]).toBe(1);
   }, CLI_TIMEOUT);
 });
 

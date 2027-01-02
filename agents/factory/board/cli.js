@@ -27,11 +27,33 @@ const CLOSED = new Set(["done", "dropped"]);
 // The most tasks the server returns at once.
 export const LIST_LIMIT = 1000;
 const MAX_PAGES = 100;
+export const DEFAULT_RETRY_DELAYS_MS = [1_000, 2_000];
+const TRANSIENT_READ_ERROR = /Process timeout after \d+ ms|board server unreachable|board server did not answer within|operation timed out|error decoding response body|connection reset|broken pipe|unexpected eof|\b50[234]\b/i;
+const TRANSIENT_CONNECT_ERROR = /no change was sent|client error \(Connect\)/i;
+const AMBIGUOUS_WRITE_ERROR = /check with a read whether this change took effect/i;
 const STAT_FIELDS = ["days", "tasks_created", "tasks_done", "claims_refused", "tasks_taken_stale", "lease_conflicts", "asks_created", "asks_answered", "done_without_check_evidence"];
 
-// One board call's JSON, or an error naming the call.
-// what names the call in errors; the default, the whole command line, suits short calls.
-export async function call(args, { what = `board ${args.join(" ")}` } = {}) {
+function resolveRetryDelays(override) {
+  if (Array.isArray(override)) return override;
+  const raw = process.env.CLAUDE_FACTORY_BOARD_RETRY_MS;
+  if (raw !== undefined) {
+    const parsed = raw.split(",").map((part) => part.trim()).filter(Boolean).map(Number).filter((n) => Number.isFinite(n) && n >= 0);
+    if (parsed.length) return parsed;
+  }
+  return DEFAULT_RETRY_DELAYS_MS;
+}
+
+export function isRetryableBoardError(message, mode = "read") {
+  const text = String(message ?? "");
+  if (mode === "connect") {
+    if (AMBIGUOUS_WRITE_ERROR.test(text)) return false;
+    return TRANSIENT_CONNECT_ERROR.test(text);
+  }
+  if (mode === "read") return TRANSIENT_READ_ERROR.test(text);
+  return false;
+}
+
+async function callOnce(args, { what = `board ${args.join(" ")}` } = {}) {
   const argv = [boardBin(), ...args];
   let result;
   try {
@@ -47,10 +69,30 @@ export async function call(args, { what = `board ${args.join(" ")}` } = {}) {
   }
 }
 
+// One board call's JSON, or an error naming the call.
+// what names the call in errors; the default, the whole command line, suits short calls.
+// retry: "none" (default), "read" (retry idempotent GETs on transient transport/timeout/5xx
+// errors), or "connect" (retry writes only when the error confirms no request was sent).
+export async function call(args, { what = `board ${args.join(" ")}`, retry = "none", retryDelaysMs } = {}) {
+  const delays = retry === "none" ? [] : resolveRetryDelays(retryDelaysMs);
+  let lastError;
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      return await callOnce(args, { what });
+    } catch (error) {
+      lastError = error;
+      if (attempt >= delays.length || !isRetryableBoardError(error?.message, retry)) throw error;
+      const delay = delays[attempt];
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  throw lastError;
+}
+
 // Lists every task matching `args` (flags for `board ls`), paging with `--after` until a
 // page holds fewer than `limit` tasks. Rejects a repeated cursor or page cap so a server
 // that ignores `--after` cannot loop forever.
-export async function listTasks(args, { limit = LIST_LIMIT, maxPages = MAX_PAGES } = {}) {
+export async function listTasks(args, { limit = LIST_LIMIT, maxPages = MAX_PAGES, retry = "read", retryDelaysMs } = {}) {
   const all = [];
   const seen = new Set();
   const cursors = new Set();
@@ -63,7 +105,7 @@ export async function listTasks(args, { limit = LIST_LIMIT, maxPages = MAX_PAGES
       "--json",
       "--limit",
       String(limit),
-    ]);
+    ], { retry, retryDelaysMs });
     if (!Array.isArray(page)) throw new Error(`board ls ${args.join(" ")}: expected a list of tasks`);
     let added = 0;
     for (const task of page) {
